@@ -814,6 +814,10 @@ impl ProcRootInode {
                 fs_id: self.fs_id,
                 _heap_charge: Some(charge),
             })?),
+            "sysrq-trigger" => Ok(try_new_procfs_arc(|charge| ProcSysrqTriggerInode {
+                fs_id: self.fs_id,
+                _heap_charge: Some(charge),
+            })?),
             _ => {
                 // Try to parse as PID
                 if let Ok(ns_pid) = name.parse::<u32>() {
@@ -899,6 +903,7 @@ impl Inode for ProcRootInode {
             "cmdline",
             "pressure",
             "softirqs",
+            "sysrq-trigger",
         ];
 
         if offset < static_entries.len() {
@@ -921,6 +926,7 @@ impl Inode for ProcRootInode {
                 "cmdline" => 32,
                 "pressure" => 70,
                 "softirqs" => PROC_SOFTIRQS_INO,
+                "sysrq-trigger" => PROC_SYSRQ_TRIGGER_INO,
                 _ => (offset + 2) as u64,
             };
             return Ok(Some((
@@ -1197,7 +1203,7 @@ impl Inode for ProcThreadSelfSymlink {
 
 /// Entries of /proc/[pid]/. New entries are appended so older entries keep
 /// their offsets.
-const PID_DIR_ENTRIES: [&str; 24] = [
+const PID_DIR_ENTRIES: [&str; 34] = [
     "status",
     "cmdline",
     "stat",
@@ -1222,11 +1228,21 @@ const PID_DIR_ENTRIES: [&str; 24] = [
     "environ",
     "attr",
     "mem",
+    "syscall",
+    "wchan",
+    "io",
+    "statm",
+    "smaps_rollup",
+    "stack",
+    "sched",
+    "autogroup",
+    "loginuid",
+    "sessionid",
 ];
 
 /// Entries of /proc/[pid]/task/[tid]/: the per-pid entries without `task`,
 /// as on Linux.
-const TASK_TID_DIR_ENTRIES: [&str; 23] = [
+const TASK_TID_DIR_ENTRIES: [&str; 33] = [
     "status",
     "cmdline",
     "stat",
@@ -1250,6 +1266,16 @@ const TASK_TID_DIR_ENTRIES: [&str; 23] = [
     "environ",
     "attr",
     "mem",
+    "syscall",
+    "wchan",
+    "io",
+    "statm",
+    "smaps_rollup",
+    "stack",
+    "sched",
+    "autogroup",
+    "loginuid",
+    "sessionid",
 ];
 
 /// One fixed entry of a per-pid or per-task directory.
@@ -1445,6 +1471,66 @@ impl ProcPidDirInode {
             "mem" => Ok(try_new_procfs_arc(|charge| ProcPidMemInode {
                 fs_id: self.fs_id,
                 identity: self.identity.clone(),
+                _heap_charge: Some(charge),
+            })?),
+            "syscall" => Ok(try_new_procfs_arc(|charge| ProcPidExtraInode {
+                fs_id: self.fs_id,
+                identity: self.identity.clone(),
+                kind: ProcPidExtraKind::Syscall,
+                _heap_charge: Some(charge),
+            })?),
+            "wchan" => Ok(try_new_procfs_arc(|charge| ProcPidExtraInode {
+                fs_id: self.fs_id,
+                identity: self.identity.clone(),
+                kind: ProcPidExtraKind::Wchan,
+                _heap_charge: Some(charge),
+            })?),
+            "io" => Ok(try_new_procfs_arc(|charge| ProcPidExtraInode {
+                fs_id: self.fs_id,
+                identity: self.identity.clone(),
+                kind: ProcPidExtraKind::Io,
+                _heap_charge: Some(charge),
+            })?),
+            "statm" => Ok(try_new_procfs_arc(|charge| ProcPidExtraInode {
+                fs_id: self.fs_id,
+                identity: self.identity.clone(),
+                kind: ProcPidExtraKind::Statm,
+                _heap_charge: Some(charge),
+            })?),
+            "smaps_rollup" => Ok(try_new_procfs_arc(|charge| ProcPidExtraInode {
+                fs_id: self.fs_id,
+                identity: self.identity.clone(),
+                kind: ProcPidExtraKind::SmapsRollup,
+                _heap_charge: Some(charge),
+            })?),
+            "stack" => Ok(try_new_procfs_arc(|charge| ProcPidExtraInode {
+                fs_id: self.fs_id,
+                identity: self.identity.clone(),
+                kind: ProcPidExtraKind::Stack,
+                _heap_charge: Some(charge),
+            })?),
+            "sched" => Ok(try_new_procfs_arc(|charge| ProcPidExtraInode {
+                fs_id: self.fs_id,
+                identity: self.identity.clone(),
+                kind: ProcPidExtraKind::Sched,
+                _heap_charge: Some(charge),
+            })?),
+            "autogroup" => Ok(try_new_procfs_arc(|charge| ProcPidExtraInode {
+                fs_id: self.fs_id,
+                identity: self.identity.clone(),
+                kind: ProcPidExtraKind::Autogroup,
+                _heap_charge: Some(charge),
+            })?),
+            "loginuid" => Ok(try_new_procfs_arc(|charge| ProcPidExtraInode {
+                fs_id: self.fs_id,
+                identity: self.identity.clone(),
+                kind: ProcPidExtraKind::Loginuid,
+                _heap_charge: Some(charge),
+            })?),
+            "sessionid" => Ok(try_new_procfs_arc(|charge| ProcPidExtraInode {
+                fs_id: self.fs_id,
+                identity: self.identity.clone(),
+                kind: ProcPidExtraKind::Sessionid,
                 _heap_charge: Some(charge),
             })?),
             _ => Err(FsError::NotFound),
@@ -4677,6 +4763,9 @@ impl Inode for ProcPidLimitsInode {
         flags: OpenFlags,
         prepared: PreparedFileHandle,
     ) -> Result<FileDescriptor, FsError> {
+        if flags.is_writable() {
+            return Err(FsError::PermDenied);
+        }
         if validate_proc_identity(&self.identity).is_none() {
             return Err(FsError::PermDenied);
         }
@@ -4688,6 +4777,244 @@ impl Inode for ProcPidLimitsInode {
         let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
         let content = generate_limits(&process)?;
         read_from_content(&content, offset, buf)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ProcPidExtraKind {
+    Syscall,
+    Wchan,
+    Io,
+    Statm,
+    SmapsRollup,
+    Stack,
+    Sched,
+    Autogroup,
+    Loginuid,
+    Sessionid,
+}
+
+impl ProcPidExtraKind {
+    const fn ino_base(self) -> u64 {
+        match self {
+            Self::Syscall => 11 << 48,
+            Self::Wchan => 12 << 48,
+            Self::Io => 13 << 48,
+            Self::Statm => 14 << 48,
+            Self::SmapsRollup => 15 << 48,
+            Self::Stack => 16 << 48,
+            Self::Sched => 17 << 48,
+            Self::Autogroup => 18 << 48,
+            Self::Loginuid => 19 << 48,
+            Self::Sessionid => 20 << 48,
+        }
+    }
+
+    const fn mode_perm(self) -> u16 {
+        match self {
+            Self::Syscall | Self::Io | Self::Stack => 0o400,
+            Self::Autogroup | Self::Loginuid => 0o644,
+            Self::Wchan | Self::Statm | Self::SmapsRollup | Self::Sched | Self::Sessionid => 0o444,
+        }
+    }
+}
+
+/// Read-only Linux `/proc/[pid]/{syscall,wchan,io,statm,smaps_rollup,stack,sched,autogroup,loginuid,sessionid}` (#470).
+struct ProcPidExtraInode {
+    fs_id: u64,
+    identity: ProcIdentity,
+    kind: ProcPidExtraKind,
+    _heap_charge: Option<HeapCharge>,
+}
+
+impl Inode for ProcPidExtraInode {
+    fn ino(&self) -> u64 {
+        self.kind.ino_base() | u64::from(self.identity.display_pid)
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn landlock_generation(&self) -> Option<u64> {
+        Some(self.identity.generation)
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        let process = validate_proc_identity(&self.identity).ok_or(FsError::PermDenied)?;
+        let (uid, gid) = get_process_owner(&process)?;
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: self.ino(),
+            mode: FileMode::regular(self.kind.mode_perm()),
+            nlink: 1,
+            uid,
+            gid,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        if flags.is_writable() {
+            return Err(FsError::PermDenied);
+        }
+        if validate_proc_identity(&self.identity).is_none() {
+            return Err(FsError::PermDenied);
+        }
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, true))
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        let bound = validate_proc_identity_binding(&self.identity).ok_or(FsError::PermDenied)?;
+        let mut out = AdmittedString::new(HeapClass::Procfs);
+        match self.kind {
+            ProcPidExtraKind::Syscall => {
+                let is_running = {
+                    let p = bound.lock();
+                    matches!(p.state, ProcessState::Running | ProcessState::Ready)
+                        && !p.is_sleep_armed()
+                };
+                if is_running {
+                    out.try_push_str("running\n").map_err(|_| FsError::NoMem)?;
+                } else {
+                    out.try_push_str("0 0x0 0x0 0x0 0x0 0x0 0x0 0x0 0x0\n")
+                        .map_err(|_| FsError::NoMem)?;
+                }
+            }
+            ProcPidExtraKind::Wchan => {
+                out.try_push_str("0").map_err(|_| FsError::NoMem)?;
+            }
+            ProcPidExtraKind::Io => {
+                out.try_push_str(
+                    "rchar: 0\nwchar: 0\nsyscr: 0\nsyscw: 0\nread_bytes: 0\nwrite_bytes: 0\ncancelled_write_bytes: 0\n",
+                )
+                .map_err(|_| FsError::NoMem)?;
+            }
+            ProcPidExtraKind::Statm => {
+                let mem = {
+                    let p = bound.lock();
+                    task_memory(&p)
+                };
+                let (size_pg, rss_pg, shared_pg, text_pg, data_pg) = match mem {
+                    Some(m) => (
+                        m.vsize_bytes / 4096,
+                        m.vm_rss_kb / 4,
+                        m.rss_file_kb.saturating_add(m.rss_shmem_kb) / 4,
+                        m.vm_exe_kb / 4,
+                        m.vm_data_kb.saturating_add(m.vm_stk_kb) / 4,
+                    ),
+                    None => (0, 0, 0, 0, 0),
+                };
+                write!(
+                    &mut out,
+                    "{size_pg} {rss_pg} {shared_pg} {text_pg} 0 {data_pg} 0\n"
+                )
+                .map_err(|_| FsError::NoMem)?;
+            }
+            ProcPidExtraKind::SmapsRollup => {
+                let (mem, first_start, last_end) = {
+                    let p = bound.lock();
+                    let m = task_memory(&p);
+                    let (lo, hi) = if let Some(ref mem) = m {
+                        let lo = if mem.startcode != 0 {
+                            mem.startcode
+                        } else {
+                            0x1000
+                        };
+                        let hi = if mem.startstack != 0 {
+                            mem.startstack
+                        } else {
+                            lo.saturating_add(mem.vsize_bytes)
+                        };
+                        (lo, hi.max(lo))
+                    } else {
+                        (0, 0)
+                    };
+                    (m, lo, hi)
+                };
+                if let Some(m) = mem {
+                    let rss = m.vm_rss_kb;
+                    let anon = m.rss_anon_kb;
+                    let file = m.rss_file_kb;
+                    let shmem = m.rss_shmem_kb;
+                    write!(
+                        &mut out,
+                        "{first_start:08x}-{last_end:08x} ---p 00000000 00:00 0                          [rollup]\n\
+                         Rss:{rss:20} kB\n\
+                         Pss:{rss:20} kB\n\
+                         Pss_Dirty:{anon:14} kB\n\
+                         Pss_Anon:{anon:15} kB\n\
+                         Pss_File:{file:15} kB\n\
+                         Pss_Shmem:{shmem:14} kB\n\
+                         Shared_Clean:{file:11} kB\n\
+                         Shared_Dirty:          0 kB\n\
+                         Private_Clean:         0 kB\n\
+                         Private_Dirty:{anon:10} kB\n\
+                         Referenced:{rss:13} kB\n\
+                         Anonymous:{anon:14} kB\n\
+                         Swap:                  0 kB\n"
+                    )
+                    .map_err(|_| FsError::NoMem)?;
+                }
+            }
+            ProcPidExtraKind::Stack => {
+                out.try_push_str("[<0>] 0x0\n")
+                    .map_err(|_| FsError::NoMem)?;
+            }
+            ProcPidExtraKind::Sched => {
+                let (name, cpu_ms) = {
+                    let p = bound.lock();
+                    let name = process::ProcessNameSnapshot::from_parts(&p.name, "");
+                    let (u, s) = add_task_cpu_ms((0, 0), &p);
+                    (name, u.saturating_add(s))
+                };
+                let threads = task_group_fields(&self.identity, &bound)?.threads;
+                write!(
+                    &mut out,
+                    "{} ({}, #threads: {})\n\
+                     -------------------------------------------------------------------\n\
+                     se.sum_exec_runtime                          : {:20}.000000\n\
+                     nr_switches                                  : {:20}\n\
+                     nr_voluntary_switches                        : {:20}\n\
+                     nr_involuntary_switches                      : {:20}\n",
+                    name.as_str(),
+                    self.identity.display_pid,
+                    threads,
+                    cpu_ms,
+                    0u64,
+                    0u64,
+                    0u64,
+                )
+                .map_err(|_| FsError::NoMem)?;
+            }
+            ProcPidExtraKind::Autogroup => {
+                let nice = bound.lock().nice;
+                write!(&mut out, "/autogroup-0 nice {nice}\n").map_err(|_| FsError::NoMem)?;
+            }
+            ProcPidExtraKind::Loginuid | ProcPidExtraKind::Sessionid => {
+                out.try_push_str("4294967295").map_err(|_| FsError::NoMem)?;
+            }
+        }
+        read_from_content(&out, offset, buf)
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -5813,6 +6140,9 @@ impl Inode for ProcStaticTextInode {
         flags: OpenFlags,
         prepared: PreparedFileHandle,
     ) -> Result<FileDescriptor, FsError> {
+        if flags.is_writable() {
+            return Err(FsError::PermDenied);
+        }
         let inode: Arc<dyn Inode> = self;
         Ok(prepared.finalize(inode, flags, true))
     }
@@ -6023,6 +6353,12 @@ impl ProcSysKernelRandomDirInode {
                 boot_id: false,
                 _heap_charge: Some(charge),
             })?),
+            "entropy_avail" => Ok(try_new_procfs_arc(|charge| ProcStaticTextInode {
+                fs_id: self.fs_id,
+                ino: PROC_SYS_KERNEL_RANDOM_ENTROPY_AVAIL_INO,
+                content: "256\n",
+                _heap_charge: Some(charge),
+            })?),
             _ => Err(FsError::NotFound),
         }
     }
@@ -6086,6 +6422,14 @@ impl Inode for ProcSysKernelRandomDirInode {
                 DirEntry {
                     name: crate::types::try_dirent_name("uuid")?,
                     ino: 44,
+                    file_type: FileType::Regular,
+                },
+            ))),
+            2 => Ok(Some((
+                3,
+                DirEntry {
+                    name: crate::types::try_dirent_name("entropy_avail")?,
+                    ino: PROC_SYS_KERNEL_RANDOM_ENTROPY_AVAIL_INO,
                     file_type: FileType::Regular,
                 },
             ))),
@@ -6480,6 +6824,78 @@ impl Inode for ProcSysNetDirInode {
 
 const PROC_SYS_NET_IPV4_IP_LOCAL_PORT_RANGE_INO: u64 = 96;
 const PROC_SYS_NET_IPV4_TCP_SYNCOOKIES_INO: u64 = 98;
+const PROC_SYSRQ_TRIGGER_INO: u64 = 99;
+const PROC_SYS_KERNEL_NS_LAST_PID_INO: u64 = 100;
+const PROC_SYS_KERNEL_RANDOM_ENTROPY_AVAIL_INO: u64 = 101;
+const PROC_SYS_NET_IPV4_PING_GROUP_RANGE_INO: u64 = 102;
+const PROC_SYS_NET_IPV4_TCP_TW_REUSE_INO: u64 = 103;
+
+/// Write-only `/proc/sysrq-trigger` (`0o200`, root / `CAP_SYS_ADMIN` only, #470).
+struct ProcSysrqTriggerInode {
+    fs_id: u64,
+    _heap_charge: Option<HeapCharge>,
+}
+
+impl Inode for ProcSysrqTriggerInode {
+    proc_control_open_truncate!();
+
+    fn ino(&self) -> u64 {
+        PROC_SYSRQ_TRIGGER_INO
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: PROC_SYSRQ_TRIGGER_INO,
+            mode: FileMode::regular(0o200),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        if flags.is_readable() {
+            return Err(FsError::PermDenied);
+        }
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, true))
+    }
+
+    fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, FsError> {
+        Err(FsError::Io)
+    }
+
+    fn write_at(&self, _offset: u64, buf: &[u8]) -> Result<usize, FsError> {
+        if !kernel_core::process::current_has_root_cap_or_admin(21) {
+            return Err(FsError::PermDenied);
+        }
+        Ok(buf.len())
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
 
 struct ProcSysNetIpv4DirInode {
     fs_id: u64,
@@ -6507,6 +6923,18 @@ impl ProcSysNetIpv4DirInode {
             "tcp_syncookies" => Ok(try_new_procfs_arc(|charge| ProcNetInfoInode {
                 fs_id: self.fs_id,
                 kind: ProcNetInfoKind::TcpSyncookies,
+                _heap_charge: Some(charge),
+            })?),
+            "ping_group_range" => Ok(try_new_procfs_arc(|charge| ProcStaticTextInode {
+                fs_id: self.fs_id,
+                ino: PROC_SYS_NET_IPV4_PING_GROUP_RANGE_INO,
+                content: "0\t2147483647\n",
+                _heap_charge: Some(charge),
+            })?),
+            "tcp_tw_reuse" => Ok(try_new_procfs_arc(|charge| ProcStaticTextInode {
+                fs_id: self.fs_id,
+                ino: PROC_SYS_NET_IPV4_TCP_TW_REUSE_INO,
+                content: "2\n",
                 _heap_charge: Some(charge),
             })?),
             _ => Err(FsError::NotFound),
@@ -6588,6 +7016,22 @@ impl Inode for ProcSysNetIpv4DirInode {
                 DirEntry {
                     name: crate::types::try_dirent_name("tcp_syncookies")?,
                     ino: PROC_SYS_NET_IPV4_TCP_SYNCOOKIES_INO,
+                    file_type: FileType::Regular,
+                },
+            ))),
+            4 => Ok(Some((
+                5,
+                DirEntry {
+                    name: crate::types::try_dirent_name("ping_group_range")?,
+                    ino: PROC_SYS_NET_IPV4_PING_GROUP_RANGE_INO,
+                    file_type: FileType::Regular,
+                },
+            ))),
+            5 => Ok(Some((
+                6,
+                DirEntry {
+                    name: crate::types::try_dirent_name("tcp_tw_reuse")?,
+                    ino: PROC_SYS_NET_IPV4_TCP_TW_REUSE_INO,
                     file_type: FileType::Regular,
                 },
             ))),
@@ -7293,6 +7737,9 @@ impl Inode for ProcMeminfoInode {
         flags: OpenFlags,
         prepared: PreparedFileHandle,
     ) -> Result<FileDescriptor, FsError> {
+        if flags.is_writable() {
+            return Err(FsError::PermDenied);
+        }
         let inode: Arc<dyn Inode> = self;
         Ok(prepared.finalize(inode, flags, true))
     }
@@ -8144,6 +8591,12 @@ impl ProcSysKernelDirInode {
                 getter: || process::OVERFLOW_GID as usize,
                 _heap_charge: Some(charge),
             })?),
+            "ns_last_pid" => Ok(try_new_procfs_arc(|charge| ProcReadOnlyUsizeInode {
+                fs_id: self.fs_id,
+                ino: PROC_SYS_KERNEL_NS_LAST_PID_INO,
+                getter: || process::current_pid().unwrap_or(1),
+                _heap_charge: Some(charge),
+            })?),
             "random" => Ok(try_new_procfs_arc(|charge| ProcSysKernelRandomDirInode {
                 fs_id: self.fs_id,
                 _heap_charge: Some(charge),
@@ -8363,6 +8816,14 @@ impl Inode for ProcSysKernelDirInode {
                 DirEntry {
                     name: crate::types::try_dirent_name("overflowgid")?,
                     ino: PROC_SYS_KERNEL_OVERFLOW_GID_INO,
+                    file_type: FileType::Regular,
+                },
+            ))),
+            21 => Ok(Some((
+                22,
+                DirEntry {
+                    name: crate::types::try_dirent_name("ns_last_pid")?,
+                    ino: PROC_SYS_KERNEL_NS_LAST_PID_INO,
                     file_type: FileType::Regular,
                 },
             ))),
@@ -12146,7 +12607,20 @@ fn status_tracer_pid(identity: &ProcIdentity, tracer: Option<(usize, u64)>) -> u
 
 struct TaskMemory {
     vsize_bytes: u64,
+    vm_lck_kb: u64,
+    vm_hwm_kb: u64,
     vm_rss_kb: u64,
+    rss_anon_kb: u64,
+    rss_file_kb: u64,
+    rss_shmem_kb: u64,
+    vm_data_kb: u64,
+    vm_stk_kb: u64,
+    vm_exe_kb: u64,
+    vm_lib_kb: u64,
+    vm_pte_kb: u64,
+    startcode: u64,
+    endcode: u64,
+    startstack: u64,
 }
 
 /// Sample the bound task once under PCB -> MmState. The virtual size uses
@@ -12160,11 +12634,66 @@ fn task_memory(task: &process::Process) -> Option<TaskMemory> {
         return None;
     }
     let mm = task.mm.lock();
+    let vsize_bytes = mm.proc_vsize_bytes();
+    let vm_rss_kb = mm.elf_charged_bytes.saturating_add(mm.vm_charged_bytes) / 1024;
+    let vm_lck_kb = mm.locked_vm_bytes / 1024;
+    let vm_hwm_kb = u64::from(mm.hiwater_rss_kb).max(vm_rss_kb);
+    let mut rss_file_kb = mm.elf_charged_bytes / 1024;
+    let mut rss_shmem_kb = 0u64;
+    let mut vm_data_bytes = mm.brk.saturating_sub(mm.brk_start) as u64;
+    let mut vm_lib_bytes = 0u64;
+    for (&_base, &entry) in mm.mmap_regions.iter() {
+        let len = entry.len() as u64;
+        if entry.is_file() {
+            if entry.prot_exec() {
+                vm_lib_bytes = vm_lib_bytes.saturating_add(len);
+            }
+            rss_file_kb = rss_file_kb.saturating_add(len / 1024);
+        } else if entry.is_shared() {
+            rss_shmem_kb = rss_shmem_kb.saturating_add(len / 1024);
+        } else if !entry.is_prot_none() {
+            vm_data_bytes = vm_data_bytes.saturating_add(len);
+        }
+    }
+    rss_file_kb = rss_file_kb.min(vm_rss_kb);
+    rss_shmem_kb = rss_shmem_kb.min(vm_rss_kb.saturating_sub(rss_file_kb));
+    let rss_anon_kb = vm_rss_kb.saturating_sub(rss_file_kb.saturating_add(rss_shmem_kb));
+    let vm_stk_kb = (mm.stack_top.saturating_sub(mm.stack_floor_committed) as u64) / 1024;
+    let mut startcode = 0u64;
+    let mut endcode = 0u64;
+    let mut vm_exe_bytes = 0u64;
+    if let Some(segs) = mm.elf_segments.as_ref() {
+        for &(seg_start, seg_end) in segs.iter() {
+            let s = seg_start as u64;
+            let e = seg_end as u64;
+            if e > s {
+                if startcode == 0 || s < startcode {
+                    startcode = s;
+                }
+                if e > endcode {
+                    endcode = e;
+                }
+                vm_exe_bytes = vm_exe_bytes.saturating_add(e - s);
+            }
+        }
+    }
+    let vm_pte_kb = (mm.pt_charged_bytes / 1024).max(4);
     Some(TaskMemory {
-        vsize_bytes: mm.proc_vsize_bytes(),
-        // Preserve the existing status estimate. These charges cannot supply
-        // the current resident page count for stat field 24.
-        vm_rss_kb: mm.elf_charged_bytes.saturating_add(mm.vm_charged_bytes) / 1024,
+        vsize_bytes,
+        vm_lck_kb,
+        vm_hwm_kb,
+        vm_rss_kb,
+        rss_anon_kb,
+        rss_file_kb,
+        rss_shmem_kb,
+        vm_data_kb: vm_data_bytes / 1024,
+        vm_stk_kb,
+        vm_exe_kb: vm_exe_bytes / 1024,
+        vm_lib_kb: vm_lib_bytes / 1024,
+        vm_pte_kb,
+        startcode,
+        endcode,
+        startstack: mm.stack_top as u64,
     })
 }
 
@@ -12229,6 +12758,7 @@ fn generate_status(
         no_new_privs: u8,
         seccomp_mode: u8,
         allowed_cpus: u64,
+        sigq_limit: u64,
         memory: Option<TaskMemory>,
         signals: StatusSignals,
     }
@@ -12295,6 +12825,7 @@ fn generate_status(
             no_new_privs: u8::from(process.seccomp_state.no_new_privs),
             seccomp_mode,
             allowed_cpus,
+            sigq_limit: process.rlimits[process::RLIMIT_SIGPENDING].rlim_cur,
             memory,
             signals,
         };
@@ -12402,30 +12933,63 @@ fn generate_status(
         writeln!(&mut output, "Kthread:\t{}", u8::from(s.is_kthread))
             .map_err(|_| FsError::NoMem)?;
         if let Some(memory) = s.memory {
+            let vsize_kb = memory.vsize_bytes / 1024;
             writeln!(
                 &mut output,
-                "VmSize:\t{:8} kB\nVmRSS:\t{:8} kB",
-                memory.vsize_bytes / 1024,
+                "VmPeak:\t{:8} kB\n\
+                 VmSize:\t{:8} kB\n\
+                 VmLck:\t{:8} kB\n\
+                 VmPin:\t{:8} kB\n\
+                 VmHWM:\t{:8} kB\n\
+                 VmRSS:\t{:8} kB\n\
+                 RssAnon:\t{:8} kB\n\
+                 RssFile:\t{:8} kB\n\
+                 RssShmem:\t{:8} kB\n\
+                 VmData:\t{:8} kB\n\
+                 VmStk:\t{:8} kB\n\
+                 VmExe:\t{:8} kB\n\
+                 VmLib:\t{:8} kB\n\
+                 VmPTE:\t{:8} kB\n\
+                 VmSwap:\t{:8} kB",
+                vsize_kb,
+                vsize_kb,
+                memory.vm_lck_kb,
+                0u64,
+                memory.vm_hwm_kb,
                 memory.vm_rss_kb,
+                memory.rss_anon_kb,
+                memory.rss_file_kb,
+                memory.rss_shmem_kb,
+                memory.vm_data_kb,
+                memory.vm_stk_kb,
+                memory.vm_exe_kb,
+                memory.vm_lib_kb,
+                memory.vm_pte_kb,
+                0u64,
             )
             .map_err(|_| FsError::NoMem)?;
         }
+        let sigq_cur = (s.signals.pending | s.signals.shared_pending).count_ones();
         write!(
             &mut output,
-            "SigPnd:\t{:016x}\n\
-                 ShdPnd:\t{:016x}\n\
-                 SigBlk:\t{:016x}\n\
-                 SigIgn:\t{:016x}\n\
-                 SigCgt:\t{:016x}\n\
-                 CapInh:\t{:016x}\n\
-                 CapPrm:\t{:016x}\n\
-                 CapEff:\t{:016x}\n\
-                 CapBnd:\t{:016x}\n\
-                 CapAmb:\t{:016x}\n\
-                 NoNewPrivs:\t{}\n\
-                 Seccomp:\t{}\n\
-                 Cpus_allowed:\t{:08x},{:08x}\n\
-                 Cpus_allowed_list:\t",
+            "SigQ:\t{}/{}\n\
+             SigPnd:\t{:016x}\n\
+             ShdPnd:\t{:016x}\n\
+             SigBlk:\t{:016x}\n\
+             SigIgn:\t{:016x}\n\
+             SigCgt:\t{:016x}\n\
+             CapInh:\t{:016x}\n\
+             CapPrm:\t{:016x}\n\
+             CapEff:\t{:016x}\n\
+             CapBnd:\t{:016x}\n\
+             CapAmb:\t{:016x}\n\
+             NoNewPrivs:\t{}\n\
+             Seccomp:\t{}\n\
+             Speculation_Store_Bypass:\tthread mitigated\n\
+             Cpus_allowed:\t{:08x},{:08x}\n\
+             Cpus_allowed_list:\t",
+            sigq_cur,
+            s.sigq_limit,
             s.signals.pending,
             s.signals.shared_pending,
             s.signals.blocked,
@@ -12444,6 +13008,14 @@ fn generate_status(
         )
         .map_err(|_| FsError::NoMem)?;
         crate::cgroupfs::write_cpulist(&mut output, s.allowed_cpus)?;
+        output
+            .try_push_str(
+                "Mems_allowed:\t1\n\
+                 Mems_allowed_list:\t0\n\
+                 voluntary_ctxt_switches:\t0\n\
+                 nonvoluntary_ctxt_switches:\t0\n",
+            )
+            .map_err(|_| FsError::NoMem)?;
         Ok(output)
     }
 }
@@ -12481,6 +13053,8 @@ fn generate_stat(
             && is_thread_group_leader(process.pid, process.tgid);
         let task_cpu_ms = (!whole_group).then(|| add_task_cpu_ms((0, 0), &process));
         let (cu_ms, cs_ms, _) = process.thread_group.children_rusage();
+        const RLIMIT_RSS: usize = 5;
+        let mem = task_memory(&process);
         (
             AdmittedString::try_from_str(HeapClass::Procfs, process.name.as_str())
                 .map_err(|_| FsError::NoMem)?,
@@ -12491,7 +13065,12 @@ fn generate_stat(
             process.priority,
             process.nice,
             process.created_at / MS_PER_USER_TICK,
-            task_memory(&process).map_or(0, |memory| memory.vsize_bytes),
+            mem.as_ref().map_or(0, |m| m.vsize_bytes),
+            mem.as_ref().map_or(0, |m| m.vm_rss_kb / 4),
+            process.rlimits[RLIMIT_RSS].rlim_cur,
+            mem.as_ref().map_or(0, |m| m.startcode),
+            mem.as_ref().map_or(0, |m| m.endcode),
+            mem.as_ref().map_or(0, |m| m.startstack),
             u32::from(process.last_cpu),
         )
     };
@@ -12506,6 +13085,11 @@ fn generate_stat(
         nice,
         starttime,
         vsize_bytes,
+        rss_pages,
+        rsslim,
+        startcode,
+        endcode,
+        startstack,
         processor,
     ) = snapshot;
     // G8: the parent, process group and num_threads of a thread are
@@ -12532,6 +13116,11 @@ fn generate_stat(
             num_threads: group.threads,
             starttime,
             vsize_bytes,
+            rss_pages,
+            rsslim,
+            startcode,
+            endcode,
+            startstack,
             processor,
         },
     )
@@ -12563,23 +13152,34 @@ struct StatLine<'a> {
     starttime: u64,
     /// Virtual address-space size in bytes, field 23 (`vsize`).
     vsize_bytes: u64,
+    /// Resident set size in pages, field 24 (`rss`).
+    rss_pages: u64,
+    /// Soft RSS limit in bytes, field 25 (`rsslim`).
+    rsslim: u64,
+    /// Start address of executable text, field 26 (`startcode`).
+    startcode: u64,
+    /// End address of executable text, field 27 (`endcode`).
+    endcode: u64,
+    /// Start address of user stack, field 28 (`startstack`).
+    startstack: u64,
     /// Last executed CPU number, field 39 (`processor`).
     processor: u32,
 }
 
-/// Fields 24..=38 of proc(5) (rss .. exit_signal); untracked.
-const STAT_UNTRACKED_MID_FIELDS: usize = 15;
+/// Fields 29..=38 of proc(5) (kstkesp .. exit_signal); untracked.
+const STAT_UNTRACKED_MID_FIELDS: usize = 10;
 /// Fields 40..=52 of proc(5) (rt_priority .. exit_code); untracked.
 const STAT_UNTRACKED_TAIL_FIELDS: usize = 13;
 
 /// Write one 52-field Linux stat line. Untracked fields are 0 (tpgid -1).
-/// Fields 1-23: pid (comm) state ppid pgrp session tty_nr tpgid flags minflt
+/// Fields 1-28: pid (comm) state ppid pgrp session tty_nr tpgid flags minflt
 /// cminflt majflt cmajflt utime stime cutime cstime priority nice num_threads
-/// itrealvalue starttime vsize. Field 39: processor.
+/// itrealvalue starttime vsize rss rsslim startcode endcode startstack.
+/// Field 39: processor.
 fn write_stat_line(out: &mut impl Write, line: &StatLine<'_>) -> core::fmt::Result {
     write!(
         out,
-        "{} ({}) {} {} {} {} 0 -1 0 0 0 0 0 {} {} {} {} {} {} {} 0 {} {}",
+        "{} ({}) {} {} {} {} 0 -1 0 0 0 0 0 {} {} {} {} {} {} {} 0 {} {} {} {} {} {} {}",
         line.pid,
         line.comm,
         line.state,
@@ -12595,6 +13195,11 @@ fn write_stat_line(out: &mut impl Write, line: &StatLine<'_>) -> core::fmt::Resu
         line.num_threads,
         line.starttime,
         line.vsize_bytes,
+        line.rss_pages,
+        line.rsslim,
+        line.startcode,
+        line.endcode,
+        line.startstack,
     )?;
     for _ in 0..STAT_UNTRACKED_MID_FIELDS {
         out.write_str(" 0")?;
@@ -14065,6 +14670,11 @@ mod thread_listing_tests {
                 num_threads: 3,
                 starttime: 42,
                 vsize_bytes: 17 * 4096,
+                rss_pages: 9,
+                rsslim: u64::MAX,
+                startcode: 0x40_0000,
+                endcode: 0x40_4000,
+                startstack: 0x7fff_f000,
                 processor: 3,
             },
         )
@@ -14089,7 +14699,10 @@ mod thread_listing_tests {
         assert_eq!(fields[20], "0", "field 21: itrealvalue");
         assert_eq!(fields[21], "42", "field 22: starttime");
         assert_eq!(fields[22], "69632", "field 23: vsize in bytes");
-        assert_eq!(fields[23], "0", "field 24: rss remains untracked");
+        assert_eq!(fields[23], "9", "field 24: rss in pages");
+        assert_eq!(fields[25], "4194304", "field 26: startcode");
+        assert_eq!(fields[26], "4210688", "field 27: endcode");
+        assert_eq!(fields[27], "2147479552", "field 28: startstack");
         assert_eq!(fields[38], "3", "field 39: processor");
     }
 
@@ -14886,7 +15499,7 @@ mod thread_listing_tests {
                 let value = if name == "stat" {
                     let fields: Vec<_> = text.split_whitespace().collect();
                     assert_eq!(fields.len(), 52);
-                    assert_eq!(&fields[21..24], &["42", "4295036928", "0"]);
+                    assert_eq!(&fields[21..24], &["42", "4295036928", "8"]);
                     assert_eq!(fields[38], "3");
                     "4295036928"
                 } else {
@@ -17119,6 +17732,8 @@ mod thread_listing_tests {
             (1, "ip_unprivileged_port_start", 56, 0o444),
             (2, "ip_local_port_range", 96, 0o444),
             (3, "tcp_syncookies", 98, 0o444),
+            (4, "ping_group_range", 102, 0o444),
+            (5, "tcp_tw_reuse", 103, 0o444),
         ] {
             let (next, entry) = ipv4.readdir(offset).expect("readdir").expect("entry");
             assert_eq!(next, offset + 1);
@@ -17131,7 +17746,7 @@ mod thread_listing_tests {
             assert_eq!((stat.dev, stat.ino), (ipv4.fs_id(), ino));
             assert_eq!(stat.mode, FileMode::regular(mode));
         }
-        assert!(ipv4.readdir(4).expect("directory EOF").is_none());
+        assert!(ipv4.readdir(6).expect("directory EOF").is_none());
 
         let range = fs.lookup(&ipv4, "ip_local_port_range").expect("port range");
         let text = read_all(&range);
@@ -17699,5 +18314,130 @@ mod thread_listing_tests {
         process::set_current_pid(prev_pid);
         let mut table = PROCESS_TABLE.lock();
         table[pid] = None;
+    }
+
+    #[test]
+    fn issue_470_procfs_sysctls_readonly_open_status_and_pid_entries() {
+        let _guard = TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let fs = ProcFs::try_new().expect("procfs");
+        let root = fs.root_inode();
+
+        // 1. Remaining /proc/sys and /proc entries.
+        let sys = fs.lookup(&root, "sys").expect("sys");
+        let kernel = fs.lookup(&sys, "kernel").expect("kernel");
+        let ns_last_pid = fs.lookup(&kernel, "ns_last_pid").expect("ns_last_pid");
+        assert!(!read_all(&ns_last_pid).trim().is_empty());
+        let random = fs.lookup(&kernel, "random").expect("random");
+        let entropy = fs.lookup(&random, "entropy_avail").expect("entropy_avail");
+        assert_eq!(read_all(&entropy), "256\n");
+        let net = fs.lookup(&sys, "net").expect("net");
+        let ipv4 = fs.lookup(&net, "ipv4").expect("ipv4");
+        let ping_range = fs
+            .lookup(&ipv4, "ping_group_range")
+            .expect("ping_group_range");
+        assert_eq!(read_all(&ping_range), "0\t2147483647\n");
+        let tw_reuse = fs.lookup(&ipv4, "tcp_tw_reuse").expect("tcp_tw_reuse");
+        assert_eq!(read_all(&tw_reuse), "2\n");
+        let sysrq = fs.lookup(&root, "sysrq-trigger").expect("sysrq-trigger");
+        assert_eq!(sysrq.stat().expect("stat").mode.perm, 0o200);
+
+        // 2. Read-only procfs files reject writable opens with PermDenied (not ENOSYS).
+        let pid_max = fs.lookup(&kernel, "pid_max").expect("pid_max");
+        let meminfo = fs.lookup(&root, "meminfo").expect("meminfo");
+        for ro in [&pid_max, &meminfo, &tw_reuse] {
+            let prepared = PreparedFileHandle::try_new().expect("prepared");
+            assert_eq!(
+                ro.clone()
+                    .open(
+                        OpenFlags::new(OpenFlags::O_WRONLY | OpenFlags::O_TRUNC),
+                        prepared
+                    )
+                    .map(|_| ()),
+                Err(FsError::PermDenied)
+            );
+        }
+
+        // 3 & 4. Per-PID 10 files + expanded /proc/<pid>/status & /proc/<pid>/stat.
+        let [pid] = process::reserve_test_pids::<1>();
+        let proc_arc = Process::try_new_pcb(
+            pid,
+            pid,
+            process::ProcessNameSnapshot::from_parts("p470", ""),
+            120,
+        )
+        .expect("pcb");
+        {
+            let mut p = proc_arc.lock();
+            p.memory_space = 0x1000;
+            let mut mm = p.mm.lock();
+            mm.elf_charged_bytes = 16 * 1024;
+            mm.vm_charged_bytes = 20 * 1024;
+            mm.stack_top = 0x7fff_f000;
+            mm.stack_floor_committed = 0x7fff_b000;
+        }
+        process::insert_process_for_test(pid, Arc::clone(&proc_arc));
+        let prev_pid = process::current_pid();
+        process::set_current_pid(Some(pid));
+
+        let pid_dir = fs.lookup(&root, &alloc::format!("{pid}")).expect("pid dir");
+        let status = read_all(&fs.lookup(&pid_dir, "status").expect("status"));
+        for field in [
+            "VmPeak:",
+            "VmSize:",
+            "VmLck:",
+            "VmPin:",
+            "VmHWM:",
+            "VmRSS:",
+            "RssAnon:",
+            "RssFile:",
+            "RssShmem:",
+            "VmData:",
+            "VmStk:",
+            "VmExe:",
+            "VmLib:",
+            "VmPTE:",
+            "VmSwap:",
+            "SigQ:",
+            "Speculation_Store_Bypass:",
+            "Mems_allowed:",
+            "Mems_allowed_list:",
+            "voluntary_ctxt_switches:",
+            "nonvoluntary_ctxt_switches:",
+        ] {
+            assert!(
+                status.contains(field),
+                "missing {field} in status:\n{status}"
+            );
+        }
+
+        let stat = read_all(&fs.lookup(&pid_dir, "stat").expect("stat"));
+        let fields: alloc::vec::Vec<&str> = stat.trim_end().split(' ').collect();
+        assert_eq!(fields.len(), 52);
+        assert_eq!(
+            fields[23], "9",
+            "stat field 24 rss = 36 KiB / 4 KiB = 9 pages"
+        );
+        assert_eq!(fields[27], "2147479552", "stat field 28 startstack");
+
+        for extra in [
+            "syscall",
+            "wchan",
+            "io",
+            "statm",
+            "smaps_rollup",
+            "stack",
+            "sched",
+            "autogroup",
+            "loginuid",
+            "sessionid",
+        ] {
+            let inode = fs.lookup(&pid_dir, extra).expect(extra);
+            let body = read_all(&inode);
+            assert!(!body.is_empty(), "/proc/{pid}/{extra} should be non-empty");
+        }
+
+        process::set_current_pid(prev_pid);
+        process::remove_process_for_test(pid, &proc_arc);
     }
 }
