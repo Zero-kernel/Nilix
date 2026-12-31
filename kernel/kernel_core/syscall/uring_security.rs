@@ -22218,10 +22218,7 @@ impl SecretMemState {
                 return Err(SyscallError::EBUSY);
             }
             if crate::process::check_rlimit_fsize_newsize_for_limit(
-                rlim_fsize,
-                guard.size,
-                length,
-                None,
+                rlim_fsize, guard.size, length, None,
             )
             .is_err()
             {

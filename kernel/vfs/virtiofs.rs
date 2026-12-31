@@ -1076,12 +1076,9 @@ impl Inode for VirtioFsInode {
         }
         let _append_guard = self.node.append_lock.lock();
         let st = self.stat()?;
-        let Some(allowed) = crate::traits::rlimit_fsize_clamp_len(
-            max_file_size,
-            st.size,
-            data.len(),
-            direct_align,
-        ) else {
+        let Some(allowed) =
+            crate::traits::rlimit_fsize_clamp_len(max_file_size, st.size, data.len(), direct_align)
+        else {
             return Ok(None);
         };
         let n = self.write_at(st.size, &data[..allowed])?;
@@ -1256,12 +1253,9 @@ impl Inode for VirtioFsOpenInode {
         }
         let _append_guard = self.node.append_lock.lock();
         let st = self.stat()?;
-        let Some(allowed) = crate::traits::rlimit_fsize_clamp_len(
-            max_file_size,
-            st.size,
-            data.len(),
-            direct_align,
-        ) else {
+        let Some(allowed) =
+            crate::traits::rlimit_fsize_clamp_len(max_file_size, st.size, data.len(), direct_align)
+        else {
             return Ok(None);
         };
         let n = self.write_at(st.size, &data[..allowed])?;

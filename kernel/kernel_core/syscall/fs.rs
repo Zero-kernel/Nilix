@@ -2886,23 +2886,22 @@ pub(super) fn sys_writev_with_flags(
                 validate_direct_io_iovecs(align, &iov_array, None)?;
             }
             let rlim = crate::process::current_rlimit_fsize();
-            let write_budget = if direct.enforces_rlimit_fsize()
-                && rlim != crate::process::RLIM_INFINITY
-            {
-                direct.preflight_write(None, total_req, rwf_flags)?;
-                match direct.current_write_offset(rwf_flags) {
-                    Some(eff_off) => crate::process::check_rlimit_fsize_write_aligned(
-                        rlim,
-                        eff_off,
-                        total_req,
-                        direct.direct_io_align(),
-                        current_pid(),
-                    )?,
-                    None => total_req,
-                }
-            } else {
-                total_req
-            };
+            let write_budget =
+                if direct.enforces_rlimit_fsize() && rlim != crate::process::RLIM_INFINITY {
+                    direct.preflight_write(None, total_req, rwf_flags)?;
+                    match direct.current_write_offset(rwf_flags) {
+                        Some(eff_off) => crate::process::check_rlimit_fsize_write_aligned(
+                            rlim,
+                            eff_off,
+                            total_req,
+                            direct.direct_io_align(),
+                            current_pid(),
+                        )?,
+                        None => total_req,
+                    }
+                } else {
+                    total_req
+                };
             if write_budget <= SMALL_IO_STACK_BUF {
                 writev_direct_small(&direct, &iov_array, write_budget, rwf_flags)
             } else if _pipe.is_some() && write_budget <= 4096 {
@@ -6847,12 +6846,9 @@ fn sys_copy_file_range_resolved(
                     rlim,
                     sig_pid,
                 ),
-                None => out_direct.write_flags_with_rlimit(
-                    &buf[written_chunk..n],
-                    0,
-                    rlim,
-                    sig_pid,
-                ),
+                None => {
+                    out_direct.write_flags_with_rlimit(&buf[written_chunk..n], 0, rlim, sig_pid)
+                }
             };
             match w_res {
                 Ok(0) => {
@@ -16211,15 +16207,17 @@ mod vfs_abi_tests {
             pos: 0,
             is_regular: true,
         }));
-        let pseudo_direct = crate::poll::OwnedDirectRw::from_inline_ops(PseudoRegDirect(
-            Arc::clone(&pseudo_st),
-        ));
+        let pseudo_direct =
+            crate::poll::OwnedDirectRw::from_inline_ops(PseudoRegDirect(Arc::clone(&pseudo_st)));
         assert!(!pseudo_direct.enforces_rlimit_fsize());
         let pseudo_target = PinnedWrite::Direct {
             rw: pseudo_direct,
             _pipe: None,
         };
-        assert_eq!(check_rlimit_fsize_pinned_write(&pseudo_target, 128, 0), Ok(128));
+        assert_eq!(
+            check_rlimit_fsize_pinned_write(&pseudo_target, 128, 0),
+            Ok(128)
+        );
         assert!(!is_sigxfsz_pending());
 
         // 11. Multi-chunk continuation write hitting RLIMIT_FSIZE after partial

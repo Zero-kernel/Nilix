@@ -5968,16 +5968,14 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
                     no_progress_retries = 0;
                 } else {
                     no_progress_retries += 1;
-                    kernel_core::cgroup::sleep_deferred_io_throttle_outside_locks(def.wait_until_ns)
-                        .map_err(|st| match st {
-                            kernel_core::cgroup::IoThrottleStatus::Interrupted => {
-                                SyscallError::EINTR
-                            }
-                            kernel_core::cgroup::IoThrottleStatus::OutOfMemory => {
-                                SyscallError::ENOMEM
-                            }
-                            _ => SyscallError::EAGAIN,
-                        })?;
+                    kernel_core::cgroup::sleep_deferred_io_throttle_outside_locks(
+                        def.wait_until_ns,
+                    )
+                    .map_err(|st| match st {
+                        kernel_core::cgroup::IoThrottleStatus::Interrupted => SyscallError::EINTR,
+                        kernel_core::cgroup::IoThrottleStatus::OutOfMemory => SyscallError::ENOMEM,
+                        _ => SyscallError::EAGAIN,
+                    })?;
                 }
                 snap_off = *self.offset.lock();
                 continue;
@@ -6462,10 +6460,7 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
                     .map_err(SyscallError::from)?
                     .0
             } else if sync {
-                self.inode
-                    .append_write(data)
-                    .map_err(SyscallError::from)?
-                    .0
+                self.inode.append_write(data).map_err(SyscallError::from)?.0
             } else {
                 self.inode
                     .append_write_buffered(data)
