@@ -6905,9 +6905,6 @@ impl Vfs {
         Err(FsError::NotSupported)
     }
 
-    /// True if `mount(2)` with `(flags, fstype)` is permitted for a caller with
-    /// `CAP_SYS_ADMIN` inside a non-root `UserNamespace` operating on a non-root
-    /// `MountNamespace` (Linux `FS_USERNS_MOUNT` + bind/move/propagation semantics).
     /// Reject exposing any `MNT_LOCKED` child mount underneath `layer_path`
     /// when a less-privileged user namespace mounts an overlay layer
     /// (`vfs-otherfs-25`), matching Linux non-recursive `MS_BIND` semantics.

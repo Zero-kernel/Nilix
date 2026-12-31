@@ -185,6 +185,8 @@ struct MounterCreds {
 /// Bit 63 marks deterministic Linux-`xino`-style overlay inode numbers:
 /// `(1 << 63) | ((fs_slot as u64) << 56) | backing_ino`, avoiding unbounded
 /// `ino_map` growth when listing/looking up lower layers (`vfs-otherfs-21`).
+/// Up to `XINO_MAX_SLOTS` (127) distinct backing filesystems receive 7-bit
+/// slots (`0..127`); additional distinct filesystems fall back to `ino_map`.
 const XINO_FLAG: u64 = 1u64 << 63;
 const XINO_MAX_BACKING_INO: u64 = (1u64 << 56) - 1;
 const XINO_MAX_SLOTS: usize = 127;
@@ -199,8 +201,12 @@ pub struct OverlayFs {
     work: Option<OverlayLayer>,
     lowers: AdmittedVec<OverlayLayer>,
     /// Deduplicated backing `fs_id` table assigning each distinct layer
-    /// filesystem a stable 7-bit `xino` slot (`0..127`).
+    /// filesystem (up to `XINO_MAX_SLOTS`) a stable 7-bit `xino` slot (`0..127`).
     fs_id_slots: AdmittedVec<u64>,
+    /// Deduplicated `(fs_id, ino)` keys for the active root backing layers
+    /// (`upper` + non-shadowed `root_lowers`) so `is_root_backing()` avoids
+    /// matching opaque-shadowed lower roots and performs zero virtual calls.
+    root_backing_keys: AdmittedVec<(u64, u64)>,
     next_ino: AtomicU64,
     next_work_seq: AtomicU64,
     /// Monotonic generation bumped before and after any directory-entry mutation
@@ -1206,12 +1212,30 @@ impl OverlayFs {
         }
 
         let ino_map = AdmittedMap::new(HeapClass::Vfs);
+        let mut root_backing_keys: AdmittedVec<(u64, u64)> = AdmittedVec::new(HeapClass::Vfs);
+        if let Some(ref up) = upper {
+            let key = (up.fs.fs_id(), up.root.ino());
+            root_backing_keys
+                .try_push(key)
+                .map_err(|_| FsError::NoMem)?;
+        }
+        for (_, l_fs, l_root) in root_lowers.as_slice() {
+            let key = (l_fs.fs_id(), l_root.ino());
+            if !root_backing_keys.as_slice().contains(&key) {
+                root_backing_keys
+                    .try_push(key)
+                    .map_err(|_| FsError::NoMem)?;
+            }
+        }
         let mut fs_id_slots: AdmittedVec<u64> = AdmittedVec::new(HeapClass::Vfs);
         if let Some(ref up) = upper {
             let up_fs_id = up.fs.fs_id();
             fs_id_slots.try_push(up_fs_id).map_err(|_| FsError::NoMem)?;
         }
         for lower in lowers.as_slice() {
+            if fs_id_slots.len() >= XINO_MAX_SLOTS {
+                break;
+            }
             let l_fs_id = lower.fs.fs_id();
             if !fs_id_slots.as_slice().contains(&l_fs_id) {
                 fs_id_slots.try_push(l_fs_id).map_err(|_| FsError::NoMem)?;
@@ -1311,6 +1335,7 @@ impl OverlayFs {
             work,
             lowers,
             fs_id_slots,
+            root_backing_keys,
             next_ino: AtomicU64::new(2),
             next_work_seq: AtomicU64::new(1),
             dir_mutation_gen: AtomicU64::new(1),
@@ -1535,15 +1560,9 @@ impl OverlayFs {
 
     #[inline]
     fn is_root_backing(&self, backing_fs_id: u64, backing_ino: u64) -> bool {
-        if let Some(ref up) = self.upper {
-            if up.fs.fs_id() == backing_fs_id && up.root.ino() == backing_ino {
-                return true;
-            }
-        }
-        self.lowers
+        self.root_backing_keys
             .as_slice()
-            .iter()
-            .any(|l| l.fs.fs_id() == backing_fs_id && l.root.ino() == backing_ino)
+            .contains(&(backing_fs_id, backing_ino))
     }
 
     #[inline]
@@ -3096,10 +3115,13 @@ impl OverlayFs {
             return Err(FsError::NotSupported);
         }
         self.ensure_mounter_can_read_lower(&lower_stat)?;
-        if !Arc::ptr_eq(&lower_inode, &lower_meta_inode) {
+        let data_size = if !Arc::ptr_eq(&lower_inode, &lower_meta_inode) {
             let data_stat = lower_inode.stat()?;
             self.ensure_mounter_can_read_lower(&data_stat)?;
-        }
+            data_stat.size
+        } else {
+            lower_stat.size
+        };
         let include_mode = lower_stat.mode.file_type != FileType::Symlink;
         let staged_attr = self.copy_up_setattr(&lower_stat, include_mode)?;
 
@@ -3133,8 +3155,7 @@ impl OverlayFs {
                     context,
                 )?;
 
-                let copy_res =
-                    copy_file_data_sparse(&*lower_inode, &*staged, lower_stat.size, false);
+                let copy_res = copy_file_data_sparse(&*lower_inode, &*staged, data_size, false);
                 if let Err(e) = copy_res {
                     let _ = work_layer.fs.unlink(
                         &work_layer.root,
@@ -3898,7 +3919,7 @@ impl OverlayFs {
             core::hint::spin_loop();
         };
 
-        let (lower_opt, meta_lower_opt) = {
+        let (lower_opt, meta_lower_opt, has_metacopy_upper) = {
             let guard = node.inner.read();
             if guard.removed {
                 return Err(FsError::NotFound);
@@ -3908,6 +3929,7 @@ impl OverlayFs {
                     return Ok(Arc::clone(existing));
                 }
             }
+            let has_metacopy_upper = guard.upper.is_some() && guard.metacopy;
             let lower = guard
                 .lowers
                 .as_slice()
@@ -3918,7 +3940,7 @@ impl OverlayFs {
                 .as_ref()
                 .map(|(_, _, ino)| Arc::clone(ino))
                 .or_else(|| lower.clone());
-            (lower, meta_lower)
+            (lower, meta_lower, has_metacopy_upper)
         };
 
         let work_layer = self.work_layer()?;
@@ -3936,9 +3958,16 @@ impl OverlayFs {
         } else {
             lower_inode.stat()?
         };
-        self.ensure_mounter_can_read_lower(&lower_stat)?;
-        self.ensure_mounter_can_read_lower(&lower_data_stat)?;
-        let _ = self.copy_up_setattr(&lower_stat, true)?;
+        if has_metacopy_upper {
+            // Upper metadata already exists (e.g., pre-existing or promoted
+            // metacopy upper); match `copy_up_data_with_context` by only
+            // checking mounter read access on the lower data inode.
+            self.ensure_mounter_can_read_lower(&lower_data_stat)?;
+        } else {
+            self.ensure_mounter_can_read_lower(&lower_stat)?;
+            self.ensure_mounter_can_read_lower(&lower_data_stat)?;
+            let _ = self.copy_up_setattr(&lower_stat, true)?;
+        }
         let lower_size = lower_data_stat.size;
         let (uid, gid) = caller_creds(node);
 

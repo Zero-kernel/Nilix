@@ -424,6 +424,10 @@ struct Fat32State {
     inodes: FallibleOrderedMap<u64, Weak<Fat32Inode>>,
     metas: FallibleOrderedMap<u64, Fat32InodeMeta>,
     loc_to_ino: FallibleOrderedMap<DirEntryLoc, u64>,
+    /// 1:1 reverse index of `loc_to_ino` so `allocate_noncolliding_ino_locked`
+    /// never hands out an inode number still reserved by a retired renamed or
+    /// dynamic-ino entry in `loc_to_ino`.
+    ino_to_loc: FallibleOrderedMap<u64, DirEntryLoc>,
     dir_info: FallibleOrderedMap<u32, DirParentInfo>,
     /// Bounded 1-directory `readdir` snapshot `(dir_cluster, entries)` sorted by
     /// `short_slot`, invalidated on every directory mutation (`insert_dir_slots`
@@ -446,6 +450,9 @@ impl Fat32State {
         if !self.loc_to_ino.contains_key(loc) {
             self.loc_to_ino.try_reserve(1).map_err(|_| FsError::NoMem)?;
         }
+        if !self.ino_to_loc.contains_key(&ino) {
+            self.ino_to_loc.try_reserve(1).map_err(|_| FsError::NoMem)?;
+        }
         if !self.inodes.contains_key(&ino) {
             self.inodes.try_reserve(1).map_err(|_| FsError::NoMem)?;
         }
@@ -453,6 +460,46 @@ impl Fat32State {
             self.dir_info.try_reserve(1).map_err(|_| FsError::NoMem)?;
         }
         Ok(())
+    }
+
+    fn bind_loc_ino(&mut self, loc: DirEntryLoc, ino: u64) -> Result<(), FsError> {
+        if !self.loc_to_ino.contains_key(&loc) {
+            self.loc_to_ino.try_reserve(1).map_err(|_| FsError::NoMem)?;
+        }
+        if !self.ino_to_loc.contains_key(&ino) {
+            self.ino_to_loc.try_reserve(1).map_err(|_| FsError::NoMem)?;
+        }
+        if let Some(&prev_ino) = self.loc_to_ino.get(&loc) {
+            if prev_ino != ino && self.ino_to_loc.get(&prev_ino) == Some(&loc) {
+                self.ino_to_loc.remove(&prev_ino);
+            }
+        }
+        if let Some(&prev_loc) = self.ino_to_loc.get(&ino) {
+            if prev_loc != loc && self.loc_to_ino.get(&prev_loc) == Some(&ino) {
+                self.loc_to_ino.remove(&prev_loc);
+            }
+        }
+        self.loc_to_ino
+            .try_insert(loc, ino)
+            .map_err(|_| FsError::NoMem)?;
+        self.ino_to_loc
+            .try_insert(ino, loc)
+            .map_err(|_| FsError::NoMem)?;
+        Ok(())
+    }
+
+    fn unbind_loc(&mut self, loc: &DirEntryLoc) -> Option<u64> {
+        let ino = self.loc_to_ino.remove(loc)?;
+        if self.ino_to_loc.get(&ino) == Some(loc) {
+            self.ino_to_loc.remove(&ino);
+        }
+        Some(ino)
+    }
+
+    fn ino_is_reserved(&self, ino: u64) -> bool {
+        self.metas.contains_key(&ino)
+            || self.inodes.contains_key(&ino)
+            || self.ino_to_loc.contains_key(&ino)
     }
 }
 
@@ -1718,6 +1765,7 @@ impl Fat32Fs {
                 inodes: FallibleOrderedMap::new(),
                 metas,
                 loc_to_ino: FallibleOrderedMap::new(),
+                ino_to_loc: FallibleOrderedMap::new(),
                 dir_info: FallibleOrderedMap::new(),
                 dir_cache: None,
             }),
@@ -3478,9 +3526,7 @@ impl Fat32Fs {
         };
 
         st.metas.try_insert(ino, meta).map_err(|_| FsError::NoMem)?;
-        st.loc_to_ino
-            .try_insert(loc, ino)
-            .map_err(|_| FsError::NoMem)?;
+        st.bind_loc_ino(loc, ino)?;
         st.inodes
             .try_insert(ino, Arc::downgrade(&inode))
             .map_err(|_| FsError::NoMem)?;
@@ -3505,8 +3551,8 @@ impl Fat32Fs {
         Ok(inode)
     }
 
-    /// Select an inode number that does not collide with any live or retiring
-    /// inode identity currently reserved in `st.metas` or `st.inodes`.
+    /// Select an inode number that does not collide with any live, retiring,
+    /// or `loc_to_ino`-preserved inode identity.
     fn allocate_noncolliding_ino_locked(
         &self,
         st: &Fat32State,
@@ -3514,11 +3560,11 @@ impl Fat32Fs {
         slot_candidate: u64,
     ) -> Result<u64, FsError> {
         if let Some(pref) = preferred {
-            if !st.metas.contains_key(&pref) && !st.inodes.contains_key(&pref) {
+            if !st.ino_is_reserved(pref) {
                 return Ok(pref);
             }
         }
-        if !st.metas.contains_key(&slot_candidate) && !st.inodes.contains_key(&slot_candidate) {
+        if !st.ino_is_reserved(slot_candidate) {
             return Ok(slot_candidate);
         }
         loop {
@@ -3526,7 +3572,7 @@ impl Fat32Fs {
                 .next_dynamic_ino
                 .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_add(1))
                 .map_err(|_| FsError::NoMem)?;
-            if !st.metas.contains_key(&dyn_ino) && !st.inodes.contains_key(&dyn_ino) {
+            if !st.ino_is_reserved(dyn_ino) {
                 return Ok(dyn_ino);
             }
         }
@@ -3603,9 +3649,7 @@ impl Fat32Fs {
                 parent_slot_cluster: None,
             };
             st.metas.try_insert(ino, meta).map_err(|_| FsError::NoMem)?;
-            st.loc_to_ino
-                .try_insert(loc, ino)
-                .map_err(|_| FsError::NoMem)?;
+            st.bind_loc_ino(loc, ino)?;
             st.inodes
                 .try_insert(ino, Arc::downgrade(&inode))
                 .map_err(|_| FsError::NoMem)?;
@@ -4890,7 +4934,7 @@ impl FileSystem for Fat32Fs {
             return Err(del_res.err().unwrap_or(FsError::Io));
         }
         _context.mark_target_removed();
-        st.loc_to_ino.remove(&loc);
+        st.unbind_loc(&loc);
         if is_dir && entry.first_cluster != 0 {
             st.dir_info.remove(&entry.first_cluster);
         }
@@ -5164,6 +5208,7 @@ impl FileSystem for Fat32Fs {
         // cross-directory `..` cluster/slot BEFORE modifying on-disk entries so
         // post-commit steps cannot fail with OOM or chain-read errors.
         st.loc_to_ino.try_reserve(1).map_err(|_| FsError::NoMem)?;
+        st.ino_to_loc.try_reserve(1).map_err(|_| FsError::NoMem)?;
         if src_is_dir && cur_cluster != 0 {
             st.dir_info.try_reserve(1).map_err(|_| FsError::NoMem)?;
         }
@@ -5345,7 +5390,7 @@ impl FileSystem for Fat32Fs {
 
         // Update in-memory source inode location immediately after source removal
         // commits so subsequent errors never leave stale `loc_to_ino` state.
-        st.loc_to_ino.remove(&src_loc);
+        let _ = st.unbind_loc(&src_loc);
         let new_loc = DirEntryLoc {
             parent_cluster: new_dir_cluster,
             short_slot: new_short_slot,
@@ -5355,7 +5400,9 @@ impl FileSystem for Fat32Fs {
             meta.first_slot = new_first_slot;
             meta.short_slot = new_short_slot;
             meta.parent_slot_cluster = None;
-            let _ = st.loc_to_ino.try_insert(new_loc, src_ino);
+            let _ = st.bind_loc_ino(new_loc, src_ino);
+        } else if src_ino != make_slot_ino(new_dir_cluster, new_short_slot) {
+            let _ = st.bind_loc_ino(new_loc, src_ino);
         }
         if src_is_dir && cur_cluster != 0 {
             let _ = st.dir_info.try_insert(
@@ -5395,7 +5442,7 @@ impl FileSystem for Fat32Fs {
             if dst_outcome == SlotDeleteOutcome::Deleted {
                 _context.mark_target_removed();
                 _context.mark_rename_committed();
-                st.loc_to_ino.remove(&DirEntryLoc {
+                st.unbind_loc(&DirEntryLoc {
                     parent_cluster: new_dir_cluster,
                     short_slot: dst_short_slot,
                 });
@@ -5595,7 +5642,7 @@ impl Fat32Inode {
                         if st.loc_to_ino.get(&loc).copied() == Some(self.ino)
                             && self.ino == make_slot_ino(loc.parent_cluster, loc.short_slot)
                         {
-                            st.loc_to_ino.remove(&loc);
+                            st.unbind_loc(&loc);
                         }
                         removed_meta = Some(meta);
                     }
@@ -8500,6 +8547,7 @@ pub(crate) mod tests {
 
     #[test]
     fn fat32_unlink_reused_slot_while_old_file_open() {
+        let _heap_lock = crate::HEAP_TEST_LOCK.lock();
         let img = format_fat32_buffer(2048, 2);
         let dev = MemBlockDevice::test_new("fat32_reuse_slot", img);
         let fs = Fat32Fs::mount(dev).expect("mount fat32");
@@ -8534,6 +8582,123 @@ pub(crate) mod tests {
         assert_eq!(fs.lookup(&root, "new.txt").err(), Some(FsError::NotFound));
 
         drop(old_inode);
+    }
+
+    #[test]
+    fn fat32_rename_drop_create_reused_slot_no_ino_collision() {
+        let _heap_lock = crate::HEAP_TEST_LOCK.lock();
+        let img = format_fat32_buffer(2048, 2);
+        let dev = MemBlockDevice::test_new("fat32_rename_reuse_no_alias", img);
+        let fs = Fat32Fs::mount(dev).expect("mount fat32");
+        let root = fs.root_inode();
+        let (guard, _) = test_mutation_ctx();
+        let ctx = guard.setup(0, 0);
+
+        // 1. Create `a.txt` (slot-based ino), write distinct payload, rename to `b.txt`, then drop.
+        let a_inode = fs
+            .create(&root, "a.txt", FileMode::regular(0o644), &ctx)
+            .expect("create a.txt");
+        let orig_ino = a_inode.ino();
+        assert_eq!(a_inode.write_at(0, b"file-a-data").unwrap(), 11);
+        fs.rename(&root, "a.txt", &root, "b.txt", false, orig_ino, None, &ctx)
+            .expect("rename a.txt -> b.txt");
+        drop(a_inode);
+
+        // 2. Create `c.txt`, which reuses `a.txt`'s freed directory slot.
+        //    Verify the slot was actually reused and its inode number does NOT
+        //    collide with `orig_ino` still bound to `b.txt`.
+        let c_inode = fs
+            .create(&root, "c.txt", FileMode::regular(0o644), &ctx)
+            .expect("create c.txt");
+        let c_ino = c_inode.ino();
+        {
+            let st = fs.state.lock();
+            let c_meta = st.metas.get(&c_ino).expect("c.txt meta");
+            assert_eq!(
+                make_slot_ino(c_meta.parent_cluster, c_meta.short_slot),
+                orig_ino,
+                "c.txt must actually reuse a.txt's freed directory slot"
+            );
+        }
+        assert_ne!(
+            c_ino, orig_ino,
+            "new file reusing renamed source slot must not alias renamed target ino"
+        );
+        assert_eq!(c_inode.write_at(0, b"file-c-data").unwrap(), 11);
+
+        // 3. `lookup(b.txt)` must return `b.txt`'s own inode & data, NOT `c.txt`.
+        let b_inode = fs.lookup(&root, "b.txt").expect("lookup b.txt");
+        assert_eq!(b_inode.ino(), orig_ino);
+        let mut b_buf = [0u8; 11];
+        assert_eq!(b_inode.read_at(0, &mut b_buf).unwrap(), 11);
+        assert_eq!(&b_buf, b"file-a-data");
+        drop(b_inode);
+
+        // 4. Unlinking `b.txt` must not mark `c.txt` unlinked or free `c.txt`'s clusters.
+        fs.unlink(&root, "b.txt", orig_ino, Some(false), &ctx)
+            .expect("unlink b.txt");
+        assert_eq!(fs.lookup(&root, "b.txt").err(), Some(FsError::NotFound));
+        let mut c_buf = [0u8; 11];
+        assert_eq!(c_inode.read_at(0, &mut c_buf).unwrap(), 11);
+        assert_eq!(&c_buf, b"file-c-data");
+        drop(c_inode);
+
+        let c_reopened = fs.lookup(&root, "c.txt").expect("reopen c.txt");
+        assert_eq!(c_reopened.ino(), c_ino);
+        let mut c_buf2 = [0u8; 11];
+        assert_eq!(c_reopened.read_at(0, &mut c_buf2).unwrap(), 11);
+        assert_eq!(&c_buf2, b"file-c-data");
+        drop(c_reopened);
+
+        // 5. Cold rename into a freed slot whose natural slot ino is still
+        //    owned by a live renamed file must bind `(new_loc, x_ino)` instead
+        //    of leaving the reused slot unbound and aliasing the live file.
+        let keep = fs
+            .create(&root, "k1.txt", FileMode::regular(0o644), &ctx)
+            .expect("create k1.txt");
+        let keep_ino = keep.ino();
+        assert_eq!(keep.write_at(0, b"keep-data!!").unwrap(), 11);
+        let cold = fs
+            .create(&root, "x1.txt", FileMode::regular(0o644), &ctx)
+            .expect("create x1.txt");
+        let cold_ino = cold.ino();
+        assert_eq!(cold.write_at(0, b"cold-data!!").unwrap(), 11);
+        drop(cold); // retired at natural slot -> unbound from loc_to_ino
+
+        fs.rename(
+            &root, "k1.txt", &root, "k2.txt", false, keep_ino, None, &ctx,
+        )
+        .expect("rename k1.txt -> k2.txt");
+        // Cold-rename `x1.txt -> y1.txt`: lands in `k1.txt`'s freed slot.
+        fs.rename(
+            &root, "x1.txt", &root, "y1.txt", false, cold_ino, None, &ctx,
+        )
+        .expect("cold rename x1.txt -> y1.txt");
+        let y_inode = fs.lookup(&root, "y1.txt").expect("lookup y1.txt");
+        {
+            let st = fs.state.lock();
+            let y_meta = st.metas.get(&y_inode.ino()).expect("y1.txt meta");
+            assert_eq!(
+                make_slot_ino(y_meta.parent_cluster, y_meta.short_slot),
+                keep_ino,
+                "y1.txt must actually reuse k1.txt's freed directory slot"
+            );
+        }
+        assert_ne!(
+            y_inode.ino(),
+            keep_ino,
+            "cold rename into freed slot must not alias live renamed file ino"
+        );
+        assert_eq!(y_inode.ino(), cold_ino);
+        let mut y_buf = [0u8; 11];
+        assert_eq!(y_inode.read_at(0, &mut y_buf).unwrap(), 11);
+        assert_eq!(&y_buf, b"cold-data!!");
+        drop(y_inode);
+        fs.unlink(&root, "y1.txt", cold_ino, Some(false), &ctx)
+            .expect("unlink y1.txt");
+        let mut k_buf = [0u8; 11];
+        assert_eq!(keep.read_at(0, &mut k_buf).unwrap(), 11);
+        assert_eq!(&k_buf, b"keep-data!!");
     }
 }
 
