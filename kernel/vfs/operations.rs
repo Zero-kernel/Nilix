@@ -12647,7 +12647,10 @@ impl Vfs {
                         }
                         let vview = dtbl.view.read();
                         while pre_splice_idx < overmount_splices.len()
-                            && Arc::ptr_eq(&overmount_splices.as_slice()[pre_splice_idx].table, dtbl)
+                            && Arc::ptr_eq(
+                                &overmount_splices.as_slice()[pre_splice_idx].table,
+                                dtbl,
+                            )
                         {
                             let splice = &overmount_splices.as_slice()[pre_splice_idx];
                             if let Some(prev) = vview.mounts.get(&splice.mount_id) {
