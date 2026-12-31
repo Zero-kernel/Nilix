@@ -768,6 +768,13 @@ impl NvmeNamespaceDevice {
             if let Some(msi) = state.msi.take() {
                 msi.disable();
             }
+            // Drop all domain-scoped DMA buffers before detaching so the
+            // isolated IOMMU domain reaches `mapping_count() == 0` and can be
+            // reclaimed immediately on detach.
+            drop(state.admin_q.take());
+            drop(state.io_q.take());
+            drop(state.prp_list_dma.take());
+            drop(state.io_bounce_dma.take());
             if state.iommu_attached {
                 state.iommu_attached = false;
                 let _ = iommu::detach_device(self.bdf.to_iommu_id());
@@ -821,7 +828,9 @@ impl NvmeNamespaceDevice {
         let mode = state.msi.as_ref().map(MsiAllocation::mode);
         let admin = state.admin_q.as_mut().ok_or(BlockError::Offline)?;
         let io = state.io_q.as_mut().ok_or(BlockError::Offline)?;
-        let scratch = state.prp_list_dma.as_mut().ok_or(BlockError::Offline)?;
+        // Use the Bidirectional `io_bounce_dma` (not the ToDevice `prp_list_dma`)
+        // so the controller can DMA-write Identify data under directional VT-d SLPT.
+        let scratch = state.io_bounce_dma.as_mut().ok_or(BlockError::Offline)?;
         if Self::reg_read32(bar, NVME_REG_CC) & NVME_CC_ENABLE == 0 {
             return Err(BlockError::Io);
         }
@@ -840,10 +849,14 @@ impl NvmeNamespaceDevice {
         admin.program_admin(bar);
         Self::enable_controller(bar, mode)?;
 
-        // No user I/O can reference the PRP list yet. It is one full page
-        // and can serve as a temporary Identify buffer without allocating.
+        // No user I/O can reference `io_bounce_dma` under `&mut NvmeIoState`.
+        // Scrub the first page strictly after confirmed completion so we never
+        // overlap outstanding DMA on timeout (failed recovery quiesces/scrubs).
         let (identity, geometry, max_bytes) =
             admin.identify_device(bar, self.doorbell_stride, scratch)?;
+        unsafe {
+            core::ptr::write_bytes(scratch.virt_ptr(), 0, NVME_PAGE_SIZE);
+        }
         if !self.identity.matches_for_recovery(&identity)
             || geometry != self.geometry
             || max_bytes < self.max_chunk_bytes
@@ -1303,11 +1316,18 @@ impl Drop for NvmeInitGuard {
             if let Some(msi) = self.msi.take() {
                 msi.disable();
             }
+            // Drop DMA buffers before detaching so `detach_device` sees
+            // `mapping_count() == 0` and reclaims the isolated domain & SLPT.
+            drop(self.admin_q.take());
+            drop(self.io_q.take());
+            drop(self.prp_list_dma.take());
+            drop(self.io_bounce_dma.take());
+            drop(self.identify_dma.take());
             if self.iommu_attached {
                 self.iommu_attached = false;
                 let _ = iommu::detach_device(self.bdf.to_iommu_id());
             }
-            // DMA buffers and `bar0_mapping` now drop safely after quiescence is proven.
+            // `bar0_mapping` now drops safely after quiescence is proven.
         } else {
             // Quarantine live DMA buffers and MMIO mappings so hardware can never corrupt freed RAM.
             if let Some(msi) = self.msi.take() {

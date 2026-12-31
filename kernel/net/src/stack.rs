@@ -18432,19 +18432,21 @@ impl Drop for RxIngressQuiesceGuard {
 
 /// Per-NIC production RX buffer pools (`iommu-5`).
 ///
-/// Legacy / synthetic devices (`dma_domain == 0`) share slot `0` (preserving the
-/// exact single-pool footprint and `RX_BUF_POOL_SIZE` accounting), while each
-/// IOMMU-isolated physical NIC (`dma_domain != 0`) installs its own pool mapped
-/// strictly into its isolated DMA domain with `DmaDirection::FromDevice`.
-static RX_INGRESS_POOLS: [Once<BufPool>; crate::MAX_NET_DEVICES] =
-    [const { Once::new() }; crate::MAX_NET_DEVICES];
+/// Slot `0` is reserved exclusively for legacy / synthetic devices
+/// (`dma_domain == 0`, preserving the single-pool footprint and
+/// `RX_BUF_POOL_SIZE` accounting). Each IOMMU-isolated physical NIC
+/// (`dma_domain != 0`) uses slot `device_idx + 1` mapped strictly into its
+/// isolated DMA domain with `DmaDirection::FromDevice`, preventing any
+/// collision between `eth0` (`device_idx == 0`) and `dma_domain == 0` devices.
+static RX_INGRESS_POOLS: [Once<(DomainId, BufPool)>; crate::MAX_NET_DEVICES + 1] =
+    [const { Once::new() }; crate::MAX_NET_DEVICES + 1];
 
 #[inline]
 fn rx_pool_slot(device_idx: usize, dma_domain: DomainId) -> Option<usize> {
     if dma_domain == 0 {
         Some(0)
     } else if device_idx < crate::MAX_NET_DEVICES {
-        Some(device_idx)
+        Some(device_idx + 1)
     } else {
         None
     }
@@ -18471,7 +18473,7 @@ pub fn rx_ingress_pool_stats() -> Option<RxPoolStats> {
     let mut available = 0usize;
     let mut pool_empty_allocs = 0u64;
     for slot in &RX_INGRESS_POOLS {
-        if let Some(pool) = slot.get() {
+        if let Some((_, pool)) = slot.get() {
             found = true;
             let avail = pool.available();
             total += pool.total();
@@ -18501,12 +18503,12 @@ fn ensure_rx_ingress_pool_for_device(
 ) -> Option<&'static BufPool> {
     let slot_idx = rx_pool_slot(device_idx, dma_domain)?;
     let slot = &RX_INGRESS_POOLS[slot_idx];
-    if let Some(pool) = slot.get() {
-        return Some(pool);
+    if let Some((pool_domain, pool)) = slot.get() {
+        return (*pool_domain == dma_domain).then_some(pool);
     }
     let _init_guard = RX_INGRESS_POOL_INIT.lock();
-    if let Some(pool) = slot.get() {
-        return Some(pool);
+    if let Some((pool_domain, pool)) = slot.get() {
+        return (*pool_domain == dma_domain).then_some(pool);
     }
     let candidate = BufPool::with_layout_for_domain(
         RX_BUF_POOL_SIZE,
@@ -18518,7 +18520,8 @@ fn ensure_rx_ingress_pool_for_device(
     );
     match candidate {
         Some(candidate) if candidate.total() == RX_BUF_POOL_SIZE => {
-            Some(slot.call_once(|| candidate))
+            let (pool_domain, pool) = slot.call_once(|| (dma_domain, candidate));
+            (*pool_domain == dma_domain).then_some(pool)
         }
         _ => {
             RX_INGRESS_STATS
@@ -18877,7 +18880,8 @@ pub(crate) fn rx_ingress_pool_if_ready_for_device(
     dma_domain: DomainId,
 ) -> Option<&'static BufPool> {
     let slot_idx = rx_pool_slot(device_idx, dma_domain)?;
-    RX_INGRESS_POOLS[slot_idx].get()
+    let (pool_domain, pool) = RX_INGRESS_POOLS[slot_idx].get()?;
+    (*pool_domain == dma_domain).then_some(pool)
 }
 
 /// Restock a single device's RX ring up to the fair per-device cap while the
@@ -25334,5 +25338,17 @@ mod tests {
         );
         let _ = crate::bridge::delete_bridge(ns_a, br_tap6);
         let _ = crate::tuntap::detach_tuntap(ns_a, tap6.ifindex);
+    }
+
+    #[test]
+    fn rx_pool_slot_isolates_eth0_domain_from_legacy_slot_zero() {
+        assert_eq!(rx_pool_slot(0, 0), Some(0));
+        assert_eq!(rx_pool_slot(3, 0), Some(0));
+        assert_eq!(rx_pool_slot(0, 1), Some(1));
+        assert_ne!(rx_pool_slot(0, 0), rx_pool_slot(0, 1));
+        for idx in 0..crate::MAX_NET_DEVICES {
+            assert_eq!(rx_pool_slot(idx, (idx as DomainId) + 1), Some(idx + 1));
+        }
+        assert_eq!(rx_pool_slot(crate::MAX_NET_DEVICES, 1), None);
     }
 }
