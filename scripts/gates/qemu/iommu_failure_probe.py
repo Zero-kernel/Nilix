@@ -100,7 +100,7 @@ def main():
             "CARGO_TARGET_DIR": str(root / "kernel-target/iommu-probe"),
             "RUSTFLAGS": f"-C link-arg=-T{root}/kernel/kernel.ld -C link-arg=-nostdlib "
                          "-C link-arg=-static -C link-arg=-pie -C relocation-model=pie "
-                         "-C code-model=kernel -C panic=abort -Z retpoline --cfg nilix_retpoline",
+                         "-C code-model=kernel -C panic=abort -Z retpoline --cfg nilix_retpoline -Z stack-protector=strong",
         })
         build = ["cargo", "build", "--release", "--target", "x86_64-unknown-none",
                  "-Z", "build-std=core,alloc,compiler_builtins", "--features", "retpoline,iommu_init_probe"]

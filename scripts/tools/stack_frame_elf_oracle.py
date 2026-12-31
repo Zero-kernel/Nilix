@@ -38,8 +38,11 @@ ELF_MAGIC = b"\x7fELF"
 ELFCLASS64 = 2
 ELFDATA2LSB = 1
 EM_X86_64 = 62
+SHT_SYMTAB = 2
+SHT_RELA = 4
 SHT_NOBITS = 8
 SHF_EXECINSTR = 0x4
+R_X86_64_RELATIVE = 8
 
 # Global runtime single-function frame cap (bytes). Nilix per-task kernel
 # stacks are fixed 32 KiB (`KSTACK_PAGES = 8`) with an unmapped 4 KiB guard
@@ -648,6 +651,128 @@ def analyze_records(
     }
 
 
+def verify_stack_protector_elf(elf_path: Path, disasm_text: str) -> dict:
+    """Verify the final linked kernel ELF has active `-Z stack-protector` instrumentation.
+
+    Confirms both `__stack_chk_guard` and `__stack_chk_fail` exist in `.symtab`
+    and that executable code references `__stack_chk_fail` (either directly via
+    `call`/`jmp` or indirectly via a PIE `.got` slot relocated by `.rela.dyn`).
+    """
+    data = elf_path.read_bytes()
+    e_shoff = struct.unpack_from("<Q", data, 40)[0]
+    e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", data, 58)
+    shstr_off = e_shoff + e_shstrndx * e_shentsize
+    _, _, _, _, shstr_file_off, shstr_size = struct.unpack_from("<IIQQQQ", data, shstr_off)
+    shstrtab = data[shstr_file_off : shstr_file_off + shstr_size]
+
+    def read_cstr(buf: bytes, offset: int) -> str:
+        if offset >= len(buf):
+            return ""
+        end = buf.find(b"\x00", offset)
+        return buf[offset : (len(buf) if end == -1 else end)].decode("utf-8", errors="replace")
+
+    shdrs: list[tuple[str, int, int, int, int, int, int]] = []
+    for idx in range(e_shnum):
+        off = e_shoff + idx * e_shentsize
+        sh_name, sh_type, sh_flags, sh_addr, sh_offset, sh_size, sh_link = struct.unpack_from(
+            "<IIQQQQI", data, off
+        )
+        shdrs.append((read_cstr(shstrtab, sh_name), sh_type, sh_flags, sh_addr, sh_offset, sh_size, sh_link))
+
+    guard_addr: int | None = None
+    fail_addr: int | None = None
+    for _name, sh_type, _flags, _addr, sh_offset, sh_size, sh_link in shdrs:
+        if sh_type != SHT_SYMTAB or sh_link >= len(shdrs):
+            continue
+        _, _, _, _, str_off, str_size, _ = shdrs[sh_link]
+        strtab = data[str_off : str_off + str_size]
+        for off in range(sh_offset, sh_offset + sh_size, 24):
+            if off + 24 > len(data):
+                break
+            st_name, _st_info, _st_other, _st_shndx, st_value, _st_size = struct.unpack_from(
+                "<IBBHQQ", data, off
+            )
+            sym = read_cstr(strtab, st_name)
+            if sym == "__stack_chk_guard" and st_value != 0:
+                guard_addr = st_value
+            elif sym == "__stack_chk_fail" and st_value != 0:
+                fail_addr = st_value
+
+    if guard_addr is None or fail_addr is None:
+        raise OracleError(
+            f"{elf_path}: missing stack-protector symbols "
+            f"(guard={guard_addr is not None}, fail={fail_addr is not None})"
+        )
+
+    # Collect `.got` slot addresses relocated to `__stack_chk_fail` / `__stack_chk_guard`
+    # in PIE builds (`R_X86_64_RELATIVE` addend == target symbol VA).
+    fail_got_slots: set[int] = set()
+    guard_got_slots: set[int] = set()
+    for _name, sh_type, _flags, _addr, sh_offset, sh_size, _sh_link in shdrs:
+        if sh_type != SHT_RELA:
+            continue
+        for off in range(sh_offset, sh_offset + sh_size, 24):
+            if off + 24 > len(data):
+                break
+            r_offset, r_info, r_addend = struct.unpack_from("<QQq", data, off)
+            if (r_info & 0xFFFFFFFF) != R_X86_64_RELATIVE:
+                continue
+            target = r_addend & 0xFFFFFFFFFFFFFFFF
+            if target == fail_addr:
+                fail_got_slots.add(r_offset)
+            elif target == guard_addr:
+                guard_got_slots.add(r_offset)
+
+    return verify_stack_protector_disasm(
+        disasm_text,
+        guard_addr=guard_addr,
+        fail_addr=fail_addr,
+        guard_got_slots=guard_got_slots,
+        fail_got_slots=fail_got_slots,
+    )
+
+
+def verify_stack_protector_disasm(
+    disasm_text: str,
+    *,
+    guard_addr: int,
+    fail_addr: int,
+    guard_got_slots: set[int],
+    fail_got_slots: set[int],
+) -> dict:
+    """Count active stack-protector guard loads and failure calls in disassembly."""
+    fail_tokens = {f"{fail_addr:x}", *(f"{a:x}" for a in fail_got_slots)}
+    guard_tokens = {f"{guard_addr:x}", *(f"{a:x}" for a in guard_got_slots)}
+    fail_refs = 0
+    guard_refs = 0
+    for line in disasm_text.splitlines():
+        if line.endswith(":") and ">:" in line:
+            continue
+        if "<__stack_chk_fail>" in line:
+            fail_refs += 1
+            continue
+        if "#" in line:
+            comment = line.split("#", 1)[1].lower()
+            if any(tok in comment for tok in fail_tokens):
+                fail_refs += 1
+            elif any(tok in comment for tok in guard_tokens):
+                guard_refs += 1
+        elif any(tok in line.lower() for tok in fail_tokens):
+            fail_refs += 1
+
+    if fail_refs == 0 or guard_refs == 0:
+        raise OracleError(
+            "stack-protector instrumentation missing from kernel ELF "
+            f"(guard_refs={guard_refs}, fail_refs={fail_refs}; build requires -Z stack-protector)"
+        )
+    return {
+        "guard_addr": f"0x{guard_addr:x}",
+        "fail_addr": f"0x{fail_addr:x}",
+        "guard_refs": guard_refs,
+        "fail_refs": fail_refs,
+    }
+
+
 def verify_elf(
     elf_path: Path,
     objdump: Path,
@@ -679,6 +804,7 @@ def verify_elf(
         require_critical_symbols=True,
         top_n=top_n,
     )
+    report["stack_protector"] = verify_stack_protector_elf(elf_path, proc.stdout)
     report["elf"] = str(elf_path)
     report["exec_sections"] = [s[0] for s in sections]
     return report
@@ -775,6 +901,33 @@ ffffffff80100235: ret
             raise AssertionError(f"{label} was not rejected")
         except OracleError:
             pass
+
+    # Positive + negative stack-protector disassembly oracle self-tests.
+    sp_good = """
+ffffffff80100300 <kernel::instrumented>:
+ffffffff80100300: mov rax, qword ptr [rip + 0x1000] # 0xffffffff81001000
+ffffffff80100307: mov r11, qword ptr [rip + 0x1008] # 0xffffffff81001008
+ffffffff8010030e: call 0xffffffff80100000 <__llvm_retpoline_r11>
+"""
+    sp_report = verify_stack_protector_disasm(
+        sp_good,
+        guard_addr=0xFFFFFFFF81200000,
+        fail_addr=0xFFFFFFFF80200000,
+        guard_got_slots={0xFFFFFFFF81001000},
+        fail_got_slots={0xFFFFFFFF81001008},
+    )
+    assert sp_report["guard_refs"] == 1 and sp_report["fail_refs"] == 1
+    try:
+        verify_stack_protector_disasm(
+            good_dis,
+            guard_addr=0xFFFFFFFF81200000,
+            fail_addr=0xFFFFFFFF80200000,
+            guard_got_slots={0xFFFFFFFF81001000},
+            fail_got_slots={0xFFFFFFFF81001008},
+        )
+        raise AssertionError("uninstrumented disassembly was not rejected")
+    except OracleError:
+        pass
 
     print("STACK-FRAME-ORACLE SELF-TEST PASS")
 
