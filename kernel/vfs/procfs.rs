@@ -2884,6 +2884,7 @@ struct MapsCursorState {
     bytes_emitted: usize,
     emitted_any: bool,
     truncated: bool,
+    heap_emitted: bool,
 }
 
 impl MapsCursorState {
@@ -2897,6 +2898,7 @@ impl MapsCursorState {
             bytes_emitted: 0,
             emitted_any: false,
             truncated: false,
+            heap_emitted: false,
         }
     }
 
@@ -2912,6 +2914,7 @@ impl MapsCursorState {
         self.bytes_emitted = 0;
         self.emitted_any = false;
         self.truncated = false;
+        self.heap_emitted = false;
         core::mem::replace(&mut self.pending, AdmittedString::new(HeapClass::Procfs))
     }
 }
@@ -2938,6 +2941,7 @@ struct MapsVmaBatch {
     bytes_emitted: usize,
     emitted_any: bool,
     truncated: bool,
+    heap_emitted: bool,
     formatted_now: usize,
 }
 
@@ -2948,6 +2952,7 @@ impl ProcPidMapsOpenInode {
             .load(core::sync::atomic::Ordering::Relaxed)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn format_vma_batch(
         &self,
         next_addr: usize,
@@ -2955,6 +2960,7 @@ impl ProcPidMapsOpenInode {
         bytes_emitted: usize,
         emitted_any: bool,
         truncated: bool,
+        heap_emitted: bool,
         batch_limit: usize,
     ) -> Result<MapsVmaBatch, FsError> {
         let max_entries = runtime_max_maps_entries();
@@ -2975,6 +2981,7 @@ impl ProcPidMapsOpenInode {
                 bytes_emitted,
                 emitted_any,
                 truncated: true,
+                heap_emitted,
                 formatted_now: 0,
             });
         }
@@ -2985,7 +2992,7 @@ impl ProcPidMapsOpenInode {
         let want = batch_limit.min(remaining_entries).max(1);
         let probe = want.saturating_add(1);
 
-        let (batch, has_more) = authorize_proc_ptrace_read(&self.identity, |proc| {
+        let (batch, has_more, heap_info) = authorize_proc_ptrace_read(&self.identity, |proc| {
             let mm = proc.mm.lock();
             let mut regions = AdmittedVec::new(HeapClass::Procfs);
             regions
@@ -3009,13 +3016,30 @@ impl ProcPidMapsOpenInode {
                     .push_reserved((start, entry.raw(), file_meta, madv_flags))
                     .map_err(|_| FsError::NoMem)?;
             }
-            Ok::<_, FsError>((regions, has_more))
+            let heap_info = if !heap_emitted {
+                snapshot_brk_heap_range(mm.brk_start, mm.brk).map(|(lo, hi)| {
+                    let madv = match self.kind {
+                        MapsStreamKind::Maps => 0u8,
+                        MapsStreamKind::Smaps => mm.query_madv_flags(lo as usize),
+                    };
+                    (lo, hi, madv)
+                })
+            } else {
+                None
+            };
+            Ok::<_, FsError>((regions, has_more, heap_info))
         })??;
 
         let mut chunk = AdmittedString::new(HeapClass::Procfs);
         let reserve_hint = match self.kind {
-            MapsStreamKind::Maps => batch.len().saturating_mul(80),
-            MapsStreamKind::Smaps => batch.len().saturating_mul(384),
+            MapsStreamKind::Maps => batch
+                .len()
+                .saturating_add(usize::from(heap_info.is_some()))
+                .saturating_mul(80),
+            MapsStreamKind::Smaps => batch
+                .len()
+                .saturating_add(usize::from(heap_info.is_some()))
+                .saturating_mul(384),
         };
         if reserve_hint > 0 {
             chunk
@@ -3027,10 +3051,74 @@ impl ProcPidMapsOpenInode {
         let mut total_bytes = bytes_emitted;
         let mut any = emitted_any;
         let mut trunc = truncated;
+        let mut heap_pending = heap_info;
+        let mut heap_done = heap_emitted;
         let mut last_start: Option<usize> = None;
         let mut formatted_now = 0usize;
 
+        let emit_heap = |chunk: &mut AdmittedString,
+                         entries: &mut usize,
+                         total_bytes: &mut usize,
+                         any: &mut bool,
+                         trunc: &mut bool,
+                         heap_lo: u64,
+                         heap_hi: u64,
+                         heap_madv: u8|
+         -> Result<bool, FsError> {
+            if *entries >= max_entries || *total_bytes > vma_budget {
+                *trunc = true;
+                return Ok(false);
+            }
+            let before = chunk.len();
+            match self.kind {
+                MapsStreamKind::Maps => {
+                    format_maps_heap_line(chunk, heap_lo, heap_hi)?;
+                }
+                MapsStreamKind::Smaps => {
+                    format_smaps_entry(
+                        chunk,
+                        heap_lo,
+                        heap_hi,
+                        *b"rw-p",
+                        false,
+                        heap_madv,
+                        false,
+                        None,
+                        Some("[heap]"),
+                    )?;
+                }
+            }
+            let added = chunk.len() - before;
+            if total_bytes.saturating_add(added) > vma_budget {
+                chunk.truncate(before);
+                *trunc = true;
+                return Ok(false);
+            }
+            *total_bytes = total_bytes.saturating_add(added);
+            *entries += 1;
+            *any = true;
+            Ok(true)
+        };
+
         for &(start, raw, file_meta, madv_flags) in &batch {
+            if let Some((heap_lo, heap_hi, heap_madv)) = heap_pending {
+                if heap_lo <= start as u64 {
+                    if !emit_heap(
+                        &mut chunk,
+                        &mut entries,
+                        &mut total_bytes,
+                        &mut any,
+                        &mut trunc,
+                        heap_lo,
+                        heap_hi,
+                        heap_madv,
+                    )? {
+                        break;
+                    }
+                    heap_pending = None;
+                    heap_done = true;
+                }
+            }
             if entries >= max_entries || total_bytes > vma_budget {
                 trunc = true;
                 break;
@@ -3072,6 +3160,23 @@ impl ProcPidMapsOpenInode {
             formatted_now += 1;
         }
 
+        if !trunc && !has_more {
+            if let Some((heap_lo, heap_hi, heap_madv)) = heap_pending {
+                if emit_heap(
+                    &mut chunk,
+                    &mut entries,
+                    &mut total_bytes,
+                    &mut any,
+                    &mut trunc,
+                    heap_lo,
+                    heap_hi,
+                    heap_madv,
+                )? {
+                    heap_done = true;
+                }
+            }
+        }
+
         let next_stage = if trunc {
             MapsStreamStage::Tail
         } else if !has_more {
@@ -3094,6 +3199,7 @@ impl ProcPidMapsOpenInode {
             bytes_emitted: total_bytes,
             emitted_any: any,
             truncated: trunc,
+            heap_emitted: heap_done,
             formatted_now,
         })
     }
@@ -3118,6 +3224,13 @@ impl ProcPidMapsOpenInode {
                 mm.stack_top,
                 proc.user_stack.map(|s| s.as_u64()),
             )
+            .map(|(lo, hi)| {
+                let madv = match self.kind {
+                    MapsStreamKind::Maps => 0u8,
+                    MapsStreamKind::Smaps => mm.query_madv_flags(lo as usize),
+                };
+                (lo, hi, madv)
+            })
         })?;
 
         let mut chunk = AdmittedString::new(HeapClass::Procfs);
@@ -3127,7 +3240,7 @@ impl ProcPidMapsOpenInode {
 
         match self.kind {
             MapsStreamKind::Maps => {
-                if let Some((stack_bottom, stack_top)) = stack_range {
+                if let Some((stack_bottom, stack_top, _)) = stack_range {
                     let before = chunk.len();
                     write!(
                         &mut chunk,
@@ -3154,7 +3267,7 @@ impl ProcPidMapsOpenInode {
             }
             MapsStreamKind::Smaps => {
                 if !trunc {
-                    if let Some((stack_bottom, stack_top)) = stack_range {
+                    if let Some((stack_bottom, stack_top, stack_madv)) = stack_range {
                         if entries_emitted < max_entries {
                             let before = chunk.len();
                             format_smaps_entry(
@@ -3163,7 +3276,7 @@ impl ProcPidMapsOpenInode {
                                 stack_top,
                                 *b"rw-p",
                                 false,
-                                0,
+                                stack_madv,
                                 false,
                                 None,
                                 Some("[stack]"),
@@ -3289,6 +3402,7 @@ impl Inode for ProcPidMapsOpenInode {
                 bytes_emitted: usize,
                 emitted_any: bool,
                 truncated: bool,
+                heap_emitted: bool,
                 batch_limit: usize,
             },
             FetchTail {
@@ -3370,6 +3484,7 @@ impl Inode for ProcPidMapsOpenInode {
                                 bytes_emitted: st.bytes_emitted,
                                 emitted_any: st.emitted_any,
                                 truncated: st.truncated,
+                                heap_emitted: st.heap_emitted,
                                 batch_limit,
                             }
                         }
@@ -3395,6 +3510,7 @@ impl Inode for ProcPidMapsOpenInode {
                     bytes_emitted,
                     emitted_any,
                     truncated,
+                    heap_emitted,
                     batch_limit,
                 } => {
                     let MapsVmaBatch {
@@ -3404,6 +3520,7 @@ impl Inode for ProcPidMapsOpenInode {
                         bytes_emitted: new_bytes,
                         emitted_any: new_any,
                         truncated: new_trunc,
+                        heap_emitted: new_heap_emitted,
                         formatted_now,
                     } = self.format_vma_batch(
                         next_addr,
@@ -3411,6 +3528,7 @@ impl Inode for ProcPidMapsOpenInode {
                         bytes_emitted,
                         emitted_any,
                         truncated,
+                        heap_emitted,
                         batch_limit,
                     )?;
                     #[cfg(test)]
@@ -3438,6 +3556,7 @@ impl Inode for ProcPidMapsOpenInode {
                                 st.bytes_emitted = new_bytes;
                                 st.emitted_any = new_any;
                                 st.truncated = new_trunc;
+                                st.heap_emitted = new_heap_emitted;
                             } else {
                                 retry_merge = true;
                             }
@@ -3479,6 +3598,7 @@ impl Inode for ProcPidMapsOpenInode {
                                     st.bytes_emitted = new_bytes;
                                     st.emitted_any = new_any;
                                     st.truncated = new_trunc;
+                                    st.heap_emitted = new_heap_emitted;
                                 }
                             }
                             drop(old_pending);
@@ -12679,6 +12799,30 @@ fn snapshot_user_stack_range(
     })
 }
 
+/// Compute the page-aligned `[heap]` VMA `(low, high)` for `/proc/[pid]/maps`
+/// and `/proc/[pid]/smaps`.
+///
+/// Matches Linux: emitted only when the process has an active committed brk
+/// heap (`brk_start != 0 && brk > brk_start`).
+fn snapshot_brk_heap_range(brk_start: usize, brk: usize) -> Option<(u64, u64)> {
+    if brk_start == 0 || brk <= brk_start {
+        return None;
+    }
+    const PAGE_MASK: u64 = !0xfff;
+    let lo = (brk_start as u64) & PAGE_MASK;
+    let hi = (brk as u64).saturating_add(0xfff) & PAGE_MASK;
+    (hi > lo).then_some((lo, hi))
+}
+
+fn format_maps_heap_line(out: &mut AdmittedString, start: u64, end: u64) -> Result<(), FsError> {
+    write!(
+        out,
+        "{:016x}-{:016x} rw-p 00000000 00:00 0    [heap]\n",
+        start, end
+    )
+    .map_err(|_| FsError::NoMem)
+}
+
 fn format_maps_vma_line(
     out: &mut AdmittedString,
     start: usize,
@@ -12723,9 +12867,10 @@ fn format_maps_vma_line(
 fn generate_maps(identity: &ProcIdentity) -> Result<AdmittedString, FsError> {
     let max_entries = runtime_max_maps_entries();
     let max_output = runtime_max_maps_output();
-    // Snapshot mmap_regions and stack bounds atomically inside `authorize_proc_ptrace_read`
-    // under the target PCB lock, then drop all locks before string formatting.
-    let (regions, stack_range) = authorize_proc_ptrace_read(identity, |proc| {
+    // Snapshot mmap_regions, brk heap, and stack bounds atomically inside
+    // `authorize_proc_ptrace_read` under the target PCB lock, then drop all
+    // locks before string formatting.
+    let (regions, heap_range, stack_range) = authorize_proc_ptrace_read(identity, |proc| {
         let mm = proc.mm.lock();
         // D2 Phase 2: mmap_regions values are MmapEntry; snapshot the raw
         // packed word so the downstream formatting (len/flags decode) is
@@ -12744,18 +12889,20 @@ fn generate_maps(identity: &ProcIdentity) -> Result<AdmittedString, FsError> {
                 .push_reserved((start, entry.raw(), file_meta))
                 .map_err(|_| FsError::NoMem)?;
         }
+        let heap = snapshot_brk_heap_range(mm.brk_start, mm.brk);
         let stack = snapshot_user_stack_range(
             mm.stack_floor_committed,
             mm.stack_top,
             proc.user_stack.map(|s| s.as_u64()),
         );
-        Ok::<_, FsError>((regions, stack))
+        Ok::<_, FsError>((regions, heap, stack))
     })??;
 
     // Reserve proportionally to actual VMA count instead of eagerly reserving
     // `max_output` so 1x `HeapClass::Procfs` (512 KiB) never OOMs on small reads.
     let initial_cap = regions
         .len()
+        .saturating_add(usize::from(heap_range.is_some()))
         .saturating_mul(80)
         .saturating_add(256)
         .min(max_output + 128);
@@ -12765,9 +12912,27 @@ fn generate_maps(identity: &ProcIdentity) -> Result<AdmittedString, FsError> {
         .map_err(|_| FsError::NoMem)?;
     let mut entries = 0usize;
     let mut truncated = false;
+    let mut heap_pending = heap_range;
     let mmap_budget = max_output.saturating_sub(MAPS_STACK_RESERVE);
 
     for &(start, size, file_meta) in &regions {
+        if let Some((heap_lo, heap_hi)) = heap_pending {
+            if heap_lo <= start as u64 {
+                if entries >= max_entries || result.len() > mmap_budget {
+                    truncated = true;
+                    break;
+                }
+                let before = result.len();
+                format_maps_heap_line(&mut result, heap_lo, heap_hi)?;
+                if result.len() > mmap_budget {
+                    result.truncate(before);
+                    truncated = true;
+                    break;
+                }
+                entries += 1;
+                heap_pending = None;
+            }
+        }
         if entries >= max_entries || result.len() > mmap_budget {
             truncated = true;
             break;
@@ -12780,6 +12945,21 @@ fn generate_maps(identity: &ProcIdentity) -> Result<AdmittedString, FsError> {
             break;
         }
         entries += 1;
+    }
+
+    if !truncated {
+        if let Some((heap_lo, heap_hi)) = heap_pending {
+            if entries >= max_entries || result.len() > mmap_budget {
+                truncated = true;
+            } else {
+                let before = result.len();
+                format_maps_heap_line(&mut result, heap_lo, heap_hi)?;
+                if result.len() > mmap_budget {
+                    result.truncate(before);
+                    truncated = true;
+                }
+            }
+        }
     }
 
     if let Some((stack_bottom, stack_top)) = stack_range {
@@ -13010,7 +13190,7 @@ fn format_smaps_entry(
 fn generate_smaps(identity: &ProcIdentity) -> Result<AdmittedString, FsError> {
     let max_entries = runtime_max_maps_entries();
     let max_smaps_output = runtime_max_smaps_output();
-    let (regions, user_stack) = authorize_proc_ptrace_read(identity, |proc| {
+    let (regions, heap_range, user_stack) = authorize_proc_ptrace_read(identity, |proc| {
         let mm = proc.mm.lock();
         let count = mm.mmap_regions.len().min(max_entries);
         let mut regions = AdmittedVec::new(HeapClass::Procfs);
@@ -13027,20 +13207,51 @@ fn generate_smaps(identity: &ProcIdentity) -> Result<AdmittedString, FsError> {
                 .push_reserved((start, entry.raw(), file_meta, madv_flags))
                 .map_err(|_| FsError::NoMem)?;
         }
+        let heap = snapshot_brk_heap_range(mm.brk_start, mm.brk)
+            .map(|(lo, hi)| (lo, hi, mm.query_madv_flags(lo as usize)));
         let stack = snapshot_user_stack_range(
             mm.stack_floor_committed,
             mm.stack_top,
             proc.user_stack.map(|s| s.as_u64()),
-        );
-        Ok::<_, FsError>((regions, stack))
+        )
+        .map(|(lo, hi)| (lo, hi, mm.query_madv_flags(lo as usize)));
+        Ok::<_, FsError>((regions, heap, stack))
     })??;
 
     let mut result = AdmittedString::new(HeapClass::Procfs);
     result.try_reserve(16 * 1024).map_err(|_| FsError::NoMem)?;
     let mut entries = 0usize;
     let mut truncated = false;
+    let mut heap_pending = heap_range;
 
     for &(start, raw, file_meta, madv_flags) in &regions {
+        if let Some((heap_lo, heap_hi, heap_madv)) = heap_pending {
+            if heap_lo <= start as u64 {
+                if entries >= max_entries || result.len() > max_smaps_output {
+                    truncated = true;
+                    break;
+                }
+                let before = result.len();
+                format_smaps_entry(
+                    &mut result,
+                    heap_lo,
+                    heap_hi,
+                    *b"rw-p",
+                    false,
+                    heap_madv,
+                    false,
+                    None,
+                    Some("[heap]"),
+                )?;
+                if result.len() > max_smaps_output {
+                    result.truncate(before);
+                    truncated = true;
+                    break;
+                }
+                entries += 1;
+                heap_pending = None;
+            }
+        }
         if entries >= max_entries || result.len() > max_smaps_output {
             truncated = true;
             break;
@@ -13071,7 +13282,34 @@ fn generate_smaps(identity: &ProcIdentity) -> Result<AdmittedString, FsError> {
     }
 
     if !truncated {
-        if let Some((stack_bottom, stack_top)) = user_stack {
+        if let Some((heap_lo, heap_hi, heap_madv)) = heap_pending {
+            if entries < max_entries {
+                let before = result.len();
+                format_smaps_entry(
+                    &mut result,
+                    heap_lo,
+                    heap_hi,
+                    *b"rw-p",
+                    false,
+                    heap_madv,
+                    false,
+                    None,
+                    Some("[heap]"),
+                )?;
+                if result.len() > max_smaps_output {
+                    result.truncate(before);
+                    truncated = true;
+                } else {
+                    entries += 1;
+                }
+            } else {
+                truncated = true;
+            }
+        }
+    }
+
+    if !truncated {
+        if let Some((stack_bottom, stack_top, stack_madv)) = user_stack {
             if entries < max_entries {
                 let before = result.len();
                 format_smaps_entry(
@@ -13080,7 +13318,7 @@ fn generate_smaps(identity: &ProcIdentity) -> Result<AdmittedString, FsError> {
                     stack_top,
                     *b"rw-p",
                     false,
-                    0,
+                    stack_madv,
                     false,
                     None,
                     Some("[stack]"),
@@ -17694,6 +17932,164 @@ mod thread_listing_tests {
             smaps_open.formatted_vmas_count() <= vma_count,
             "smaps sequential 4 KiB reads must not re-format VMAs quadratically (got {})",
             smaps_open.formatted_vmas_count()
+        );
+
+        process::set_current_pid(prev_pid);
+        let mut table = PROCESS_TABLE.lock();
+        table[pid] = None;
+    }
+
+    #[test]
+    fn test_proc_maps_and_smaps_include_brk_heap_in_va_order() {
+        let _guard = TEST_LOCK.lock();
+        use process::{ProcessNameSnapshot, ProcessState};
+
+        let pid = 484usize;
+        let proc_arc = Process::try_new_pcb(
+            pid,
+            1,
+            ProcessNameSnapshot::from_parts("maps_heap", ""),
+            120,
+        )
+        .expect("maps_heap pcb");
+
+        {
+            let mut p = proc_arc.lock();
+            p.state = ProcessState::Ready;
+            let mut mm = p.mm.lock();
+            mm.brk_start = 0x0060_0000;
+            mm.brk = 0x0060_3000;
+            mm.update_madv_flags(0x0060_0000, 0x0060_3000, kernel_core::VMA_MADV_DONTDUMP, 0)
+                .expect("set heap madv flags");
+            mm.mmap_regions.try_reserve(2).expect("reserve vmas");
+            // One VMA below brk and one VMA above brk to verify ascending VA ordering.
+            mm.mmap_regions
+                .try_insert(
+                    0x0040_0000,
+                    kernel_core::syscall::MmapEntry::from_raw(0x1000),
+                )
+                .expect("insert low vma");
+            mm.mmap_regions
+                .try_insert(
+                    0x1000_0000,
+                    kernel_core::syscall::MmapEntry::from_raw(0x2000),
+                )
+                .expect("insert high vma");
+            mm.stack_floor_committed = 0x7fff_fff0_0000;
+            mm.stack_top = 0x7fff_ffff_0000;
+        }
+        {
+            let mut table = PROCESS_TABLE.lock();
+            if table.len() <= pid {
+                let missing = pid + 1 - table.len();
+                table.try_reserve_exact(missing).expect("reserve table");
+                while table.len() <= pid {
+                    table.push_reserved(None).expect("push slot");
+                }
+            }
+            table[pid] = Some(proc_arc.clone());
+        }
+
+        let prev_pid = process::current_pid();
+        process::set_current_pid(Some(pid));
+
+        let fs = ProcFs::try_new().expect("procfs");
+        let root = fs.root_inode();
+        // lint-fallible: INFALLIBLE-OK(hosted unit test)
+        let pid_str = alloc::format!("{}", pid);
+        let pid_dir = fs.lookup(&root, &pid_str).expect("lookup /proc/<pid>");
+
+        let read_all = |inode: &Arc<dyn Inode>| -> String {
+            // lint-fallible: INFALLIBLE-OK(hosted unit test)
+            let mut out = alloc::vec::Vec::new();
+            let mut chunk = [0u8; 64];
+            let mut off = 0u64;
+            loop {
+                let n = inode.read_at(off, &mut chunk).expect("read");
+                if n == 0 {
+                    break;
+                }
+                out.extend_from_slice(&chunk[..n]);
+                off += n as u64;
+            }
+            String::from(core::str::from_utf8(&out).expect("utf8"))
+        };
+
+        let maps_inode = fs.lookup(&pid_dir, "maps").expect("lookup maps");
+        let expected_maps = read_all(&maps_inode);
+        let heap_line = "0000000000600000-0000000000603000 rw-p 00000000 00:00 0    [heap]\n";
+        let low_pos = expected_maps
+            .find("0000000000400000-0000000000401000")
+            .expect("low vma present");
+        let heap_pos = expected_maps.find(heap_line).expect("[heap] present");
+        let high_pos = expected_maps
+            .find("0000000010000000-0000000010002000")
+            .expect("high vma present");
+        let stack_pos = expected_maps.find("[stack]").expect("[stack] present");
+        assert!(
+            low_pos < heap_pos && heap_pos < high_pos && high_pos < stack_pos,
+            "maps must emit [heap] in ascending VA order:\n{}",
+            expected_maps
+        );
+
+        let maps_fd = maps_inode
+            .clone()
+            .open(
+                OpenFlags(OpenFlags::O_RDONLY),
+                PreparedFileHandle::try_new()
+                    .expect("prepare")
+                    .bind_filesystem(fs.clone()),
+            )
+            .expect("open maps");
+        let maps_fh = maps_fd
+            .as_any()
+            .downcast_ref::<crate::traits::FileHandle>()
+            .expect("file handle");
+        let streamed_maps = read_all(&maps_fh.inode);
+        assert_eq!(streamed_maps, expected_maps);
+
+        let smaps_inode = fs.lookup(&pid_dir, "smaps").expect("lookup smaps");
+        let expected_smaps = read_all(&smaps_inode);
+        assert!(expected_smaps.contains(heap_line));
+        let heap_smaps_idx = expected_smaps.find(heap_line).expect("smaps [heap]");
+        let heap_block = &expected_smaps[heap_smaps_idx..];
+        let vmflags_line = heap_block
+            .lines()
+            .find(|line| line.starts_with("VmFlags:"))
+            .expect("heap VmFlags line");
+        assert!(
+            vmflags_line.contains(" dd"),
+            "smaps [heap] must report MADV_DONTDUMP flag: {}",
+            vmflags_line
+        );
+
+        let smaps_fd = smaps_inode
+            .clone()
+            .open(
+                OpenFlags(OpenFlags::O_RDONLY),
+                PreparedFileHandle::try_new()
+                    .expect("prepare")
+                    .bind_filesystem(fs.clone()),
+            )
+            .expect("open smaps");
+        let smaps_fh = smaps_fd
+            .as_any()
+            .downcast_ref::<crate::traits::FileHandle>()
+            .expect("file handle");
+        let streamed_smaps = read_all(&smaps_fh.inode);
+        assert_eq!(streamed_smaps, expected_smaps);
+
+        // When brk == brk_start (empty heap), [heap] must be omitted.
+        {
+            let p = proc_arc.lock();
+            let mut mm = p.mm.lock();
+            mm.brk = mm.brk_start;
+        }
+        let no_heap_maps = read_all(&maps_inode);
+        assert!(
+            !no_heap_maps.contains("[heap]"),
+            "empty brk heap must not emit [heap]:\n{}",
+            no_heap_maps
         );
 
         process::set_current_pid(prev_pid);
