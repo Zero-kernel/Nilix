@@ -23204,6 +23204,59 @@ fn unpack_meta_flags(packed: u64) -> (u32, i8, bool, bool, u32, bool, bool, bool
     )
 }
 
+/// Compute cached namespace-local `(ns_pgid, ns_sid)` for `SyscallEntryFastCache`.
+///
+/// Root namespaces use the global job IDs directly without locking
+/// `JOB_NS_GROUP_SLOTS`. Nested PID namespaces read the preserved
+/// `JobPidSnapshot` paths (matching `/proc/<pid>/status` and `getpgid`/`getsid`)
+/// and fall back to `u32::MAX` only when a local/global leader predicate would
+/// disagree under PID reuse so fast `setpgid`/`setsid` shortcuts stay exact.
+#[inline]
+fn fast_cache_job_ids(
+    thread_group: &ThreadGroup,
+    tgid: ProcessId,
+    ntgid: ProcessId,
+    owning_ns: Option<&crate::pid_namespace::PidNamespaceArc>,
+) -> (u32, u32) {
+    let encode_pgid = |id: ProcessId| {
+        if id < u32::MAX as usize {
+            id as u32
+        } else {
+            u32::MAX
+        }
+    };
+    let encode_sid = |id: ProcessId| {
+        if (id as u64) < NS_SID_PACKED_SENTINEL {
+            id as u32
+        } else {
+            u32::MAX
+        }
+    };
+    match owning_ns {
+        Some(ns) if !ns.is_root() => {
+            let snapshot = thread_group.job_pid_snapshot();
+            let (local_pgid, local_sid) = snapshot.ids_in(Some(ns));
+            let global_pgid = snapshot.job.pgid;
+            let global_sid = snapshot.job.sid;
+            let ns_pgid = if local_pgid != ntgid || global_pgid == tgid {
+                encode_pgid(local_pgid)
+            } else {
+                u32::MAX
+            };
+            let ns_sid = if local_sid == ntgid || global_sid != tgid {
+                encode_sid(local_sid)
+            } else {
+                u32::MAX
+            };
+            (ns_pgid, ns_sid)
+        }
+        _ => {
+            let job = thread_group.job();
+            (encode_pgid(job.pgid), encode_sid(job.sid))
+        }
+    }
+}
+
 #[cfg(target_os = "none")]
 #[inline]
 fn try_read_syscall_entry_cache(
@@ -24709,8 +24762,6 @@ pub fn syscall_entry_prepare(
                 Some(ntid),
             ) if ntgid != 0 && ntid != 0 => {
                 let own_ppid = proc.ppid;
-                let global_pgid = proc.thread_group.pgid();
-                let global_sid = proc.thread_group.sid();
                 let owning_ns = crate::pid_namespace::owning_namespace(&proc.pid_ns_chain);
                 let rl_nofile = proc.rlimits[RLIMIT_NOFILE];
                 let (rlim_nofile_cur, rlim_nofile_max) = if rl_nofile.rlim_cur < u32::MAX as u64
@@ -24720,24 +24771,8 @@ pub fn syscall_entry_prepare(
                 } else {
                     (u32::MAX, u32::MAX)
                 };
-                let ns_pgid = match &owning_ns {
-                    None if global_pgid < u32::MAX as usize => global_pgid as u32,
-                    Some(ns) if ns.is_root() && global_pgid < u32::MAX as usize => {
-                        global_pgid as u32
-                    }
-                    Some(_) if global_pgid == tgid && ntgid < u32::MAX as usize => ntgid as u32,
-                    _ => u32::MAX,
-                };
-                let ns_sid = match &owning_ns {
-                    None if (global_sid as u64) < NS_SID_PACKED_SENTINEL => global_sid as u32,
-                    Some(ns) if ns.is_root() && (global_sid as u64) < NS_SID_PACKED_SENTINEL => {
-                        global_sid as u32
-                    }
-                    Some(_) if global_sid == tgid && (ntgid as u64) < NS_SID_PACKED_SENTINEL => {
-                        ntgid as u32
-                    }
-                    _ => u32::MAX,
-                };
+                let (ns_pgid, ns_sid) =
+                    fast_cache_job_ids(&proc.thread_group, tgid, ntgid, owning_ns.as_ref());
                 let brk_current = private_mm_brk_for_entry_cache(&proc);
                 let mut comm_bytes = [0u8; 16];
                 let name_bytes = proc.name.as_bytes();
@@ -32801,6 +32836,60 @@ mod thread_group_tests {
             PgidNsIdentity::empty(),
         );
         assert_eq!(grandchild.job_pid_snapshot().ids_in(Some(&ns)), (0, 0));
+    }
+
+    #[test]
+    fn fast_cache_job_ids_respect_preserved_paths_and_pid_reuse() {
+        use crate::pid_namespace::{ExitPidIdentity, PidNamespace, ROOT_PID_NAMESPACE};
+
+        mm::publish_heap_budgets();
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let root = ROOT_PID_NAMESPACE.clone();
+        let ns = PidNamespace::new_child(root.clone()).unwrap();
+        let ns_id = ns.id().raw();
+
+        // Session leader (global 910, local 10) creates session 10; subgroup
+        // leader (global 911, local 11) creates group 11 inside session 10.
+        let session = JobGroup::new_session(910);
+        let sid_path =
+            PgidNsIdentity::from_exit_identity(ExitPidIdentity::capture([(0, 910), (ns_id, 10)]));
+        let pgid_path =
+            PgidNsIdentity::from_exit_identity(ExitPidIdentity::capture([(0, 911), (ns_id, 11)]));
+        let member = ThreadGroup::new();
+        member.set_job_with_pgid_identity(session, sid_path);
+        member.set_job_with_pgid_identity(session.new_group(911), pgid_path);
+
+        // Normal member in nested namespace: both preserved local IDs are cached.
+        assert_eq!(fast_cache_job_ids(&member, 912, 12, Some(&ns)), (11, 10));
+        // Root namespace uses global IDs directly.
+        assert_eq!(
+            fast_cache_job_ids(&member, 912, 912, Some(&root)),
+            (911, 910)
+        );
+        assert_eq!(fast_cache_job_ids(&member, 912, 912, None), (911, 910));
+
+        // Global PID reuse: caller gets reused global TGID 911 (matching global
+        // PGID) with distinct local TGID 77 -> MUST report preserved 11, NOT 77.
+        assert_eq!(fast_cache_job_ids(&member, 911, 77, Some(&ns)), (11, 10));
+
+        // Global PID reuse matching global SID 910 with distinct local TGID 78:
+        // ns_sid falls back to u32::MAX so fast setpgid cannot misclassify it.
+        assert_eq!(
+            fast_cache_job_ids(&member, 910, 78, Some(&ns)),
+            (11, u32::MAX)
+        );
+
+        // Local PID reuse matching local PGID 11 while global TGID 950 != 911:
+        // ns_pgid falls back to u32::MAX so fast setsid/setpgid take slow path.
+        assert_eq!(
+            fast_cache_job_ids(&member, 950, 11, Some(&ns)),
+            (u32::MAX, 10)
+        );
+
+        // Ancestor job outside `ns` caches (0, 0), matching Linux pid_vnr.
+        let ancestor = ThreadGroup::new();
+        ancestor.set_job_with_pgid_identity(JobGroup::new_session(50), PgidNsIdentity::empty());
+        assert_eq!(fast_cache_job_ids(&ancestor, 920, 1, Some(&ns)), (0, 0));
     }
 
     #[test]

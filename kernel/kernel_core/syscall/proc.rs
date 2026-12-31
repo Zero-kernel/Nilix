@@ -8879,18 +8879,51 @@ pub(super) const CLD_CONTINUED: i32 = crate::signal::CLD_CONTINUED;
 // `setsid`, `getsid`)
 // ============================================================================
 
-/// Translate a global PID/PGID/SID into the caller's PID namespace (returning
-/// `0` if outside the namespace, matching Linux `pid_vnr` semantics).
-#[inline]
-fn translate_id_for_caller(
-    global_id: ProcessId,
-    owning_ns: &Option<crate::pid_namespace::PidNamespaceArc>,
-) -> ProcessId {
-    match owning_ns {
-        Some(ns) if ns.is_root() => global_id,
-        Some(ns) => ns.lookup_ns_pid(global_id).unwrap_or(0),
-        None => global_id,
-    }
+/// Snapshot `(pgid, sid)` of `pid` (0 = caller) translated into the caller's
+/// PID namespace using the thread group's preserved `JobPidSnapshot` paths
+/// (matching Linux `pid_vnr(task_pgrp/session)` and `/proc/<pid>/status`
+/// `NSpgid`/`NSsid` even after leader reap and PID reuse).
+fn lookup_job_ids_for_caller(pid: i32) -> Result<(ProcessId, ProcessId), SyscallError> {
+    let caller = current_pid().ok_or(SyscallError::ESRCH)?;
+    let (caller_job, owning_ns) = crate::process::with_process_ref(caller, |arc| {
+        let p = arc.lock();
+        let job = (pid == 0).then(|| p.thread_group.job_pid_snapshot());
+        (job, crate::pid_namespace::owning_namespace(&p.pid_ns_chain))
+    })
+    .ok_or(SyscallError::ESRCH)?;
+    let target_job = if let Some(job) = caller_job {
+        job
+    } else {
+        let target_global = match &owning_ns {
+            Some(ns) => crate::pid_namespace::resolve_pid_in_namespace(ns, pid as ProcessId)
+                .ok_or(SyscallError::ESRCH)?,
+            None => pid as ProcessId,
+        };
+        crate::process::with_process_ref(target_global, |target| {
+            let t = target.lock();
+            if matches!(t.state, ProcessState::Zombie | ProcessState::Terminated) {
+                return Err(SyscallError::ESRCH);
+            }
+            // Re-verify under the target PCB lock that `target_global` still
+            // maps to the queried PID in `owning_ns` so a concurrent reap and
+            // global PID reuse between namespace lookup and lock acquisition
+            // fails closed with `ESRCH` rather than reading a recycled task.
+            if let Some(ns) = owning_ns.as_ref().filter(|ns| !ns.is_root()) {
+                if !t
+                    .pid_ns_chain
+                    .iter()
+                    .any(|m| Arc::ptr_eq(&m.ns, ns) && m.pid == pid as ProcessId)
+                {
+                    return Err(SyscallError::ESRCH);
+                }
+            } else if t.pid != pid as ProcessId {
+                return Err(SyscallError::ESRCH);
+            }
+            Ok(t.thread_group.job_pid_snapshot())
+        })
+        .ok_or(SyscallError::ESRCH)??
+    };
+    Ok(target_job.ids_in(owning_ns.as_ref()))
 }
 
 /// sys_getpgrp - get process group ID of calling process (syscall 111, N2.5).
@@ -8915,31 +8948,7 @@ pub(super) fn sys_getpgid(
             }
         }
     }
-    let caller = current_pid().ok_or(SyscallError::ESRCH)?;
-    let (caller_pgid, owning_ns) = {
-        let arc = get_process(caller).ok_or(SyscallError::ESRCH)?;
-        let p = arc.lock();
-        (
-            p.thread_group.pgid(),
-            crate::pid_namespace::owning_namespace(&p.pid_ns_chain),
-        )
-    };
-    let global_pgid = if pid == 0 {
-        caller_pgid
-    } else {
-        let target_global = match &owning_ns {
-            Some(ns) => crate::pid_namespace::resolve_pid_in_namespace(ns, pid as ProcessId)
-                .ok_or(SyscallError::ESRCH)?,
-            None => pid as ProcessId,
-        };
-        let target = get_process(target_global).ok_or(SyscallError::ESRCH)?;
-        let t = target.lock();
-        if matches!(t.state, ProcessState::Zombie | ProcessState::Terminated) {
-            return Err(SyscallError::ESRCH);
-        }
-        t.thread_group.pgid()
-    };
-    Ok(translate_id_for_caller(global_pgid, &owning_ns))
+    lookup_job_ids_for_caller(pid).map(|(pgid, _)| pgid)
 }
 
 /// sys_getsid - get session ID of `pid` (0 = caller) (syscall 124, N2.5).
@@ -8957,31 +8966,7 @@ pub(super) fn sys_getsid(
             }
         }
     }
-    let caller = current_pid().ok_or(SyscallError::ESRCH)?;
-    let (caller_sid, owning_ns) = crate::process::with_process_ref(caller, |arc| {
-        let p = arc.lock();
-        (
-            p.thread_group.sid(),
-            crate::pid_namespace::owning_namespace(&p.pid_ns_chain),
-        )
-    })
-    .ok_or(SyscallError::ESRCH)?;
-    let global_sid = if pid == 0 {
-        caller_sid
-    } else {
-        let target_global = match &owning_ns {
-            Some(ns) => crate::pid_namespace::resolve_pid_in_namespace(ns, pid as ProcessId)
-                .ok_or(SyscallError::ESRCH)?,
-            None => pid as ProcessId,
-        };
-        let target = get_process(target_global).ok_or(SyscallError::ESRCH)?;
-        let t = target.lock();
-        if matches!(t.state, ProcessState::Zombie | ProcessState::Terminated) {
-            return Err(SyscallError::ESRCH);
-        }
-        t.thread_group.sid()
-    };
-    Ok(translate_id_for_caller(global_sid, &owning_ns))
+    lookup_job_ids_for_caller(pid).map(|(_, sid)| sid)
 }
 
 /// A worker's job uses its thread-group leader's PID path, including a
@@ -9019,7 +9004,7 @@ pub(super) fn sys_setsid() -> SyscallResult {
     })
     .ok_or(SyscallError::ESRCH)??;
 
-    {
+    let result_sid = {
         let table = crate::process::PROCESS_TABLE.lock();
         for slot in table.iter() {
             let Some(arc) = slot else { continue };
@@ -9042,6 +9027,10 @@ pub(super) fn sys_setsid() -> SyscallResult {
         )
         .transpose()?
         .unwrap_or_default();
+        let result_sid = match &owning_ns {
+            Some(ns) if !ns.is_root() => leader_identity.pid_in(ns.id().raw()).unwrap_or(0),
+            _ => caller_tgid,
+        };
         let caller_proc = caller_arc.lock();
         let tg = &caller_proc.thread_group;
         if caller_proc.tgid != caller_tgid || !Arc::ptr_eq(tg, &group) {
@@ -9053,9 +9042,10 @@ pub(super) fn sys_setsid() -> SyscallResult {
         );
         tg.set_has_ctty(false);
         crate::process::bump_syscall_slow_event_seq();
-    }
+        result_sid
+    };
 
-    Ok(translate_id_for_caller(caller_tgid, &owning_ns))
+    Ok(result_sid)
 }
 
 /// Pure POSIX `setpgid(2)` rule check (factored for hosted unit tests).
@@ -11842,5 +11832,290 @@ mod waitid_oracle_tests {
             table[joiner_pid] = None;
             table[reuser_pid] = None;
         }
+    }
+
+    #[test]
+    fn getpgid_getsid_and_setsid_preserve_namespace_ids_across_reap_and_pid_reuse() {
+        mm::publish_heap_budgets();
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+
+        let ns = crate::pid_namespace::PidNamespace::new_child(
+            crate::pid_namespace::ROOT_PID_NAMESPACE.clone(),
+        )
+        .expect("child pid namespace");
+        let ns_id = ns.id().raw();
+
+        let total_slots = 7usize;
+        let base = {
+            let mut table = crate::process::PROCESS_TABLE.lock();
+            let b = (600..900)
+                .step_by(total_slots)
+                .find(|&start| {
+                    (start..start + total_slots).all(|p| table.get(p).is_none_or(Option::is_none))
+                })
+                .expect("unused getpgid/getsid test slots");
+            if table.len() < b + total_slots {
+                let missing = b + total_slots - table.len();
+                table.try_reserve_exact(missing).unwrap();
+                while table.len() < b + total_slots {
+                    table.push_reserved(None).unwrap();
+                }
+            }
+            b
+        };
+        let session_leader_pid = base;
+        let pgrp_leader_pid = base + 1;
+        let member_pid = base + 2;
+        let observer_pid = base + 3;
+        let ancestor_member_pid = base + 4;
+        let detached_leader_pid = base + 5;
+        let detached_worker_pid = base + 6;
+        // Detach `observer_pid` (namespace PID 1) last so child detach never
+        // races with init teardown during drop cleanup.
+        let all_slots = [
+            session_leader_pid,
+            pgrp_leader_pid,
+            member_pid,
+            ancestor_member_pid,
+            detached_leader_pid,
+            detached_worker_pid,
+            observer_pid,
+        ];
+
+        struct FixtureGuard {
+            slots: [ProcessId; 7],
+            prev_current: Option<ProcessId>,
+        }
+        impl Drop for FixtureGuard {
+            fn drop(&mut self) {
+                crate::process::set_current_pid(self.prev_current);
+                let mut table = crate::process::PROCESS_TABLE.lock();
+                for pid in self.slots {
+                    if let Some(arc) = table.get_mut(pid).and_then(Option::take) {
+                        let chain = core::mem::replace(
+                            &mut arc.lock().pid_ns_chain,
+                            mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+                        );
+                        crate::pid_namespace::detach_pid_chain(&chain, pid);
+                    }
+                }
+            }
+        }
+        let _guard = FixtureGuard {
+            slots: all_slots,
+            prev_current: crate::process::current_pid(),
+        };
+
+        let make_proc = |pid: ProcessId, ppid: ProcessId, name: &str| {
+            let arc = crate::process::Process::try_new_pcb(
+                pid,
+                ppid,
+                crate::process::ProcessNameSnapshot::from_parts(name, ""),
+                120,
+            )
+            .expect("fixture pcb");
+            arc.lock().state = ProcessState::Ready;
+            arc
+        };
+
+        let session_leader = make_proc(session_leader_pid, 0, "sid-leader");
+        let pgrp_leader = make_proc(pgrp_leader_pid, session_leader_pid, "pgid-leader");
+        let member = make_proc(member_pid, pgrp_leader_pid, "job-member");
+        let observer = make_proc(observer_pid, session_leader_pid, "job-observer");
+        let ancestor_member = make_proc(ancestor_member_pid, 0, "anc-member");
+
+        // Assign live namespace PIDs in `ns`: first task (`observer`) becomes
+        // namespace init (local PID 1) so `ns` accepts requested PIDs 10..14.
+        observer.lock().pid_ns_chain =
+            crate::pid_namespace::assign_pid_chain(ns.clone(), observer_pid)
+                .expect("assign ns init pid 1");
+        for (arc, global, local) in [
+            (&session_leader, session_leader_pid, 10),
+            (&pgrp_leader, pgrp_leader_pid, 11),
+            (&member, member_pid, 12),
+            (&ancestor_member, ancestor_member_pid, 14),
+        ] {
+            let chain =
+                crate::pid_namespace::assign_pid_chain_with_requested(ns.clone(), global, &[local])
+                    .expect("assign ns pid");
+            arc.lock().pid_ns_chain = chain;
+        }
+
+        // Session leader starts session 10; pgrp_leader inherits session 10 and
+        // forms group 11; member inherits (pgid=11, sid=10).
+        let sid_id = session_leader
+            .lock()
+            .try_capture_pid_ns_identity()
+            .expect("sid identity");
+        let session_job = crate::process::JobGroup::new_session(session_leader_pid);
+        session_leader
+            .lock()
+            .thread_group
+            .set_job_with_pgid_identity(session_job, sid_id);
+        let session_tg = Arc::clone(&session_leader.lock().thread_group);
+
+        pgrp_leader
+            .lock()
+            .thread_group
+            .inherit_job_control(&session_tg);
+        let pgid_id = pgrp_leader
+            .lock()
+            .try_capture_pid_ns_identity()
+            .expect("pgid identity");
+        pgrp_leader
+            .lock()
+            .thread_group
+            .set_job_with_pgid_identity(session_job.new_group(pgrp_leader_pid), pgid_id);
+        let pgrp_tg = Arc::clone(&pgrp_leader.lock().thread_group);
+
+        member.lock().thread_group.inherit_job_control(&pgrp_tg);
+        observer
+            .lock()
+            .thread_group
+            .inherit_job_control(&session_tg);
+        // Ancestor job originates outside `ns` (empty nested namespace paths).
+        ancestor_member
+            .lock()
+            .thread_group
+            .set_job_with_pgid_identity(
+                crate::process::JobGroup::new_session(42),
+                crate::pid_namespace::PgidNsIdentity::empty(),
+            );
+
+        {
+            let mut table = crate::process::PROCESS_TABLE.lock();
+            table[session_leader_pid] = Some(session_leader.clone());
+            table[pgrp_leader_pid] = Some(pgrp_leader.clone());
+            table[member_pid] = Some(member.clone());
+            table[observer_pid] = Some(observer.clone());
+            table[ancestor_member_pid] = Some(ancestor_member.clone());
+        }
+
+        // 1. Live leaders: self and peer queries return (11, 10).
+        crate::process::set_current_pid(Some(member_pid));
+        assert_eq!(sys_getpgid(0, None), Ok(11));
+        assert_eq!(sys_getpgrp(None), Ok(11));
+        assert_eq!(sys_getsid(0, None), Ok(10));
+        crate::process::set_current_pid(Some(observer_pid));
+        assert_eq!(sys_getpgid(12, None), Ok(11));
+        assert_eq!(sys_getsid(12, None), Ok(10));
+        assert_eq!(sys_getpgid(14, None), Ok(0));
+        assert_eq!(sys_getsid(14, None), Ok(0));
+
+        // 2. Reap both session_leader and pgrp_leader and detach them from `ns`.
+        for (arc, pid) in [
+            (&session_leader, session_leader_pid),
+            (&pgrp_leader, pgrp_leader_pid),
+        ] {
+            let chain = core::mem::replace(
+                &mut arc.lock().pid_ns_chain,
+                mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+            );
+            crate::pid_namespace::detach_pid_chain(&chain, pid);
+            crate::process::PROCESS_TABLE.lock()[pid] = None;
+        }
+        assert_eq!(ns.lookup_ns_pid(session_leader_pid), None);
+        assert_eq!(ns.lookup_ns_pid(pgrp_leader_pid), None);
+
+        // Surviving member MUST still report (pgid=11, sid=10), matching #836 procfs.
+        crate::process::set_current_pid(Some(member_pid));
+        assert_eq!(sys_getpgid(0, None), Ok(11));
+        assert_eq!(sys_getsid(0, None), Ok(10));
+        crate::process::set_current_pid(Some(observer_pid));
+        assert_eq!(sys_getpgid(12, None), Ok(11));
+        assert_eq!(sys_getsid(12, None), Ok(10));
+
+        // 3. Reuse BOTH global PIDs in `ns` under unrelated local PIDs (77, 88).
+        let reused_sid = make_proc(session_leader_pid, 0, "reused-sid");
+        let reused_pgid = make_proc(pgrp_leader_pid, 0, "reused-pgid");
+        reused_sid.lock().pid_ns_chain = crate::pid_namespace::assign_pid_chain_with_requested(
+            ns.clone(),
+            session_leader_pid,
+            &[77],
+        )
+        .expect("reuse global sid pid with local 77");
+        reused_pgid.lock().pid_ns_chain = crate::pid_namespace::assign_pid_chain_with_requested(
+            ns.clone(),
+            pgrp_leader_pid,
+            &[88],
+        )
+        .expect("reuse global pgid pid with local 88");
+        {
+            let mut table = crate::process::PROCESS_TABLE.lock();
+            table[session_leader_pid] = Some(reused_sid);
+            table[pgrp_leader_pid] = Some(reused_pgid);
+        }
+        assert_eq!(ns.lookup_ns_pid(session_leader_pid), Some(77));
+        assert_eq!(ns.lookup_ns_pid(pgrp_leader_pid), Some(88));
+
+        // Reused global PIDs MUST NOT corrupt `getpgid` / `getsid`.
+        crate::process::set_current_pid(Some(member_pid));
+        assert_eq!(sys_getpgid(0, None), Ok(11));
+        assert_eq!(sys_getsid(0, None), Ok(10));
+        crate::process::set_current_pid(Some(observer_pid));
+        assert_eq!(sys_getpgid(12, None), Ok(11));
+        assert_eq!(sys_getsid(12, None), Ok(10));
+
+        // 4. Non-leader worker whose leader is a detached zombie (local TGID 70)
+        // calling `setsid()` must return 70 (matching `getsid(0)`), not 0.
+        let detached_leader = make_proc(detached_leader_pid, 0, "det-leader");
+        let detached_worker = make_proc(detached_worker_pid, 0, "det-worker");
+        {
+            let mut dl = detached_leader.lock();
+            dl.state = ProcessState::Zombie;
+            dl.exit_code = Some(0);
+            dl.teardown_done
+                .store(true, core::sync::atomic::Ordering::Release);
+            dl.set_exit_pid_identity_for_test(crate::pid_namespace::ExitPidIdentity::capture([
+                (0, detached_leader_pid),
+                (ns_id, 70),
+            ]));
+        }
+        let detached_tg = Arc::clone(&detached_leader.lock().thread_group);
+        detached_tg.inherit_job_control(&session_tg);
+        {
+            let chain = crate::pid_namespace::assign_pid_chain_with_requested(
+                ns.clone(),
+                detached_worker_pid,
+                &[71],
+            )
+            .expect("worker ns pid");
+            let mut w = detached_worker.lock();
+            w.tgid = detached_leader_pid;
+            w.thread_group = Arc::clone(&detached_tg);
+            w.pid_ns_chain = chain;
+        }
+        {
+            let mut table = crate::process::PROCESS_TABLE.lock();
+            table[detached_leader_pid] = Some(detached_leader);
+            table[detached_worker_pid] = Some(detached_worker);
+        }
+        assert_eq!(ns.lookup_ns_pid(detached_leader_pid), None);
+        crate::process::set_current_pid(Some(detached_worker_pid));
+        assert_eq!(sys_setsid(), Ok(70));
+        assert_eq!(sys_getsid(0, None), Ok(70));
+        assert_eq!(sys_getpgid(0, None), Ok(70));
+
+        // 5. Simulate concurrent global PID reuse between `resolve_pid_in_namespace`
+        // and locking the target PCB: `ns` maps local PID 12 -> `member_pid`, but
+        // `PROCESS_TABLE[member_pid]` now holds an unrelated task not carrying
+        // `(ns, 12)` in its `pid_ns_chain`. Both `getpgid(12)` and `getsid(12)`
+        // must fail closed with `ESRCH`.
+        let stale_member_chain = core::mem::replace(
+            &mut member.lock().pid_ns_chain,
+            mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+        );
+        let recycled_target = make_proc(member_pid, 0, "recycled-target");
+        crate::process::PROCESS_TABLE.lock()[member_pid] = Some(recycled_target);
+        assert_eq!(
+            crate::pid_namespace::resolve_pid_in_namespace(&ns, 12),
+            Some(member_pid)
+        );
+        crate::process::set_current_pid(Some(observer_pid));
+        assert_eq!(sys_getpgid(12, None), Err(SyscallError::ESRCH));
+        assert_eq!(sys_getsid(12, None), Err(SyscallError::ESRCH));
+        // Restore original chain on `member` so `FixtureGuard` detaches cleanly.
+        member.lock().pid_ns_chain = stale_member_chain;
+        crate::process::PROCESS_TABLE.lock()[member_pid] = Some(member);
     }
 }

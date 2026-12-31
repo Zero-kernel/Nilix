@@ -5020,6 +5020,7 @@ fn try_dispatch_tier1_leaf(
             let fsuid_eq_euid = slot.fsuid_eq_euid();
             let fsgid_eq_egid = slot.fsgid_eq_egid();
             let ns_tgid = slot.ns_tgid();
+            let ns_tid = slot.ns_tid();
             let ns_pgid = slot.ns_pgid();
             let ns_sid = slot.ns_sid();
             let nice = slot.nice();
@@ -5171,12 +5172,15 @@ fn try_dispatch_tier1_leaf(
                     let pg = arg1 as i32;
                     // POSIX/Linux: a session leader (sid == tgid) MUST fail
                     // setpgid(0, 0) with EPERM; fall back unless ns_sid is
-                    // known and strictly differs from ns_tgid.
+                    // known and strictly differs from ns_tgid. Also require
+                    // `ns_tid == ns_tgid` for explicit `p == ns_tgid` so a sole
+                    // surviving worker thread whose leader is a detached zombie
+                    // falls through to `sys_setpgid` (returning `ESRCH`).
                     if ns_tgid != 0
                         && ns_sid != u32::MAX
                         && u64::from(ns_sid) != ns_tgid
                         && u64::from(ns_pgid) == ns_tgid
-                        && (p == 0 || p as u64 == ns_tgid)
+                        && (p == 0 || (p as u64 == ns_tgid && ns_tid == ns_tgid))
                         && (pg == 0 || pg as u64 == u64::from(ns_pgid))
                     {
                         Ok(0)
