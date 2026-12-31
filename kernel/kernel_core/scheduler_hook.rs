@@ -306,14 +306,30 @@ pub fn assert_kernel_entry_state() {
 /// 在中断上下文中不能直接调用 switch_context（会导致栈和特权级问题），
 /// 只设置此标志，由安全路径（syscall 返回或 `cond_resched()` 自愿抢占点）消费。
 ///
+#[repr(align(64))]
+struct CacheAlignedAtomicBool(AtomicBool);
+
+impl CacheAlignedAtomicBool {
+    const fn new(val: bool) -> Self {
+        Self(AtomicBool::new(val))
+    }
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<CacheAlignedAtomicBool>() >= 64);
+    assert!(core::mem::align_of::<CacheAlignedAtomicBool>() == 64);
+};
+
 /// Per-CPU static `.bss` array indexed by `current_cpu_id()`,
-/// giving `cond_resched()` a single-load fast path with zero `Once`/heap indirection.
-static IRQ_RESCHED_PENDING: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+/// giving `cond_resched()` a single-load fast path with zero `Once`/heap indirection
+/// and zero cross-CPU cache-line false sharing.
+static IRQ_RESCHED_PENDING: [CacheAlignedAtomicBool; MAX_CPUS] =
+    [const { CacheAlignedAtomicBool::new(false) }; MAX_CPUS];
 
 #[inline]
 fn irq_resched_pending_slot() -> &'static AtomicBool {
     let cpu = current_cpu_id();
-    &IRQ_RESCHED_PENDING[cpu.min(MAX_CPUS - 1)]
+    &IRQ_RESCHED_PENDING[cpu.min(MAX_CPUS - 1)].0
 }
 
 /// Total voluntary kernel-loop preemption points that triggered a reschedule.
@@ -611,22 +627,40 @@ pub fn register_resched_callback(cb: ReschedCallback) {
 /// Marks a quiescent state after processing callbacks. The timer tick
 /// is a natural quiescent point since no RCU readers should be active
 /// in IRQ context.
-/// Per-CPU mode flag recorded by the arch timer hard-IRQ right before calling
-/// `on_scheduler_tick_with_mode`, indicating whether the interrupted frame was
-/// executing in Ring 3 (`true`) or kernel Ring 0 (`false`).
-static CURRENT_TICK_USER_MODE: [AtomicBool; cpu_local::max_cpus()] =
-    [const { AtomicBool::new(false) }; cpu_local::max_cpus()];
-static CURRENT_TICK_DELTA: [AtomicU64; cpu_local::max_cpus()] =
-    [const { AtomicU64::new(1) }; cpu_local::max_cpus()];
+#[repr(align(64))]
+struct CacheAlignedTickContext {
+    user_mode: AtomicBool,
+    delta: AtomicU64,
+}
+
+impl CacheAlignedTickContext {
+    const fn new() -> Self {
+        Self {
+            user_mode: AtomicBool::new(false),
+            delta: AtomicU64::new(1),
+        }
+    }
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<CacheAlignedTickContext>() >= 64);
+    assert!(core::mem::align_of::<CacheAlignedTickContext>() == 64);
+};
+
+/// Per-CPU tick context recorded by the arch timer hard-IRQ right before calling
+/// `on_scheduler_tick_with_mode_and_delta`, isolated to one 64-byte cache line
+/// per CPU to eliminate cross-CPU false sharing at 1 kHz.
+static CURRENT_TICK_CONTEXT: [CacheAlignedTickContext; cpu_local::max_cpus()] =
+    [const { CacheAlignedTickContext::new() }; cpu_local::max_cpus()];
 
 /// Query whether the timer tick currently executing on this CPU interrupted
 /// Ring 3 user mode (`true`) or Ring 0 kernel mode (`false`).
 #[inline]
 pub fn current_tick_in_user_mode() -> bool {
     let cpu_id = cpu_local::current_cpu_id();
-    CURRENT_TICK_USER_MODE
+    CURRENT_TICK_CONTEXT
         .get(cpu_id)
-        .is_some_and(|flag| flag.load(Ordering::Relaxed))
+        .is_some_and(|slot| slot.user_mode.load(Ordering::Relaxed))
 }
 
 /// Query elapsed millisecond ticks represented by the timer tick currently
@@ -634,9 +668,9 @@ pub fn current_tick_in_user_mode() -> bool {
 #[inline]
 pub fn current_tick_delta() -> u64 {
     let cpu_id = cpu_local::current_cpu_id();
-    CURRENT_TICK_DELTA
+    CURRENT_TICK_CONTEXT
         .get(cpu_id)
-        .map_or(1, |delta| delta.load(Ordering::Relaxed).max(1))
+        .map_or(1, |slot| slot.delta.load(Ordering::Relaxed).max(1))
 }
 
 /// Record whether the interrupted frame was Ring 3 user mode and invoke the
@@ -651,18 +685,14 @@ pub fn on_scheduler_tick_with_mode(in_user_mode: bool) {
 #[inline]
 pub fn on_scheduler_tick_with_mode_and_delta(in_user_mode: bool, delta_ticks: u64) {
     let cpu_id = cpu_local::current_cpu_id();
-    if let Some(flag) = CURRENT_TICK_USER_MODE.get(cpu_id) {
-        flag.store(in_user_mode, Ordering::Relaxed);
-    }
-    if let Some(delta) = CURRENT_TICK_DELTA.get(cpu_id) {
-        delta.store(delta_ticks.max(1), Ordering::Relaxed);
+    if let Some(slot) = CURRENT_TICK_CONTEXT.get(cpu_id) {
+        slot.user_mode.store(in_user_mode, Ordering::Relaxed);
+        slot.delta.store(delta_ticks.max(1), Ordering::Relaxed);
     }
     on_scheduler_tick();
-    if let Some(flag) = CURRENT_TICK_USER_MODE.get(cpu_id) {
-        flag.store(false, Ordering::Relaxed);
-    }
-    if let Some(delta) = CURRENT_TICK_DELTA.get(cpu_id) {
-        delta.store(1, Ordering::Relaxed);
+    if let Some(slot) = CURRENT_TICK_CONTEXT.get(cpu_id) {
+        slot.user_mode.store(false, Ordering::Relaxed);
+        slot.delta.store(1, Ordering::Relaxed);
     }
 }
 

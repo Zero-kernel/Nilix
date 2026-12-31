@@ -20953,6 +20953,31 @@ pub fn total_interrupts() -> u64 {
     sum
 }
 
+#[repr(align(64))]
+struct CacheAlignedCpuCounter(AtomicU64);
+
+impl CacheAlignedCpuCounter {
+    const fn new(val: u64) -> Self {
+        Self(AtomicU64::new(val))
+    }
+
+    #[inline]
+    fn load(&self, ordering: Ordering) -> u64 {
+        self.0.load(ordering)
+    }
+
+    #[inline]
+    fn inc_relaxed(&self) {
+        // lint-fetch-add: allow (statistics counter)
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<CacheAlignedCpuCounter>() >= 64);
+    assert!(core::mem::align_of::<CacheAlignedCpuCounter>() == 64);
+};
+
 /// Read system-wide cumulative context switches across all CPUs.
 #[inline]
 pub fn total_context_switches() -> u64 {
@@ -20965,24 +20990,23 @@ pub fn total_context_switches() -> u64 {
 
 /// per-CPU scheduler counters kept as pressure-run evidence and read
 /// through `/proc/schedstat`. Statistics only: Relaxed, wrap is harmless.
-static CPU_CONTEXT_SWITCHES: [AtomicU64; cpu_local::max_cpus()] =
-    [const { AtomicU64::new(0) }; cpu_local::max_cpus()];
-static CPU_MIGRATIONS_IN: [AtomicU64; cpu_local::max_cpus()] =
-    [const { AtomicU64::new(0) }; cpu_local::max_cpus()];
+/// Each slot occupies its own 64-byte cache line to avoid cross-CPU false sharing.
+static CPU_CONTEXT_SWITCHES: [CacheAlignedCpuCounter; cpu_local::max_cpus()] =
+    [const { CacheAlignedCpuCounter::new(0) }; cpu_local::max_cpus()];
+static CPU_MIGRATIONS_IN: [CacheAlignedCpuCounter; cpu_local::max_cpus()] =
+    [const { CacheAlignedCpuCounter::new(0) }; cpu_local::max_cpus()];
 
 /// Record one committed context switch on `cpu` (IRQ-safe, lock-free).
 pub fn note_context_switch(cpu: usize) {
     if let Some(counter) = CPU_CONTEXT_SWITCHES.get(cpu) {
-        // lint-fetch-add: allow (statistics counter)
-        counter.fetch_add(1, Ordering::Relaxed);
+        counter.inc_relaxed();
     }
 }
 
 /// Record one ready task moved onto `cpu`'s queue by stealing or balancing.
 pub fn note_task_migration(cpu: usize) {
     if let Some(counter) = CPU_MIGRATIONS_IN.get(cpu) {
-        // lint-fetch-add: allow (statistics counter)
-        counter.fetch_add(1, Ordering::Relaxed);
+        counter.inc_relaxed();
     }
 }
 
@@ -21011,24 +21035,22 @@ pub fn total_task_migrations() -> u64 {
 /// events occur between reads. The LAPIC can also coalesce sends, so their
 /// difference is not a pending- or dropped-IPI count.
 /// Statistics only: Relaxed, wrapping modulo 2^64.
-static CPU_IPIS_SENT: [AtomicU64; cpu_local::max_cpus()] =
-    [const { AtomicU64::new(0) }; cpu_local::max_cpus()];
-static CPU_IPIS_HANDLED: [AtomicU64; cpu_local::max_cpus()] =
-    [const { AtomicU64::new(0) }; cpu_local::max_cpus()];
+static CPU_IPIS_SENT: [CacheAlignedCpuCounter; cpu_local::max_cpus()] =
+    [const { CacheAlignedCpuCounter::new(0) }; cpu_local::max_cpus()];
+static CPU_IPIS_HANDLED: [CacheAlignedCpuCounter; cpu_local::max_cpus()] =
+    [const { CacheAlignedCpuCounter::new(0) }; cpu_local::max_cpus()];
 
 /// Record one reschedule or TLB-shootdown IPI sent to `cpu` (IRQ-safe, lock-free).
 pub fn note_ipi_sent(cpu: usize) {
     if let Some(counter) = CPU_IPIS_SENT.get(cpu) {
-        // lint-fetch-add: allow (statistics counter)
-        counter.fetch_add(1, Ordering::Relaxed);
+        counter.inc_relaxed();
     }
 }
 
 /// Record one reschedule or TLB-shootdown IPI handler run on `cpu`.
 pub fn note_ipi_handled(cpu: usize) {
     if let Some(counter) = CPU_IPIS_HANDLED.get(cpu) {
-        // lint-fetch-add: allow (statistics counter)
-        counter.fetch_add(1, Ordering::Relaxed);
+        counter.inc_relaxed();
     }
 }
 
@@ -21038,7 +21060,7 @@ pub fn note_ipi_handled(cpu: usize) {
 /// compare each counter's wrapping interval delta separately; subtracting the
 /// two fields does not measure outstanding or lost IPIs.
 pub fn cpu_ipi_counters(cpu: usize) -> (u64, u64) {
-    let load = |counters: &[AtomicU64]| {
+    let load = |counters: &[CacheAlignedCpuCounter]| {
         counters
             .get(cpu)
             .map_or(0, |counter| counter.load(Ordering::Relaxed))
@@ -21080,7 +21102,7 @@ pub fn cpu_identity_stats() -> (&'static str, u64) {
 
 /// `(context switches, migrations in)` recorded on `cpu` since boot.
 pub fn cpu_sched_counters(cpu: usize) -> (u64, u64) {
-    let load = |counters: &[AtomicU64]| {
+    let load = |counters: &[CacheAlignedCpuCounter]| {
         counters
             .get(cpu)
             .map_or(0, |counter| counter.load(Ordering::Relaxed))

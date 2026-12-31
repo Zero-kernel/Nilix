@@ -991,12 +991,88 @@ impl PerCpuData {
         self.rcu_epoch.store(0, Ordering::Relaxed);
     }
 
+    /// Increment a strictly CPU-private `AtomicU32` counter without a `lock`
+    /// prefix on bare-metal x86_64.
+    ///
+    /// A single non-locked `add dword ptr [ptr], 1` instruction is indivisible
+    /// with respect to interrupts on the same CPU. Nilix never preemptively
+    /// migrates a task mid-instruction from an IRQ, and any intervening IRQ
+    /// balances its own updates before `IRETQ`, so reading the counter
+    /// immediately afterward yields the exact post-increment value.
+    #[inline]
+    fn local_inc_u32(counter: &AtomicU32) -> u32 {
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_os = "none",
+            not(feature = "host_harness")
+        ))]
+        {
+            // SAFETY: `counter` points to this CPU's own `PerCpuData` slot,
+            // which has no remote writers after bring-up; a single non-locked
+            // memory-add instruction is atomic wrt same-CPU interrupts while
+            // remaining visible to remote atomic loads on x86_64 TSO.
+            unsafe {
+                core::arch::asm!(
+                    "add dword ptr [{ptr}], 1",
+                    ptr = in(reg) counter.as_ptr(),
+                    options(nostack),
+                );
+            }
+            counter.load(Ordering::Relaxed)
+        }
+        #[cfg(not(all(
+            target_arch = "x86_64",
+            target_os = "none",
+            not(feature = "host_harness")
+        )))]
+        {
+            // lint-fetch-add: allow (hosted fallback for CPU-private counter)
+            counter.fetch_add(1, Ordering::Release) + 1
+        }
+    }
+
+    /// Decrement a strictly CPU-private `AtomicU32` counter without a `lock`
+    /// prefix on bare-metal x86_64, panicking if the counter was already 0.
+    #[inline]
+    fn local_dec_u32(counter: &AtomicU32, underflow_msg: &'static str) -> u32 {
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_os = "none",
+            not(feature = "host_harness")
+        ))]
+        {
+            let old = counter.load(Ordering::Relaxed);
+            assert!(old > 0, "{}", underflow_msg);
+            // SAFETY: See `local_inc_u32`. Any intervening IRQ balances its
+            // own updates before IRETQ, so the slot still equals `old` when
+            // `sub dword ptr [ptr], 1` executes atomically wrt same-CPU IRQs.
+            unsafe {
+                core::arch::asm!(
+                    "sub dword ptr [{ptr}], 1",
+                    ptr = in(reg) counter.as_ptr(),
+                    options(nostack),
+                );
+            }
+            old - 1
+        }
+        #[cfg(not(all(
+            target_arch = "x86_64",
+            target_os = "none",
+            not(feature = "host_harness")
+        )))]
+        {
+            let old = counter.fetch_sub(1, Ordering::AcqRel);
+            assert!(old > 0, "{}", underflow_msg);
+            old - 1
+        }
+    }
+
     /// Disable preemption on this CPU.
     ///
     /// Returns the new preemption count. Preemption is disabled when count > 0.
     #[inline]
     pub fn preempt_disable(&self) -> u32 {
-        let count = self.preempt_count.fetch_add(1, Ordering::Relaxed) + 1;
+        let count = Self::local_inc_u32(&self.preempt_count);
         // Prevent the compiler from hoisting per-CPU critical-section accesses
         // above the preemption-disable increment.
         core::sync::atomic::compiler_fence(Ordering::SeqCst);
@@ -1011,9 +1087,10 @@ impl PerCpuData {
         // Prevent the compiler from sinking per-CPU critical-section accesses
         // below the preemption-enable decrement.
         core::sync::atomic::compiler_fence(Ordering::SeqCst);
-        let old = self.preempt_count.fetch_sub(1, Ordering::Relaxed);
-        assert!(old > 0, "preempt_enable called with count already 0");
-        old - 1
+        Self::local_dec_u32(
+            &self.preempt_count,
+            "preempt_enable called with count already 0",
+        )
     }
 
     /// Check if preemption is enabled on this CPU.
@@ -1026,7 +1103,7 @@ impl PerCpuData {
     /// Enter an IRQ handler context.
     #[inline]
     pub fn irq_enter(&self) {
-        self.irq_count.fetch_add(1, Ordering::Release);
+        let _ = Self::local_inc_u32(&self.irq_count);
         core::sync::atomic::compiler_fence(Ordering::SeqCst);
     }
 
@@ -1034,8 +1111,7 @@ impl PerCpuData {
     #[inline]
     pub fn irq_exit(&self) {
         core::sync::atomic::compiler_fence(Ordering::SeqCst);
-        let old = self.irq_count.fetch_sub(1, Ordering::AcqRel);
-        assert!(old > 0, "irq_exit called with count already 0");
+        let _ = Self::local_dec_u32(&self.irq_count, "irq_exit called with count already 0");
     }
 
     /// Check if we're currently in an IRQ handler.
@@ -3168,5 +3244,28 @@ mod host_harness_tests {
         assert!(!super::is_non_irq_preemptible_bsp(0, true, false, true));
         assert!(!super::is_non_irq_preemptible_bsp(0, false, true, true));
         assert!(!super::is_non_irq_preemptible_bsp(0, false, false, false));
+    }
+
+    #[test]
+    fn preempt_and_irq_nesting_balance_and_underflow_panics() {
+        let cpu = super::PerCpuData::new();
+        assert!(cpu.preemptible());
+        assert!(!cpu.in_irq());
+
+        assert_eq!(cpu.preempt_disable(), 1);
+        assert!(!cpu.preemptible());
+        assert_eq!(cpu.preempt_disable(), 2);
+        cpu.irq_enter();
+        assert!(cpu.in_irq());
+        cpu.irq_enter();
+        cpu.irq_exit();
+        assert!(cpu.in_irq());
+        cpu.irq_exit();
+        assert!(!cpu.in_irq());
+        assert!(!cpu.preemptible());
+        assert_eq!(cpu.preempt_enable(), 1);
+        assert!(!cpu.preemptible());
+        assert_eq!(cpu.preempt_enable(), 0);
+        assert!(cpu.preemptible());
     }
 }
