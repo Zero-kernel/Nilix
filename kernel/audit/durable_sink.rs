@@ -17,6 +17,9 @@ use crate::AuditEvent;
 
 /// Magic header (`"AUDT"` in little-endian) identifying a durable audit wire frame.
 pub const AUDIT_FRAME_MAGIC: u32 = 0x5444_5541;
+/// Magic header (`"AGAP"` in little-endian) identifying an explicit ring-eviction
+/// gap record emitted when events were overwritten before export (#431 `audit-8`).
+pub const AUDIT_GAP_FRAME_MAGIC: u32 = 0x5041_4741;
 /// Wire format version for durable audit frames (v3 carries all V2-hashed fields including `user_ns_id`).
 pub const AUDIT_FRAME_VERSION: u16 = 3;
 /// Fixed size in bytes of a serialized durable audit record frame.
@@ -79,6 +82,10 @@ pub struct AuditSinkStats {
     pub sync_errors: u64,
     pub current_segment_id: u64,
     pub current_segment_bytes: u64,
+    /// Number of explicit gap records emitted when ring events were evicted before export.
+    pub gap_records: u64,
+    /// Cumulative number of audit event IDs covered by explicit gap records.
+    pub skipped_events: u64,
 }
 
 /// Pluggable backend receiving serialized audit frames (disk, serial, netlink).
@@ -132,31 +139,27 @@ pub fn encode_audit_event_frame(event: &AuditEvent) -> [u8; AUDIT_FRAME_SIZE] {
         buf[off..off + 8].copy_from_slice(&arg.to_le_bytes());
     }
     // [184..206] canonical AuditObject encoding (matches HMAC serializer)
+    buf[184] = event.object.discriminant();
     match &event.object {
-        crate::AuditObject::None => {
-            buf[184] = 0;
-        }
+        crate::AuditObject::None => {}
         crate::AuditObject::Path {
             inode,
             mode,
             path_hash,
         } => {
-            buf[184] = 1;
             buf[185..193].copy_from_slice(&inode.to_le_bytes());
             buf[193..197].copy_from_slice(&mode.to_le_bytes());
             buf[197..205].copy_from_slice(&path_hash.to_le_bytes());
         }
         crate::AuditObject::Endpoint { id } => {
-            buf[184] = 2;
             buf[185..193].copy_from_slice(&id.to_le_bytes());
         }
         crate::AuditObject::Process { pid, signal } => {
-            buf[184] = 3;
             buf[185..189].copy_from_slice(&pid.to_le_bytes());
             buf[189..193].copy_from_slice(&signal.unwrap_or(0).to_le_bytes());
+            buf[206] = u8::from(signal.is_some());
         }
         crate::AuditObject::Capability { cap_id } => {
-            buf[184] = 4;
             buf[185..193].copy_from_slice(&cap_id.to_le_bytes());
         }
         crate::AuditObject::Socket {
@@ -166,7 +169,6 @@ pub fn encode_audit_event_frame(event: &AuditEvent) -> [u8; AUDIT_FRAME_SIZE] {
             remote_addr,
             remote_port,
         } => {
-            buf[184] = 5;
             buf[185] = *proto;
             buf[186..194].copy_from_slice(&local_addr.to_le_bytes());
             buf[194..196].copy_from_slice(&local_port.to_le_bytes());
@@ -174,7 +176,6 @@ pub fn encode_audit_event_frame(event: &AuditEvent) -> [u8; AUDIT_FRAME_SIZE] {
             buf[204..206].copy_from_slice(&remote_port.to_le_bytes());
         }
         crate::AuditObject::Memory { vaddr, size, prot } => {
-            buf[184] = 6;
             buf[185..193].copy_from_slice(&vaddr.to_le_bytes());
             buf[193..201].copy_from_slice(&size.to_le_bytes());
             buf[201..205].copy_from_slice(&prot.to_le_bytes());
@@ -184,15 +185,248 @@ pub fn encode_audit_event_frame(event: &AuditEvent) -> [u8; AUDIT_FRAME_SIZE] {
             ns_type,
             parent_id,
         } => {
-            buf[184] = 7;
             buf[185..193].copy_from_slice(&ns_id.to_le_bytes());
             buf[193..197].copy_from_slice(&ns_type.to_le_bytes());
             buf[197..205].copy_from_slice(&parent_id.to_le_bytes());
         }
     }
+    // [207] whether subject.cap_id was Some(_) (distinguishes Some(0) from None)
+    buf[207] = u8::from(event.subject.cap_id.is_some());
     // [208..216] subject user namespace ID (0 = root/initial user namespace)
     buf[208..216].copy_from_slice(&event.subject.user_ns_id.to_le_bytes());
     buf
+}
+
+/// Encode an explicit 256-byte gap record covering missing audit event IDs
+/// `first_missing_id..=last_missing_id` evicted from the ring before export
+/// (#431 `audit-8`).
+pub fn encode_audit_gap_frame(
+    first_missing_id: u64,
+    last_missing_id: u64,
+) -> [u8; AUDIT_FRAME_SIZE] {
+    let mut buf = [0u8; AUDIT_FRAME_SIZE];
+    let missing_count = last_missing_id
+        .saturating_sub(first_missing_id)
+        .saturating_add(1);
+    buf[0..4].copy_from_slice(&AUDIT_GAP_FRAME_MAGIC.to_le_bytes());
+    buf[4..6].copy_from_slice(&AUDIT_FRAME_VERSION.to_le_bytes());
+    buf[8..16].copy_from_slice(&first_missing_id.to_le_bytes());
+    buf[16..24].copy_from_slice(&last_missing_id.to_le_bytes());
+    buf[24..32].copy_from_slice(&missing_count.to_le_bytes());
+    buf
+}
+
+/// Decode an explicit 256-byte gap record, returning `(first_missing_id, last_missing_id)`.
+pub fn decode_audit_gap_frame(frame: &[u8]) -> Option<(u64, u64)> {
+    if frame.len() != AUDIT_FRAME_SIZE {
+        return None;
+    }
+    let magic = u32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]);
+    let ver = u16::from_le_bytes([frame[4], frame[5]]);
+    if magic != AUDIT_GAP_FRAME_MAGIC || ver != AUDIT_FRAME_VERSION {
+        return None;
+    }
+    let first = u64::from_le_bytes(frame[8..16].try_into().ok()?);
+    let last = u64::from_le_bytes(frame[16..24].try_into().ok()?);
+    if last < first {
+        return None;
+    }
+    Some((first, last))
+}
+
+/// Decode a full 256-byte v3 `AUDT` wire frame back into an [`AuditEvent`]
+/// carrying every HMAC-covered field for offline or kernel-assisted chain
+/// verification (#431 `audit-9`).
+pub fn decode_audit_event_frame(frame: &[u8]) -> Option<AuditEvent> {
+    if frame.len() != AUDIT_FRAME_SIZE {
+        return None;
+    }
+    let magic = u32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]);
+    let ver = u16::from_le_bytes([frame[4], frame[5]]);
+    if magic != AUDIT_FRAME_MAGIC || ver != AUDIT_FRAME_VERSION {
+        return None;
+    }
+    let kind = crate::AuditKind::from_u8(frame[6])?;
+    let outcome = crate::AuditOutcome::from_u8(frame[7])?;
+    let id = u64::from_le_bytes(frame[8..16].try_into().ok()?);
+    let timestamp = u64::from_le_bytes(frame[16..24].try_into().ok()?);
+    let pid = u32::from_le_bytes(frame[24..28].try_into().ok()?);
+    let uid = u32::from_le_bytes(frame[28..32].try_into().ok()?);
+    let gid = u32::from_le_bytes(frame[32..36].try_into().ok()?);
+    let errno = u32::from_le_bytes(frame[36..40].try_into().ok()?) as i32;
+    let dropped = u64::from_le_bytes(frame[40..48].try_into().ok()?);
+    let raw_cap_id = u64::from_le_bytes(frame[48..56].try_into().ok()?);
+    let arg_count = frame[56];
+    let cap_id = if frame[207] != 0 || raw_cap_id != 0 {
+        Some(raw_cap_id)
+    } else {
+        None
+    };
+    let user_ns_id = u64::from_le_bytes(frame[208..216].try_into().ok()?);
+
+    let mut prev_hash = [0u8; 32];
+    let mut hash = [0u8; 32];
+    prev_hash.copy_from_slice(&frame[64..96]);
+    hash.copy_from_slice(&frame[96..128]);
+
+    let mut args = [0u64; crate::MAX_ARGS];
+    for (i, slot) in args.iter_mut().enumerate() {
+        let off = 128 + i * 8;
+        *slot = u64::from_le_bytes(frame[off..off + 8].try_into().ok()?);
+    }
+
+    let object = match frame[184] {
+        0 => crate::AuditObject::None,
+        1 => crate::AuditObject::Path {
+            inode: u64::from_le_bytes(frame[185..193].try_into().ok()?),
+            mode: u32::from_le_bytes(frame[193..197].try_into().ok()?),
+            path_hash: u64::from_le_bytes(frame[197..205].try_into().ok()?),
+        },
+        2 => crate::AuditObject::Endpoint {
+            id: u64::from_le_bytes(frame[185..193].try_into().ok()?),
+        },
+        3 => {
+            let target_pid = u32::from_le_bytes(frame[185..189].try_into().ok()?);
+            let raw_sig = u32::from_le_bytes(frame[189..193].try_into().ok()?);
+            let signal = if frame[206] != 0 || raw_sig != 0 {
+                Some(raw_sig)
+            } else {
+                None
+            };
+            crate::AuditObject::Process {
+                pid: target_pid,
+                signal,
+            }
+        }
+        4 => crate::AuditObject::Capability {
+            cap_id: u64::from_le_bytes(frame[185..193].try_into().ok()?),
+        },
+        5 => crate::AuditObject::Socket {
+            proto: frame[185],
+            local_addr: u64::from_le_bytes(frame[186..194].try_into().ok()?),
+            local_port: u16::from_le_bytes(frame[194..196].try_into().ok()?),
+            remote_addr: u64::from_le_bytes(frame[196..204].try_into().ok()?),
+            remote_port: u16::from_le_bytes(frame[204..206].try_into().ok()?),
+        },
+        6 => crate::AuditObject::Memory {
+            vaddr: u64::from_le_bytes(frame[185..193].try_into().ok()?),
+            size: u64::from_le_bytes(frame[193..201].try_into().ok()?),
+            prot: u32::from_le_bytes(frame[201..205].try_into().ok()?),
+        },
+        7 => crate::AuditObject::Namespace {
+            ns_id: u64::from_le_bytes(frame[185..193].try_into().ok()?),
+            ns_type: u32::from_le_bytes(frame[193..197].try_into().ok()?),
+            parent_id: u64::from_le_bytes(frame[197..205].try_into().ok()?),
+        },
+        _ => return None,
+    };
+
+    Some(AuditEvent {
+        id,
+        timestamp,
+        kind,
+        outcome,
+        subject: crate::AuditSubject::new_in_user_ns(pid, uid, gid, cap_id, user_ns_id),
+        object,
+        args,
+        arg_count,
+        errno,
+        dropped,
+        prev_hash,
+        hash,
+    })
+}
+
+/// Summary of a verified exported 256-byte wire-frame stream (`AUDT` + `AGAP`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VerifiedFrameSummary {
+    /// Number of cryptographically verified `AUDT` event frames.
+    pub verified_events: usize,
+    /// Number of explicit `AGAP` gap frames encountered.
+    pub gap_frames: usize,
+    /// Cumulative missing event IDs declared by `AGAP` frames.
+    pub skipped_events: u64,
+}
+
+/// Failure reason returned when verifying an exported wire-frame stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuditVerifyError {
+    /// Input byte slice length is not a multiple of [`AUDIT_FRAME_SIZE`].
+    TruncatedFrame,
+    /// Frame header magic/version/payload failed decoding.
+    MalformedFrame,
+    /// An event's recomputed SHA-256 / HMAC-SHA256 digest did not match.
+    HashMismatch,
+    /// Consecutive events had broken `prev_hash` or non-contiguous IDs without an `AGAP` frame.
+    ChainBroken,
+}
+
+/// Verify a stream of concatenated 256-byte `AUDT` and `AGAP` wire frames using
+/// either a supplied HMAC key (`Some(key)`) or keyless SHA-256 (`None`) (#431 `audit-9`).
+pub fn verify_exported_frames_with_key(
+    frames: &[u8],
+    key: Option<&[u8]>,
+) -> Result<VerifiedFrameSummary, AuditVerifyError> {
+    verify_exported_frames_with_hasher(frames, |ev| {
+        crate::hash_event_prefixed(ev.prev_hash, ev, key)
+    })
+}
+
+pub(crate) fn verify_exported_frames_with_hasher<F>(
+    frames: &[u8],
+    mut compute_hash: F,
+) -> Result<VerifiedFrameSummary, AuditVerifyError>
+where
+    F: FnMut(&AuditEvent) -> [u8; 32],
+{
+    if !frames.len().is_multiple_of(AUDIT_FRAME_SIZE) {
+        return Err(AuditVerifyError::TruncatedFrame);
+    }
+    let mut summary = VerifiedFrameSummary::default();
+    let mut last_event: Option<(u64, [u8; 32])> = None;
+    let mut pending_gap_end: Option<u64> = None;
+
+    for chunk in frames.chunks_exact(AUDIT_FRAME_SIZE) {
+        if let Some((first_missing, last_missing)) = decode_audit_gap_frame(chunk) {
+            if let Some((prev_id, _)) = last_event {
+                let expected_first = pending_gap_end.unwrap_or(prev_id).saturating_add(1);
+                if first_missing != expected_first {
+                    return Err(AuditVerifyError::ChainBroken);
+                }
+            }
+            summary.gap_frames += 1;
+            summary.skipped_events = summary
+                .skipped_events
+                .saturating_add(last_missing.saturating_sub(first_missing).saturating_add(1));
+            pending_gap_end = Some(last_missing);
+            continue;
+        }
+
+        let Some(event) = decode_audit_event_frame(chunk) else {
+            return Err(AuditVerifyError::MalformedFrame);
+        };
+        let expected_hash = compute_hash(&event);
+        if !kernel_crypto::ct_eq(&event.hash, &expected_hash) {
+            return Err(AuditVerifyError::HashMismatch);
+        }
+
+        if let Some(gap_end) = pending_gap_end.take() {
+            if event.id != gap_end.saturating_add(1) {
+                return Err(AuditVerifyError::ChainBroken);
+            }
+        } else if let Some((prev_id, prev_hash)) = last_event {
+            let id_ok = event.id == prev_id.saturating_add(1);
+            let link_ok = kernel_crypto::ct_eq(&event.prev_hash, &prev_hash);
+            if !(id_ok && link_ok) {
+                return Err(AuditVerifyError::ChainBroken);
+            }
+        }
+
+        last_event = Some((event.id, event.hash));
+        summary.verified_events += 1;
+    }
+
+    Ok(summary)
 }
 
 /// Verify magic/version and extract `(id, prev_hash, hash)` from a serialized wire frame.
@@ -236,6 +470,32 @@ impl<B: AuditDurableBackend> AuditSinkPipeline<B> {
     /// Export a single HMAC-chained [`AuditEvent`] through the pipeline.
     pub fn export_event(&self, event: &AuditEvent) -> Result<(), AuditSinkError> {
         let frame = encode_audit_event_frame(event);
+        self.write_encoded_frame(&frame, None)
+    }
+
+    /// Record an explicit gap covering missing event IDs
+    /// `first_missing_id..=last_missing_id` evicted from the ring before export
+    /// (#431 `audit-8`).
+    pub fn record_gap(
+        &self,
+        first_missing_id: u64,
+        last_missing_id: u64,
+    ) -> Result<(), AuditSinkError> {
+        if last_missing_id < first_missing_id {
+            return Ok(());
+        }
+        let frame = encode_audit_gap_frame(first_missing_id, last_missing_id);
+        let missing = last_missing_id
+            .saturating_sub(first_missing_id)
+            .saturating_add(1);
+        self.write_encoded_frame(&frame, Some(missing))
+    }
+
+    fn write_encoded_frame(
+        &self,
+        frame: &[u8; AUDIT_FRAME_SIZE],
+        gap_missing_count: Option<u64>,
+    ) -> Result<(), AuditSinkError> {
         let mut stats = self.stats.lock();
 
         if self.config.max_segment_bytes > 0
@@ -254,9 +514,14 @@ impl<B: AuditDurableBackend> AuditSinkPipeline<B> {
         }
 
         loop {
-            match self.backend.write_frame(stats.current_segment_id, &frame) {
+            match self.backend.write_frame(stats.current_segment_id, frame) {
                 Ok(()) => {
-                    stats.records_exported = stats.records_exported.saturating_add(1);
+                    if let Some(missing) = gap_missing_count {
+                        stats.gap_records = stats.gap_records.saturating_add(1);
+                        stats.skipped_events = stats.skipped_events.saturating_add(missing);
+                    } else {
+                        stats.records_exported = stats.records_exported.saturating_add(1);
+                    }
                     stats.bytes_written = stats.bytes_written.saturating_add(frame.len() as u64);
                     stats.current_segment_bytes = stats
                         .current_segment_bytes
@@ -346,6 +611,34 @@ impl MemorySegmentSink {
             out.push((*id, copy));
         }
         out
+    }
+
+    /// Copy retained chronological segment bytes starting at byte `offset` into
+    /// `dst` without heap allocation (#431 `audit-8`).
+    pub fn read_at(&self, offset: u64, dst: &mut [u8]) -> usize {
+        if dst.is_empty() {
+            return 0;
+        }
+        let segs = self.segments.lock();
+        let mut remaining_skip = offset;
+        let mut written = 0usize;
+        for (_, bytes) in segs.iter() {
+            let seg_len = bytes.len() as u64;
+            if remaining_skip >= seg_len {
+                remaining_skip -= seg_len;
+                continue;
+            }
+            let start = remaining_skip as usize;
+            remaining_skip = 0;
+            let avail = bytes.len() - start;
+            let take = avail.min(dst.len() - written);
+            dst[written..written + take].copy_from_slice(&bytes[start..start + take]);
+            written += take;
+            if written == dst.len() {
+                break;
+            }
+        }
+        written
     }
 
     /// Number of successful `sync()` calls observed.
@@ -488,6 +781,44 @@ pub fn export_event_if_enabled(event: &AuditEvent) -> DurableExportOutcome {
         }
     }
     DurableExportOutcome::Failed
+}
+
+/// Record an explicit gap (`first_missing_id..=last_missing_id`) in the global
+/// durable sink when ring events were overwritten before export (#431 `audit-8`).
+#[inline]
+pub fn record_gap_if_enabled(first_missing_id: u64, last_missing_id: u64) -> DurableExportOutcome {
+    if !DURABLE_SINK_ENABLED.load(Ordering::Acquire) {
+        return DurableExportOutcome::Failed;
+    }
+    let Some(guard) = GLOBAL_DURABLE_SINK.try_lock() else {
+        return DurableExportOutcome::Contended;
+    };
+    if let Some(ref pipeline) = *guard {
+        if pipeline
+            .record_gap(first_missing_id, last_missing_id)
+            .is_ok()
+        {
+            return DurableExportOutcome::Exported;
+        }
+    }
+    DurableExportOutcome::Failed
+}
+
+/// Read retained 256-byte `AUDT`/`AGAP` wire frames from the global durable
+/// audit sink starting at byte `offset` (#431 `audit-8`).
+///
+/// Callers must enforce `CAP_AUDIT_READ` in the initial user namespace before
+/// exposing the returned bytes to user space.
+pub fn read_global_durable_sink(offset: u64, dst: &mut [u8]) -> Option<usize> {
+    if !DURABLE_SINK_ENABLED.load(Ordering::Acquire) {
+        return None;
+    }
+    let n = GLOBAL_DURABLE_SINK
+        .lock()
+        .as_ref()
+        .map(|p| p.backend().read_at(offset, dst));
+    crate::wake_deferred_durable_export();
+    n
 }
 
 /// Snapshot global durable audit sink statistics (if enabled).
