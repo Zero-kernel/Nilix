@@ -2301,11 +2301,10 @@ impl FuseInode {
         }
         let max_chunk = fs.channel.max_write().clamp(4096, 64 * 1024);
         let write_chunk = |total: usize, chunk: &[u8]| -> Result<usize, FsError> {
-            let cur_off = offset.checked_add(total as u64).ok_or(FsError::Invalid)?;
-            // An acknowledged append must always have a representable end offset.
-            cur_off
-                .checked_add(chunk.len() as u64)
-                .ok_or(FsError::Invalid)?;
+            // Never ask the daemon to commit a chunk whose end cannot be
+            // represented in loff_t. Earlier acknowledgements still count.
+            let cur_off = crate::traits::advance_file_offset(offset, total)?;
+            crate::traits::advance_file_offset(cur_off, chunk.len())?;
             let mut req = Vec::new();
             req.try_reserve_exact(40 + chunk.len())
                 .map_err(|_| FsError::NoMem)?;
@@ -3172,7 +3171,13 @@ mod tests {
         fn append_offset_tracks_progress() {
             check(Append(123), &[NoSpace], Err(FsError::NoSpace));
             check(Append(123), &[Count(4096), NoSpace], Ok(4096));
-            check(Append(u64::MAX - 4096), &[Count(4096)], Ok(4096));
+            check(Append(i64::MAX as u64 - 4096), &[Count(4096)], Ok(4096));
+        }
+
+        #[test]
+        fn issue_910_append_overflow_sends_no_write() {
+            check(Append(i64::MAX as u64 - 4095), &[], Err(FsError::Overflow));
+            check(Append(u64::MAX - 4096), &[], Err(FsError::Overflow));
         }
     }
 

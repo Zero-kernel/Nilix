@@ -22,10 +22,10 @@
 
 use crate::traits::{FileSystem, Inode, PreparedFileHandle};
 use crate::types::{DirEntry, FileMode, FileType, FsError, OpenFlags, Stat, TimeSpec};
-use alloc::format;
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use alloc::sync::Arc;
-use alloc::vec::Vec;
+#[cfg(test)]
+use alloc::{format, string::ToString, vec::Vec};
 use core::any::Any;
 use core::convert::TryFrom;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -108,15 +108,15 @@ fn parse_memory_reclaim_bytes(input: &str) -> Result<u64, FsError> {
     val.checked_mul(mult).ok_or(FsError::Invalid)
 }
 
+#[cfg(test)]
 fn format_cpulist(mask: u64) -> Result<AdmittedString, FsError> {
     let mut out = AdmittedString::new(HeapClass::Cgroup);
     write_cpulist(&mut out, mask)?;
     Ok(out)
 }
 
-/// Append a Linux CPU list and its newline to the caller's admitted buffer.
-pub(crate) fn write_cpulist(out: &mut AdmittedString, mask: u64) -> Result<(), FsError> {
-    use core::fmt::Write;
+/// Append a Linux CPU list and newline to a stack or admitted buffer.
+pub(crate) fn write_cpulist(out: &mut impl core::fmt::Write, mask: u64) -> Result<(), FsError> {
     let mut first = true;
     let mut bit = 0u32;
     while bit < 64 {
@@ -130,7 +130,7 @@ pub(crate) fn write_cpulist(out: &mut AdmittedString, mask: u64) -> Result<(), F
         }
         let end = bit;
         if !first {
-            out.try_push_str(",").map_err(|_| FsError::NoMem)?;
+            out.write_str(",").map_err(|_| FsError::NoMem)?;
         }
         first = false;
         if start == end {
@@ -140,7 +140,7 @@ pub(crate) fn write_cpulist(out: &mut AdmittedString, mask: u64) -> Result<(), F
         }
         bit += 1;
     }
-    out.try_push_str("\n").map_err(|_| FsError::NoMem)?;
+    out.write_str("\n").map_err(|_| FsError::NoMem)?;
     Ok(())
 }
 
@@ -171,6 +171,27 @@ fn find_named_child(parent_id: CgroupId, name: &str) -> Option<CgroupId> {
         .lock()
         .iter()
         .find_map(|(&cid, (pid, n))| (*pid == parent_id && n.as_str() == name).then_some(cid))
+}
+
+/// Numeric fallback accepts exactly the spelling emitted by readdir.
+fn parse_canonical_cgroup_id(name: &str) -> Option<CgroupId> {
+    if name.is_empty()
+        || (name.len() > 1 && name.starts_with('0'))
+        || !name.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    name.parse().ok()
+}
+
+/// A registered name replaces the numeric pseudo-name. Keep lookup, mkdir
+/// collision detection and unlink on the same namespace rules.
+fn child_id_by_name(parent: &CgroupArc, name: &str) -> Option<CgroupId> {
+    if let Some(id) = find_named_child(parent.id(), name).filter(|&id| parent.has_child(id)) {
+        return Some(id);
+    }
+    let id = parse_canonical_cgroup_id(name)?;
+    (parent.has_child(id) && !CGROUP_NAMES.lock().contains_key(&id)).then_some(id)
 }
 
 /// Look up the registered directory name for `cgroup_id` (if created with a name via `cgroupfs`).
@@ -647,7 +668,7 @@ impl FileSystem for CgroupFs {
         })?;
         Ok(Some(crate::traits::DirectoryParent {
             inode: parent_inode,
-            name: crate::types::try_dirent_name_from_u64(directory.cgroup_id as u64)?,
+            name: child_dirent_name(directory.cgroup_id)?,
             attached: true,
         }))
     }
@@ -698,17 +719,13 @@ impl FileSystem for CgroupFs {
             return Err(FsError::PermDenied);
         }
 
-        // Reject duplicate directory name or collision with control-file names.
+        let parent_cgroup = cgroup::lookup_cgroup(dir.cgroup_id).ok_or(FsError::NotFound)?;
+        // A decimal name must not hide an unnamed kernel-created sibling.
         if CtrlKind::from_filename(name).is_some()
-            || find_named_child(dir.cgroup_id, name)
-                .and_then(cgroup::lookup_cgroup)
-                .is_some()
+            || child_id_by_name(&parent_cgroup, name).is_some()
         {
             return Err(FsError::Exists);
         }
-
-        // Get parent cgroup to inherit controllers
-        let parent_cgroup = cgroup::lookup_cgroup(dir.cgroup_id).ok_or(FsError::NotFound)?;
         let controllers = parent_cgroup.controllers();
 
         // Create child cgroup
@@ -790,22 +807,7 @@ impl FileSystem for CgroupFs {
         // Find child cgroup by name
         let parent_cgroup = cgroup::lookup_cgroup(dir.cgroup_id).ok_or(FsError::NotFound)?;
 
-        // Find child cgroup by registered name first, falling back to numeric ID pseudo-name.
-        let child_id = if let Some(named_id) = find_named_child(dir.cgroup_id, name)
-            .filter(|cid| cgroup::lookup_cgroup(*cid).is_some())
-        {
-            named_id
-        } else {
-            parent_cgroup
-                .children()
-                .map_err(|_| FsError::NoMem)?
-                .iter()
-                .copied()
-                .find(|child_id| {
-                    format!("{}", child_id) == name && cgroup::lookup_cgroup(*child_id).is_some()
-                })
-                .ok_or(FsError::NotFound)?
-        };
+        let child_id = child_id_by_name(&parent_cgroup, name).ok_or(FsError::NotFound)?;
 
         // bind the delete to the exact inode the manager revalidated (the
         // cgroup dir's deterministic ino) and honor the POSIX type gate. A cgroup is ALWAYS a
@@ -890,40 +892,15 @@ impl CgroupDirInode {
             .map(|inode| inode as Arc<dyn Inode>);
         }
 
-        // Otherwise, look for a child cgroup directory (by registered name or numeric ID).
-        if let Some(child_id) = find_named_child(self.cgroup_id, name) {
-            if cgroup::lookup_cgroup(child_id).is_some() {
-                let ino = cgroup_dir_ino(child_id);
-                // lint-fallible: BOUNDED(one inode per child-dir lookup)
-                return try_new_cgroupfs_arc(|charge| CgroupDirInode {
-                    fs_id,
-                    ino,
-                    cgroup_id: child_id,
-                    _heap_charge: Some(charge),
-                })
-                .map(|inode| inode as Arc<dyn Inode>);
-            }
-        }
         let parent = cgroup::lookup_cgroup(self.cgroup_id).ok_or(FsError::NotFound)?;
-        let children = parent.children().map_err(|_| FsError::NoMem)?;
-        for child_id in children.iter().copied() {
-            // Simple matching: name could be the cgroup name or ID
-            let id_str = format!("{}", child_id);
-            if name == id_str {
-                // Deterministic inode from child cgroup_id
-                let ino = cgroup_dir_ino(child_id);
-                // lint-fallible: BOUNDED(one inode per child-dir lookup)
-                return try_new_cgroupfs_arc(|charge| CgroupDirInode {
-                    fs_id,
-                    ino,
-                    cgroup_id: child_id,
-                    _heap_charge: Some(charge),
-                })
-                .map(|inode| inode as Arc<dyn Inode>);
-            }
-        }
-
-        Err(FsError::NotFound)
+        let child_id = child_id_by_name(&parent, name).ok_or(FsError::NotFound)?;
+        try_new_cgroupfs_arc(|charge| CgroupDirInode {
+            fs_id,
+            ino: cgroup_dir_ino(child_id),
+            cgroup_id: child_id,
+            _heap_charge: Some(charge),
+        })
+        .map(|inode| inode as Arc<dyn Inode>)
     }
 
     /// Select one visible control file and count the complete fixed enum set
@@ -1059,6 +1036,8 @@ impl Inode for CgroupDirInode {
 // ============================================================================
 
 const CONTROL_STACK_BYTES: usize = 2048;
+// At most 64 two-digit indices, each with a separator or final newline.
+const _: () = assert!(64 * 3 <= CONTROL_STACK_BYTES);
 // Two decimal u32 device numbers and four decimal u64 rates ("max" is shorter).
 // The entire io.max snapshot fits even if every rule uses every digit.
 const IO_MAX_ROW_BYTES: usize = 2 * 10 + 4 * 20 + ": rbps= wbps= riops= wiops=\n".len();
@@ -1092,6 +1071,50 @@ impl CgroupCtrlInode {
             return Err(FsError::PermDenied);
         }
         Ok(cgroup)
+    }
+
+    /// Check both endpoints and the target identity before reporting transient
+    /// task state. Repeat on the PCB guard held through migration, since both
+    /// the source and the credentials can change after preflight.
+    fn authorize_migration_target(
+        &self,
+        target: &process::Process,
+        auth: &process::CgroupGovernanceAuth,
+    ) -> Result<(), FsError> {
+        cgroup::authorize_cgroup_migrate(
+            target.cgroup_id,
+            self.cgroup_id,
+            auth.host_euid,
+            auth.is_host_root,
+            auth.has_cap_rights,
+        )
+        .map_err(|err| match err {
+            CgroupError::NotFound => FsError::NotFound,
+            _ => FsError::PermDenied,
+        })?;
+
+        if !auth.is_host_root && target.pid != auth.pid {
+            // Delegation alone grants no authority over another user's tasks.
+            // Honor inherited UID origins and never match two unmapped IDs.
+            let euid = auth.host_euid.ok_or(FsError::PermDenied)?;
+            let shared = target.shared_credentials();
+            let creds = shared.try_read().ok_or(FsError::PermDenied)?;
+            let real = creds.host_real_ids(&target.user_ns).0;
+            let saved = creds.host_saved_ids(&target.user_ns).0;
+            if real != Some(euid) && saved != Some(euid) {
+                return Err(FsError::PermDenied);
+            }
+        }
+        if target.procfs_unpublished || target.state == ProcessState::Provisioning {
+            return Err(FsError::Busy);
+        }
+        if matches!(
+            target.state,
+            ProcessState::Zombie | ProcessState::Terminated
+        ) {
+            return Err(FsError::NotFound);
+        }
+        Ok(())
     }
 
     fn caller_pid_namespace() -> Result<kernel_core::PidNamespaceArc, FsError> {
@@ -1234,7 +1257,7 @@ impl CgroupCtrlInode {
 
     /// Format bounded control files directly into a fixed stack buffer without
     /// any heap allocation (fail-safe under OOM). Returns `Some(len)` if handled
-    /// without overflowing the stack buffer, or `None` to fall back to heap formatting.
+    /// without overflowing the stack buffer. Membership and io.stat use separate readers.
     fn format_control_stack(
         &self,
         cgroup: &CgroupArc,
@@ -1256,6 +1279,12 @@ impl CgroupCtrlInode {
                 self.buf[self.len..self.len + n].copy_from_slice(&bytes[..n]);
                 self.len += n;
                 Ok(())
+            }
+        }
+        impl StackWriter<'_> {
+            fn cpulist(&mut self, mask: u64) -> Option<usize> {
+                write_cpulist(self, mask).ok()?;
+                (!self.overflowed).then_some(self.len)
             }
         }
         let mut w = StackWriter {
@@ -1550,47 +1579,6 @@ impl CgroupCtrlInode {
                 }
                 (!w.overflowed).then_some(w.len)
             }
-            CtrlKind::IoStat => {
-                let dev_stats = cgroup.io_device_stats_snapshot();
-                let mut emitted = false;
-                for entry in dev_stats.into_iter().flatten() {
-                    let _ = core::fmt::write(
-                        &mut w,
-                        format_args!(
-                            "{}:{} rbytes={} wbytes={} rios={} wios={} dbytes={} dios={}\n",
-                            entry.dev.major,
-                            entry.dev.minor,
-                            entry.rbytes,
-                            entry.wbytes,
-                            entry.rios,
-                            entry.wios,
-                            entry.dbytes,
-                            entry.dios
-                        ),
-                    );
-                    emitted = true;
-                }
-                if !emitted {
-                    let stats = cgroup.get_stats();
-                    if stats.io_read_bytes != 0
-                        || stats.io_write_bytes != 0
-                        || stats.io_read_ios != 0
-                        || stats.io_write_ios != 0
-                    {
-                        let _ = core::fmt::write(
-                            &mut w,
-                            format_args!(
-                                "0:0 rbytes={} wbytes={} rios={} wios={} dbytes=0 dios=0\n",
-                                stats.io_read_bytes,
-                                stats.io_write_bytes,
-                                stats.io_read_ios,
-                                stats.io_write_ios
-                            ),
-                        );
-                    }
-                }
-                (!w.overflowed).then_some(w.len)
-            }
             CtrlKind::FilesMax => {
                 let limits = cgroup.limits();
                 match limits.fds_max {
@@ -1642,123 +1630,44 @@ impl CgroupCtrlInode {
                 let _ = core::fmt::write(&mut w, format_args!("{}\n", stats.vfs_dir_current));
                 Some(w.len)
             }
+            CtrlKind::CpusetCpus => w.cpulist(match cgroup.cpuset_cpus_configured() {
+                0 if self.cgroup_id == 0 => online_cpu_mask(),
+                mask => mask,
+            }),
+            CtrlKind::CpusetCpusEffective => {
+                w.cpulist(cgroup.effective_cpuset_cpus_mask(online_cpu_mask()))
+            }
+            CtrlKind::CpusetMems => w.cpulist(match cgroup.cpuset_mems_configured() {
+                0 if self.cgroup_id == 0 => 1,
+                mask => mask,
+            }),
+            CtrlKind::CpusetMemsEffective => w.cpulist(cgroup.effective_cpuset_mems_mask()),
             CtrlKind::Kill | CtrlKind::MemoryReclaim => Some(0),
-            _ => None,
+            CtrlKind::Procs | CtrlKind::Threads | CtrlKind::IoStat => None,
         }
     }
 
-    /// Formatting only; callers must authorize before exposing these values.
-    fn format_content(&self, cgroup: &CgroupArc) -> String {
-        let mut stack_buf = [0u8; CONTROL_STACK_BYTES];
-        if let Some(len) = self.format_control_stack(cgroup, &mut stack_buf) {
-            let mut s = String::new();
-            if s.try_reserve_exact(len).is_ok() {
-                if let Ok(text) = core::str::from_utf8(&stack_buf[..len]) {
-                    s.push_str(text);
-                }
-            }
-            return s;
-        }
-
+    /// Callers must authorize the cgroup before exposing any of these bytes.
+    fn read_control_at(
+        &self,
+        cgroup: &CgroupArc,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, FsError> {
         match self.kind {
-            CtrlKind::CpusetCpus => {
-                let configured = cgroup.cpuset_cpus_configured();
-                let mask = if configured != 0 {
-                    configured
-                } else if self.cgroup_id == 0 {
-                    online_cpu_mask()
-                } else {
-                    0
-                };
-                format_cpulist(mask)
-                    .map(|s| {
-                        // lint-fallible: BOUNDED(<=256 bytes cpulist formatting)
-                        String::from(s.as_str())
-                    })
-                    .unwrap_or_else(|_| String::from("\n"))
+            CtrlKind::Procs | CtrlKind::Threads => {
+                let viewer = Self::caller_pid_namespace()?;
+                let content = self.format_members(cgroup, &viewer)?;
+                Ok(copy_bytes_at(content.as_bytes(), offset, buf))
             }
-            CtrlKind::CpusetCpusEffective => {
-                let mask = cgroup.effective_cpuset_cpus_mask(online_cpu_mask());
-                format_cpulist(mask)
-                    .map(|s| {
-                        // lint-fallible: BOUNDED(<=256 bytes cpulist formatting)
-                        String::from(s.as_str())
-                    })
-                    .unwrap_or_else(|_| String::from("0\n"))
+            CtrlKind::IoStat => Ok(stream_io_stat_at(cgroup, offset, buf)),
+            _ => {
+                let mut stack_buf = [0u8; CONTROL_STACK_BYTES];
+                let len = self
+                    .format_control_stack(cgroup, &mut stack_buf)
+                    .ok_or(FsError::Overflow)?;
+                Ok(copy_bytes_at(&stack_buf[..len], offset, buf))
             }
-            CtrlKind::CpusetMems => {
-                let configured = cgroup.cpuset_mems_configured();
-                let mask = if configured != 0 {
-                    configured
-                } else if self.cgroup_id == 0 {
-                    1
-                } else {
-                    0
-                };
-                format_cpulist(mask)
-                    .map(|s| {
-                        // lint-fallible: BOUNDED(<=256 bytes mems list formatting)
-                        String::from(s.as_str())
-                    })
-                    .unwrap_or_else(|_| String::from("\n"))
-            }
-            CtrlKind::CpusetMemsEffective => {
-                let mask = cgroup.effective_cpuset_mems_mask();
-                format_cpulist(mask)
-                    .map(|s| {
-                        // lint-fallible: BOUNDED(<=256 bytes mems list formatting)
-                        String::from(s.as_str())
-                    })
-                    .unwrap_or_else(|_| String::from("0\n"))
-            }
-            CtrlKind::IoStat => {
-                use core::fmt::Write as _;
-                let mut out = AdmittedString::new(HeapClass::Cgroup);
-                let dev_stats = cgroup.io_device_stats_snapshot();
-                let mut emitted = false;
-                for entry in dev_stats.into_iter().flatten() {
-                    if writeln!(
-                        &mut out,
-                        "{}:{} rbytes={} wbytes={} rios={} wios={} dbytes={} dios={}",
-                        entry.dev.major,
-                        entry.dev.minor,
-                        entry.rbytes,
-                        entry.wbytes,
-                        entry.rios,
-                        entry.wios,
-                        entry.dbytes,
-                        entry.dios
-                    )
-                    .is_err()
-                    {
-                        break;
-                    }
-                    emitted = true;
-                }
-                if !emitted {
-                    let stats = cgroup.get_stats();
-                    if stats.io_read_bytes != 0
-                        || stats.io_write_bytes != 0
-                        || stats.io_read_ios != 0
-                        || stats.io_write_ios != 0
-                    {
-                        let _ = writeln!(
-                            &mut out,
-                            "0:0 rbytes={} wbytes={} rios={} wios={} dbytes=0 dios=0",
-                            stats.io_read_bytes,
-                            stats.io_write_bytes,
-                            stats.io_read_ios,
-                            stats.io_write_ios
-                        );
-                    }
-                }
-                let mut s = String::new();
-                if s.try_reserve_exact(out.len()).is_ok() {
-                    s.push_str(out.as_str());
-                }
-                s
-            }
-            _ => String::new(),
         }
     }
 
@@ -1862,7 +1771,7 @@ impl CgroupCtrlInode {
                 }
                 .ok_or(FsError::NotFound)?;
                 let proc = process::get_process(pid).ok_or(FsError::NotFound)?;
-                let (old_cgroup_id, target_generation) = {
+                let (target_generation, memory_space, mm_sole_owner) = {
                     let proc_guard = proc.lock();
                     // A global slot may have been recycled since the namespace lookup.
                     if local_pid != 0
@@ -1872,42 +1781,13 @@ impl CgroupCtrlInode {
                     {
                         return Err(FsError::NotFound);
                     }
-                    // REVIEW FIX: inherited FD charges are not owned
-                    // by the child until fork commits, so raw-PID migration
-                    // must not observe or move this unpublished state.
-                    if proc_guard.procfs_unpublished
-                        || proc_guard.state == ProcessState::Provisioning
-                    {
-                        return Err(FsError::Busy);
-                    }
-                    if matches!(
-                        proc_guard.state,
-                        ProcessState::Zombie | ProcessState::Terminated
-                    ) {
-                        return Err(FsError::NotFound);
-                    }
-                    (proc_guard.cgroup_id, proc_guard.generation)
+                    self.authorize_migration_target(&proc_guard, &auth)?;
+                    (
+                        proc_guard.generation,
+                        proc_guard.memory_space,
+                        Arc::strong_count(&proc_guard.mm) == 1,
+                    )
                 };
-
-                // CLASS FIX: shared dual-front-door migration auth.
-                // Previously only the SOURCE was checked for delegates (dest was
-                // implied by the open/write gate on this control file). That still
-                // diverged from a complete policy matrix and could not cover
-                // CAP_SYS_ADMIN descendant rules. Use the same helper as
-                // sys_cgroup_attach: host root free; CAP_SYS_ADMIN + descendant;
-                // delegated ⇒ BOTH endpoints is_delegated_to(euid).
-                cgroup::authorize_cgroup_migrate(
-                    old_cgroup_id,
-                    self.cgroup_id,
-                    euid,
-                    has_governance,
-                    has_cap_admin,
-                )
-                .map_err(|e| match e {
-                    CgroupError::NotFound => FsError::NotFound,
-                    CgroupError::PermissionDenied => FsError::PermDenied,
-                    _ => FsError::PermDenied,
-                })?;
 
                 // Block migration for tasks with CLONE_VM shared
                 // address spaces. Migrating one sibling transfers ALL memory
@@ -1924,13 +1804,6 @@ impl CgroupCtrlInode {
                 // fail-closed try_lock re-count under the held Process lock
                 // below (mirrors the R180-3 preflight-auth + under-lock
                 // re-auth shape).
-                let (memory_space, mm_sole_owner) = {
-                    let guard = proc.lock();
-                    (
-                        guard.memory_space,
-                        alloc::sync::Arc::strong_count(&guard.mm) == 1,
-                    )
-                };
                 if memory_space != 0
                     && !mm_sole_owner
                     && process::address_space_share_count(memory_space) > 1
@@ -1954,14 +1827,7 @@ impl CgroupCtrlInode {
                         if guard.generation != target_generation {
                             return Err(FsError::NotFound);
                         }
-                        // REVIEW FIX: repeat the state gate under the guard
-                        // held across the complete membership/accounting transaction.
-                        if guard.procfs_unpublished || guard.state == ProcessState::Provisioning {
-                            return Err(FsError::Busy);
-                        }
-                        if matches!(guard.state, ProcessState::Zombie | ProcessState::Terminated) {
-                            return Err(FsError::NotFound);
-                        }
+                        self.authorize_migration_target(&guard, &auth)?;
                         // Re-verify memory_space under the held lock — exec/clone could have
                         // changed it between the share-count check (lock-free) and here.
                         if guard.memory_space != memory_space {
@@ -2007,22 +1873,7 @@ impl CgroupCtrlInode {
                     }
                 }
 
-                // Authoritative source under the held lock; re-auth so a
-                // concurrent re-home cannot swap `from` after the preflight.
                 let from_id = proc_guard.cgroup_id;
-                cgroup::authorize_cgroup_migrate(
-                    from_id,
-                    self.cgroup_id,
-                    euid,
-                    has_governance,
-                    has_cap_admin,
-                )
-                .map_err(|e| match e {
-                    CgroupError::NotFound => FsError::NotFound,
-                    CgroupError::PermissionDenied => FsError::PermDenied,
-                    _ => FsError::PermDenied,
-                })?;
-
                 if from_id == self.cgroup_id {
                     return Ok(());
                 }
@@ -2591,23 +2442,7 @@ impl Inode for CgroupCtrlInode {
             return Err(FsError::PermDenied);
         }
         let cgroup = self.authorized_cgroup()?;
-        if matches!(self.kind, CtrlKind::Procs | CtrlKind::Threads) {
-            let viewer = Self::caller_pid_namespace()?;
-            let content = self.format_members(&cgroup, &viewer)?;
-            return Ok(copy_bytes_at(content.as_bytes(), offset, buf));
-        }
-        if self.kind == CtrlKind::IoStat {
-            return Ok(stream_io_stat_at(&cgroup, offset, buf));
-        }
-        let mut stack_buf = [0u8; CONTROL_STACK_BYTES];
-        if let Some(len) = self.format_control_stack(&cgroup, &mut stack_buf) {
-            return Ok(copy_bytes_at(&stack_buf[..len], offset, buf));
-        }
-        Ok(copy_bytes_at(
-            self.format_content(&cgroup).as_bytes(),
-            offset,
-            buf,
-        ))
+        self.read_control_at(&cgroup, offset, buf)
     }
 
     fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize, FsError> {
@@ -3096,37 +2931,33 @@ pub fn run_cgroupfs_abi_self_test() {
     })
     .expect("cgroupfs self-test: set limits");
 
-    let read = |kind: CtrlKind| {
-        CgroupCtrlInode {
+    let check = |group: &CgroupArc, kind: CtrlKind, expected: &[u8]| {
+        let inode = CgroupCtrlInode {
             fs_id: 0,
-            ino: cgroup_ctrl_ino(cg_id, kind.index()),
-            cgroup_id: cg_id,
+            ino: cgroup_ctrl_ino(group.id(), kind.index()),
+            cgroup_id: group.id(),
             kind,
             _heap_charge: None,
-        }
-        .format_content(&cg)
+        };
+        let mut buf = [0; 32];
+        let n = inode
+            .read_control_at(group, 0, &mut buf)
+            .expect("read cgroup limit");
+        assert_eq!(&buf[..n], expected);
     };
-    assert_eq!(read(CtrlKind::FilesMax), "7\n");
-    assert_eq!(read(CtrlKind::PortsMax), "11\n");
-    assert_eq!(read(CtrlKind::VfsDirMax), "4096\n");
-    // *.current gauges are readable numerics (task-less cgroup ⇒ "0\n").
-    assert_eq!(read(CtrlKind::FilesCurrent), "0\n");
-    assert_eq!(read(CtrlKind::PortsCurrent), "0\n");
-    assert_eq!(read(CtrlKind::VfsDirCurrent), "0\n");
+    check(&cg, CtrlKind::FilesMax, b"7\n");
+    check(&cg, CtrlKind::PortsMax, b"11\n");
+    check(&cg, CtrlKind::VfsDirMax, b"4096\n");
+    // The task-less cgroup has no current charges.
+    check(&cg, CtrlKind::FilesCurrent, b"0\n");
+    check(&cg, CtrlKind::PortsCurrent, b"0\n");
+    check(&cg, CtrlKind::VfsDirCurrent, b"0\n");
 
     // 3. Unlimited (unset) limit renders as "max".
     let cg2 =
         cgroup::create_cgroup(0, CgroupControllers::FILES).expect("cgroupfs self-test: create cg2");
     let cg2_id = cg2.id();
-    let files_max_cg2 = CgroupCtrlInode {
-        fs_id: 0,
-        ino: cgroup_ctrl_ino(cg2_id, CtrlKind::FilesMax.index()),
-        cgroup_id: cg2_id,
-        kind: CtrlKind::FilesMax,
-        _heap_charge: None,
-    }
-    .format_content(&cg2);
-    assert_eq!(files_max_cg2, "max\n");
+    check(&cg2, CtrlKind::FilesMax, b"max\n");
 
     // 4. Controller-gated visibility.
     let dir = CgroupDirInode {
@@ -3357,6 +3188,23 @@ fn parse_io_max_device_spec(data: &str) -> Result<ParsedIoMaxDeviceSpec, FsError
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl CgroupCtrlInode {
+        fn control_text(&self, group: &CgroupArc) -> String {
+            let mut text = String::new();
+            let mut buf = [0; CONTROL_STACK_BYTES];
+            loop {
+                let n = self
+                    .read_control_at(group, text.len() as u64, &mut buf)
+                    .unwrap();
+                text.try_reserve(n).unwrap();
+                text.push_str(core::str::from_utf8(&buf[..n]).unwrap());
+                if n < buf.len() {
+                    return text;
+                }
+            }
+        }
+    }
 
     #[cfg(feature = "host_harness")]
     struct PidNsCgroupFixture {
@@ -3603,6 +3451,178 @@ mod tests {
         assert!(matches!(result, Err(FsError::NoMem)));
         assert_eq!(dir.readdir(start).unwrap().unwrap().1.name, "named");
         unregister_cgroup_name(named);
+    }
+
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn issue_910_cgroup_migration_checks_real_or_saved_uid_before_busy() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        let mut fx = PidNsCgroupFixture::new();
+        let source = fx.create_cgroup(0);
+        let dest = fx.create_cgroup(source.id());
+        cgroup::delegate_cgroup(source.id(), Some(65534), true).unwrap();
+        let caller = fx.reserve_pids(2);
+        let pid = caller + 1;
+        let ns = kernel_core::ROOT_PID_NAMESPACE.clone();
+        fx.spawn_task(caller, Some((ns.clone(), caller)), Some(&source));
+        let target = fx.spawn_task(pid, Some((ns, pid)), Some(&source));
+        process::set_current_pid(Some(caller));
+        let auth = process::current_cgroup_governance_auth(kernel_core::CapRights::ADMIN).unwrap();
+        assert_eq!(auth.host_euid, Some(65534));
+        assert!(!auth.is_host_root);
+        let fs = CgroupFs::new();
+        let src = fs
+            .lookup(&fs.root_inode(), &source.id().to_string())
+            .unwrap();
+        let dst = fs.lookup(&src, &dest.id().to_string()).unwrap();
+        let text = pid.to_string();
+        let set_ids = |uid, suid| {
+            let creds = target.lock().shared_credentials();
+            creds.hosted_mutate_credentials(|c| {
+                c.uid = uid;
+                c.euid = 65534;
+                c.suid = suid;
+            });
+        };
+        for control in ["cgroup.procs", "cgroup.threads"] {
+            let to_dest = fs.lookup(&dst, control).unwrap();
+            let to_source = fs.lookup(&src, control).unwrap();
+            let migrate = |file: &Arc<dyn Inode>| file.write_at(0, text.as_bytes());
+
+            // Matching only the target's effective UID confers no authority.
+            set_ids(1000, 1001);
+            assert_eq!(migrate(&to_dest), Err(FsError::PermDenied));
+            target.lock().procfs_unpublished = true;
+            assert_eq!(migrate(&to_dest), Err(FsError::PermDenied));
+            {
+                let mut task = target.lock();
+                task.procfs_unpublished = false;
+                task.state = ProcessState::Provisioning;
+            }
+            assert_eq!(migrate(&to_dest), Err(FsError::PermDenied));
+            set_ids(1000, 65534);
+            assert_eq!(migrate(&to_dest), Err(FsError::Busy));
+            assert!(source.has_task(pid as u64));
+            assert!(!dest.has_task(pid as u64));
+
+            target.lock().state = ProcessState::Ready;
+            assert_eq!(migrate(&to_dest), Ok(text.len()));
+            assert!(dest.has_task(pid as u64));
+            // A namespace-local match with no mapping must fail closed.
+            let original = target.lock().user_ns.clone();
+            let unmapped = kernel_core::UserNamespace::new_child(original.clone()).unwrap();
+            target.lock().user_ns = unmapped;
+            assert_eq!(migrate(&to_source), Err(FsError::PermDenied));
+            target.lock().user_ns = original;
+            set_ids(65534, 1001);
+            assert_eq!(migrate(&to_source), Ok(text.len()));
+            assert!(source.has_task(pid as u64));
+        }
+    }
+
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn issue_910_cgroup_names_are_unique_for_lookup_parent_and_unlink() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        let mut fx = PidNsCgroupFixture::new();
+        process::set_current_pid(None);
+        let parent = fx.create_cgroup(0);
+        cgroup::delegate_cgroup(parent.id(), Some(1000), true).unwrap();
+        let unnamed = fx.create_cgroup(parent.id());
+        let fs = CgroupFs::new();
+        let dir = fs
+            .lookup(&fs.root_inode(), &parent.id().to_string())
+            .unwrap();
+        let numeric = unnamed.id().to_string();
+        let topology = crate::topology::write();
+        let ctx = topology.setup(1000, 1000);
+        let mkdir = |name| fs.create(&dir, name, FileMode::directory(0o755), &ctx);
+        assert_eq!(mkdir(&numeric).err(), Some(FsError::Exists));
+        assert_eq!(
+            fs.lookup(&dir, &numeric).unwrap().ino(),
+            cgroup_dir_ino(unnamed.id())
+        );
+        for bad in [
+            format!("0{numeric}"),
+            format!("+{numeric}"),
+            format!(" {numeric}"),
+        ] {
+            assert_eq!(fs.lookup(&dir, &bad).err(), Some(FsError::NotFound));
+        }
+        let named = mkdir("service").unwrap();
+        let id = named
+            .as_any()
+            .downcast_ref::<CgroupDirInode>()
+            .unwrap()
+            .cgroup_id;
+        let alias = id.to_string();
+        let up = fs.directory_parent(&named).unwrap().unwrap();
+        assert_eq!((up.inode.ino(), up.name.as_str()), (dir.ino(), "service"));
+        assert_eq!(fs.lookup(&dir, "service").unwrap().ino(), named.ino());
+        assert_eq!(fs.lookup(&dir, &alias).err(), Some(FsError::NotFound));
+        assert_eq!(
+            fs.unlink(&dir, &alias, named.ino(), Some(true), &ctx),
+            Err(FsError::NotFound)
+        );
+        assert!(parent.has_child(id));
+        // A decimal registered name is valid when no unnamed entry uses it.
+        let other = mkdir(&alias).unwrap();
+        assert_eq!(fs.lookup(&dir, &alias).unwrap().ino(), other.ino());
+        assert_ne!(other.ino(), named.ino());
+        fs.unlink(&dir, &alias, other.ino(), Some(true), &ctx)
+            .unwrap();
+        fs.unlink(&dir, "service", named.ino(), Some(true), &ctx)
+            .unwrap();
+        fs.unlink(
+            &dir,
+            &numeric,
+            cgroup_dir_ino(unnamed.id()),
+            Some(true),
+            &ctx,
+        )
+        .unwrap();
+        assert!(!parent.has_child(unnamed.id()));
+        assert_eq!(parse_canonical_cgroup_id("0"), Some(0));
+        assert_eq!(
+            parse_canonical_cgroup_id("18446744073709551615"),
+            Some(u64::MAX)
+        );
+        assert_eq!(parse_canonical_cgroup_id("18446744073709551616"), None);
+        assert_eq!(parse_canonical_cgroup_id(""), None);
+    }
+
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn issue_910_cpuset_controls_format_without_allocation() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        let mut fx = PidNsCgroupFixture::new();
+        let cg = fx.create_cgroup(0);
+        let check = |kind: CtrlKind, expected: &[u8]| {
+            let ctrl = CgroupCtrlInode {
+                fs_id: 0,
+                ino: cgroup_ctrl_ino(cg.id(), kind.index()),
+                cgroup_id: cg.id(),
+                kind,
+                _heap_charge: None,
+            };
+            let mut buf = [0; CONTROL_STACK_BYTES];
+            crate::allocation_probe::begin_counting();
+            let len = ctrl.format_control_stack(&cg, &mut buf);
+            assert_eq!(crate::allocation_probe::end_counting(), 0);
+            assert_eq!(&buf[..len.unwrap()], expected);
+        };
+        check(CtrlKind::CpusetCpus, b"\n");
+        check(CtrlKind::CpusetMems, b"\n");
+        cgroup::set_cpuset_cpus(cg.id(), 1, online_cpu_mask()).unwrap();
+        cgroup::set_cpuset_mems(cg.id(), 1).unwrap();
+        for kind in [
+            CtrlKind::CpusetCpus,
+            CtrlKind::CpusetCpusEffective,
+            CtrlKind::CpusetMems,
+            CtrlKind::CpusetMemsEffective,
+        ] {
+            check(kind, b"0\n");
+        }
     }
 
     #[cfg(feature = "host_harness")]
@@ -4201,7 +4221,7 @@ mod tests {
             kind: CtrlKind::IoStat,
             _heap_charge: None,
         };
-        assert_eq!(io_max_inode.format_content(&cg), "");
+        assert_eq!(io_max_inode.control_text(&cg), "");
         cg.set_io_max_device_limit(
             cgroup::IoDeviceKey::new(8, 16),
             Some(Some(4096)),
@@ -4211,7 +4231,7 @@ mod tests {
         )
         .expect("set 8:16 rbps/wbps");
         assert_eq!(
-            io_max_inode.format_content(&cg),
+            io_max_inode.control_text(&cg),
             "8:16 rbps=4096 wbps=8192 riops=max wiops=max\n"
         );
         // Clearing only wbps preserves rbps=4096:
@@ -4224,7 +4244,7 @@ mod tests {
         )
         .expect("clear wbps, set riops");
         assert_eq!(
-            io_max_inode.format_content(&cg),
+            io_max_inode.control_text(&cg),
             "8:16 rbps=4096 wbps=max riops=10 wiops=max\n"
         );
         // Clearing remaining limits removes the line completely:
@@ -4236,12 +4256,12 @@ mod tests {
             None,
         )
         .expect("clear all");
-        assert_eq!(io_max_inode.format_content(&cg), "");
+        assert_eq!(io_max_inode.control_text(&cg), "");
 
         // Per-device io.stat formatting including discard counters:
         cgroup::record_io_discard(cg.id(), cgroup::IoDeviceKey::new(8, 16), 4096);
         assert_eq!(
-            io_stat_inode.format_content(&cg),
+            io_stat_inode.control_text(&cg),
             "8:16 rbytes=0 wbytes=0 rios=0 wios=0 dbytes=4096 dios=1\n"
         );
 
@@ -4337,7 +4357,7 @@ mod tests {
         let mut stack = [0u8; CONTROL_STACK_BYTES];
         assert_eq!(inode.format_control_stack(&cg, &mut stack), Some(bytes));
         assert_eq!(&stack[..bytes], expected.as_bytes());
-        assert_eq!(inode.format_content(&cg), expected);
+        assert_eq!(inode.control_text(&cg), expected);
 
         // Cross row boundaries and leave a short final read.
         let mut chunk = [0u8; IO_MAX_ROW_BYTES - 1];
@@ -4402,7 +4422,7 @@ mod tests {
         })
         .expect("set aggregate limit");
         assert_eq!(
-            io_max_inode.format_content(&cg),
+            io_max_inode.control_text(&cg),
             "",
             "io.max readback must omit legacy 0:0 aggregate limits"
         );
@@ -4417,7 +4437,7 @@ mod tests {
         //    0:0 row); 17 full-width `io.stat` rows (>2048 B stack buf) stream completely with
         //    exact counter fidelity across arbitrary chunk sizes without truncation.
         assert_eq!(
-            io_stat_inode.format_content(&cg),
+            io_stat_inode.control_text(&cg),
             "",
             "empty cgroup with zero recorded I/O must emit empty io.stat"
         );
@@ -4627,7 +4647,7 @@ mod tests {
                 kind: CtrlKind::CpuPressure,
                 _heap_charge: None,
             };
-            let root_cpu_txt = root_cpu.format_content(&cgroup::root_cgroup());
+            let root_cpu_txt = root_cpu.control_text(&cgroup::root_cgroup());
             assert!(root_cpu_txt.contains("some avg10="));
             assert!(
                 root_cpu_txt.contains("full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"),
@@ -4676,8 +4696,8 @@ mod tests {
         cgroup::set_cpuset_cpus(cg_id, 1, online_cpu_mask()).expect("set cpuset.cpus=0");
         assert_eq!(cgroup::effective_cpuset_cpus(cg_id, online_cpu_mask()), 1);
         assert_eq!(cgroup::active_cpuset_override_count(), before + 1);
-        assert_eq!(cpus_inode.format_content(&cg), "0\n");
-        assert_eq!(cpus_eff_inode.format_content(&cg), "0\n");
+        assert_eq!(cpus_inode.control_text(&cg), "0\n");
+        assert_eq!(cpus_eff_inode.control_text(&cg), "0\n");
 
         // Writing a CPU mask with no online CPU in common with parent must fail.
         assert_eq!(
@@ -4687,8 +4707,8 @@ mod tests {
 
         // cpuset.mems accepts node 0 and rejects offline node 1.
         cgroup::set_cpuset_mems(cg_id, 1).expect("set cpuset.mems=0");
-        assert_eq!(mems_inode.format_content(&cg), "0\n");
-        assert_eq!(mems_eff_inode.format_content(&cg), "0\n");
+        assert_eq!(mems_inode.control_text(&cg), "0\n");
+        assert_eq!(mems_eff_inode.control_text(&cg), "0\n");
         assert_eq!(
             cgroup::set_cpuset_mems(cg_id, 0b10),
             Err(CgroupError::InvalidLimit)

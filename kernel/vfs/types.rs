@@ -488,6 +488,20 @@ impl OpenFlags {
     /// a fanotify listener never enters a self-notification feedback loop.
     pub const FMODE_NONOTIFY: u32 = 0x8000_0000;
 
+    /// Only lookup constraints and the internal notification bit survive O_PATH.
+    pub(crate) fn normalized_for_open(self) -> Result<Self, FsError> {
+        if self.is_path() {
+            let mask = Self::O_PATH | Self::O_DIRECTORY | Self::O_NOFOLLOW | Self::FMODE_NONOTIFY;
+            return Ok(Self(self.0 & mask));
+        }
+        if self.is_create() && self.is_directory() {
+            return Err(FsError::Invalid);
+        }
+        self.validate_access_mode()?;
+        self.validate_tmpfile()?;
+        Ok(Self(self.0 & !Self::FMODE_NONOTIFY))
+    }
+
     /// Create new flags
     pub const fn new(flags: u32) -> Self {
         Self(flags)

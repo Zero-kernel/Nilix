@@ -2151,6 +2151,43 @@ impl Deref for NamespaceTableRef<'_> {
 /// Compact `(dev, ino, mode_raw)` stat summary returned alongside opened FDs.
 type OpenStatSummary = (u64, u64, u32);
 
+/// Keep both ends of a newly published link alive until open commits. The
+/// original parent and basename can differ from the input path (e.g. symlinks).
+struct CreatedEntry {
+    parent: ResolvedPath,
+    name: String,
+    inode: Arc<dyn Inode>,
+    identity: (u64, u64),
+}
+
+impl CreatedEntry {
+    fn rollback(self, vfs: &Vfs, context: &OperationContext) {
+        // Return the original open error even if the filesystem refuses unlink.
+        let _ = vfs.unlink_pinned_entry(
+            self.parent,
+            &self.name,
+            self.inode,
+            self.identity,
+            PinnedUnlink::Open(context),
+        );
+    }
+}
+
+type SocketRecheck<'a> = dyn Fn(&mut path::ViewLock<'_>) -> Result<(ResolvedPath, String, Arc<dyn Inode>, bool), FsError>
+    + 'a;
+
+enum PinnedUnlink<'a> {
+    Open(&'a OperationContext),
+    FastOpen {
+        euid: u32,
+        egid: u32,
+    },
+    Socket {
+        context: &'a OperationContext,
+        recheck: Option<&'a SocketRecheck<'a>>,
+    },
+}
+
 impl Vfs {
     pub const fn new() -> Self {
         Self {
@@ -16058,7 +16095,7 @@ impl Vfs {
             return Ok(None);
         };
         let prepared = PreparedFileHandle::try_new()?;
-        let (mount, inode, parent_inode, leaf_name, writer_guard) = {
+        let (parent, inode, leaf, writer_guard) = {
             let topology = topology::write_targeted();
             let view = table.view.read();
             if kernel_core::process::syscall_slow_event_seq() != event_seq {
@@ -16117,25 +16154,40 @@ impl Vfs {
             )?;
             crate::cache::on_inode_created(&parent.mount.fs, inode.ino(), inode.is_dir());
             parent.mount.clear_expire_mark();
-            let leaf_pinned = crate::traits::PinnedLeafName::from_name(leaf);
-            (parent.mount, inode, parent.inode, leaf_pinned, writer_guard)
+            (parent, inode, leaf, writer_guard)
         };
-        let inode_write_guard = if flags.is_writable() {
-            Some(crate::traits::InodeWriteGuard::try_acquire(&inode)?)
-        } else {
-            None
-        };
-        let breadcrumb = self
-            .try_register_open_fd_breadcrumb(&inode, Some(&parent_inode), leaf_name)
-            .ok()
-            .flatten();
-        let prepared = prepared
-            .with_writer_guard(writer_guard)
-            .with_inode_write_guard(inode_write_guard)
-            .with_open_fd_breadcrumb(breadcrumb)
-            .bind_mount_only_owned(mount);
-        let fd = inode.open(flags, prepared)?;
-        Ok(Some(fd))
+        let identity = (inode.fs_id(), inode.ino());
+        let result = (|| {
+            let inode_write_guard = if flags.is_writable() {
+                Some(crate::traits::InodeWriteGuard::try_acquire(&inode)?)
+            } else {
+                None
+            };
+            let breadcrumb = self
+                .try_register_open_fd_breadcrumb(
+                    &inode,
+                    Some(&parent.inode),
+                    crate::traits::PinnedLeafName::from_name(leaf),
+                )
+                .ok()
+                .flatten();
+            let prepared = prepared
+                .with_writer_guard(writer_guard)
+                .with_inode_write_guard(inode_write_guard)
+                .with_open_fd_breadcrumb(breadcrumb)
+                .bind_mount_only_owned(Arc::clone(&parent.mount));
+            Arc::clone(&inode).open(flags, prepared).map(Some)
+        })();
+        if result.is_err() {
+            let _ = self.unlink_pinned_entry(
+                parent,
+                leaf,
+                inode,
+                identity,
+                PinnedUnlink::FastOpen { euid, egid },
+            );
+        }
+        result
     }
 
     /// Zero-`OperationContext` single-lock fast path for `mkdir`/`mkdirat(AT_FDCWD, abs, mode)`.
@@ -17522,8 +17574,8 @@ impl Vfs {
         if (resolve.bits() & !0x3f) != 0 || (resolve.beneath() && resolve.in_root()) {
             return Err(FsError::Invalid);
         }
-        flags.validate_access_mode()?;
-        flags.validate_tmpfile()?;
+        // The /dev/fd shortcut and LSM hook must see the same bits as lookup.
+        let flags = flags.normalized_for_open()?;
         if resolve.beneath() && name.starts_with('/') {
             return Err(FsError::CrossDev);
         }
@@ -18028,9 +18080,8 @@ impl Vfs {
         P: FnOnce() -> Result<PreparedFileHandle, FsError>,
         H: FnMut(&OperationContext, &ResolvedPath, &Stat) -> Result<(), FsError>,
     {
-        let flags = OpenFlags::new(flags.0 & !OpenFlags::FMODE_NONOTIFY);
-        flags.validate_access_mode()?;
-        flags.validate_tmpfile()?;
+        // Normalize before validation, RESOLVE_CACHED, and either creation path.
+        let flags = flags.normalized_for_open()?;
         if resolve.bits() & !0x3f != 0 || (resolve.beneath() && resolve.in_root()) {
             return Err(FsError::Invalid);
         }
@@ -18196,9 +18247,8 @@ impl Vfs {
                     resolve,
                     final_link,
                     prepared,
-                    context,
+                    Some(context),
                     resolved,
-                    false,
                     None,
                     writer_guard,
                     fast_parent_dir,
@@ -19029,8 +19079,7 @@ impl Vfs {
     ) -> Result<
         (
             ResolvedPath,
-            bool,
-            Option<(u64, String)>,
+            Option<(ResolvedPath, String)>,
             Option<crate::path::MountWriterGuard>,
         ),
         FsError,
@@ -19121,12 +19170,11 @@ impl Vfs {
                 crate::cache::on_inode_created(&parent.mount.fs, inode.ino(), inode.is_dir());
                 Ok((
                     ResolvedPath {
-                        mount: parent.mount,
+                        mount: Arc::clone(&parent.mount),
                         inode,
                         epoch: view.epoch,
                     },
-                    true,
-                    Some((parent_ino, name)),
+                    Some((parent, name)),
                     None,
                 ))
             }
@@ -19172,7 +19220,7 @@ impl Vfs {
                 }
                 *authorized_stat_summary =
                     Some((found_stat.dev, found_stat.ino, found_stat.mode_raw()));
-                Ok((found_path, false, None, guard))
+                Ok((found_path, None, guard))
             }
             _ => Err(FsError::Again),
         }
@@ -19303,7 +19351,7 @@ impl Vfs {
         let mut authorized_stat_summary: Option<OpenStatSummary>;
 
         let mut loop_flags = flags;
-        let (resolved, created, created_parent_info, writer_guard) = loop {
+        let (resolved, created, writer_guard) = loop {
             open_parent_dir = None;
             open_parent_leaf = None;
             open_entry_track = None;
@@ -19343,7 +19391,7 @@ impl Vfs {
                 prepared.try_reserve_extra_in_place()?;
                 reserved_extra = true;
             }
-            let (resolved, created, created_parent_info, mut writer_guard) = match plan {
+            let (resolved, created_parent, mut writer_guard) = match plan {
                 Resolution::Found(expected) => {
                     match Self::open_slow_revalidate_existing(
                         table,
@@ -19364,7 +19412,7 @@ impl Vfs {
                         &mut landlock_allow_truncate,
                         &mut authorized_stat_summary,
                     ) {
-                        Ok((resolved, guard)) => (resolved, false, None, guard),
+                        Ok((resolved, guard)) => (resolved, None, guard),
                         Err(FsError::Again)
                             if allow_again_retry && again_retries < MAX_OPEN_AGAIN_RETRIES =>
                         {
@@ -19394,12 +19442,7 @@ impl Vfs {
                         &mut open_parent_dir,
                         &mut landlock_allow_truncate,
                     ) {
-                        Ok(Some(resolved)) => {
-                            // `IN_CREATE` was already emitted inside `commit_unlocked_plan`
-                            // while holding `create_entry_guard`; pass `None` here so
-                            // post-open notification emits only `IN_OPEN`.
-                            (resolved, true, None, None)
-                        }
+                        Ok(Some(resolved)) => (resolved, Some((expected, expected_name)), None),
                         Ok(None) => {
                             create_race_retries += 1;
                             continue;
@@ -19452,7 +19495,13 @@ impl Vfs {
                 }
             };
 
-            if created {
+            let created = created_parent.map(|(parent, name)| CreatedEntry {
+                parent,
+                name,
+                inode: Arc::clone(&resolved.inode),
+                identity: (resolved.inode.fs_id(), resolved.inode.ino()),
+            });
+            if let Some(entry) = created {
                 let mut post_retries = 0usize;
                 let mut restart_outer = false;
                 loop {
@@ -19499,17 +19548,28 @@ impl Vfs {
                             }
                             continue;
                         }
-                        Err(err) => return Err(err),
+                        Err(err) => {
+                            entry.rollback(self, &context);
+                            return Err(err);
+                        }
                     }
                 }
                 if restart_outer {
+                    entry.rollback(self, &context);
                     continue;
                 }
+                break (resolved, Some(entry), writer_guard);
             }
-            break (resolved, created, created_parent_info, writer_guard);
+            break (resolved, None, writer_guard);
         };
 
-        self.finish_open_resolved(
+        // Only an existing target can need a bound context (O_TRUNC or a
+        // device alias). Keep the creator's context for rollback through open().
+        let (open_context, rollback) = match created {
+            Some(entry) => (None, Some((context, entry))),
+            None => (Some(context), None),
+        };
+        let result = self.finish_open_resolved(
             table,
             base_handle,
             name,
@@ -19517,17 +19577,22 @@ impl Vfs {
             resolve,
             final_link,
             prepared,
-            context,
+            open_context,
             resolved,
-            created,
-            created_parent_info,
+            rollback.as_ref().map(|(_, entry)| entry),
             writer_guard,
             open_parent_dir,
             open_parent_leaf.as_ref(),
             open_entry_track,
             landlock_allow_truncate,
             authorized_stat_summary,
-        )
+        );
+        if result.is_err() {
+            if let Some((context, entry)) = rollback {
+                entry.rollback(self, &context);
+            }
+        }
+        result
     }
 
     #[inline(never)]
@@ -19541,10 +19606,9 @@ impl Vfs {
         resolve: ResolveFlags,
         final_link: FinalLink,
         mut prepared: PreparedFileHandle,
-        context: OperationContext,
+        context: Option<OperationContext>,
         resolved: ResolvedPath,
-        created: bool,
-        created_parent_info: Option<(u64, String)>,
+        created_entry: Option<&CreatedEntry>,
         writer_guard: Option<crate::path::MountWriterGuard>,
         open_parent_dir: Option<Arc<dyn Inode>>,
         open_parent_leaf: Option<&crate::traits::PinnedLeafName>,
@@ -19552,20 +19616,20 @@ impl Vfs {
         landlock_allow_truncate: bool,
         authorized_stat_summary: Option<OpenStatSummary>,
     ) -> Result<(FileDescriptor, Option<OpenStatSummary>), FsError> {
+        let created = created_entry.is_some();
         Self::enforce_devfd_resolve_flags(&resolved.inode, flags, resolve)?;
-        let notify_info = if kernel_core::fs_notify::has_active_watches()
-            && (created_parent_info.is_some() || !flags.is_path())
-        {
-            Some((
-                resolved.inode.fs_id(),
-                resolved.mount.id,
-                resolved.inode.ino(),
-                resolved.inode.is_dir(),
-                crate::traits::make_fanotify_object(&resolved.mount, &resolved.inode),
-            ))
-        } else {
-            None
-        };
+        let notify_info =
+            if kernel_core::fs_notify::has_active_watches() && (created || !flags.is_path()) {
+                Some((
+                    resolved.inode.fs_id(),
+                    resolved.mount.id,
+                    resolved.inode.ino(),
+                    resolved.inode.is_dir(),
+                    crate::traits::make_fanotify_object(&resolved.mount, &resolved.inode),
+                ))
+            } else {
+                None
+            };
         let has_parent_dir = open_parent_dir.is_some();
         let derived_leaf = if has_parent_dir && open_parent_leaf.is_none() {
             crate::traits::PinnedLeafName::from_path(name)
@@ -19619,7 +19683,7 @@ impl Vfs {
         if !flags.is_path() && Self::needs_sibling_devpts_binding(&resolved) {
             let binding = self.resolve_sibling_devpts_for_ptmx(
                 table,
-                &context,
+                context.as_ref().ok_or(FsError::Io)?,
                 base_handle,
                 name,
                 resolve,
@@ -19629,22 +19693,25 @@ impl Vfs {
             prepared.set_devpts_binding(binding);
         }
         let fd = if need_open_context {
-            prepared.try_bind_path_in_place(&resolved, context)?;
+            prepared.try_bind_path_in_place(&resolved, context.ok_or(FsError::Io)?)?;
             resolved.inode.open(flags, prepared)?
         } else {
             prepared.bind_mount_only_owned_in_place(resolved.mount);
             resolved.inode.open(flags, prepared)?
         };
         if let Some((fs_id, mount_id, ino, is_dir, obj)) = notify_info {
-            if let Some((parent_ino, leaf_name)) = created_parent_info {
+            // Unlocked creates already emitted IN_CREATE under their entry guard.
+            if let Some(entry) =
+                created_entry.filter(|entry| !is_unlocked_mutation_fs(&*entry.parent.mount.fs))
+            {
                 kernel_core::fs_notify::emit_vfs_event_with_object(
                     fs_id,
                     mount_id,
                     ino,
-                    Some(parent_ino),
+                    Some(entry.parent.inode.ino()),
                     kernel_core::fs_notify::IN_CREATE,
                     0,
-                    Some(&leaf_name),
+                    Some(&entry.name),
                     obj.clone(),
                 );
             }
@@ -26957,14 +27024,55 @@ impl Vfs {
         }
         lsm::hook_file_unlink(&context.subject, parent.inode.ino(), hash_path(&name))
             .map_err(|_| FsError::PermDenied)?;
+        self.unlink_pinned_entry(
+            parent,
+            &name,
+            victim,
+            (expected.dev, expected.ino),
+            PinnedUnlink::Socket {
+                context: &context,
+                recheck: if touched_blocking {
+                    None
+                } else {
+                    Some(&plan_locks)
+                },
+            },
+        )
+    }
+
+    /// Recheck the original parent, name and inode under the normal entry
+    /// reservation or topology lock. A failed create undoes its own publication
+    /// even if the caller's path or credentials changed. AF_UNIX must still
+    /// revalidate the caller and (where safe under topology) the pathname.
+    #[inline(never)]
+    fn unlink_pinned_entry(
+        &self,
+        parent: ResolvedPath,
+        name: &str,
+        victim: Arc<dyn Inode>,
+        (expected_dev, expected_ino): (u64, u64),
+        origin: PinnedUnlink<'_>,
+    ) -> Result<(), FsError> {
+        let namespace = match origin {
+            PinnedUnlink::FastOpen { .. } => &*ROOT_MNT_NAMESPACE,
+            PinnedUnlink::Open(context) | PinnedUnlink::Socket { context, .. } => {
+                context.mount_namespace()
+            }
+        };
+        let failed_open = !matches!(origin, PinnedUnlink::Socket { .. });
         if is_unlocked_mutation_fs(&*parent.mount.fs) {
+            let context = match origin {
+                PinnedUnlink::Open(context) | PinnedUnlink::Socket { context, .. } => context,
+                // The absolute fast path excludes both disk and userspace filesystems.
+                PinnedUnlink::FastOpen { .. } => return Err(FsError::Io),
+            };
             let is_userspace = parent.mount.fs.is_userspace_blocking();
             #[cfg(test)]
             if is_userspace {
                 Self::maybe_run_blocking_mutation_pre_register_hook();
             }
             let shared = Arc::clone(self.ensure_shared()?);
-            let entry_name = crate::path::ExecEntryName::try_new(&name)?;
+            let entry_name = crate::path::ExecEntryName::try_new(name)?;
             let entry_guard = UnlockedEntryGuard::acquire_pair(
                 &shared,
                 UnlockedEntryKey::new(
@@ -26973,22 +27081,22 @@ impl Vfs {
                     entry_name.clone(),
                     parent.mount.fs.is_case_insensitive(),
                 ),
-                Some(UnlockedEntryKey::inode_link(expected.dev, expected.ino)),
+                Some(UnlockedEntryKey::inode_link(expected_dev, expected_ino)),
             )?;
-            let current_victim = match parent.mount.fs.lookup(&parent.inode, &name) {
+            let current_victim = match parent.mount.fs.lookup(&parent.inode, name) {
                 Ok(v) => v,
                 Err(FsError::NotFound) => return Ok(()),
                 Err(e) => return Err(e),
             };
-            if current_victim.fs_id() != expected.dev || current_victim.ino() != expected.ino {
+            if current_victim.fs_id() != expected_dev || current_victim.ino() != expected_ino {
                 return Ok(());
             }
             if self.covered_in_namespace_entry(
-                context.mount_namespace(),
+                namespace,
                 current_victim.fs_id(),
                 current_victim.ino(),
                 parent.inode.ino(),
-                &name,
+                name,
             )? {
                 return Err(FsError::Busy);
             }
@@ -27000,8 +27108,14 @@ impl Vfs {
             if parent.mount.is_readonly() {
                 return Err(FsError::ReadOnly);
             }
-            let cur_stat = current_victim.stat()?;
-            let last_link = cur_stat.mode.is_dir() || cur_stat.nlink <= 1;
+            let last_link = match current_victim.stat() {
+                Ok(stat) => stat.mode.is_dir() || stat.nlink <= 1,
+                // A failed stat may itself be the reason open is rolling back.
+                // Identity was checked above. Do not retire watches on an
+                // unknown link count, but still remove the matching entry.
+                Err(_) if failed_open => false,
+                Err(error) => return Err(error),
+            };
             drop(victim);
             let (victim_exclusive, retained_victim) = if is_userspace {
                 (false, Some(current_victim))
@@ -27009,8 +27123,8 @@ impl Vfs {
                 crate::cache::invalidate_for_unlink(
                     &parent.mount.fs,
                     parent.inode.ino(),
-                    &name,
-                    expected.ino,
+                    name,
+                    expected_ino,
                     false,
                 );
                 let exclusive = !parent.mount.fs.retires_watches_and_handles_on_unlink()
@@ -27020,20 +27134,20 @@ impl Vfs {
             };
             let writer_guard = crate::path::MountWriterGuard::try_acquire(&parent.mount)?;
             let unlocked = topology::unlocked_for_userspace_fs();
-            let mutation = unlocked.context(&context);
+            let mutation = unlocked.context(context);
             let plan = UnlockedCommitPlan {
                 shared,
-                caller_ns_id: context.mount_namespace().id(),
+                caller_ns_id: namespace.id(),
                 emitter: kernel_core::fs_notify::FanotifyEmitter::current(),
                 kind: UnlockedMutationKind::Unlink {
                     fs: Arc::clone(&parent.mount.fs),
                     parent: parent.clone(),
                     name: entry_name,
-                    victim_fs_id: expected.dev,
-                    victim_ino: expected.ino,
+                    victim_fs_id: expected_dev,
+                    victim_ino: expected_ino,
                     victim_is_dir: false,
-                    notify_exec: false,
-                    emit_fs_notify: false,
+                    notify_exec: failed_open,
+                    emit_fs_notify: failed_open,
                     last_link,
                     victim_exclusive,
                     victim: retained_victim,
@@ -27045,42 +27159,48 @@ impl Vfs {
                 parent
                     .mount
                     .fs
-                    .unlink(&parent.inode, &name, expected.ino, Some(false), &mutation)
+                    .unlink(&parent.inode, name, expected_ino, Some(false), &mutation)
             })?;
             return Ok(());
         }
-        let table = self.ensure_namespace_table(context.mount_namespace())?;
+        let table = self.ensure_namespace_table(namespace)?;
         let mut foreign_detach = ForeignDetachGuard::new();
         let topology = ForeignDetachGuard::acquire_topology_write_targeted_draining(
             self.shared_if_init().map(Arc::as_ref),
         );
-        let mutation = topology.context(&context);
+        let mutation = match origin {
+            PinnedUnlink::FastOpen { euid, egid } => topology.setup(euid, egid),
+            PinnedUnlink::Open(context) | PinnedUnlink::Socket { context, .. } => {
+                topology.context(context)
+            }
+        };
         let view = table.view.read();
-        context.revalidate()?;
-        let (current, current_name, current_victim) = if touched_blocking {
+        if let PinnedUnlink::Socket { context, .. } = origin {
+            context.revalidate()?;
+        }
+        let (current, current_victim) = if let PinnedUnlink::Socket {
+            recheck: Some(plan_locks),
+            ..
+        } = origin
+        {
+            let mut borrowed = path::ViewLock::Borrowed(&view);
+            match plan_locks(&mut borrowed) {
+                Ok((c, cn, cv, _)) if cn == name => (c, cv),
+                Ok(_) | Err(FsError::NotFound) => return Ok(()),
+                Err(e) => return Err(e),
+            }
+        } else {
             let current = view.canonical_same_mount(&parent)?;
-            let current_victim = match current.mount.fs.lookup(&current.inode, &name) {
+            let current_victim = match current.mount.fs.lookup(&current.inode, name) {
                 Ok(v) => v,
                 Err(FsError::NotFound) => return Ok(()),
                 Err(e) => return Err(e),
             };
-            (
-                current,
-                crate::types::try_dirent_name(&name)?,
-                current_victim,
-            )
-        } else {
-            let mut borrowed = path::ViewLock::Borrowed(&view);
-            match plan_locks(&mut borrowed) {
-                Ok((c, cn, cv, _)) => (c, cn, cv),
-                Err(FsError::NotFound) => return Ok(()),
-                Err(e) => return Err(e),
-            }
+            (current, current_victim)
         };
         if !current.same(&parent)
-            || current_name != name
-            || current_victim.fs_id() != expected.dev
-            || current_victim.ino() != expected.ino
+            || current_victim.fs_id() != expected_dev
+            || current_victim.ino() != expected_ino
         {
             return Ok(());
         }
@@ -27088,7 +27208,7 @@ impl Vfs {
             current_victim.fs_id(),
             current_victim.ino(),
             current.inode.ino(),
-            &current_name,
+            name,
         ) {
             return Err(FsError::Busy);
         }
@@ -27101,17 +27221,17 @@ impl Vfs {
         foreign_detach.reserve_exec_drops(exec_len, 0)?;
         self.prepare_foreign_detach_entry_locked(
             &mut foreign_detach,
-            context.mount_namespace().id(),
-            expected.dev,
-            expected.ino,
+            namespace.id(),
+            expected_dev,
+            expected_ino,
             current.inode.ino(),
-            &current_name,
+            name,
         )?;
         crate::cache::invalidate_for_unlink(
             &current.mount.fs,
             current.inode.ino(),
-            &name,
-            expected.ino,
+            name,
+            expected_ino,
             false,
         );
         drop(current_victim);
@@ -27120,15 +27240,15 @@ impl Vfs {
             current
                 .mount
                 .fs
-                .unlink(&current.inode, &name, expected.ino, Some(false), &mutation)
+                .unlink(&current.inode, name, expected_ino, Some(false), &mutation)
         {
             self.maybe_reconcile_partial_removal_on_error_locked(
                 &mut foreign_detach,
                 &mutation,
                 &current,
-                &name,
-                expected.dev,
-                expected.ino,
+                name,
+                expected_dev,
+                expected_ino,
                 false,
             );
             drop(mutation);
@@ -27138,17 +27258,28 @@ impl Vfs {
         }
         crate::manager::evict_exported_file_handle_on_unlink(
             &current.mount.fs,
-            expected.ino,
+            expected_ino,
             false,
         );
         if !mutation.leaf_tracker_notified_for(current.inode.fs_id()) {
             crate::devpts::notify_external_ptmx_unlink(
                 current.inode.fs_id(),
                 current.inode.ino(),
-                &name,
-                expected.ino,
+                name,
+                expected_ino,
                 current.mount.fs.is_case_insensitive(),
             );
+        }
+        if failed_open {
+            invalidate_exec_image_cache_ino(expected_ino);
+            if exec_len > 0 {
+                self.notify_exec_handles_unlinked(
+                    &current,
+                    name,
+                    Some(expected_ino),
+                    &mut foreign_detach,
+                );
+            }
         }
         self.commit_foreign_detach_locked(&mut foreign_detach);
         drop(mutation);
@@ -36868,6 +36999,282 @@ mod tests {
             (absolute.inode.fs_id(), absolute.inode.ino()),
             (replacement.fs_id(), replacement.ino())
         );
+    }
+
+    #[test]
+    fn issue_910_open_validates_creation_flags_before_mutation() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        let vfs = fixture();
+        let open = |path, flags| vfs.open_trusted(path, OpenFlags::new(flags), 0o600);
+        let path = OpenFlags::O_PATH
+            | OpenFlags::O_CREAT
+            | OpenFlags::O_EXCL
+            | OpenFlags::O_RDWR
+            | OpenFlags::O_APPEND
+            | OpenFlags::O_TRUNC;
+        let path_mask = OpenFlags::O_PATH
+            | OpenFlags::O_DIRECTORY
+            | OpenFlags::O_NOFOLLOW
+            | OpenFlags::FMODE_NONOTIFY;
+        assert_eq!(
+            OpenFlags::new(path | path_mask)
+                .normalized_for_open()
+                .unwrap()
+                .0,
+            path_mask
+        );
+        assert_eq!(open("/absent", path).err(), Some(FsError::NotFound));
+        assert_eq!(
+            open("/absent", OpenFlags::O_CREAT | OpenFlags::O_DIRECTORY).err(),
+            Some(FsError::Invalid)
+        );
+        assert_eq!(
+            open("/absent", OpenFlags::O_RDONLY).err(),
+            Some(FsError::NotFound)
+        );
+        let inode = vfs
+            .create_trusted("/present", FileMode::regular(0o600))
+            .unwrap();
+        inode.write_at(0, b"preserved").unwrap();
+        let fd = open("/present", path | OpenFlags::O_NOFOLLOW).unwrap();
+        let handle = fd.as_any().downcast_ref::<FileHandle>().unwrap();
+        assert_eq!(handle.flags().0, OpenFlags::O_PATH | OpenFlags::O_NOFOLLOW);
+        assert_eq!(inode.stat().unwrap().size, 9);
+        assert_eq!(
+            open("/present", path | OpenFlags::O_DIRECTORY).err(),
+            Some(FsError::NotDir)
+        );
+        assert_eq!(
+            open("/", OpenFlags::O_CREAT | OpenFlags::O_DIRECTORY).err(),
+            Some(FsError::Invalid)
+        );
+    }
+
+    #[test]
+    fn issue_910_denied_create_rolls_back_only_the_original_link() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        let vfs = fixture();
+        let ctx = || context_at(&vfs, "/", "/", 0);
+        let create = OpenFlags::new(OpenFlags::O_CREAT | OpenFlags::O_RDWR);
+        vfs.create_trusted("/work", FileMode::directory(0o755))
+            .unwrap();
+        vfs.symlink_trusted("/alias", "/work/new").unwrap();
+        let denied = vfs.open_authorized(
+            "/alias",
+            create,
+            0o600,
+            ResolveFlags::empty(),
+            PreparedFileHandle::try_new,
+            ctx(),
+            |_, _, _| Err(FsError::PermDenied),
+        );
+        assert_eq!(denied.err(), Some(FsError::PermDenied));
+        assert_eq!(
+            lookup(&vfs, "/work/new", &ctx()).err(),
+            Some(FsError::NotFound)
+        );
+        assert!(vfs
+            .lookup_using("/alias", ResolveFlags::empty(), FinalLink::Return, &ctx())
+            .unwrap()
+            .inode
+            .is_symlink());
+
+        let mut replacement = None;
+        let raced = vfs.open_authorized(
+            "/work/new",
+            create,
+            0o600,
+            ResolveFlags::empty(),
+            PreparedFileHandle::try_new,
+            ctx(),
+            |_, _, _| {
+                vfs.rename_trusted("/work/new", "/work/moved", false)?;
+                replacement = Some(
+                    vfs.create_trusted("/work/new", FileMode::regular(0o644))?
+                        .ino(),
+                );
+                Err(FsError::PermDenied)
+            },
+        );
+        assert_eq!(raced.err(), Some(FsError::PermDenied));
+        assert_eq!(
+            lookup(&vfs, "/work/new", &ctx()).unwrap().inode.ino(),
+            replacement.unwrap()
+        );
+        let existing = vfs.open_authorized(
+            "/work/new",
+            create,
+            0o600,
+            ResolveFlags::empty(),
+            PreparedFileHandle::try_new,
+            ctx(),
+            |_, _, _| Err(FsError::PermDenied),
+        );
+        assert_eq!(existing.err(), Some(FsError::PermDenied));
+        assert_eq!(
+            lookup(&vfs, "/work/new", &ctx()).unwrap().inode.ino(),
+            replacement.unwrap()
+        );
+    }
+
+    #[test]
+    fn issue_910_revalidation_failure_uses_the_original_parent_after_rename() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        let vfs = fixture();
+        vfs.create_trusted("/before", FileMode::directory(0o755))
+            .unwrap();
+        let ctx = || context_at(&vfs, "/", "/", 0);
+        let result = vfs.open_authorized(
+            "/before/file",
+            OpenFlags::new(OpenFlags::O_CREAT | OpenFlags::O_RDWR),
+            0o600,
+            ResolveFlags::empty(),
+            PreparedFileHandle::try_new,
+            ctx(),
+            |_, _, _| vfs.rename_trusted("/before", "/after", false),
+        );
+        assert_eq!(result.err(), Some(FsError::NotFound));
+        assert!(lookup(&vfs, "/after", &ctx()).is_ok());
+        assert_eq!(
+            lookup(&vfs, "/after/file", &ctx()).err(),
+            Some(FsError::NotFound)
+        );
+    }
+
+    #[test]
+    fn issue_910_inode_open_error_rolls_back_both_creation_paths() {
+        struct RefuseOpen {
+            inode: Arc<dyn Inode>,
+            fail_stat: bool,
+        }
+        impl Inode for RefuseOpen {
+            fn ino(&self) -> u64 {
+                self.inode.ino()
+            }
+            fn fs_id(&self) -> u64 {
+                self.inode.fs_id()
+            }
+            fn stat(&self) -> Result<Stat, FsError> {
+                if self.fail_stat {
+                    return Err(FsError::Io);
+                }
+                self.inode.stat()
+            }
+            fn open(
+                self: Arc<Self>,
+                _: OpenFlags,
+                _: PreparedFileHandle,
+            ) -> Result<FileDescriptor, FsError> {
+                Err(FsError::NoSpace)
+            }
+            fn as_any(&self) -> &dyn core::any::Any {
+                self
+            }
+            fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
+                self
+            }
+        }
+
+        struct RefuseFs {
+            inner: Arc<RamFs>,
+            blocking: bool,
+        }
+        impl FileSystem for RefuseFs {
+            fn fs_id(&self) -> u64 {
+                self.inner.fs_id()
+            }
+            fn fs_type(&self) -> &'static str {
+                "refuse-open"
+            }
+            fn is_userspace_blocking(&self) -> bool {
+                self.blocking
+            }
+            fn root_inode(&self) -> Arc<dyn Inode> {
+                self.inner.root_inode()
+            }
+            fn lookup(
+                &self,
+                parent: &Arc<dyn Inode>,
+                name: &str,
+            ) -> Result<Arc<dyn Inode>, FsError> {
+                let inode = self.inner.lookup(parent, name)?;
+                Ok(Arc::try_new(RefuseOpen {
+                    inode,
+                    fail_stat: name == "bad-stat",
+                })
+                .unwrap())
+            }
+            fn create(
+                &self,
+                parent: &Arc<dyn Inode>,
+                name: &str,
+                mode: FileMode,
+                ctx: &topology::MutationContext<'_>,
+            ) -> Result<Arc<dyn Inode>, FsError> {
+                let inode = self.inner.create(parent, name, mode, ctx)?;
+                Ok(Arc::try_new(RefuseOpen {
+                    inode,
+                    fail_stat: name == "bad-stat",
+                })
+                .unwrap())
+            }
+            fn unlink(
+                &self,
+                parent: &Arc<dyn Inode>,
+                name: &str,
+                ino: u64,
+                must_dir: Option<bool>,
+                ctx: &topology::MutationContext<'_>,
+            ) -> Result<(), FsError> {
+                self.inner.unlink(parent, name, ino, must_dir, ctx)
+            }
+        }
+
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        for blocking in [false, true] {
+            let vfs = fixture();
+            let fs = Arc::try_new(RefuseFs {
+                inner: RamFs::try_new().unwrap(),
+                blocking,
+            })
+            .unwrap();
+            vfs.create_trusted("/mount", FileMode::directory(0o755))
+                .unwrap();
+            vfs.mount_in_namespace(&ROOT_MNT_NAMESPACE, "/mount", fs.clone())
+                .unwrap();
+            let flags = OpenFlags::new(OpenFlags::O_CREAT | OpenFlags::O_EXCL | OpenFlags::O_RDWR);
+            if !blocking {
+                lsm::init();
+                let event_seq = kernel_core::process::syscall_slow_event_seq();
+                assert_eq!(
+                    vfs.fast_open_create_abs("/mount/fast", flags.0, 0o600, 0, 0, 0, event_seq)
+                        .err(),
+                    Some(FsError::NoSpace)
+                );
+                assert_eq!(
+                    fs.lookup(&fs.root_inode(), "fast").err(),
+                    Some(FsError::NotFound)
+                );
+            }
+            for _ in 0..2 {
+                assert_eq!(
+                    vfs.open_trusted("/mount/bad-stat", flags, 0o600).err(),
+                    Some(FsError::Io)
+                );
+                assert_eq!(
+                    fs.lookup(&fs.root_inode(), "bad-stat").err(),
+                    Some(FsError::NotFound)
+                );
+                assert_eq!(
+                    vfs.open_trusted("/mount/new", flags, 0o600).err(),
+                    Some(FsError::NoSpace)
+                );
+                assert_eq!(
+                    fs.lookup(&fs.root_inode(), "new").err(),
+                    Some(FsError::NotFound)
+                );
+            }
+        }
     }
 
     #[test]

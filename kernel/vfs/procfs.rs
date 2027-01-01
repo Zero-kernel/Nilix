@@ -15,6 +15,7 @@
 
 use crate::traits::{FileSystem, Inode, PreparedFileHandle};
 use crate::types::{DirEntry, FileMode, FileType, FsError, OpenFlags, Stat, TimeSpec};
+#[cfg(test)]
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -1022,7 +1023,7 @@ impl Inode for ProcRootInode {
                     name: crate::types::try_dirent_name_from_u64(display_pid as u64)?,
                     // Use namespace-local PID for inode number to
                     // prevent leaking global kernel PIDs via d_ino in getdents64().
-                    ino: 1000 + display_pid as u64,
+                    ino: ProcIno::PidDir.for_pid(display_pid),
                     file_type: FileType::Directory,
                 },
             )));
@@ -1116,13 +1117,13 @@ impl Inode for ProcSelfSymlink {
         Err(FsError::Invalid)
     }
 
-    fn read_at(&self, _offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
-        // Return namespace-local PID as symlink target.
-        let target = format!("{}", self.display_pid());
-        let bytes = target.as_bytes();
-        let len = buf.len().min(bytes.len());
-        buf[..len].copy_from_slice(&bytes[..len]);
-        Ok(len)
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        let mut digits = [0u8; 16];
+        read_from_content(
+            format_u32_decimal(self.display_pid(), &mut digits),
+            offset,
+            buf,
+        )
     }
 
     fn is_dir(&self) -> bool {
@@ -1242,11 +1243,7 @@ impl Inode for ProcThreadSelfSymlink {
         if validate_proc_identity(&self.identity).is_none() {
             return Err(FsError::PermDenied);
         }
-        task_dir_readdir(
-            task_tid_dir_ino(self.group_display, self.identity.display_pid),
-            self.identity.display_pid,
-            offset,
-        )
+        task_dir_readdir(self.identity.display_pid, offset)
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -1262,125 +1259,145 @@ impl Inode for ProcThreadSelfSymlink {
 // /proc/[pid]/ Directory
 // ============================================================================
 
-/// Entries of /proc/[pid]/. New entries are appended so older entries keep
-/// their offsets.
-const PID_DIR_ENTRIES: [&str; 34] = [
-    "status",
-    "cmdline",
-    "stat",
-    "maps",
-    "uid_map",
-    "gid_map",
-    "fd",
-    "task",
-    "exe",
-    "ns",
-    "timens_offsets",
-    "fdinfo",
-    "smaps",
-    "mountinfo",
-    "cgroup",
-    "limits",
-    "comm",
-    "setgroups",
-    "oom_score_adj",
-    "cwd",
-    "root",
-    "environ",
-    "attr",
-    "mem",
-    "syscall",
-    "wchan",
-    "io",
-    "statm",
-    "smaps_rollup",
-    "stack",
-    "sched",
-    "autogroup",
-    "loginuid",
-    "sessionid",
+/// The top byte separates procfs objects. Indexed entries use the next
+/// 24 bits for the namespace-local PID (including namespace PIDs above
+/// 65535) and all 32 low bits for a descriptor, TID or namespace index.
+/// Never expose a global kernel PID through stat or getdents.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum ProcIno {
+    PidDir = 1,
+    Status,
+    Cmdline,
+    Stat,
+    Maps,
+    UidMap,
+    GidMap,
+    FdDir,
+    TaskDir,
+    Exe,
+    NsDir,
+    TimensOffsets,
+    FdInfoDir,
+    Smaps,
+    Mountinfo,
+    Cgroup,
+    Limits,
+    Comm,
+    Setgroups,
+    OomScoreAdj,
+    Cwd,
+    Root,
+    Environ,
+    AttrDir,
+    Mem,
+    Syscall,
+    Wchan,
+    Io,
+    Statm,
+    SmapsRollup,
+    Stack,
+    Sched,
+    Autogroup,
+    Loginuid,
+    Sessionid,
+    TaskTidDir,
+    TaskStat,
+    NsLink,
+    FdLink,
+    FdInfo,
+    AttrCurrent,
+    AttrExec,
+}
+
+impl ProcIno {
+    fn for_pid(self, display_pid: u32) -> u64 {
+        ((self as u64) << 56) | u64::from(display_pid)
+    }
+
+    fn indexed(self, display_pid: u32, index: u32) -> u64 {
+        debug_assert!(display_pid < 1 << 24);
+        ((self as u64) << 56) | (u64::from(display_pid) << 32) | u64::from(index)
+    }
+}
+
+/// Keep directory offsets stable. Task directories omit just the task subdirectory.
+const PID_DIR_ENTRIES: [(&str, ProcIno); 34] = [
+    ("status", ProcIno::Status),
+    ("cmdline", ProcIno::Cmdline),
+    ("stat", ProcIno::Stat),
+    ("maps", ProcIno::Maps),
+    ("uid_map", ProcIno::UidMap),
+    ("gid_map", ProcIno::GidMap),
+    ("fd", ProcIno::FdDir),
+    ("task", ProcIno::TaskDir),
+    ("exe", ProcIno::Exe),
+    ("ns", ProcIno::NsDir),
+    ("timens_offsets", ProcIno::TimensOffsets),
+    ("fdinfo", ProcIno::FdInfoDir),
+    ("smaps", ProcIno::Smaps),
+    ("mountinfo", ProcIno::Mountinfo),
+    ("cgroup", ProcIno::Cgroup),
+    ("limits", ProcIno::Limits),
+    ("comm", ProcIno::Comm),
+    ("setgroups", ProcIno::Setgroups),
+    ("oom_score_adj", ProcIno::OomScoreAdj),
+    ("cwd", ProcIno::Cwd),
+    ("root", ProcIno::Root),
+    ("environ", ProcIno::Environ),
+    ("attr", ProcIno::AttrDir),
+    ("mem", ProcIno::Mem),
+    ("syscall", ProcIno::Syscall),
+    ("wchan", ProcIno::Wchan),
+    ("io", ProcIno::Io),
+    ("statm", ProcIno::Statm),
+    ("smaps_rollup", ProcIno::SmapsRollup),
+    ("stack", ProcIno::Stack),
+    ("sched", ProcIno::Sched),
+    ("autogroup", ProcIno::Autogroup),
+    ("loginuid", ProcIno::Loginuid),
+    ("sessionid", ProcIno::Sessionid),
 ];
 
-/// Entries of /proc/[pid]/task/[tid]/: the per-pid entries without `task`,
-/// as on Linux.
-const TASK_TID_DIR_ENTRIES: [&str; 33] = [
-    "status",
-    "cmdline",
-    "stat",
-    "maps",
-    "uid_map",
-    "gid_map",
-    "fd",
-    "exe",
-    "ns",
-    "timens_offsets",
-    "fdinfo",
-    "smaps",
-    "mountinfo",
-    "cgroup",
-    "limits",
-    "comm",
-    "setgroups",
-    "oom_score_adj",
-    "cwd",
-    "root",
-    "environ",
-    "attr",
-    "mem",
-    "syscall",
-    "wchan",
-    "io",
-    "statm",
-    "smaps_rollup",
-    "stack",
-    "sched",
-    "autogroup",
-    "loginuid",
-    "sessionid",
-];
-
-/// One fixed entry of a per-pid or per-task directory.
 fn pid_dir_readdir(
-    dir_ino: u64,
-    entries: &[&str],
+    display_pid: u32,
+    scope: ProcStatScope,
     offset: usize,
 ) -> Result<Option<(usize, DirEntry)>, FsError> {
-    let Some(&name) = entries.get(offset) else {
+    let task = matches!(scope, ProcStatScope::Task);
+    let Some(&(name, kind)) = PID_DIR_ENTRIES
+        .iter()
+        .filter(|(_, kind)| !task || *kind != ProcIno::TaskDir)
+        .nth(offset)
+    else {
         return Ok(None);
     };
-    let file_type = if matches!(name, "fd" | "fdinfo" | "task" | "ns" | "attr") {
-        FileType::Directory
-    } else if matches!(name, "exe" | "cwd" | "root") {
-        FileType::Symlink
+    let kind = if task && kind == ProcIno::Stat {
+        ProcIno::TaskStat
     } else {
-        FileType::Regular
+        kind
+    };
+    let file_type = match kind {
+        ProcIno::FdDir
+        | ProcIno::FdInfoDir
+        | ProcIno::TaskDir
+        | ProcIno::NsDir
+        | ProcIno::AttrDir => FileType::Directory,
+        ProcIno::Exe | ProcIno::Cwd | ProcIno::Root => FileType::Symlink,
+        _ => FileType::Regular,
     };
     Ok(Some((
         offset + 1,
         DirEntry {
-            // Bounded is not fallible (see the /proc root readdir).
             name: crate::types::try_dirent_name(name)?,
-            ino: dir_ino.wrapping_mul(10).wrapping_add(offset as u64),
+            ino: kind.for_pid(display_pid),
             file_type,
         },
     )))
 }
 
-/// One fixed entry of a per-task directory (`/proc/<pid>/task/<tid>` and
-/// `/proc/thread-self`), ensuring `stat` advertises the same `task_stat_ino`
-/// returned by child lookup.
-fn task_dir_readdir(
-    dir_ino: u64,
-    tid_display: u32,
-    offset: usize,
-) -> Result<Option<(usize, DirEntry)>, FsError> {
-    let Some((next, mut entry)) = pid_dir_readdir(dir_ino, &TASK_TID_DIR_ENTRIES, offset)? else {
-        return Ok(None);
-    };
-    if entry.name == "stat" {
-        entry.ino = task_stat_ino(tid_display);
-    }
-    Ok(Some((next, entry)))
+fn task_dir_readdir(tid_display: u32, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
+    pid_dir_readdir(tid_display, ProcStatScope::Task, offset)
 }
 
 struct ProcPidDirInode {
@@ -1603,7 +1620,7 @@ impl Inode for ProcPidDirInode {
     fn ino(&self) -> u64 {
         // Use namespace-local PID to prevent leaking global PIDs
         // via fstat()/getdents64() inode numbers on procfs PID directories.
-        1000 + self.identity.display_pid as u64
+        ProcIno::PidDir.for_pid(self.identity.display_pid)
     }
 
     fn fs_id(&self) -> u64 {
@@ -1664,7 +1681,7 @@ impl Inode for ProcPidDirInode {
         if validate_proc_identity_for_id_map(&self.identity).is_none() {
             return Err(FsError::PermDenied);
         }
-        pid_dir_readdir(self.ino(), &PID_DIR_ENTRIES, offset)
+        pid_dir_readdir(self.identity.display_pid, ProcStatScope::Pid, offset)
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -1742,15 +1759,11 @@ impl Inode for ProcPidIdMapInode {
     proc_control_open_truncate!();
 
     fn ino(&self) -> u64 {
-        let base = match self.kind {
-            // Keep the map files in their own inode-number bands.  40000 and
-            // 50000 are already used by /proc/[pid]/maps and /proc/[pid]/fd;
-            // reusing either band would make fstat/inode caches conflate
-            // distinct procfs objects for the same PID.
-            IdMapKind::Uid => 60000,
-            IdMapKind::Gid => 70000,
-        };
-        base + self.identity.display_pid as u64
+        match self.kind {
+            IdMapKind::Uid => ProcIno::UidMap,
+            IdMapKind::Gid => ProcIno::GidMap,
+        }
+        .for_pid(self.identity.display_pid)
     }
 
     fn fs_id(&self) -> u64 {
@@ -1894,7 +1907,7 @@ struct ProcPidStatusInode {
 impl Inode for ProcPidStatusInode {
     fn ino(&self) -> u64 {
         // Namespace-local PID for inode number
-        10000 + self.identity.display_pid as u64
+        ProcIno::Status.for_pid(self.identity.display_pid)
     }
 
     fn fs_id(&self) -> u64 {
@@ -2221,8 +2234,7 @@ impl Inode for ProcPidExeInode {
     }
 
     fn ino(&self) -> u64 {
-        // Distinct band above uid_map (60000) and gid_map (70000).
-        80000 + self.identity.display_pid as u64
+        ProcIno::Exe.for_pid(self.identity.display_pid)
     }
 
     fn fs_id(&self) -> u64 {
@@ -2339,7 +2351,7 @@ impl ProcNsKind {
         }
     }
 
-    fn index(self) -> u64 {
+    fn index(self) -> u32 {
         match self {
             Self::Mnt => 0,
             Self::Uts => 1,
@@ -2462,7 +2474,7 @@ impl ProcPidNsDirInode {
 
 impl Inode for ProcPidNsDirInode {
     fn ino(&self) -> u64 {
-        90000 + self.identity.display_pid as u64
+        ProcIno::NsDir.for_pid(self.identity.display_pid)
     }
 
     fn fs_id(&self) -> u64 {
@@ -2525,7 +2537,7 @@ impl Inode for ProcPidNsDirInode {
             offset + 1,
             DirEntry {
                 name: crate::types::try_dirent_name(name)?,
-                ino: self.ino().wrapping_mul(16).wrapping_add(offset as u64),
+                ino: ProcIno::NsLink.indexed(self.identity.display_pid, offset as u32),
                 file_type: FileType::Symlink,
             },
         )))
@@ -2589,7 +2601,7 @@ impl Inode for ProcPidNsEntryInode {
     }
 
     fn ino(&self) -> u64 {
-        (90000 + self.identity.display_pid as u64) * 16 + self.kind.index()
+        ProcIno::NsLink.indexed(self.identity.display_pid, self.kind.index())
     }
 
     fn fs_id(&self) -> u64 {
@@ -2756,7 +2768,7 @@ struct ProcPidCmdlineInode {
 impl Inode for ProcPidCmdlineInode {
     fn ino(&self) -> u64 {
         // Namespace-local PID for inode number
-        20000 + self.identity.display_pid as u64
+        ProcIno::Cmdline.for_pid(self.identity.display_pid)
     }
 
     fn fs_id(&self) -> u64 {
@@ -2853,8 +2865,8 @@ impl Inode for ProcPidStatInode {
         // `/proc/<pid>/task/<tid>/stat`, which expose different CPU counters
         // for the thread-group leader.
         match self.scope {
-            ProcStatScope::Pid => 30000 + self.identity.display_pid as u64,
-            ProcStatScope::Task => task_stat_ino(self.identity.display_pid),
+            ProcStatScope::Pid => ProcIno::Stat.for_pid(self.identity.display_pid),
+            ProcStatScope::Task => ProcIno::TaskStat.for_pid(self.identity.display_pid),
         }
     }
 
@@ -2933,7 +2945,7 @@ struct ProcPidMapsInode {
 impl Inode for ProcPidMapsInode {
     fn ino(&self) -> u64 {
         // Namespace-local PID for inode number
-        40000 + self.identity.display_pid as u64
+        ProcIno::Maps.for_pid(self.identity.display_pid)
     }
 
     fn fs_id(&self) -> u64 {
@@ -3477,8 +3489,8 @@ impl ProcPidMapsOpenInode {
 impl Inode for ProcPidMapsOpenInode {
     fn ino(&self) -> u64 {
         match self.kind {
-            MapsStreamKind::Maps => 40000 + self.identity.display_pid as u64,
-            MapsStreamKind::Smaps => SMAPS_INO_BASE | u64::from(self.identity.display_pid),
+            MapsStreamKind::Maps => ProcIno::Maps.for_pid(self.identity.display_pid),
+            MapsStreamKind::Smaps => ProcIno::Smaps.for_pid(self.identity.display_pid),
         }
     }
 
@@ -3862,7 +3874,7 @@ struct ProcPidMemInode {
 
 impl Inode for ProcPidMemInode {
     fn ino(&self) -> u64 {
-        240000 + self.identity.display_pid as u64
+        ProcIno::Mem.for_pid(self.identity.display_pid)
     }
 
     fn fs_id(&self) -> u64 {
@@ -3949,7 +3961,7 @@ struct ProcPidMemOpenInode {
 
 impl Inode for ProcPidMemOpenInode {
     fn ino(&self) -> u64 {
-        240000 + self.identity.display_pid as u64
+        ProcIno::Mem.for_pid(self.identity.display_pid)
     }
 
     fn fs_id(&self) -> u64 {
@@ -4059,7 +4071,7 @@ impl ProcPidFdDirInode {
 impl Inode for ProcPidFdDirInode {
     fn ino(&self) -> u64 {
         // Namespace-local PID for inode number
-        50000 + self.identity.display_pid as u64
+        ProcIno::FdDir.for_pid(self.identity.display_pid)
     }
 
     fn fs_id(&self) -> u64 {
@@ -4133,7 +4145,7 @@ impl Inode for ProcPidFdDirInode {
                 DirEntry {
                     // Fallible decimal rendering (was infallible format!).
                     name: crate::types::try_dirent_name_from_u64(fd as u64)?,
-                    ino: self.ino() * 1000 + fd as u64,
+                    ino: ProcIno::FdLink.indexed(self.identity.display_pid, fd),
                     file_type: FileType::Symlink,
                 },
             )));
@@ -4209,7 +4221,7 @@ impl Inode for ProcPidFdSymlink {
 
     fn ino(&self) -> u64 {
         // Namespace-local PID for inode number
-        (50000 + self.identity.display_pid as u64) * 1000 + self.fd as u64
+        ProcIno::FdLink.indexed(self.identity.display_pid, self.fd)
     }
 
     fn fs_id(&self) -> u64 {
@@ -4315,18 +4327,6 @@ impl Inode for ProcPidFdSymlink {
     }
 }
 
-// ============================================================================
-// High-Band Per-PID Inode Allocation
-// ============================================================================
-
-const TIMENS_OFFSETS_INO_BASE: u64 = 3 << 48;
-const FDINFO_DIR_INO_BASE: u64 = 4 << 48;
-const FDINFO_ENTRY_INO_BASE: u64 = 5 << 48;
-const SMAPS_INO_BASE: u64 = 6 << 48;
-const MOUNTINFO_INO_BASE: u64 = 7 << 48;
-const CGROUP_INO_BASE: u64 = 8 << 48;
-const LIMITS_INO_BASE: u64 = 9 << 48;
-
 const CAP_SYS_TIME_BIT: u64 = 1u64 << 25;
 
 fn can_write_timens_offsets(time_ns: &Arc<kernel_core::TimeNamespace>) -> Result<(), FsError> {
@@ -4365,7 +4365,7 @@ struct ProcPidTimensOffsetsInode {
 
 impl Inode for ProcPidTimensOffsetsInode {
     fn ino(&self) -> u64 {
-        TIMENS_OFFSETS_INO_BASE | u64::from(self.identity.display_pid)
+        ProcIno::TimensOffsets.for_pid(self.identity.display_pid)
     }
 
     fn fs_id(&self) -> u64 {
@@ -4495,7 +4495,7 @@ impl ProcPidFdInfoDirInode {
 
 impl Inode for ProcPidFdInfoDirInode {
     fn ino(&self) -> u64 {
-        FDINFO_DIR_INO_BASE | u64::from(self.identity.display_pid)
+        ProcIno::FdInfoDir.for_pid(self.identity.display_pid)
     }
 
     fn fs_id(&self) -> u64 {
@@ -4559,9 +4559,7 @@ impl Inode for ProcPidFdInfoDirInode {
                 (fd as usize).saturating_add(1),
                 DirEntry {
                     name: crate::types::try_dirent_name_from_u64(fd as u64)?,
-                    ino: FDINFO_ENTRY_INO_BASE
-                        | (u64::from(self.identity.display_pid) << 24)
-                        | (u64::from(fd) & 0x00ff_ffff),
+                    ino: ProcIno::FdInfo.indexed(self.identity.display_pid, fd),
                     file_type: FileType::Regular,
                 },
             )));
@@ -4587,9 +4585,7 @@ struct ProcPidFdInfoEntryInode {
 
 impl Inode for ProcPidFdInfoEntryInode {
     fn ino(&self) -> u64 {
-        FDINFO_ENTRY_INO_BASE
-            | (u64::from(self.identity.display_pid) << 24)
-            | (u64::from(self.fd) & 0x00ff_ffff)
+        ProcIno::FdInfo.indexed(self.identity.display_pid, self.fd)
     }
 
     fn fs_id(&self) -> u64 {
@@ -4685,7 +4681,7 @@ struct ProcPidSmapsInode {
 
 impl Inode for ProcPidSmapsInode {
     fn ino(&self) -> u64 {
-        SMAPS_INO_BASE | u64::from(self.identity.display_pid)
+        ProcIno::Smaps.for_pid(self.identity.display_pid)
     }
 
     fn fs_id(&self) -> u64 {
@@ -4770,7 +4766,7 @@ struct ProcPidMountinfoInode {
 
 impl Inode for ProcPidMountinfoInode {
     fn ino(&self) -> u64 {
-        MOUNTINFO_INO_BASE | u64::from(self.identity.display_pid)
+        ProcIno::Mountinfo.for_pid(self.identity.display_pid)
     }
 
     fn fs_id(&self) -> u64 {
@@ -4845,7 +4841,7 @@ struct ProcPidCgroupInode {
 
 impl Inode for ProcPidCgroupInode {
     fn ino(&self) -> u64 {
-        CGROUP_INO_BASE | u64::from(self.identity.display_pid)
+        ProcIno::Cgroup.for_pid(self.identity.display_pid)
     }
 
     fn fs_id(&self) -> u64 {
@@ -4915,7 +4911,7 @@ struct ProcPidLimitsInode {
 
 impl Inode for ProcPidLimitsInode {
     fn ino(&self) -> u64 {
-        LIMITS_INO_BASE | u64::from(self.identity.display_pid)
+        ProcIno::Limits.for_pid(self.identity.display_pid)
     }
 
     fn fs_id(&self) -> u64 {
@@ -4991,18 +4987,18 @@ enum ProcPidExtraKind {
 }
 
 impl ProcPidExtraKind {
-    const fn ino_base(self) -> u64 {
+    const fn ino_kind(self) -> ProcIno {
         match self {
-            Self::Syscall => 11 << 48,
-            Self::Wchan => 12 << 48,
-            Self::Io => 13 << 48,
-            Self::Statm => 14 << 48,
-            Self::SmapsRollup => 15 << 48,
-            Self::Stack => 16 << 48,
-            Self::Sched => 17 << 48,
-            Self::Autogroup => 18 << 48,
-            Self::Loginuid => 19 << 48,
-            Self::Sessionid => 20 << 48,
+            Self::Syscall => ProcIno::Syscall,
+            Self::Wchan => ProcIno::Wchan,
+            Self::Io => ProcIno::Io,
+            Self::Statm => ProcIno::Statm,
+            Self::SmapsRollup => ProcIno::SmapsRollup,
+            Self::Stack => ProcIno::Stack,
+            Self::Sched => ProcIno::Sched,
+            Self::Autogroup => ProcIno::Autogroup,
+            Self::Loginuid => ProcIno::Loginuid,
+            Self::Sessionid => ProcIno::Sessionid,
         }
     }
 
@@ -5030,7 +5026,7 @@ struct ProcPidExtraInode {
 
 impl Inode for ProcPidExtraInode {
     fn ino(&self) -> u64 {
-        self.kind.ino_base() | u64::from(self.identity.display_pid)
+        self.kind.ino_kind().for_pid(self.identity.display_pid)
     }
 
     fn fs_id(&self) -> u64 {
@@ -5232,26 +5228,12 @@ impl Inode for ProcPidExtraInode {
     }
 }
 
-/// Inode numbers of the task directories sit at or above 2^48, clear of
-/// every older procfs number (below 2^32 for ids under `PID_MAX`), so a task
-/// directory never shares an inode number with a pid directory or file.
-const TASK_DIR_INO_BASE: u64 = 1 << 48;
-const TASK_TID_DIR_INO_BASE: u64 = 2 << 48;
-// Bands 3..=9 are reserved by TIMENS_OFFSETS..=LIMITS_INO_BASE.
-const TASK_STAT_INO_BASE: u64 = 10 << 48;
-
 fn task_dir_ino(group_display: u32) -> u64 {
-    TASK_DIR_INO_BASE | u64::from(group_display)
+    ProcIno::TaskDir.for_pid(group_display)
 }
 
-fn task_stat_ino(tid_display: u32) -> u64 {
-    TASK_STAT_INO_BASE | u64::from(tid_display)
-}
-
-/// Task ids are below `PID_MAX` (2^15), so 24 bits per id keep the pair
-/// unique.
 fn task_tid_dir_ino(group_display: u32, tid_display: u32) -> u64 {
-    TASK_TID_DIR_INO_BASE | (u64::from(group_display) << 24) | u64::from(tid_display)
+    ProcIno::TaskTidDir.indexed(group_display, tid_display)
 }
 
 /// /proc/[pid]/task: one directory per live member of pid's thread group.
@@ -5389,7 +5371,7 @@ fn task_entry_lookup(
     task: &ProcIdentity,
     name: &str,
 ) -> Result<Arc<dyn Inode>, FsError> {
-    if !TASK_TID_DIR_ENTRIES.contains(&name) {
+    if name == "task" {
         return Err(FsError::NotFound);
     }
     let alias_dir = ProcPidDirInode {
@@ -5456,7 +5438,7 @@ impl Inode for ProcTaskTidDirInode {
         if validate_proc_identity_for_id_map(&self.task).is_none() {
             return Err(FsError::PermDenied);
         }
-        task_dir_readdir(self.ino(), self.task.display_pid, offset)
+        task_dir_readdir(self.task.display_pid, offset)
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -5898,7 +5880,7 @@ impl Inode for ProcPidCommInode {
     proc_control_open_truncate!();
 
     fn ino(&self) -> u64 {
-        150000 + self.identity.display_pid as u64
+        ProcIno::Comm.for_pid(self.identity.display_pid)
     }
 
     fn fs_id(&self) -> u64 {
@@ -5999,7 +5981,7 @@ impl Inode for ProcPidSetgroupsInode {
     proc_control_open_truncate!();
 
     fn ino(&self) -> u64 {
-        160000 + self.identity.display_pid as u64
+        ProcIno::Setgroups.for_pid(self.identity.display_pid)
     }
 
     fn fs_id(&self) -> u64 {
@@ -6118,7 +6100,7 @@ impl Inode for ProcPidOomScoreAdjInode {
     proc_control_open_truncate!();
 
     fn ino(&self) -> u64 {
-        170000 + self.identity.display_pid as u64
+        ProcIno::OomScoreAdj.for_pid(self.identity.display_pid)
     }
 
     fn fs_id(&self) -> u64 {
@@ -7570,8 +7552,12 @@ impl Inode for ProcPidPathLinkInode {
     }
 
     fn ino(&self) -> u64 {
-        let base = if self.is_root { 190000 } else { 180000 };
-        base + self.identity.display_pid as u64
+        let kind = if self.is_root {
+            ProcIno::Root
+        } else {
+            ProcIno::Cwd
+        };
+        kind.for_pid(self.identity.display_pid)
     }
 
     fn fs_id(&self) -> u64 {
@@ -7641,7 +7627,7 @@ struct ProcPidEnvironInode {
 
 impl Inode for ProcPidEnvironInode {
     fn ino(&self) -> u64 {
-        200000 + self.identity.display_pid as u64
+        ProcIno::Environ.for_pid(self.identity.display_pid)
     }
 
     fn fs_id(&self) -> u64 {
@@ -7743,7 +7729,7 @@ impl ProcPidAttrDirInode {
 
 impl Inode for ProcPidAttrDirInode {
     fn ino(&self) -> u64 {
-        210000 + self.identity.display_pid as u64
+        ProcIno::AttrDir.for_pid(self.identity.display_pid)
     }
 
     fn fs_id(&self) -> u64 {
@@ -7796,7 +7782,7 @@ impl Inode for ProcPidAttrDirInode {
                 1,
                 DirEntry {
                     name: crate::types::try_dirent_name("current")?,
-                    ino: 220000 + self.identity.display_pid as u64,
+                    ino: ProcIno::AttrCurrent.for_pid(self.identity.display_pid),
                     file_type: FileType::Regular,
                 },
             ))),
@@ -7804,7 +7790,7 @@ impl Inode for ProcPidAttrDirInode {
                 2,
                 DirEntry {
                     name: crate::types::try_dirent_name("exec")?,
-                    ino: 230000 + self.identity.display_pid as u64,
+                    ino: ProcIno::AttrExec.for_pid(self.identity.display_pid),
                     file_type: FileType::Regular,
                 },
             ))),
@@ -7830,8 +7816,12 @@ struct ProcPidAttrFileInode {
 
 impl Inode for ProcPidAttrFileInode {
     fn ino(&self) -> u64 {
-        let base = if self.is_exec { 230000 } else { 220000 };
-        base + self.identity.display_pid as u64
+        let kind = if self.is_exec {
+            ProcIno::AttrExec
+        } else {
+            ProcIno::AttrCurrent
+        };
+        kind.for_pid(self.identity.display_pid)
     }
 
     fn fs_id(&self) -> u64 {
@@ -14621,7 +14611,8 @@ fn generate_cpuinfo() -> Result<AdmittedString, FsError> {
 }
 
 #[inline]
-fn format_u32_decimal(mut n: u32, buf: &mut [u8; 12]) -> &str {
+fn format_u32_decimal<const N: usize>(mut n: u32, buf: &mut [u8; N]) -> &str {
+    const { assert!(N >= 10) };
     let mut i = buf.len();
     loop {
         i -= 1;
@@ -16026,6 +16017,113 @@ mod thread_listing_tests {
         for inode in [stat, status] {
             assert_eq!(inode.read_at(0, &mut [0; 1]), Err(FsError::PermDenied));
         }
+    }
+
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn issue_910_proc_inode_bands_dirents_and_self_offsets() {
+        use kernel_core::pid_namespace::assign_pid_chain_with_requested;
+
+        let _serial = TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        process::force_init_current_pid();
+        let fixture = listing_tasks();
+        let [leader, worker, second, init] = &fixture.tasks;
+        let ns =
+            kernel_core::PidNamespace::new_child(kernel_core::ROOT_PID_NAMESPACE.clone()).unwrap();
+        for (task, local_pid) in [(init, 1), (leader, 9001), (worker, 9002), (second, 65537)] {
+            let pid = task.lock().pid;
+            let chain = assign_pid_chain_with_requested(ns.clone(), pid, &[local_pid]).unwrap();
+            task.lock().pid_ns_chain = chain;
+        }
+        let leader_pid = leader.lock().pid;
+        process::set_current_pid(Some(leader_pid));
+        let fs = ProcFs::try_new_for_pid_ns(ns).unwrap();
+        let root = fs.root_inode();
+        let link = fs.lookup(&root, "self").unwrap();
+        let mut buf = [0xaa; 4];
+        crate::allocation_probe::begin_counting();
+        let middle = link.read_at(1, &mut buf[..2]);
+        let tail = link.read_at(3, &mut buf[2..]);
+        let eof = link.read_at(u64::MAX, &mut buf);
+        assert_eq!(crate::allocation_probe::end_counting(), 0);
+        assert_eq!((middle, tail, eof), (Ok(2), Ok(1), Ok(0)));
+        assert_eq!(buf, [b'0', b'0', b'1', 0xaa]);
+
+        let dir = fs.lookup(&root, "9001").unwrap();
+        let mut offset = 0;
+        loop {
+            let (next, entry) = root.readdir(offset).unwrap().expect("listed PID 9001");
+            if entry.name == "9001" {
+                assert_eq!(entry.ino, dir.stat().unwrap().ino);
+                break;
+            }
+            offset = next;
+        }
+        let first = fs.lookup(&root, "1").unwrap();
+        assert_ne!(dir.ino(), fs.lookup(&first, "status").unwrap().ino());
+        let tasks = fs.lookup(&dir, "task").unwrap();
+        let worker_dir = fs.lookup(&tasks, "9002").unwrap();
+        let own_task_dir = fs.lookup(&tasks, "9001").unwrap();
+        assert_ne!(
+            fs.lookup(&dir, "stat").unwrap().ino(),
+            fs.lookup(&own_task_dir, "stat").unwrap().ino()
+        );
+        let verify_dirents = |parent: &Arc<dyn Inode>, expected| {
+            let mut offset = 0;
+            let mut seen = [0u64; 34];
+            let mut count = 0;
+            while let Some((next, entry)) = parent.readdir(offset).unwrap() {
+                let child = fs.lookup(parent, &entry.name).unwrap();
+                assert_eq!(entry.ino, child.stat().unwrap().ino, "{}", entry.name);
+                assert!(!seen[..count].contains(&entry.ino), "{}", entry.name);
+                seen[count] = entry.ino;
+                count += 1;
+                offset = next;
+            }
+            assert_eq!(count, expected);
+        };
+        verify_dirents(&dir, 34);
+        verify_dirents(&worker_dir, 33);
+        verify_dirents(&fs.lookup(&tasks, "65537").unwrap(), 33);
+        verify_dirents(&own_task_dir, 33);
+        verify_dirents(&tasks, 3);
+        verify_dirents(&fs.lookup(&dir, "ns").unwrap(), 10);
+        verify_dirents(&fs.lookup(&dir, "attr").unwrap(), 2);
+
+        let ramfs = crate::RamFs::try_new().unwrap();
+        for (task, fd) in [(leader, 1000), (worker, 0)] {
+            let prepared = PreparedFileHandle::try_new()
+                .unwrap()
+                .bind_filesystem(ramfs.clone());
+            let desc = ramfs
+                .root_inode()
+                .open(OpenFlags::new(OpenFlags::O_RDONLY), prepared)
+                .unwrap();
+            assert!(task
+                .lock()
+                .files
+                .lock()
+                .fd_table
+                .try_insert(fd, desc)
+                .is_ok());
+        }
+        let fd_dir = fs.lookup(&dir, "fd").unwrap();
+        let info_dir = fs.lookup(&dir, "fdinfo").unwrap();
+        verify_dirents(&fd_dir, 1);
+        verify_dirents(&info_dir, 1);
+        let next_fd_dir = fs.lookup(&worker_dir, "fd").unwrap();
+        let fd_ino = fs.lookup(&fd_dir, "1000").unwrap().ino();
+        assert_ne!(fd_ino, fs.lookup(&next_fd_dir, "0").unwrap().ino());
+        assert_ne!(fd_ino, fs.lookup(&info_dir, "1000").unwrap().ino());
+        assert_ne!(
+            ProcIno::FdInfo.indexed(1, 0),
+            ProcIno::FdInfo.indexed(65537, 0)
+        );
+        assert_ne!(
+            ProcIno::FdLink.indexed(9001, 0),
+            ProcIno::FdLink.indexed(9001, 1 << 24)
+        );
     }
 
     #[test]

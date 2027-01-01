@@ -17418,6 +17418,11 @@ impl CgroupNode {
         self.children.lock().get_index(index).copied()
     }
 
+    /// Test direct membership without allocating a snapshot of all siblings.
+    pub fn has_child(&self, id: CgroupId) -> bool {
+        self.children.lock().contains(&id)
+    }
+
     /// Returns the IDs of direct children.
     pub fn children(&self) -> Result<AdmittedVec<CgroupId>, CgroupError> {
         let mut target = self.children.lock().len();

@@ -1061,6 +1061,7 @@ fn vfs_lseek_callback(
             }
             FsError::NoDevice => SyscallError::ENXIO,
             FsError::Invalid => SyscallError::EINVAL,
+            FsError::Overflow => SyscallError::EOVERFLOW,
             _ => SyscallError::EIO,
         })
     } else {
@@ -4715,6 +4716,28 @@ fn vfs_readlink_callback(path: &str) -> Result<alloc::string::String, SyscallErr
 mod manager_tests {
     use super::*;
     use kernel_core::ROOT_MNT_NAMESPACE;
+
+    #[test]
+    fn issue_910_lseek_callback_preserves_overflow_and_position() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let vfs = Vfs::new();
+        vfs.mount_in_namespace(&ROOT_MNT_NAMESPACE, "/", RamFs::try_new().unwrap())
+            .unwrap();
+        vfs.create_trusted("/file", FileMode::regular(0o600))
+            .unwrap()
+            .write_at(0, b"x")
+            .unwrap();
+        let fd = vfs
+            .open_trusted("/file", OpenFlags::new(OpenFlags::O_RDONLY), 0)
+            .unwrap();
+        let seek = |offset, whence| vfs_lseek_callback(fd.as_any(), offset, whence);
+        assert_eq!(seek(0, 2), Ok(1));
+        assert_eq!(seek(i64::MAX, 2), Err(SyscallError::EOVERFLOW));
+        assert_eq!(seek(i64::MAX, 1), Err(SyscallError::EOVERFLOW));
+        assert_eq!(seek(-2, 2), Err(SyscallError::EINVAL));
+        assert_eq!(seek(0, 1), Ok(1));
+    }
 
     #[test]
     fn sync_file_range_arguments_match_the_linux_checks() {
