@@ -19060,6 +19060,23 @@ pub fn force_init_current_pid() {}
 /// On each allocation, the scan starts from this hint and wraps around.
 static NEXT_PID_HINT: Mutex<ProcessId> = Mutex::new(1);
 
+/// Return the most recently allocated global PID (`NEXT_PID_HINT - 1`),
+/// or `0` if no process PID has been allocated yet.
+pub fn last_allocated_global_pid() -> ProcessId {
+    let hint = *NEXT_PID_HINT.lock();
+    if hint <= 1 {
+        0
+    } else {
+        hint - 1
+    }
+}
+
+/// Test-only helper to set `NEXT_PID_HINT` and return the previous value.
+#[cfg(any(test, feature = "host_harness", not(target_os = "none")))]
+pub fn set_next_pid_hint_for_test(hint: ProcessId) -> ProcessId {
+    core::mem::replace(&mut *NEXT_PID_HINT.lock(), hint)
+}
+
 /// Bitmap of global PIDs currently reserved by in-flight process creation
 /// (`kc-process-7`). Bits are set under `NEXT_PID_HINT` and cleared lock-free
 /// by [`PidReservationGuard`] after `PROCESS_TABLE` publication (or after
