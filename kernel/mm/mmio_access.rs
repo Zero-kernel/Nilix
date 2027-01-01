@@ -2,6 +2,9 @@
 
 use super::*;
 
+#[cfg(test)]
+use tests::{active_root, entry as read_direct_map_entry, interrupts};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MmioAccessError {
     InvalidRange,
@@ -107,8 +110,10 @@ pub unsafe fn with_kernel_mmio_mapping<T>(
     len: usize,
     access: impl FnOnce() -> T,
 ) -> Result<T, MmioAccessError> {
-    let _guard = lock_pt();
     interrupts::without_interrupts(|| {
+        // The guard records the current CPU. Pin it through guard drop,
+        // including the early return on a rejected mapping.
+        let _guard = lock_pt();
         validate_mapping(active_root(), virt, phys, len, &read_direct_map_entry)?;
         Ok(access())
     })
@@ -122,7 +127,42 @@ mod tests {
     const PA: u64 = 0x1000_1000;
     const RW: u64 = PageTableFlags::PRESENT.bits() | PageTableFlags::WRITABLE.bits();
 
-    fn entry(table: u64, index: usize) -> Option<u64> {
+    // Replace only the privileged operations. Exercise the real PT lock,
+    // including its per-thread hosted ownership counters, on both exits.
+    pub(super) mod interrupts {
+        use super::*;
+
+        pub fn without_interrupts<T>(f: impl FnOnce() -> T) -> T {
+            assert_eq!(pt_hold_depths(0).1, 0, "lock acquired before IRQ masking");
+            let result = f();
+            assert_eq!(pt_hold_depths(0).1, 0, "guard outlived IRQ masking");
+            result
+        }
+    }
+
+    pub(super) fn active_root() -> u64 {
+        assert_eq!(pt_hold_depths(0).1, 1, "CR3 sampled without PT lock");
+        0x1000
+    }
+
+    #[test]
+    fn mmio_guard_lifetime_is_inside_irq_exclusion() {
+        let _serial = PT_LOCK_TEST_SERIAL.lock();
+        // SAFETY: hosted CR3 and table reads use the synthetic map below.
+        // Neither callback accesses a real device or takes another lock.
+        unsafe {
+            assert_eq!(
+                with_kernel_mmio_mapping(VA, PA, 4, || pt_hold_depths(0).1),
+                Ok(1)
+            );
+            assert_eq!(
+                with_kernel_mmio_mapping::<()>(VA, PA + 4096, 4, || panic!("invalid probe")),
+                Err(MmioAccessError::WrongPhysicalAddress)
+            );
+        }
+    }
+
+    pub(super) fn entry(table: u64, index: usize) -> Option<u64> {
         match (table, index) {
             (0x1000, 511) => Some(0x2000 | RW),
             (0x2000, 510) => Some(0x3000 | RW),

@@ -10,9 +10,9 @@ use x86_64::{structures::paging::PhysFrame, PhysAddr};
 
 use crate::oom_killer;
 
-/// Number of supported buddy orders. Valid allocation orders are 0..=10,
-/// making the largest block 2^10 * 4 KiB = 4 MiB.
-const ORDER_COUNT: usize = 11;
+/// Orders 0..=11. The top order accommodates a 4 MiB heap layout plus
+/// alignment padding even in a zone whose base is only page-aligned.
+const ORDER_COUNT: usize = 12;
 /// Maximum disjoint physical RAM zones managed concurrently
 /// (e.g., low RAM `< 3 GiB` + high RAM `>= 4 GiB` across the PCI MMIO hole).
 pub const MAX_BUDDY_ZONES: usize = 8;
@@ -32,8 +32,8 @@ const PAGE_ALLOC_ORDER0: u8 = PAGE_ALLOC_START_BASE;
 const PAGE_ALLOC_TAIL_BASE: u8 = 0x40;
 /// Issue #109 §1.3: order-0 frame exclusively owned by one CPU's PCP magazine.
 ///
-/// Disjoint from `PAGE_FREE` (0), `PAGE_ALLOC_START` (1..=11), `PAGE_ALLOC_TAIL`
-/// (0x40..=0x4A), and `PAGE_RESERVED` (0xFF), allowing lock-free atomic CAS
+/// Disjoint from `PAGE_FREE` (0), `PAGE_ALLOC_START` (1..=12), `PAGE_ALLOC_TAIL`
+/// (0x40..=0x4B), and `PAGE_RESERVED` (0xFF), allowing lock-free atomic CAS
 /// transitions (`0x01 <-> 0x80`) on the PCP fast path without weakening R74-4
 /// order-mismatch, double-free, or reserved-page checks.
 const PAGE_PCP_CACHED: u8 = 0x80;
