@@ -5344,6 +5344,11 @@ mod tests {
         let active = TOTAL_EPOLL_WATCHES.load(Ordering::Acquire);
         let subs = wait_key::active_epoll_subs_for_test();
         let evdev = WaitKey::Evdev(0);
+        // Use high synthetic Evdev client IDs so concurrent `evdev` tests
+        // dropping real low-numbered clients (1, 2, ...) cannot detach these
+        // watches via `EvdevClientInner::drop -> detach_watches_for_evdev_client`.
+        const SYNTH_EVDEV_CLIENT_1: u64 = 0x1000_0001;
+        const SYNTH_EVDEV_CLIENT_2: u64 = 0x1000_0002;
         let add_client = |client_id| {
             epoll_ctl_add(
                 &ep,
@@ -5356,23 +5361,32 @@ mod tests {
             )
         };
         ep.inner.lock().watches.fail_growth = true;
-        assert_eq!(add_client(1), Err(SyscallError::ENOMEM));
+        assert_eq!(add_client(SYNTH_EVDEV_CLIENT_1), Err(SyscallError::ENOMEM));
         assert_eq!(ep.dedup_stats_for_test(), (0, 0));
         assert_eq!(TOTAL_EPOLL_WATCHES.load(Ordering::Acquire), active);
         assert_eq!(wait_key::active_epoll_subs_for_test(), subs);
         ep.inner.lock().watches.fail_growth = false;
 
-        add_client(1).unwrap();
-        add_client(2).unwrap();
-        assert_eq!(add_client(2), Err(SyscallError::EEXIST));
-        epoll_ctl_mod_for_target(&ep, 9, evdev, false, Some(2), EPOLLIN, 22).unwrap();
-        epoll_ctl_del_for_target(&ep, 9, evdev, false, Some(1)).unwrap();
+        add_client(SYNTH_EVDEV_CLIENT_1).unwrap();
+        add_client(SYNTH_EVDEV_CLIENT_2).unwrap();
+        assert_eq!(add_client(SYNTH_EVDEV_CLIENT_2), Err(SyscallError::EEXIST));
+        epoll_ctl_mod_for_target(
+            &ep,
+            9,
+            evdev,
+            false,
+            Some(SYNTH_EVDEV_CLIENT_2),
+            EPOLLIN,
+            22,
+        )
+        .unwrap();
+        epoll_ctl_del_for_target(&ep, 9, evdev, false, Some(SYNTH_EVDEV_CLIENT_1)).unwrap();
         assert_eq!(
-            epoll_ctl_del_for_target(&ep, 9, evdev, false, Some(1)),
+            epoll_ctl_del_for_target(&ep, 9, evdev, false, Some(SYNTH_EVDEV_CLIENT_1)),
             Err(SyscallError::ENOENT)
         );
         assert_eq!(ep.inner.lock().watches.iter().next().unwrap().data, 22);
-        detach_watches_for_evdev_client(2);
+        detach_watches_for_evdev_client(SYNTH_EVDEV_CLIENT_2);
         assert_eq!(ep.dedup_stats_for_test(), (0, 0));
         assert_eq!(wait_key::active_epoll_subs_for_test(), subs);
 
