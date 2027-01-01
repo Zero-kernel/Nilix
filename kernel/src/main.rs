@@ -1,5 +1,5 @@
 #![no_std]
-#![no_main]
+#![cfg_attr(target_os = "none", no_main)]
 #![feature(alloc_error_handler)]
 #![allow(unused_imports)]
 #![allow(unused_variables)]
@@ -35,6 +35,15 @@
 #![allow(unused_mut)]
 
 extern crate alloc;
+
+// Cargo builds the binary alongside integration tests even without an
+// explicit host_harness feature. Only the bare-metal target owns _start,
+// panic and allocation failure. Host builds use the standard runtime.
+#[cfg(not(target_os = "none"))]
+extern crate std;
+#[cfg(not(any(test, target_os = "none")))]
+fn main() {}
+
 use core::panic::PanicInfo;
 use mm::memory::BootInfo;
 
@@ -491,7 +500,7 @@ fn iommu_fault_drain_deferred() {
     }
 }
 
-#[no_mangle]
+#[cfg_attr(target_os = "none", no_mangle)]
 pub extern "C" fn _start(boot_info_ptr: u64) -> ! {
     // 禁用中断 - 必须首先做！
     unsafe {
@@ -793,6 +802,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     // 安全加固（Phase 0: W^X, NX, Identity Map Cleanup, CSPRNG, kptr guard, Spectre）
     // Compliance: Use HardeningProfile to configure security settings
     klog_always!("[2.6/3] Applying security hardening...");
+    let pending_security;
     {
         let mut frame_allocator = mm::memory::FrameAllocator::new();
 
@@ -906,6 +916,17 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
                     klog!(Info, "        - Spectre mitigations: {}", spectre.summary());
                 }
 
+                // Secure redacts panic details. Diagnose a missing or unsafe
+                // Spectre v2 path before the explicit profile lock, but defer
+                // qualification until CR4 and KASLR are configured.
+                if policy.profile == compliance::HardeningProfile::Secure
+                    && !report.spectre_v2_protected()
+                {
+                    klog_force!(
+                        "[POLICY] Secure requires hardware eIBRS/AutoIBRS when safe compiler retpoline is unavailable. No qualifying Spectre v2 mitigation is active."
+                    );
+                }
+
                 // G.fin.1: Lock profile after security initialization.
                 // PolicySurface already prevents set_profile() changes, but
                 // lock_profile() provides defense-in-depth against direct calls.
@@ -930,28 +951,6 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
                         panic!(
                             "Secure profile requires the secure-baseline LSM policy (active: {})",
                             lsm::active_policy_name()
-                        );
-                    }
-                    // Enforce is_secure() predicate under Secure profile.
-                    // The SecurityReport::is_secure() method validates that all required
-                    // protections (NX, W^X, identity cleanup, RNG, kptr guard, Spectre
-                    // mitigations, security tests) are active with zero violations. Under
-                    // Secure profile, boot must fail-closed if any protection is missing or
-                    // degraded. This prevents semantic bypass where the profile is set to
-                    // Secure but hardening features are silently skipped or failed.
-                    if !report.is_secure()
-                        || !rng_self_test_ok
-                        || !stack_canary_from_csprng
-                        || !security::kptr_strongly_seeded()
-                        || !security::rng_is_ready()
-                    {
-                        panic!(
-                            "Secure profile requires all security protections active (is_secure={}, rng_self_test_ok={}, stack_canary_from_csprng={}, kptr_strongly_seeded={}, rng_ready={})",
-                            report.is_secure(),
-                            rng_self_test_ok,
-                            stack_canary_from_csprng,
-                            security::kptr_strongly_seeded(),
-                            security::rng_is_ready(),
                         );
                     }
                 }
@@ -982,6 +981,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
                 klog_always!("        - kptr_guard:           {}", ps.kptr_guard);
                 klog_always!("        - strict_wxorx:         {}", ps.strict_wxorx);
                 klog_always!("        - audit_ring_capacity:  {}", ps.audit_ring_capacity);
+                pending_security = Some((report, rng_self_test_ok, stack_canary_from_csprng));
             }
             Err(e) => {
                 // klog_force! — hardening failure must be visible in all profiles.
@@ -997,6 +997,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
                     );
                 }
                 klog_force!("      ! Continuing with reduced security");
+                pending_security = None;
             }
         }
 
@@ -1144,6 +1145,31 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
 
     #[cfg(feature = "kcov")]
     klog_always!("      ! SMAP requirement SKIPPED (kcov fuzzing mode)");
+
+    // The SMAP/SMEP tests read the live CR4. Run them only after KASLR
+    // and CPU protection setup, before any syscall or AP can run.
+    if let Some((mut report, rng_self_test_ok, stack_canary_from_csprng)) = pending_security {
+        report.run_post_configuration_tests();
+        if ps.profile == compliance::HardeningProfile::Secure
+            && (!report.is_secure()
+                || !rng_self_test_ok
+                || !stack_canary_from_csprng
+                || !security::kptr_strongly_seeded()
+                || !security::rng_is_ready())
+        {
+            klog_force!(
+                "[POLICY] Secure profile failed post-configuration security checks, halting"
+            );
+            panic!(
+                "Secure profile requires all security protections active (is_secure={}, rng_self_test_ok={}, stack_canary_from_csprng={}, kptr_strongly_seeded={}, rng_ready={})",
+                report.is_secure(),
+                rng_self_test_ok,
+                stack_canary_from_csprng,
+                security::kptr_strongly_seeded(),
+                security::rng_is_ready(),
+            );
+        }
+    }
 
     // Phase 6: 初始化 SYSCALL/SYSRET 快速系统调用机制
     klog_always!("[2.8/3] Initializing SYSCALL/SYSRET...");
@@ -2756,7 +2782,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     shell::init_and_run(debug_shell_opt_in);
 }
 
-#[cfg(not(test))]
+#[cfg(all(target_os = "none", not(test)))]
 #[alloc_error_handler]
 fn alloc_error_handler(layout: alloc::alloc::Layout) -> ! {
     if COUNTERS_READY.load(core::sync::atomic::Ordering::Relaxed) {
@@ -2793,7 +2819,7 @@ fn alloc_error_handler(layout: alloc::alloc::Layout) -> ! {
     }
     panic!("Allocation error: {:?}", layout);
 }
-#[cfg(not(test))]
+#[cfg(all(target_os = "none", not(test)))]
 #[cold]
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {

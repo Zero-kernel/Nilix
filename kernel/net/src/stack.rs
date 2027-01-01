@@ -19175,6 +19175,24 @@ pub(crate) fn rx_ingress_pool_if_ready_for_device(
     (*pool_domain == dma_domain).then_some(pool)
 }
 
+/// Return the outstanding buffers of a detached, domain-zero RX fixture.
+/// Never construct a pool during teardown or expose a DMA pool handle.
+pub fn recycle_synthetic_rx_stock(stocked: Vec<NetBuf>) {
+    if stocked.is_empty() {
+        return;
+    }
+    // Domain zero always maps to slot zero, independent of the registry index.
+    let pool = rx_ingress_pool_if_ready_for_device(0, 0).expect("stocked RX fixture without pool");
+    recycle_rx_stock(pool, stocked);
+}
+
+fn recycle_rx_stock(pool: &BufPool, stocked: Vec<NetBuf>) {
+    for buf in stocked {
+        // Verify provenance just as the normal completion path does.
+        let _ = pool.try_free(buf);
+    }
+}
+
 /// Restock a single device's RX ring up to the fair per-device cap while the
 /// caller already holds the per-device mutex.
 fn replenish_device_to_cap_locked(
@@ -26350,6 +26368,22 @@ mod tests {
             crate::tcp::verify_tcp_checksum(src_ip, offbox_dst, tapped_tcp),
             "transmit_eth0_with_offload_on_accept must finalize deferred TCP checksum before tap_packet_frame"
         );
+    }
+
+    #[test]
+    fn synthetic_rx_teardown_returns_all_stock_without_touching_live_buffers() {
+        let pool = BufPool::new_host_for_test(RX_BUF_POOL_SIZE);
+        let live = pool.alloc().unwrap();
+        let mut stock: Vec<_> = (0..RX_DEVICE_OUTSTANDING_CAP)
+            .map(|_| pool.alloc().unwrap())
+            .collect();
+        assert_eq!(pool.in_use(), RX_DEVICE_OUTSTANDING_CAP + 1);
+        stock.push(NetBuf::new_host_for_test(0x2000_0000));
+        recycle_rx_stock(&pool, stock);
+        assert_eq!(pool.in_use(), 1);
+        pool.free(live);
+        assert_eq!(pool.available(), pool.total());
+        assert_eq!(pool.in_use(), 0);
     }
 
     #[test]

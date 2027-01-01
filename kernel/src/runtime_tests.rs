@@ -4404,88 +4404,50 @@ impl RuntimeTest for TcpSynFloodLimitTest {
     }
 
     fn run(&self) -> TestResult {
-        use net::socket::{
-            test_dec_half_open, test_get_half_open_count, test_get_max_half_open,
-            test_reset_counters, test_try_inc_half_open,
-        };
+        use net::socket::{BoundedConnCounter, GLOBAL_MAX_HALF_OPEN};
 
-        // Reset counters to known state for test isolation
-        test_reset_counters();
-
-        // Verify initial state
-        let initial = test_get_half_open_count();
-        if initial != 0 {
-            return TestResult::Fail(String::from("Counter not reset to 0"));
+        // Exercise the production admission logic without reserving or
+        // releasing slots belonging to live listeners or accepted sockets.
+        let counter = BoundedConnCounter::new(GLOBAL_MAX_HALF_OPEN);
+        if counter.limit() == 0 || counter.count() != 0 {
+            return TestResult::Fail(String::from("Invalid initial half-open counter"));
         }
-
-        // Test 1: Basic increment should succeed
-        if !test_try_inc_half_open() {
-            return TestResult::Fail(String::from("First increment failed unexpectedly"));
-        }
-        if test_get_half_open_count() != 1 {
-            return TestResult::Fail(String::from("Counter should be 1 after increment"));
-        }
-
-        // Test 2: Multiple increments should succeed
-        for _ in 0..9 {
-            if !test_try_inc_half_open() {
-                return TestResult::Fail(String::from("Increment failed before limit"));
+        for expected in 1..=counter.limit() {
+            if !counter.try_inc() || counter.count() != expected {
+                return TestResult::Fail(String::from(
+                    "Incorrect increment within half-open limit",
+                ));
             }
         }
-        if test_get_half_open_count() != 10 {
-            return TestResult::Fail(String::from("Counter should be 10 after 10 increments"));
+        if counter.try_inc() || counter.count() != counter.limit() {
+            return TestResult::Fail(String::from("Half-open limit not enforced atomically"));
         }
-
-        // Test 3: Decrement should work
-        test_dec_half_open();
-        if test_get_half_open_count() != 9 {
-            return TestResult::Fail(String::from("Counter should be 9 after decrement"));
+        counter.dec();
+        if counter.count() != counter.limit() - 1
+            || !counter.try_inc()
+            || counter.count() != counter.limit()
+        {
+            return TestResult::Fail(String::from("Released half-open slot was not reusable"));
         }
-
-        // Test 4: Verify limit exists (GLOBAL_MAX_HALF_OPEN = 1024)
-        let max_limit = test_get_max_half_open();
-        if max_limit == 0 {
-            return TestResult::Fail(String::from(
-                "Max half-open limit is 0 - configuration error",
-            ));
-        }
-
-        // Test 5: Verify atomic behavior - set counter near limit and test rejection
-        // Reset and set to limit - 1
-        test_reset_counters();
-        for _ in 0..(max_limit - 1) {
-            let _ = test_try_inc_half_open();
-        }
-
-        // This increment should succeed (reaches limit exactly)
-        if !test_try_inc_half_open() {
-            return TestResult::Fail(String::from("Increment to exact limit failed"));
-        }
-        if test_get_half_open_count() != max_limit {
-            return TestResult::Fail(String::from("Counter should equal max limit"));
-        }
-
-        // This increment should FAIL (over limit)
-        if test_try_inc_half_open() {
-            return TestResult::Fail(String::from(
-                "R74-5 REGRESSION: Increment over limit succeeded - atomic enforcement broken",
-            ));
-        }
-
-        // Counter should still be at limit (not incremented)
-        if test_get_half_open_count() != max_limit {
-            return TestResult::Fail(String::from("Counter changed after rejected increment"));
-        }
-
-        // Cleanup: reset counters
-        test_reset_counters();
-
-        // Enhancement verified:
-        // - Atomic fetch_update correctly enforces limit
-        // - Increments rejected when at limit
-        // - Counter state unchanged after rejection
         TestResult::Pass
     }
+}
+
+#[cfg(test)]
+#[test]
+fn syn_flood_test_preserves_live_tcp_counts() {
+    use net::socket::{
+        test_get_active_conn_count, test_get_half_open_count, with_hosted_tcp_reservations,
+    };
+    let counts = || (test_get_half_open_count(), test_get_active_conn_count());
+    let baseline = counts();
+    with_hosted_tcp_reservations(|| {
+        let before = counts();
+        assert_eq!(before, (baseline.0 + 1, baseline.1 + 1));
+        assert!(TcpSynFloodLimitTest.run().is_pass());
+        assert_eq!(counts(), before);
+    });
+    assert_eq!(counts(), baseline);
 }
 
 /// Test mount namespace materialization callback
@@ -5636,9 +5598,7 @@ impl RuntimeTest for NetNsTxIsolationTest {
 /// namespace cannot be resolved.
 ///
 /// Addressing is test-local (`process_frame` takes our_mac/our_ip as
-/// parameters), so no leg interacts with the real device configuration. The
-/// only residue is one Dynamic entry for a test-reserved IP in the root
-/// cache (TTL-expired after 5 min; the IP collides with no real traffic).
+/// parameters). Remove the learned root mapping on every exit.
 struct NetNsArpIsolationTest;
 
 impl RuntimeTest for NetNsArpIsolationTest {
@@ -5654,13 +5614,15 @@ impl RuntimeTest for NetNsArpIsolationTest {
         use kernel_core::{clone_net_namespace, ROOT_NET_NAMESPACE};
         use net::{arp, EthAddr, Ipv4Addr, ProcessResult};
 
+        let _arp = ArpTestScope::new();
         let our_mac = EthAddr([0x02, 0, 0, 0, 0, 0x51]);
         let our_ip = Ipv4Addr([10, 51, 0, 1]);
         let remote_ip = Ipv4Addr([10, 51, 0, 2]);
         let remote_mac_a = EthAddr([0x02, 0, 0, 0, 0, 0x52]);
         let remote_mac_b = EthAddr([0x02, 0, 0, 0, 0, 0x53]);
         let stats = net::NetStats::new();
-        let now_ms = 7_000u64;
+        let _cleanup = RootArpDynamicCleanup { ip: remote_ip };
+        let now_ms = kernel_core::time::get_ticks();
 
         // Leg 1: root-ns ARP request for our IP produces a Reply through the
         // per-ns hook path (hooks are registered by kernel_core::init long
@@ -5842,10 +5804,8 @@ impl RuntimeTest for NetNsArpIsolationTest {
 ///     `NoMemory` drop (no panic, no cross-class spillover) and RECOVER once
 ///     the pressure is released.
 ///
-/// Clock discipline: the ARP token buckets enforce monotonic time and are
-/// shared (global backstop) across tests, so this test's fake clocks
-/// (60s / 120s) deliberately sit ABOVE `netns_arp_isolation`'s (7s) and one
-/// refill window apart from each other.
+/// Fixed clocks are one refill window apart within the test. The clock
+/// guard resets the shared backstop before background RX resumes.
 struct NetNsArpExhaustionTest;
 
 impl RuntimeTest for NetNsArpExhaustionTest {
@@ -5861,6 +5821,7 @@ impl RuntimeTest for NetNsArpExhaustionTest {
         use kernel_core::{clone_net_namespace, ROOT_NET_NAMESPACE};
         use net::{arp, EthAddr, Ipv4Addr, ProcessResult};
 
+        let _arp = ArpTestScope::new();
         let our_mac = EthAddr([0x02, 0, 0, 0, 0, 0x61]);
         let our_ip = Ipv4Addr([10, 61, 0, 1]);
         let remote_ip = Ipv4Addr([10, 61, 0, 2]);
@@ -6048,15 +6009,13 @@ impl RuntimeTest for NetNsArpSubbudgetTest {
         use kernel_core::{clone_net_namespace, ROOT_NET_NAMESPACE};
         use net::{arp, EthAddr, Ipv4Addr, ProcessResult};
 
+        let _arp = ArpTestScope::new();
         let our_mac = EthAddr([0x02, 0, 0, 0, 0, 0x71]);
         let our_ip = Ipv4Addr([10, 71, 0, 1]);
         let remote_ip = Ipv4Addr([10, 71, 0, 2]);
         let remote_mac = EthAddr([0x02, 0, 0, 0, 0, 0x72]);
         let stats = net::NetStats::new();
-        // 200s: strictly after every earlier ARP test tick (7s / 60s / 120s).
-        // The ARP TokenBuckets enforce monotonic time and the global RX
-        // backstop is SHARED across tests — by 200s it has refilled to cap,
-        // so only admission (never rate limiting) can drop frames here.
+        // Hold the clock fixed while exercising admission in both children.
         let now_ms = 200_000u64;
 
         let reply = arp::build_arp_reply(remote_mac, remote_ip, our_mac, our_ip);
@@ -6331,9 +6290,6 @@ impl RuntimeTest for NetNsArpSubbudgetTest {
 /// Sends 101 same-tick ARP requests that would trigger replies, exhausting
 /// the per-cache TX token bucket (burst 40, rate 20 PPS). At least one
 /// request must be dropped `RateLimited` without corrupting the cache.
-///
-/// Clock discipline: 250 000 ms (above the 200 000 ms watermark from
-/// `netns_arp_subbudget`).
 struct NetNsArpTxLimiterTest;
 
 impl RuntimeTest for NetNsArpTxLimiterTest {
@@ -6349,6 +6305,7 @@ impl RuntimeTest for NetNsArpTxLimiterTest {
         use kernel_core::{clone_net_namespace, ROOT_NET_NAMESPACE};
         use net::{arp, EthAddr, Ipv4Addr, ProcessResult};
 
+        let _arp = ArpTestScope::new();
         let our_mac = EthAddr([0x02, 0, 0, 0, 0, 0x71]);
         let our_ip = Ipv4Addr([10, 71, 0, 1]);
         let remote_ip = Ipv4Addr([10, 71, 0, 2]);
@@ -6372,9 +6329,8 @@ impl RuntimeTest for NetNsArpTxLimiterTest {
             return TestResult::Fail(String::from("ARP request frame admission failed"));
         }
 
-        // 101 same-tick requests. Both TX buckets (per-cache + global) are
-        // at burst cap 40 here (nothing TX-heavy ran since 7s; refilled by
-        // 250s), while the RX buckets hold 100 — so the FIRST RateLimited
+        // 101 same-tick requests. The fresh per-cache TX bucket holds 40
+        // while the RX bucket holds 100, so the FIRST RateLimited
         // must come from the TX limiter, and replied can never exceed 40.
         let now_ms = 250_000u64;
         let mut replied = 0u32;
@@ -6447,8 +6403,6 @@ impl RuntimeTest for NetNsArpTxLimiterTest {
 /// dynamic entry when the cache reaches `max_entries`. Fills the cache to
 /// its limit (default 256), then inserts one more dynamic entry — the
 /// oldest dynamic entry must be evicted, and the new entry must be visible.
-///
-/// Clock discipline: 300 000 ms (above 250 000 ms from TX-limiter test).
 struct NetNsArpLruEvictionTest;
 
 impl RuntimeTest for NetNsArpLruEvictionTest {
@@ -6464,6 +6418,7 @@ impl RuntimeTest for NetNsArpLruEvictionTest {
         use kernel_core::{clone_net_namespace, ROOT_NET_NAMESPACE};
         use net::{arp, EthAddr, Ipv4Addr, ProcessResult};
 
+        let _arp = ArpTestScope::new();
         let our_mac = EthAddr([0x02, 0, 0, 0, 0, 0x81]);
         let our_ip = Ipv4Addr([10, 81, 0, 1]);
         let stats = net::NetStats::new();
@@ -6626,10 +6581,7 @@ impl RuntimeTest for NetNsArpLruEvictionTest {
 ///    (default-deny fires) — the egress firewall evaluated the child's
 ///    OWN identity, closing the borrowed-root-identity class.
 ///
-/// Clock: only direct cache inserts (never `process_frame`), so the global
-/// ARP token buckets never tick — the 305 300 fake-clock watermark is
-/// unaffected; the planted entry uses 360 000 to respect the monotonic
-/// ordering discipline anyway, and it is flushed before the real-tick
+/// The direct insert in the child is flushed before the real-tick
 /// gateway seed from leg 7's sends can share the cache.
 struct NetNsConfigIsolationTest;
 
@@ -7180,7 +7132,7 @@ impl RuntimeTest for NetNsConfigIsolationTest {
 ///    (fail-closed downstream at the TX ownership gate).
 ///
 /// Clock: direct cache inserts only (no `process_frame`) — ARP token
-/// buckets never tick; plants use ≥360 000 per the watermark discipline.
+/// buckets never tick.
 /// `resolve_dst_mac` reads real ticks internally: `saturating_sub` makes
 /// future-stamped plants simply "fresh", never stale.
 struct NetNsRoutingTest;
@@ -7464,17 +7416,31 @@ struct RxIngressTestShared {
     error_arm: bool,
 }
 
-/// The registry has no removal API, so the device (and this shared state)
-/// lives for the kernel's lifetime; a re-run of the suite reuses both.
-static RX_INGRESS_TEST_SHARED: spin::Once<alloc::sync::Arc<spin::Mutex<RxIngressTestShared>>> =
-    spin::Once::new();
-
 /// Deterministic `NetDevice` for gating the RX ingress loop: yields exactly
 /// the frames the test plants, in FIFO order. TX-inert by contract — ingress
 /// replies are attributed to the root namespace and egress via the TX
 /// resolver's device ("eth0"), so any transmit landing here is a regression.
 struct SyntheticRxDevice {
     shared: alloc::sync::Arc<spin::Mutex<RxIngressTestShared>>,
+}
+
+impl SyntheticRxDevice {
+    fn register(
+        quiesced: &net::RxIngressQuiesceGuard,
+    ) -> Result<(Arc<spin::Mutex<RxIngressTestShared>>, net::RxTestDevice<'_>), TestResult> {
+        let shared = Arc::new(spin::Mutex::new(RxIngressTestShared {
+            frames: alloc::collections::VecDeque::new(),
+            error_arm: false,
+        }));
+        let device = net::register_rx_test_device(
+            quiesced,
+            Self {
+                shared: shared.clone(),
+            },
+        )
+        .map_err(|e| TestResult::Fail(alloc::format!("rxtest0 registration failed: {:?}", e)))?;
+        Ok((shared, device))
+    }
 }
 
 impl net::NetDevice for SyntheticRxDevice {
@@ -7584,6 +7550,33 @@ impl net::NetDevice for SyntheticRxDevice {
     fn handle_interrupt(&mut self) {}
 }
 
+#[cfg(test)]
+#[test]
+fn synthetic_rx_registrations_are_scoped_on_early_return() {
+    fn early_return(quiesced: &net::RxIngressQuiesceGuard) -> Result<(), TestResult> {
+        let (_shared, _rx) = SyntheticRxDevice::register(quiesced)?;
+        let _pool = net::register_rx_test_device(
+            quiesced,
+            SyntheticPooledRxDevice {
+                shared: Arc::new(spin::Mutex::new(RxPoolTestShared {
+                    planted: alloc::collections::VecDeque::new(),
+                    stocked: Vec::new(),
+                })),
+            },
+        )
+        .unwrap();
+        assert!(net::device_index("rxpool0").is_some());
+        assert!(net::device_index("rxtest0").is_some());
+        Err(TestResult::Fail(String::from("injected")))
+    }
+    let quiesced = net::quiesce_rx_ingress_background();
+    let count = net::device_count();
+    assert!(matches!(early_return(&quiesced), Err(TestResult::Fail(msg)) if msg == "injected"));
+    assert_eq!(net::device_count(), count);
+    assert!(net::device_index("rxpool0").is_none());
+    assert!(net::device_index("rxtest0").is_none());
+}
+
 /// RX-INGRESS: deterministic gating of the bounded RX
 /// ingress loop through a synthetic device registered in the REAL registry —
 /// the loop's device enumeration, budget accounting, per-frame processing,
@@ -7597,16 +7590,7 @@ impl net::NetDevice for SyntheticRxDevice {
 /// test entry: the synthetic device fully determines every filtered poll
 /// outcome, and `processed` asserts stay EXACT. Background polls are
 /// quiesced for the test's whole body: idle-loop `schedule()` on any CPU
-/// otherwise drives the throttled drain, and a background steal would
-/// process planted frames at the REAL clock against this test's fake clocks
-/// (learning entries that then look expired, and advancing shared ARP token
-/// buckets).
-///
-/// Clock discipline: ARP token buckets enforce monotonic time and the ARP
-/// clock watermark before this test is 360_000 — this test uses
-/// 420_000..=420_500. The NEXT ARP test must use now_ms >= 480_000 (the
-/// SLIRP round-trip test consumes 480_000..=486_400 with a pass-advancing
-/// base; see NetNsRxEth0SlirpTest).
+/// otherwise drives the throttled drain and could steal a planted frame.
 struct NetNsRxIngressTest;
 
 impl NetNsRxIngressTest {
@@ -7644,7 +7628,7 @@ impl RuntimeTest for NetNsRxIngressTest {
 
         // Quiesce background RX polling for the whole test body (RAII-scoped,
         // and a barrier: no in-flight background poll survives this call).
-        let _quiesce = net::quiesce_rx_ingress_background();
+        let _arp = ArpTestScope::new();
 
         // Leg 0: preconditions. QEMU virtio-net registers eth0 under `make
         // test`; the reply-TX leg egresses through it.
@@ -7668,24 +7652,10 @@ impl RuntimeTest for NetNsRxIngressTest {
             ));
         }
 
-        let shared = RX_INGRESS_TEST_SHARED
-            .call_once(|| {
-                alloc::sync::Arc::new(spin::Mutex::new(RxIngressTestShared {
-                    frames: alloc::collections::VecDeque::new(),
-                    error_arm: false,
-                }))
-            })
-            .clone();
-        if net::device_index("rxtest0").is_none() {
-            if let Err(e) = net::register_device(SyntheticRxDevice {
-                shared: shared.clone(),
-            }) {
-                return TestResult::Fail(alloc::format!(
-                    "leg 0: synthetic device registration failed: {:?}",
-                    e
-                ));
-            }
-        }
+        let (shared, _rx_device) = match SyntheticRxDevice::register(&_arp.quiesced) {
+            Ok(fixture) => fixture,
+            Err(fail) => return fail,
+        };
         let plant = |bytes: Vec<u8>| shared.lock().frames.push_back(bytes);
 
         // Neighbor fixtures on the root subnet: dodge our_ip, the gateway
@@ -7713,6 +7683,8 @@ impl RuntimeTest for NetNsRxIngressTest {
         let neighbor_mac = EthAddr([0x02, 0x00, 0x00, 0x00, 0xa2, 0x4d]);
         let requester_mac = EthAddr([0x02, 0x00, 0x00, 0x00, 0xa2, 0x4e]);
 
+        let _neighbor_cleanup = RootArpDynamicCleanup { ip: neighbor_ip };
+        let _requester_cleanup = RootArpDynamicCleanup { ip: requester_ip };
         let c0 = net::rx_ingress_counters();
         let ingress_stats = net::rx_ingress_net_stats();
 
@@ -7720,7 +7692,7 @@ impl RuntimeTest for NetNsRxIngressTest {
         // addressed to the real root identity is popped from the synthetic
         // device, processed as root (v1 attribution), and learned into ROOT's
         // per-ns cache. R65-7 context: replies addressed to us may learn.
-        let now1 = 420_000u64;
+        let now1 = kernel_core::time::get_ticks();
         if let Some(ns) = kernel_core::net_namespace::lookup_net_ns(0) {
             ns.arp_cache()
                 .lock()
@@ -7754,7 +7726,7 @@ impl RuntimeTest for NetNsRxIngressTest {
         // build a reply and transmit it through the namespace-gated prepared-
         // reply path onto eth0 (observed as exactly one driver enqueue).
         // The REQUESTER's mapping must NOT be learned.
-        let now2 = 420_100u64;
+        let now2 = kernel_core::time::get_ticks();
         let req = arp::build_arp_request(requester_mac, requester_ip, cfg.our_ip);
         if req.is_empty() {
             return TestResult::Fail(String::from("leg 2: ARP request frame admission failed"));
@@ -7800,7 +7772,7 @@ impl RuntimeTest for NetNsRxIngressTest {
         // protocol-layer ledger, never wedging the loop. With budget == 1 the
         // poll consumes its entire budget, so the (documented, conservative)
         // budget_exhausted counter ticks even though the queue is now empty.
-        let now3 = 420_200u64;
+        let now3 = kernel_core::time::get_ticks();
         let net_rx_errors_before = ingress_stats.rx_errors.load(Ordering::Relaxed);
         let exhausted_before = net::rx_ingress_counters().budget_exhausted;
         plant(alloc::vec![0u8; 10]);
@@ -7827,7 +7799,7 @@ impl RuntimeTest for NetNsRxIngressTest {
 
         // Leg 4: budget exhaustion leaves excess frames QUEUED (not dropped);
         // a second drain finishes the backlog without re-ticking exhaustion.
-        let now4 = 420_300u64;
+        let now4 = kernel_core::time::get_ticks();
         let fixtures = [
             (
                 Ipv4Addr([neighbor[0], neighbor[1], neighbor[2], 0x51]),
@@ -7842,6 +7814,7 @@ impl RuntimeTest for NetNsRxIngressTest {
                 EthAddr([0x02, 0, 0, 0, 0xa2, 0x53]),
             ),
         ];
+        let _fixture_cleanup = fixtures.map(|(ip, _)| RootArpDynamicCleanup { ip });
         for (ip, mac) in fixtures.iter() {
             if let Some(ns) = kernel_core::net_namespace::lookup_net_ns(0) {
                 ns.arp_cache().lock().record_solicited_request(*ip, now4);
@@ -7896,7 +7869,7 @@ impl RuntimeTest for NetNsRxIngressTest {
 
         // Leg 5: a device receive() error is counted once and bounded — the
         // loop moves on (no spin, no wedge) and the next poll is clean.
-        let now5 = 420_400u64;
+        let now5 = kernel_core::time::get_ticks();
         let rx_errors_before = net::rx_ingress_counters().rx_errors;
         shared.lock().error_arm = true;
         let processed = net::rx_ingress_poll_filtered(now5, 8, &["rxtest0"]);
@@ -7921,7 +7894,7 @@ impl RuntimeTest for NetNsRxIngressTest {
         // Leg 6: the quiesce guard gates the THROTTLED background entry (the
         // production drain site) but not explicit polls — a planted frame
         // survives a throttled call and drains explicitly.
-        let now6 = 420_500u64;
+        let now6 = kernel_core::time::get_ticks();
         let frame = arp::build_arp_reply(neighbor_mac, neighbor_ip, cfg.our_mac, cfg.our_ip);
         if frame.is_empty() {
             return TestResult::Fail(String::from("leg 6: ARP reply frame admission failed"));
@@ -7944,8 +7917,8 @@ impl RuntimeTest for NetNsRxIngressTest {
         // must never have fired (hooks + root config were present throughout;
         // every reply enqueue succeeded — those two arms are untestable in
         // this harness in the FIRING direction, so zero-delta is the test).
-        // The device queue ends EMPTY, so the re-enabled background poll
-        // (guard drop) finds only inert devices.
+        // The registration guard removes the synthetic device before the
+        // background poll is re-enabled.
         let c1 = net::rx_ingress_counters();
         if c1.owner_unavailable_skips != c0.owner_unavailable_skips {
             return TestResult::Fail(String::from(
@@ -7976,17 +7949,21 @@ struct RxPoolTestShared {
     stocked: Vec<net::NetBuf>,
 }
 
-/// Same lifetime story as `RX_INGRESS_TEST_SHARED`: the registry has no
-/// removal, so the device and this state live for the kernel's lifetime.
-static RX_POOL_TEST_SHARED: spin::Once<alloc::sync::Arc<spin::Mutex<RxPoolTestShared>>> =
-    spin::Once::new();
-
 /// Deterministic pool-origin `NetDevice`: the ingress loop stocks it from the
 /// shared pool (`replenish_to_cap`), `receive()` fills one stocked buffer per
 /// planted payload, and the loop's `try_free` sends the buffer home — the
 /// exact lifecycle eth0 exercises, minus the hardware. TX-inert by contract.
 struct SyntheticPooledRxDevice {
     shared: alloc::sync::Arc<spin::Mutex<RxPoolTestShared>>,
+}
+
+// Removing the scoped registration drops the device before background
+// polling resumes, even when a test leg fails partway through stocking.
+impl Drop for SyntheticPooledRxDevice {
+    fn drop(&mut self) {
+        let stocked = core::mem::take(&mut self.shared.lock().stocked);
+        net::stack::recycle_synthetic_rx_stock(stocked);
+    }
 }
 
 impl net::NetDevice for SyntheticPooledRxDevice {
@@ -8106,7 +8083,7 @@ impl net::NetDevice for SyntheticPooledRxDevice {
 /// deltas are therefore exactly the synthetic devices' doing.
 ///
 /// Clock: non-ARP garbage frames only — no ARP/ICMP token bucket contact, so
-/// small fixed fake clocks are safe regardless of the ARP watermark.
+/// fixed timestamps cannot advance an ARP limiter.
 struct NetNsRxPoolLifecycleTest;
 
 impl RuntimeTest for NetNsRxPoolLifecycleTest {
@@ -8129,44 +8106,29 @@ impl RuntimeTest for NetNsRxPoolLifecycleTest {
             ));
         }
 
-        // Leg 0: devices (idempotent — the registry has no removal API).
-        let pool_shared = RX_POOL_TEST_SHARED
-            .call_once(|| {
-                alloc::sync::Arc::new(spin::Mutex::new(RxPoolTestShared {
-                    planted: alloc::collections::VecDeque::new(),
-                    stocked: Vec::new(),
-                }))
-            })
-            .clone();
-        if net::device_index("rxpool0").is_none() {
-            if let Err(e) = net::register_device(SyntheticPooledRxDevice {
+        // Only explicit filtered polls run while the guard is held. Capture
+        // the actual live NIC usage, which need not be zero.
+        let pool_stats = net::rx_ingress_pool_stats;
+        let live_in_use = pool_stats().map_or(0, |s| s.in_use);
+        let pool_shared = Arc::new(spin::Mutex::new(RxPoolTestShared {
+            planted: alloc::collections::VecDeque::new(),
+            stocked: Vec::new(),
+        }));
+        let pool_device = match net::register_rx_test_device(
+            &_quiesce,
+            SyntheticPooledRxDevice {
                 shared: pool_shared.clone(),
-            }) {
-                return TestResult::Fail(alloc::format!(
-                    "leg 0: rxpool0 registration failed: {:?}",
-                    e
-                ));
+            },
+        ) {
+            Ok(device) => device,
+            Err(e) => {
+                return TestResult::Fail(alloc::format!("rxpool0 registration failed: {:?}", e))
             }
-        }
-        let rx_shared = RX_INGRESS_TEST_SHARED
-            .call_once(|| {
-                alloc::sync::Arc::new(spin::Mutex::new(RxIngressTestShared {
-                    frames: alloc::collections::VecDeque::new(),
-                    error_arm: false,
-                }))
-            })
-            .clone();
-        if net::device_index("rxtest0").is_none() {
-            if let Err(e) = net::register_device(SyntheticRxDevice {
-                shared: rx_shared.clone(),
-            }) {
-                return TestResult::Fail(alloc::format!(
-                    "leg 0: rxtest0 registration failed: {:?}",
-                    e
-                ));
-            }
-        }
-        let pool_stats = || net::rx_ingress_pool_stats();
+        };
+        let (rx_shared, rx_device) = match SyntheticRxDevice::register(&_quiesce) {
+            Ok(fixture) => fixture,
+            Err(fail) => return fail,
+        };
 
         // Leg 1: stock-to-cap. The filtered poll installs the pool
         // (full-or-retry) and replenishes rxpool0 to the cap.
@@ -8298,6 +8260,24 @@ impl RuntimeTest for NetNsRxPoolLifecycleTest {
             return TestResult::Fail(String::from("leg 4: parity broken"));
         }
 
+        // Exercise the same teardown that guards all early returns. Check
+        // the ledger while eth0 is still quiesced.
+        drop(rx_device);
+        drop(pool_device);
+        if net::device_index("rxtest0").is_some()
+            || net::device_index("rxpool0").is_some()
+            || !pool_shared.lock().stocked.is_empty()
+            || !pool_stats()
+                .is_some_and(|s| s.in_use == live_in_use && s.available + s.in_use == s.total)
+        {
+            return TestResult::Fail(String::from(
+                "synthetic RX teardown leaked devices or buffers",
+            ));
+        }
+        klog_always!(
+            "rxtest0/rxpool0 removed, {} RX buffers returned, 0 leaked",
+            stocked
+        );
         TestResult::Pass
     }
 }
@@ -8306,54 +8286,98 @@ impl RuntimeTest for NetNsRxPoolLifecycleTest {
 // eth0 SLIRP RX Round-Trip (netns_rx_eth0_slirp) — GATING
 // ============================================================================
 
-/// Shared pass-advancing fake-clock allocator for EVERY fixed-clock ARP
-/// test beyond the 480_000 watermark: the global ARP token buckets are
-/// monotonic and shared, so each test — and each suite pass — must claim a
-/// FRESH clock window. Two INDEPENDENT pass-advancing bases would collide
-/// across suite passes (pass 2 of one test regressing below pass 1's usage
-/// of the other → fail-closed rate-limit drops); one allocator hands out
-/// strictly increasing 60_000 ms stripes in DRAW order, registration-
-/// agnostic. The first stripe is also anchored at current boot time so a
-/// long-running kernel cannot make a synthetic learn immediately stale to a
-/// real-clock pending drain. Each drawer may claim at most
-/// [base, base + 59_999].
-static ARP_TEST_CLOCK_BASE: core::sync::atomic::AtomicU64 =
-    core::sync::atomic::AtomicU64::new(480_000);
+/// ARP tests share global token buckets, including tests using only child
+/// caches. Stop background RX before introducing fixed timestamps and reset
+/// the root and global limiters before releasing it, even on early failure.
+/// Scope this to each test so single-test runs have the same cleanup.
+struct ArpTestScope {
+    quiesced: net::RxIngressQuiesceGuard,
+}
 
-fn alloc_arp_test_clock_window() -> u64 {
-    use core::sync::atomic::Ordering;
+impl ArpTestScope {
+    fn new() -> Self {
+        let scope = Self {
+            quiesced: net::quiesce_rx_ingress_background(),
+        };
+        // Some fixtures start at a fixed timestamp below current uptime.
+        scope.reset_limiters();
+        scope
+    }
 
-    let real_floor = kernel_core::time::get_ticks();
-    let mut observed = ARP_TEST_CLOCK_BASE.load(Ordering::Relaxed);
-    loop {
-        let base = observed.max(real_floor);
-        let next = base.saturating_add(60_000);
-        match ARP_TEST_CLOCK_BASE.compare_exchange_weak(
-            observed,
-            next,
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        ) {
-            Ok(_) => return base,
-            Err(current) => observed = current,
-        }
+    fn reset_limiters(&self) {
+        kernel_core::ROOT_NET_NAMESPACE
+            .arp_cache()
+            .lock()
+            .reset_selftest_limiters(&self.quiesced);
     }
 }
 
-/// RAII cleanup: a learned probe-target entry must not outlive its test.
-/// The routing test's root regression leg asserts 10.0.2.3 resolves via the
-/// GATEWAY (an on-link cache MISS) — a retained dynamic entry would silently
-/// change that leg's meaning on a suite re-run. Used by the SLIRP round-trip
-/// test (10.0.2.3) and the ARP probe-TX test (its per-pass targets).
+impl Drop for ArpTestScope {
+    fn drop(&mut self) {
+        self.reset_limiters();
+    }
+}
+
+/// Forget a fixture's dynamic mapping and probe claims on every exit.
+/// Keep static seeds intact. In particular, a later routing test expects
+/// the SLIRP DNS host (10.0.2.3) to be an on-link cache miss.
 struct RootArpDynamicCleanup {
     ip: net::Ipv4Addr,
 }
 
 impl Drop for RootArpDynamicCleanup {
     fn drop(&mut self) {
-        if let Some(ns) = kernel_core::net_namespace::lookup_net_ns(0) {
-            ns.arp_cache().lock().remove_dynamic(self.ip);
+        kernel_core::ROOT_NET_NAMESPACE
+            .arp_cache()
+            .lock()
+            .remove_dynamic(self.ip);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn arp_scope_removes_fixture_state_and_accepts_boot_ticks_again() {
+    use net::arp::{
+        ArpEntryKind, ARP_EXPECTED_REPLY_RX_RATE_LIMITER, ARP_PROBE_RATE_LIMITER,
+        ARP_RX_RATE_LIMITER, ARP_TX_RATE_LIMITER,
+    };
+    use net::{EthAddr, Ipv4Addr};
+
+    mm::publish_heap_budgets();
+    // Also reset the tokens consumed by the final assertions.
+    let _outer = ArpTestScope::new();
+    let root = kernel_core::ROOT_NET_NAMESPACE.arp_cache();
+    let ip = Ipv4Addr([10, 51, 0, 2]);
+    let mac = EthAddr([0x02, 0, 0, 0, 0, 0x52]);
+    let limiters = [
+        &ARP_RX_RATE_LIMITER,
+        &ARP_EXPECTED_REPLY_RX_RATE_LIMITER,
+        &ARP_TX_RATE_LIMITER,
+        &ARP_PROBE_RATE_LIMITER,
+    ];
+    let future = 480_000;
+    {
+        let _arp = ArpTestScope::new();
+        let _cleanup = RootArpDynamicCleanup { ip };
+        let mut cache = root.lock();
+        cache.record_solicited_request(ip, future);
+        cache
+            .insert(ip, mac, ArpEntryKind::Dynamic, future)
+            .unwrap();
+        assert!(cache.has_solicited_claim(ip, future));
+        assert!(cache.reply_rx_rate_limiter.allow(future));
+        for bucket in limiters {
+            assert!(bucket.allow(future));
+            assert!(!bucket.allow(1));
         }
+    }
+    let cache = root.lock();
+    assert!(cache.lookup(ip, 1).is_none());
+    assert!(!cache.has_solicited_claim(ip, future));
+    assert!(cache.lookup(ip, future).is_none());
+    assert!(cache.reply_rx_rate_limiter.allow(1));
+    for bucket in limiters {
+        assert!(bucket.allow(1));
     }
 }
 
@@ -8379,21 +8403,9 @@ impl Drop for RootPendingFrameCleanup {
 /// from live virtio RX descriptors, and the root cache learns the mapping.
 /// This is the first packet the kernel has ever RECEIVED from outside.
 ///
-/// Quiesce is MANDATORY here, not a nicety: a background steal would process
-/// the reply at the REAL clock, which the monotonic ARP buckets (advanced to
-/// fake ~486k by earlier tests) rate-limit into a silent drop — the reply
-/// must be consumed by this test's own fake-clock polls.
-///
-/// Probe target = 10.0.2.3 (SLIRP's DNS host), NOT the gateway: the gateway
-/// mapping is a STATIC seed the cache correctly refuses to overwrite, so a
-/// gateway probe would be learn-invisible. Rerun safety: pass-advancing
-/// clock base + delta asserts (TX enqueue AND rx-reply-processed must BOTH
-/// move) + RAII un-learn of the probe target.
-///
-/// Clock: draws one 60_000 ms stripe per pass from the SHARED allocator
-/// (`alloc_arp_test_clock_window`, first stripe 480_000) and claims
-/// [base, base + 6_400] of it. Every fixed-clock ARP test MUST draw from
-/// the same allocator — see its doc for the cross-test collision analysis.
+/// Use real boot ticks when polling the live NIC. Keep background RX
+/// quiesced so it cannot consume the reply before the explicit poll. The
+/// SLIRP DNS host is dynamic, unlike the gateway's protected static seed.
 struct NetNsRxEth0SlirpTest;
 
 impl RuntimeTest for NetNsRxEth0SlirpTest {
@@ -8409,7 +8421,7 @@ impl RuntimeTest for NetNsRxEth0SlirpTest {
         use core::sync::atomic::Ordering;
         use net::Ipv4Addr;
 
-        let _quiesce = net::quiesce_rx_ingress_background();
+        let _arp = ArpTestScope::new();
 
         if net::device_index("eth0").is_none() {
             return TestResult::Deferred(String::from(
@@ -8437,7 +8449,7 @@ impl RuntimeTest for NetNsRxEth0SlirpTest {
             return TestResult::Fail(String::from("fixture collision: our_ip is 10.0.2.3"));
         }
 
-        let base = alloc_arp_test_clock_window();
+        let base = kernel_core::time::get_ticks();
         let _cleanup = RootArpDynamicCleanup { ip: dns_ip };
 
         // Prime: one UNFILTERED poll installs the pool (full-or-retry),
@@ -8469,7 +8481,7 @@ impl RuntimeTest for NetNsRxEth0SlirpTest {
             }
         };
         for attempt in 0..64u64 {
-            let now = base + 100 + attempt * 100;
+            let now = kernel_core::time::get_ticks();
             final_now = now;
             if let Some(probe) = pending.take() {
                 match net::transmit_prepared_reply(probe, now, ingress_stats) {
@@ -8546,12 +8558,6 @@ impl RuntimeTest for NetNsRxEth0SlirpTest {
 // D3 ARP REQUEST-TX v1 (netns_arp_probe_tx)
 // ============================================================================
 
-/// Per-boot pass counter for the probe test's LIVE-leg targets: the ROOT
-/// cache's probe ring and probe buckets run on the REAL clock and persist
-/// across suite passes, so each pass probes FRESH on-link IPs (a repeated
-/// target would be interval-suppressed by the previous pass's ring claim).
-static ARP_PROBE_TEST_PASS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-
 /// RAII restore of the ROOT firewall table to the pristine default set —
 /// the probe test appends one port-scoped accept for its fixture sends
 /// (the defaults do not admit arbitrary UDP; tx-isolation leg-5 lesson),
@@ -8575,7 +8581,7 @@ impl Drop for RootFwRestore {
 /// `ArpCache` at fixed clocks (its ring and per-cache bucket are instance
 /// state — nothing global is touched, so the fixed clocks poison no shared
 /// bucket). The LIVE legs then prove the production wiring end-to-end with
-/// delta asserts: real clock, per-pass-fresh targets, background RX
+/// delta asserts: real clock, scoped probe targets, background RX
 /// quiesced for the whole body (planted/unsolicited replies must not be
 /// processed between legs; explicit filtered polls are unaffected).
 struct NetNsArpProbeTxTest;
@@ -8593,7 +8599,7 @@ impl RuntimeTest for NetNsArpProbeTxTest {
         use core::sync::atomic::Ordering;
         use net::{arp, EthAddr, FirewallAction, FirewallRule, Ipv4Addr, PortRange};
 
-        let _quiesce = net::quiesce_rx_ingress_background();
+        let _arp = ArpTestScope::new();
 
         // ---- Leg A: deterministic admission semantics (standalone cache,
         // fixed clocks; the exact token ledger is asserted in comments).
@@ -8684,20 +8690,19 @@ impl RuntimeTest for NetNsArpProbeTxTest {
 
         // On-link fixture targets: our_ip with a swapped last octet (the
         // ingress test's derivation), collision-dodged against our own and
-        // the gateway's addresses. Per-pass-fresh for the single-probe legs.
-        let pass = ARP_PROBE_TEST_PASS.fetch_add(1, Ordering::Relaxed);
+        // the gateway's addresses. Each attempt retires its probe claim.
         let fixture = |octet: u8| -> Ipv4Addr {
             let mut o = cfg.our_ip.octets();
             o[3] = octet;
             Ipv4Addr(o)
         };
-        let mut octet = 160 + (pass % 24) as u8;
+        let mut octet = 160;
         for _ in 0..3 {
             let candidate = fixture(octet);
             if candidate != cfg.our_ip && candidate != cfg.gateway_ip {
                 break;
             }
-            octet = 160 + ((octet - 160 + 1) % 24);
+            octet += 1;
         }
         let target = fixture(octet);
         if target == cfg.our_ip || target == cfg.gateway_ip {
@@ -8757,8 +8762,7 @@ impl RuntimeTest for NetNsArpProbeTxTest {
 
         // ---- Leg B: one on-link-miss send emits data + probe (exactly 2
         // enqueues under quiesce) and meters one fallback. The live probe
-        // buckets are REAL-CLOCK state persisting across suite passes (a
-        // prior pass's leg E drains them; refill is 8 pps), so this leg
+        // buckets use real time (refill is 8 pps), so this leg
         // retries against PER-ATTEMPT-FRESH targets with a bounded
         // real-clock refill backoff instead of assuming headroom (Codex
         // round-27/28 F5). Every
@@ -8767,7 +8771,7 @@ impl RuntimeTest for NetNsArpProbeTxTest {
         // success) OR a bucket denied (+1 limited, 1 enqueue — the data
         // frame still egressed; wait for refill and retry).
         let (_, _, _, fail0) = probe_counters();
-        let mut probed_target: Option<Ipv4Addr> = None;
+        let mut probed_target = None;
         for attempt in 0..8u8 {
             let dst = if attempt == 0 {
                 target
@@ -8778,6 +8782,7 @@ impl RuntimeTest for NetNsArpProbeTxTest {
             if dst == cfg.our_ip || dst == cfg.gateway_ip {
                 continue;
             }
+            let cleanup = RootArpDynamicCleanup { ip: dst };
             let (sent_a, dup_a, lim_a, _) = probe_counters();
             let parked_a = kernel_core::net_namespace::lookup_net_ns(0)
                 .map(|ns| ns.arp_cache().lock().pending_frame_count())
@@ -8809,7 +8814,7 @@ impl RuntimeTest for NetNsArpProbeTxTest {
             }
             let enq = NetNsRxIngressTest::enq_delta(&sa, &sb);
             if sent_b == sent_a + 1 && lim_b == lim_a && enq == 1 {
-                probed_target = Some(dst);
+                probed_target = Some(cleanup);
                 break;
             }
             if sent_b == sent_a && lim_b == lim_a + 1 && enq == 0 {
@@ -8839,7 +8844,7 @@ impl RuntimeTest for NetNsArpProbeTxTest {
                 enq
             ));
         }
-        let Some(target) = probed_target else {
+        let Some(probed_target) = probed_target else {
             let (s, d, l, f) = probe_counters();
             return TestResult::Fail(alloc::format!(
                 "leg B: no probe emitted within 8 fresh-target attempts \
@@ -8850,7 +8855,7 @@ impl RuntimeTest for NetNsArpProbeTxTest {
                 f
             ));
         };
-        let _cleanup = RootArpDynamicCleanup { ip: target };
+        let target = probed_target.ip;
         // Post-success baselines for leg C (nothing runs in between).
         let (sent1, dup1, _, _) = probe_counters();
         let parked1 = kernel_core::net_namespace::lookup_net_ns(0)
@@ -8900,40 +8905,23 @@ impl RuntimeTest for NetNsArpProbeTxTest {
 
         // ---- Leg D: a learned reply retires probe AND fallback for the
         // target. Planted on the synthetic RX device and pulled through the
-        // capability-narrowed ingress poll at a fresh allocator stripe.
-        let shared = RX_INGRESS_TEST_SHARED
-            .call_once(|| {
-                alloc::sync::Arc::new(spin::Mutex::new(RxIngressTestShared {
-                    frames: alloc::collections::VecDeque::new(),
-                    error_arm: false,
-                }))
-            })
-            .clone();
-        if net::device_index("rxtest0").is_none() {
-            if let Err(e) = net::register_device(SyntheticRxDevice {
-                shared: shared.clone(),
-            }) {
-                return TestResult::Fail(alloc::format!(
-                    "leg D: synthetic device registration failed: {:?}",
-                    e
-                ));
-            }
-        }
+        // capability-narrowed ingress poll at real boot time.
+        let (shared, _rx_device) = match SyntheticRxDevice::register(&_arp.quiesced) {
+            Ok(fixture) => fixture,
+            Err(fail) => return fail,
+        };
         let neighbor_mac = EthAddr([0x02, 0x00, 0x00, 0x00, 0xa7, target.octets()[3]]);
         let reply = arp::build_arp_reply(neighbor_mac, target, cfg.our_mac, cfg.our_ip);
         if reply.is_empty() {
             return TestResult::Fail(String::from("leg D: ARP reply frame admission failed"));
         }
         shared.lock().frames.push_back(reply.to_vec());
-        // Shared ARP RX buckets were advanced by earlier fixed-clock tests;
-        // their fail-closed monotonic contract rejects real boot ticks here.
-        // The ingress drain independently uses the canonical parking clock.
         let root_retx_before = match kernel_core::net_namespace::lookup_net_ns(0) {
             Some(ns) => ns.arp_cache().lock().pending_frame_counters().retransmitted,
             None => return TestResult::Fail(String::from("leg D: ROOT namespace disappeared")),
         };
         let (sent_before_learn, _, _, _) = probe_counters();
-        let arp_now_ms = alloc_arp_test_clock_window();
+        let arp_now_ms = kernel_core::time::get_ticks();
         if let Some(ns) = kernel_core::net_namespace::lookup_net_ns(0) {
             ns.arp_cache()
                 .lock()
@@ -9013,8 +9001,8 @@ impl RuntimeTest for NetNsArpProbeTxTest {
             ));
         }
 
-        // ---- Leg E (LAST — drains the live buckets; later passes' leg B
-        // absorbs that via its retry): 32 distinct fresh on-link targets.
+        // ---- Leg E: 32 distinct fresh on-link targets. ArpTestScope
+        // restores the buckets drained by this leg on every exit.
         // The load-bearing assert is CLOCK-FREE (Codex round-27/28 F5):
         // every attempted send claims a fresh ring slot, so it ticks
         // EXACTLY ONE of probes_sent (admitted by both buckets),
@@ -9030,6 +9018,7 @@ impl RuntimeTest for NetNsArpProbeTxTest {
             if dst == cfg.our_ip || dst == cfg.gateway_ip {
                 continue;
             }
+            let _cleanup = RootArpDynamicCleanup { ip: dst };
             if let Err(fail) = send_to(dst) {
                 return fail;
             }
@@ -9124,7 +9113,7 @@ impl RuntimeTest for NetNsPendingFrameTest {
             ProcessResult,
         };
 
-        let _quiesce = net::quiesce_rx_ingress_background();
+        let _arp = ArpTestScope::new();
 
         if net::device_index("eth0").is_none() {
             return TestResult::Deferred(String::from(
@@ -9212,7 +9201,7 @@ impl RuntimeTest for NetNsPendingFrameTest {
         if reply.is_empty() {
             return TestResult::Fail(String::from("leg 1: ARP reply frame admission failed"));
         }
-        let arp_now_ms = alloc_arp_test_clock_window();
+        let arp_now_ms = kernel_core::time::get_ticks();
         child
             .arp_cache()
             .lock()
@@ -9288,7 +9277,7 @@ impl RuntimeTest for NetNsPendingFrameTest {
         if revoked_reply.is_empty() {
             return TestResult::Fail(String::from("leg 2: ARP reply frame admission failed"));
         }
-        let revoked_arp_now_ms = alloc_arp_test_clock_window();
+        let revoked_arp_now_ms = kernel_core::time::get_ticks();
         child
             .arp_cache()
             .lock()

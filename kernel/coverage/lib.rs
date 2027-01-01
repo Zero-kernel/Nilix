@@ -146,7 +146,7 @@ impl CoverageBuffer {
     ///
     /// # Arguments
     /// - `edge_id`: Deterministic identifier for this edge (typically a
-    ///   file-and-line hash). IDs alias modulo the bitmap slot count.
+    ///   file, line and column hash). IDs alias modulo the bitmap slot count.
     ///
     /// # Safety
     /// IRQ-safe, no allocations, no blocking
@@ -358,34 +358,32 @@ pub fn trace_pc(edge_id: u32) {
     record_edge_for_current(edge_id);
 }
 
-/// Macro to record coverage at a specific code location
+/// Record a compile-time hash of the call site's file, line and column.
 ///
-/// Generates a deterministic edge ID from file and line number.
-///
-/// # Example
-///
-/// ```rust,no_run
-/// use coverage::record_edge;
-///
-/// fn my_function() {
-///     record_edge!();  // Records this location
-///     // ...
-/// }
-/// ```
+/// Select the implementation here so callers need no local `kcov` feature.
+#[cfg(feature = "kcov")]
 #[macro_export]
 macro_rules! record_edge {
     () => {{
-        #[cfg(feature = "kcov")]
-        {
-            // Generate deterministic edge ID from file:line.
-            const EDGE_ID: u32 = {
-                let file_hash = $crate::const_fnv1a_hash(file!().as_bytes());
-                let line_hash = line!();
-                file_hash.wrapping_mul(31).wrapping_add(line_hash)
-            };
-            $crate::record_edge_for_current(EDGE_ID);
-        }
+        const EDGE_ID: u32 = $crate::const_fnv1a_hash(
+            ::core::concat!(
+                ::core::file!(),
+                ":",
+                ::core::line!(),
+                ":",
+                ::core::column!()
+            )
+            .as_bytes(),
+        );
+        $crate::record_edge_for_current(EDGE_ID);
     }};
+}
+
+/// Compile trace points away when coverage is disabled.
+#[cfg(not(feature = "kcov"))]
+#[macro_export]
+macro_rules! record_edge {
+    () => {{}};
 }
 
 /// Compile-time FNV-1a hash for generating deterministic edge IDs.

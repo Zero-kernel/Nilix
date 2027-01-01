@@ -1582,6 +1582,49 @@ struct NamespaceSockets {
 // Global TCP Connection Counters
 // ============================================================================
 
+/// Atomic admission counter shared by TCP and isolated boot fixtures.
+pub struct BoundedConnCounter {
+    count: AtomicU32,
+    limit: u32,
+}
+
+impl BoundedConnCounter {
+    pub const fn new(limit: u32) -> Self {
+        Self {
+            count: AtomicU32::new(0),
+            limit,
+        }
+    }
+
+    /// Reserve one slot atomically. A rejected reservation leaves the count unchanged.
+    #[inline]
+    pub fn try_inc(&self) -> bool {
+        self.count
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                (current < self.limit).then(|| current + 1)
+            })
+            .is_ok()
+    }
+
+    /// Release a slot, saturating at zero.
+    #[inline]
+    pub fn dec(&self) {
+        let _ = self
+            .count
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                current.checked_sub(1)
+            });
+    }
+
+    pub fn count(&self) -> u32 {
+        self.count.load(Ordering::Acquire)
+    }
+
+    pub const fn limit(&self) -> u32 {
+        self.limit
+    }
+}
+
 /// Global counter for half-open (SYN_RECEIVED) TCP connections.
 ///
 /// Tracks connections in the SYN queue across all listeners to enforce
@@ -1592,7 +1635,7 @@ struct NamespaceSockets {
 /// - Connection completes handshake (moves to ESTABLISHED)
 /// - SYN times out and is removed from queue
 /// - Connection is rejected/dropped
-static GLOBAL_HALF_OPEN_COUNT: AtomicU32 = AtomicU32::new(0);
+static GLOBAL_HALF_OPEN_COUNT: BoundedConnCounter = BoundedConnCounter::new(GLOBAL_MAX_HALF_OPEN);
 
 /// Global counter for active (ESTABLISHED, CLOSE_WAIT, etc.) TCP connections.
 ///
@@ -1605,87 +1648,33 @@ static GLOBAL_HALF_OPEN_COUNT: AtomicU32 = AtomicU32::new(0);
 /// counted here. The counter is incremented in `queue_accept()` and decremented
 /// on connection teardown. For observability, note that the public accessor
 /// returns the passive-open count, not total TCP connections.
-static GLOBAL_ACTIVE_CONN_COUNT: AtomicU32 = AtomicU32::new(0);
+static GLOBAL_ACTIVE_CONN_COUNT: BoundedConnCounter =
+    BoundedConnCounter::new(TCP_MAX_ACTIVE_CONNECTIONS as u32);
 
 /// Global maximum for half-open connections (SYN flood protection).
 ///
 /// When this limit is reached, new SYNs should use SYN cookies instead of
 /// queueing state. This provides stateless protection against SYN floods.
-const GLOBAL_MAX_HALF_OPEN: u32 = 1024;
+pub const GLOBAL_MAX_HALF_OPEN: u32 = 1024;
 
-/// Atomically try to increment half-open counter if below limit.
-///
-/// # R74-5 Enhancement: TOCTOU Fix
-///
-/// The original implementation had a race condition:
-/// ```ignore
-/// if !can_queue_half_open() { return false; }  // Check
-/// // RACE: Other thread can increment here
-/// inc_half_open();  // Increment
-/// ```
-///
-/// This atomic version uses `fetch_update` to check and increment in one
-/// operation, preventing bursts from exceeding the limit.
-///
-/// # Returns
-/// - `true`: Counter incremented, caller can queue the SYN
-/// - `false`: Limit reached, caller should use SYN cookie fallback
 #[inline]
 fn try_inc_half_open() -> bool {
-    GLOBAL_HALF_OPEN_COUNT
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-            if current < GLOBAL_MAX_HALF_OPEN {
-                Some(current + 1)
-            } else {
-                None
-            }
-        })
-        .is_ok()
+    GLOBAL_HALF_OPEN_COUNT.try_inc()
 }
 
-/// Decrement half-open connection count.
-///
-/// Called when a half-open connection is removed (timeout, handshake, reject).
 #[inline]
 fn dec_half_open() {
-    // Use saturating_sub to avoid underflow in case of accounting bugs
-    let _ = GLOBAL_HALF_OPEN_COUNT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-        Some(v.saturating_sub(1))
-    });
+    GLOBAL_HALF_OPEN_COUNT.dec();
 }
 
-/// Atomically try to increment active connection counter if below limit.
-///
-/// # R74-5 Enhancement: Active Connection Limit Enforcement
-///
-/// The original implementation incremented without checking the limit.
-/// This atomic version enforces `TCP_MAX_ACTIVE_CONNECTIONS` to prevent
-/// connection flood DoS attacks.
-///
-/// # Returns
-/// - `true`: Counter incremented, connection can be established
-/// - `false`: Limit reached, connection should be rejected (send RST)
 #[inline]
 fn try_inc_active_conn() -> bool {
-    GLOBAL_ACTIVE_CONN_COUNT
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-            if (current as usize) < TCP_MAX_ACTIVE_CONNECTIONS {
-                Some(current + 1)
-            } else {
-                None
-            }
-        })
-        .is_ok()
+    GLOBAL_ACTIVE_CONN_COUNT.try_inc()
 }
 
-/// Decrement active connection count.
-///
-/// Called when a connection is closed/removed from tcp_conns.
 #[inline]
 fn dec_active_conn() {
-    let _ = GLOBAL_ACTIVE_CONN_COUNT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-        Some(v.saturating_sub(1))
-    });
+    GLOBAL_ACTIVE_CONN_COUNT.dec();
 }
 
 // ============================================================================
@@ -9603,7 +9592,7 @@ impl SocketTable {
     fn syn_share_full(&self, ns_id: NamespaceId) -> bool {
         let counts = self.per_ns_syn_counts.lock();
         let count = counts.get(&ns_id).copied().unwrap_or(0);
-        let global = GLOBAL_HALF_OPEN_COUNT.load(Ordering::Acquire);
+        let global = GLOBAL_HALF_OPEN_COUNT.count();
         global >= GLOBAL_MAX_HALF_OPEN
             || count >= Self::MAX_HALF_OPEN_PER_NS
             || (count > 0 && global >= GLOBAL_MAX_HALF_OPEN * 3 / 4)
@@ -9615,7 +9604,7 @@ impl SocketTable {
         let mut counts = self.per_ns_syn_counts.lock();
         if let Some(count) = counts.get_mut(&ns_id) {
             if *count >= Self::MAX_HALF_OPEN_PER_NS
-                || GLOBAL_HALF_OPEN_COUNT.load(Ordering::Acquire) > GLOBAL_MAX_HALF_OPEN * 3 / 4
+                || GLOBAL_HALF_OPEN_COUNT.count() > GLOBAL_MAX_HALF_OPEN * 3 / 4
             {
                 return false;
             }
@@ -25453,61 +25442,37 @@ fn tcp_map_key_from_conn_key(net_ns_id: NamespaceId, key: &TcpConnKey) -> TcpLoo
 }
 
 // ============================================================================
-// Test Helpers: Expose counter state for runtime testing
+// Hosted TCP accounting fixtures
 // ============================================================================
 
-/// Get current half-open connection count for testing.
-///
-/// Enhancement: Used by runtime tests to verify atomic counter behavior.
+/// Hold one real reservation of each kind while the hosted kernel runs its
+/// boot test. A reset would otherwise be invisible against two zero counts.
+#[cfg(not(target_os = "none"))]
+#[doc(hidden)]
+pub fn with_hosted_tcp_reservations(run: impl FnOnce()) {
+    struct Reservation(&'static BoundedConnCounter);
+
+    impl Drop for Reservation {
+        fn drop(&mut self) {
+            self.0.dec();
+        }
+    }
+
+    let _held = [&GLOBAL_HALF_OPEN_COUNT, &GLOBAL_ACTIVE_CONN_COUNT].map(|counter| {
+        assert!(counter.try_inc());
+        Reservation(counter)
+    });
+    run();
+}
+
+#[cfg(not(target_os = "none"))]
 pub fn test_get_half_open_count() -> u32 {
-    GLOBAL_HALF_OPEN_COUNT.load(Ordering::Relaxed)
+    GLOBAL_HALF_OPEN_COUNT.count()
 }
 
-/// Get current active connection count for testing.
-///
-/// Enhancement: Used by runtime tests to verify atomic counter behavior.
+#[cfg(not(target_os = "none"))]
 pub fn test_get_active_conn_count() -> u32 {
-    GLOBAL_ACTIVE_CONN_COUNT.load(Ordering::Relaxed)
-}
-
-/// Get the maximum half-open connection limit for testing.
-pub fn test_get_max_half_open() -> u32 {
-    GLOBAL_MAX_HALF_OPEN
-}
-
-/// Test atomic increment of half-open counter (public wrapper for testing).
-///
-/// Enhancement: Verifies atomic `fetch_update` behavior.
-/// Returns true if increment succeeded (under limit), false if at limit.
-pub fn test_try_inc_half_open() -> bool {
-    try_inc_half_open()
-}
-
-/// Test decrement of half-open counter (public wrapper for testing).
-pub fn test_dec_half_open() {
-    dec_half_open()
-}
-
-/// Test atomic increment of active connection counter (public wrapper for testing).
-///
-/// Enhancement: Verifies atomic `fetch_update` behavior.
-/// Returns true if increment succeeded (under limit), false if at limit.
-pub fn test_try_inc_active_conn() -> bool {
-    try_inc_active_conn()
-}
-
-/// Test decrement of active connection counter (public wrapper for testing).
-pub fn test_dec_active_conn() {
-    dec_active_conn()
-}
-
-/// Reset counters to zero for test isolation.
-///
-/// # Safety
-/// Only call from test code when no real network activity is happening.
-pub fn test_reset_counters() {
-    GLOBAL_HALF_OPEN_COUNT.store(0, Ordering::Relaxed);
-    GLOBAL_ACTIVE_CONN_COUNT.store(0, Ordering::Relaxed);
+    GLOBAL_ACTIVE_CONN_COUNT.count()
 }
 
 // ============================================================================
@@ -28227,6 +28192,52 @@ mod tests {
         TEST_TCP_COUNTER_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    // Only the hosted fixtures holding TEST_TCP_COUNTER_LOCK may reset
+    // live accounting. Boot tests use their own BoundedConnCounter.
+    fn test_reset_counters() {
+        GLOBAL_HALF_OPEN_COUNT.count.store(0, Ordering::Relaxed);
+        GLOBAL_ACTIVE_CONN_COUNT.count.store(0, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn bounded_conn_counter_saturates_and_reuses_released_slots() {
+        let zero = BoundedConnCounter::new(0);
+        assert!(!zero.try_inc());
+        zero.dec();
+        assert_eq!(zero.count(), 0);
+
+        let counter = BoundedConnCounter::new(2);
+        assert_eq!(counter.limit(), 2);
+        assert!(counter.try_inc());
+        assert!(counter.try_inc());
+        assert!(!counter.try_inc());
+        assert_eq!(counter.count(), 2);
+        counter.dec();
+        assert!(counter.try_inc());
+        for _ in 0..3 {
+            counter.dec();
+        }
+        assert_eq!(counter.count(), 0);
+    }
+
+    #[test]
+    fn concurrent_connection_admission_respects_the_cap() {
+        let counter = BoundedConnCounter::new(17);
+        let start = Barrier::new(4);
+        thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for _ in 0..4 {
+                workers.push(scope.spawn(|| {
+                    start.wait();
+                    (0..17).filter(|_| counter.try_inc()).count()
+                }));
+            }
+            let admitted: usize = workers.into_iter().map(|w| w.join().unwrap()).sum();
+            assert_eq!(admitted, counter.limit() as usize);
+            assert_eq!(counter.count(), counter.limit());
+        });
     }
 
     // With no NetNsDeviceHooks registered (host tests

@@ -174,7 +174,7 @@ run_suite cap-backing \
     --manifest-path kernel/cap/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features mm/host_harness \
-    --lib --locked -- cap_backing_
+    --lib --locked -- cap_backing_ capability_growth_rejection_is_transaction_neutral
 
 run_suite cap-cloexec \
     --manifest-path kernel/cap/Cargo.toml \
@@ -237,13 +237,23 @@ run_suite arch \
     --features mm/host_harness \
     --lib --locked
 
-# Source-discovery/placeholder polarity oracle.  This is intentionally a
-# separate integration target: it validates the same 78 RuntimeTest
-# implementations reported by kernel/build.rs and fails closed on stale P0/P1
-# placeholders or scanner drift.
-# This scanner is pure std source analysis and does not import the kernel.
-# Compile it directly so Cargo never tries to link the no_std kernel binary's
-# panic/allocation handlers into a hosted std test process.
+# Hosted boot fixtures must restore the live registries and counters even
+# on early returns. Exercise the actual kernel RuntimeTest implementations.
+run_suite kernel-runtime-fixtures \
+    --manifest-path kernel/Cargo.toml \
+    --target x86_64-unknown-linux-gnu \
+    --features host_harness \
+    --bin kernel --locked -- runtime_tests::
+
+# The KCOV CI job runs the enabled integration test. Also pin its no-op form.
+run_suite coverage-macro-disabled \
+    --manifest-path kernel/coverage/Cargo.toml \
+    --target x86_64-unknown-linux-gnu \
+    --test macro_expansion --locked
+
+# Compile the source scanner independently of the kernel binary. Compare
+# all RuntimeTest implementations with kernel/build.rs and reject stale
+# P0/P1 placeholders or scanner drift.
 run_standalone_rust_suite kernel-coverage kernel tests/test_coverage.rs
 # Every LSM hook has a production caller or a feature-absent entry.
 run_standalone_rust_suite lsm-hook-census kernel tests/lsm_hook_census.rs
@@ -278,7 +288,7 @@ run_suite security-hardening \
     --manifest-path kernel/security/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features mm/host_harness,cpu_local/host_harness \
-    --lib --locked -- kptr::tests rng::tests memory_hardening::tests
+    --lib --locked -- kptr::tests rng::tests memory_hardening::tests tests::boot_qualification
 
 run_suite mitigation-mappings \
     --manifest-path kernel/kernel_core/Cargo.toml \

@@ -988,7 +988,29 @@ impl ArpCache {
         let before = self.entries.len();
         self.entries
             .retain(|e| !(e.ip == ip && e.kind == ArpEntryKind::Dynamic));
+        // A fixture may have failed after soliciting but before learning.
+        // Neither a late-reply claim nor duplicate suppression should carry
+        // over to the next test or to a real request for this address.
+        for slot in self.solicited_ring.iter_mut().chain(&mut self.probe_ring) {
+            if slot.is_some_and(|s| s.ip == ip) {
+                *slot = None;
+            }
+        }
+        self.clear_conflict_verify(ip);
         self.entries.len() != before
+    }
+
+    /// Retire the boot fixture's clock while background ingress is stopped.
+    /// Normal cache flushes and reconfiguration must retain throttle state.
+    pub fn reset_selftest_limiters(&self, _quiesced: &crate::RxIngressQuiesceGuard) {
+        self.rx_rate_limiter.reset();
+        self.reply_rx_rate_limiter.reset();
+        self.tx_rate_limiter.reset();
+        self.probe_rate_limiter.reset();
+        ARP_RX_RATE_LIMITER.reset();
+        ARP_EXPECTED_REPLY_RX_RATE_LIMITER.reset();
+        ARP_TX_RATE_LIMITER.reset();
+        ARP_PROBE_RATE_LIMITER.reset();
     }
 
     /// Check if an entry is expired.
@@ -2311,6 +2333,7 @@ mod tests {
             cache.insert(ip, spoofed_mac, ArpEntryKind::Dynamic, 2000),
             Err(ArpError::CacheConflict)
         );
+        assert!(!cache.remove_dynamic(ip));
         assert_eq!(cache.lookup(ip, 2000), Some(static_mac));
     }
 
