@@ -14,6 +14,8 @@ suite = "v3.22"
 components = ["main", "community"]
 verified_snapshot = "2026-12-01T00:00:00Z"
 index_path = "v3.22/main/x86_64/APKINDEX.tar.gz"
+index_key = "alpine-devel@lists.alpinelinux.org-6165ee59.rsa.pub"
+index_key_sha256 = "207e4696d3c05f7cb05966aee557307151f1f00217af4143c1bcaf33b8df733f"
 
 [policy]
 exclude_packages = []

@@ -9,6 +9,8 @@ Nilix OS editions backed by real upstream musl userspace packages (Alpine v3.22
   - `x11`     : Full upstream X11 Desktop (X.Org 21 fbdev/evdev + Openbox Onyx + Tint2 + XTerm)
   - `wayland` : Full upstream Wayland Desktop (seatd + Weston 14 DRM/Pixman + weston-terminal + foot)
 
+APKINDEX verification requires pycryptodomex from requirements-ci.txt.
+
 Outputs under `--out-dir`:
   - `nilix-<ver>-<edition>-x86_64.img`           (bootable UEFI GPT raw disk)
   - `nilix-<ver>-<edition>-x86_64.qcow2`         (compressed QEMU/KVM image, if qemu-img present)
@@ -40,6 +42,7 @@ import build_live_iso  # noqa: E402
 import build_release_images  # noqa: E402
 import fetch_alpine_sysroot  # noqa: E402
 import registry as distro_registry  # noqa: E402
+from package_indexes import alpine_index_payload, verified_apk_payload  # noqa: E402
 
 DISTRO_REGISTRY = distro_registry.DistroRegistry(REPO_ROOT / "distro")
 _MUSL_SUBSTRATE = DISTRO_REGISTRY.substrates["musl-alpine-3.22"]
@@ -530,18 +533,75 @@ def validate_musl_exclusions(
             )
 
 
-def _compute_apk_index_snapshot(cache_dir: Path) -> str:
+def _compute_apk_index_snapshot(
+    cache_dir: Path, substrate: distro_registry.SubstrateSpec | None = None
+) -> str:
+    if substrate is None:
+        substrate = _MUSL_SUBSTRATE
     h = hashlib.sha256()
-    for repo in _MUSL_SUBSTRATE.components:
-        idx_path = cache_dir / f"APKINDEX-{repo}.tar.gz"
-        if not idx_path.is_file():
-            return f"unpinned:{_MUSL_SUBSTRATE.suite}/{_MUSL_SUBSTRATE.arch}"
-        h.update(f"{repo}\0".encode("utf-8"))
-        h.update(idx_path.read_bytes())
+    for repo in substrate.components:
+        h.update(f"{repo}\0".encode())
+        h.update((cache_dir / f"APKINDEX-{repo}.tar.gz").read_bytes())
     digest = h.hexdigest()
-    if _MUSL_SUBSTRATE.index_sha256 is not None and digest == _MUSL_SUBSTRATE.index_sha256:
-        return _MUSL_SUBSTRATE.verified_snapshot
+    if substrate.index_sha256 is not None:
+        if digest != substrate.index_sha256:
+            raise RuntimeError("SHA-256 mismatch for Alpine APKINDEX snapshot")
+        return substrate.verified_snapshot
     return f"unpinned:sha256:{digest}"
+
+
+def _prepare_apk_indexes(
+    substrate: distro_registry.SubstrateSpec, cache_dir: Path, verified: Path
+) -> str:
+    """Give the userspace helper a private copy of only authenticated index data."""
+    # The userspace loader always reads both repositories. Do not let it fetch
+    # an unverified extra index when a substrate omits one of them.
+    if substrate.components != ("main", "community"):
+        raise ValueError("Alpine requires the main and community indexes")
+    verified.mkdir(parents=True, exist_ok=True)
+    for repo in substrate.components:
+        name = f"APKINDEX-{repo}.tar.gz"
+        cached = cache_dir / name
+        if not cached.exists():
+            url = f"{substrate.mirror}/{substrate.suite}/{repo}/{substrate.arch}/APKINDEX.tar.gz"
+            fetch_alpine_sysroot.download_cached(url, cached)
+        raw = cached.read_bytes()
+        if not raw:
+            raise RuntimeError(f"empty Alpine index {cached}")
+        (verified / name).write_bytes(raw)
+
+    snapshot = _compute_apk_index_snapshot(verified, substrate)
+    if substrate.index_sha256 is None:
+        for repo in substrate.components:
+            index = verified / f"APKINDEX-{repo}.tar.gz"
+            index.write_bytes(alpine_index_payload(index.read_bytes(), substrate))
+    return snapshot
+
+
+def _prepare_apk_packages(
+    profile: distro_registry.ResolvedProfile, verified: Path, *, download: bool
+) -> tuple[list[dict[str, str]], str]:
+    validate_musl_exclusions(profile)
+    sub = profile.substrate
+    cache = fetch_alpine_sysroot.DEFAULT_CACHE_DIR
+    snapshot = _prepare_apk_indexes(sub, cache, verified)
+    pkgs, provides = fetch_alpine_sysroot.load_apk_indexes("", sub.suite, sub.arch, verified)
+    resolved = fetch_alpine_sysroot.resolve_packages(list(profile.packages), pkgs, provides)
+    validate_musl_exclusions(profile, resolved)
+    for meta in resolved:
+        repo = meta["_repo"]
+        filename = f"{meta['P']}-{meta['V']}.apk"
+        if Path(filename).name != filename or repo not in sub.components:
+            raise RuntimeError(f"invalid APKINDEX package path: {repo}/{filename}")
+        cached = cache / repo / filename
+        if not cached.exists():
+            if not download:
+                continue
+            url = f"{sub.mirror}/{sub.suite}/{repo}/{sub.arch}/{filename}"
+            fetch_alpine_sysroot.download_cached(url, cached)
+        (verified / repo).mkdir(exist_ok=True)
+        (verified / repo / filename).write_bytes(verified_apk_payload(cached.read_bytes(), meta))
+    return resolved, snapshot
 
 
 def format_apk_world_entries(
@@ -564,22 +624,25 @@ def initialize_apk_database(
     profile: distro_registry.ResolvedProfile | None = None,
 ) -> list[dict[str, str]]:
     """Initialize `/etc/apk` and `/lib/apk/db/{installed,triggers,scripts.tar}` for staged Alpine packages."""
-    cache_dir = fetch_alpine_sysroot.DEFAULT_CACHE_DIR
-    mirror = _MUSL_SUBSTRATE.mirror
-    branch = _MUSL_SUBSTRATE.suite
-    arch = _MUSL_SUBSTRATE.arch
+    if profile is None:
+        profile = _MUSL_PRESETS[edition].with_extra_install((*APK_EXTRA_PKGS, *extra_pkgs))
+    with tempfile.TemporaryDirectory(prefix="nilix-apk-") as td:
+        verified = Path(td)
+        resolved, _ = _prepare_apk_packages(profile, verified, download=False)
+        _write_apk_database(rootfs, build_epoch, profile, verified, resolved)
+    return resolved
 
-    active_profile = (
-        profile
-        if profile is not None
-        else _MUSL_PRESETS[edition].with_extra_install((*APK_EXTRA_PKGS, *extra_pkgs))
-    )
-    validate_musl_exclusions(active_profile)
-    pkgs, provides = fetch_alpine_sysroot.load_apk_indexes(mirror, branch, arch, cache_dir)
+
+def _write_apk_database(
+    rootfs: Path,
+    build_epoch: int,
+    active_profile: distro_registry.ResolvedProfile,
+    cache_dir: Path,
+    resolved: list[dict[str, str]],
+) -> None:
+    sub = active_profile.substrate
+    mirror, branch, arch = sub.mirror, sub.suite, sub.arch
     roots = list(active_profile.packages)
-    resolved = fetch_alpine_sysroot.resolve_packages(roots, pkgs, provides)
-    validate_musl_exclusions(active_profile, resolved)
-
     (rootfs / "etc/apk/protected_paths.d").mkdir(parents=True, exist_ok=True)
     (rootfs / "var/cache/apk").mkdir(parents=True, exist_ok=True)
     db_dir = rootfs / "lib/apk/db"
@@ -708,7 +771,6 @@ def initialize_apk_database(
             ti.mtime = build_epoch
             stf.addfile(ti, io.BytesIO(payload))
     (db_dir / "scripts.tar").write_bytes(scripts_tar_buf.getvalue())
-    return resolved
 
 
 def build_edition_images(
@@ -758,30 +820,15 @@ def build_edition_images(
         preset_profile = _MUSL_PRESETS[edition].with_extra_install(
             (*APK_EXTRA_PKGS, *extra_pkgs)
         )
-        validate_musl_exclusions(preset_profile)
-        base_bootstrap_pkgs = set(fetch_alpine_sysroot.PROFILES["base"])
-        fetch_extra_pkgs = list(
-            dict.fromkeys(
-                pkg
-                for pkg in preset_profile.packages
-                if pkg not in base_bootstrap_pkgs
-            )
+        verified = td_p / "verified-apk"
+        resolved_apk, lock_snapshot = _prepare_apk_packages(preset_profile, verified, download=True)
+        bootstrap = fetch_alpine_sysroot.PROFILES["base"]
+        # Use the same private snapshot for extraction and the installed DB.
+        # An empty mirror prevents a cache miss from fetching unchecked bytes.
+        fetch_alpine_sysroot.stage_alpine_sysroot(
+            rootfs, "base", [pkg for pkg in preset_profile.packages if pkg not in bootstrap],
+            cache_dir=verified, mirror="", branch=_MUSL_SUBSTRATE.suite, arch=_MUSL_SUBSTRATE.arch,
         )
-        fetch_cmd = [
-            sys.executable,
-            str(REPO_ROOT / "userspace/rootfs/fetch_alpine_sysroot.py"),
-            "--profile",
-            "base",
-            "--mirror",
-            _MUSL_SUBSTRATE.mirror,
-            "--branch",
-            _MUSL_SUBSTRATE.suite,
-            "--out",
-            str(rootfs),
-        ]
-        for extra in fetch_extra_pkgs:
-            fetch_cmd.extend(["--extra-pkg", extra])
-        subprocess.run(fetch_cmd, check=True)
         trim_sysroot(rootfs)
         staged_kernel_sha256 = build_release_images.sha256_file(staged_kernel)
         configure_edition_rootfs(
@@ -814,10 +861,7 @@ def build_edition_images(
             confirm_mode=preset_profile.confirm_mode,
             gui_confirm_grace_secs=preset_profile.gui_confirm_grace_secs,
         )
-        resolved_apk = initialize_apk_database(
-            rootfs, edition, build_epoch, extra_pkgs=extra_pkgs, profile=preset_profile
-        )
-        lock_snapshot = _compute_apk_index_snapshot(fetch_alpine_sysroot.DEFAULT_CACHE_DIR)
+        _write_apk_database(rootfs, build_epoch, preset_profile, verified, resolved_apk)
         lock_pkgs = [
             {
                 "name": meta["P"],

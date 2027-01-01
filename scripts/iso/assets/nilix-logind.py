@@ -27,7 +27,7 @@ import gi
 
 gi.require_version("Gio", "2.0")
 gi.require_version("GLib", "2.0")
-from gi.repository import Gio, GLib
+from gi.repository import Gio, GLib  # noqa: E402
 
 SESSION_ID = "1"
 SESSION_PATH = "/org/freedesktop/login1/session/_31"
@@ -37,6 +37,7 @@ USER_UID = 0
 USER_NAME = "root"
 USER_PATH = "/org/freedesktop/login1/user/_30"
 VT_NR = 1
+CONTROLLER_METHODS = {"TakeDevice", "ReleaseDevice", "PauseDeviceComplete", "SetBrightness", "SetType"}
 
 DRM_IOCTL_SET_MASTER = 0x0000641E
 DRM_IOCTL_DROP_MASTER = 0x0000641F
@@ -373,8 +374,8 @@ class NilixLogind:
         self.controller_watch = None
         # (major, minor) -> open master fd held by logind (dup'd on TakeDevice)
         self.taken_devices = {}
-        # Keep write ends of inhibitor pipes so read ends stay open until closed
-        self.inhibitor_pipes = []
+        # Write fd -> (GLib source id, (what, who, why, mode, uid, pid)).
+        self.inhibitors = {}
 
         write_systemd_runtime_state(self.leader_pid)
         self._register_objects()
@@ -426,15 +427,72 @@ class NilixLogind:
                 pass
         self.taken_devices.clear()
 
-    def _on_controller_vanished(self, _conn, _name):
-        self.controller = None
+    def _unwatch_controller(self):
         if self.controller_watch is not None:
             Gio.bus_unwatch_name(self.controller_watch)
             self.controller_watch = None
+
+    def _release_controller(self):
+        self.controller = None
+        self._unwatch_controller()
         self._release_all_devices()
 
+    def _on_controller_vanished(self, _conn, name):
+        if name == self.controller:
+            self._release_controller()
+
+    def _connection_credential(self, sender, method):
+        if not sender:
+            raise ValueError("missing D-Bus sender")
+        reply = self.conn.call_sync(
+            "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+            method, GLib.Variant("(s)", (sender,)), GLib.VariantType.new("(u)"),
+            Gio.DBusCallFlags.NONE, 5000, None,
+        )
+        return reply.unpack()[0]
+
+    def _on_inhibitor_closed(self, w_fd, _condition, _data=None):
+        if self.inhibitors.pop(w_fd, None) is not None:
+            os.close(w_fd)
+        return GLib.SOURCE_REMOVE
+
+    def _inhibit(self, sender, params, inv):
+        uid = self._connection_credential(sender, "GetConnectionUnixUser")
+        pid = self._connection_credential(sender, "GetConnectionUnixProcessID")
+        record = (*params.unpack(), uid, pid)
+        r_fd, w_fd = os.pipe2(os.O_CLOEXEC)
+        source = None
+        try:
+            fd_list = Gio.UnixFDList.new()
+            idx = fd_list.append(r_fd)
+            if idx < 0:
+                raise OSError("could not duplicate inhibitor fd")
+            source = GLib.unix_fd_add_full(
+                GLib.PRIORITY_DEFAULT, w_fd, GLib.IOCondition.ERR | GLib.IOCondition.HUP,
+                self._on_inhibitor_closed,
+            )
+            if not source:
+                raise OSError("could not watch inhibitor pipe")
+            inv.return_value_with_unix_fd_list(GLib.Variant("(h)", (idx,)), fd_list)
+            self.inhibitors[w_fd] = (source, record)
+        finally:
+            # UnixFDList duplicates the read fd. A failed watch or D-Bus
+            # reply must not leave either end (or the event source) behind.
+            os.close(r_fd)
+            if w_fd not in self.inhibitors:
+                if source:
+                    GLib.source_remove(source)
+                os.close(w_fd)
+
+    def close(self):
+        self._release_controller()
+        for w_fd, (source, _) in self.inhibitors.items():
+            GLib.source_remove(source)
+            os.close(w_fd)
+        self.inhibitors.clear()
+
     # ---------------- Manager ----------------
-    def _on_manager_call(self, _conn, _sender, _path, _iface, method, params, inv):
+    def _on_manager_call(self, _conn, sender, _path, _iface, method, params, inv):
         if method == "GetSession":
             sid = params.unpack()[0]
             if sid in ("", "auto", SESSION_ID):
@@ -466,14 +524,13 @@ class NilixLogind:
         elif method == "ListSeats":
             inv.return_value(GLib.Variant("(a(so))", ([(SEAT_ID, SEAT_PATH)],)))
         elif method == "Inhibit":
-            r_fd, w_fd = os.pipe2(os.O_CLOEXEC)
-            self.inhibitor_pipes.append(w_fd)
-            fd_list = Gio.UnixFDList.new()
-            idx = fd_list.append(r_fd)
-            os.close(r_fd)
-            inv.return_value_with_unix_fd_list(GLib.Variant("(h)", (idx,)), fd_list)
+            try:
+                self._inhibit(sender, params, inv)
+            except (GLib.Error, OSError, ValueError) as exc:
+                inv.return_dbus_error("org.freedesktop.DBus.Error.Failed", f"Cannot inhibit: {exc}")
         elif method == "ListInhibitors":
-            inv.return_value(GLib.Variant("(a(ssssuu))", ([],)))
+            records = [record for _, record in self.inhibitors.values()]
+            inv.return_value(GLib.Variant("(a(ssssuu))", (records,)))
         elif method in ("CanPowerOff", "CanReboot"):
             inv.return_value(GLib.Variant("(s)", ("yes",)))
         elif method in ("CanSuspend", "CanHibernate", "CanHybridSleep", "CanSuspendThenHibernate"):
@@ -484,14 +541,19 @@ class NilixLogind:
             inv.return_dbus_error("org.freedesktop.DBus.Error.UnknownMethod", f"Unknown method {method}")
 
     def _on_manager_get_prop(self, _conn, _sender, _path, _iface, prop):
+        if prop in ("BlockInhibited", "DelayInhibited"):
+            mode = "block" if prop == "BlockInhibited" else "delay"
+            inhibited = set()
+            for _, (what, _, _, kind, _, _) in self.inhibitors.values():
+                if kind == mode:
+                    inhibited.update(what.split(":"))
+            return GLib.Variant("s", ":".join(sorted(inhibited)))
         props = {
             "Docked": GLib.Variant("b", False),
             "LidClosed": GLib.Variant("b", False),
             "OnExternalPower": GLib.Variant("b", True),
             "PreparingForShutdown": GLib.Variant("b", False),
             "PreparingForSleep": GLib.Variant("b", False),
-            "BlockInhibited": GLib.Variant("s", ""),
-            "DelayInhibited": GLib.Variant("s", ""),
             "NAutoVTs": GLib.Variant("u", 6),
             "KillUserProcesses": GLib.Variant("b", False),
             "IdleHint": GLib.Variant("b", self.idle_hint),
@@ -522,32 +584,40 @@ class NilixLogind:
 
     # ---------------- Session ----------------
     def _on_session_call(self, _conn, sender, _path, _iface, method, params, inv):
+        if method in CONTROLLER_METHODS and (self.controller is None or sender != self.controller):
+            inv.return_dbus_error("org.freedesktop.login1.NotInControl", "Not the session controller")
+            return
         if method == "TakeControl":
+            try:
+                uid = self._connection_credential(sender, "GetConnectionUnixUser")
+            except (GLib.Error, OSError, ValueError):
+                uid = None
+            if uid not in (0, USER_UID):
+                inv.return_dbus_error("org.freedesktop.DBus.Error.AccessDenied", "Not the session user")
+                return
             force = params.unpack()[0]
             if self.controller is not None and self.controller != sender and not force:
                 inv.return_dbus_error("org.freedesktop.login1.DeviceIsTaken", "Session already controlled")
                 return
             if self.controller is not None and self.controller != sender:
                 self._release_all_devices()
-                if self.controller_watch is not None:
-                    Gio.bus_unwatch_name(self.controller_watch)
-                    self.controller_watch = None
+            self._unwatch_controller()
+            try:
+                watch = Gio.bus_watch_name_on_connection(
+                    self.conn, sender, Gio.BusNameWatcherFlags.NONE, None, self._on_controller_vanished,
+                )
+            except GLib.Error:
+                watch = None
+            if not watch:
+                self._release_controller()
+                inv.return_dbus_error("org.freedesktop.DBus.Error.Failed", "Cannot watch controller")
+                return
             self.controller = sender
-            self.controller_watch = Gio.bus_watch_name_on_connection(
-                self.conn,
-                sender,
-                Gio.BusNameWatcherFlags.NONE,
-                None,
-                self._on_controller_vanished,
-            )
+            self.controller_watch = watch
             inv.return_value(None)
         elif method == "ReleaseControl":
             if self.controller == sender:
-                self.controller = None
-                if self.controller_watch is not None:
-                    Gio.bus_unwatch_name(self.controller_watch)
-                    self.controller_watch = None
-                self._release_all_devices()
+                self._release_controller()
             inv.return_value(None)
         elif method == "TakeDevice":
             major, minor = params.unpack()
@@ -678,14 +748,12 @@ def main():
         loop.quit()
 
     def handle_term(_sig, _frame):
-        if service[0] is not None:
-            service[0]._release_all_devices()
         loop.quit()
 
     signal.signal(signal.SIGTERM, handle_term)
     signal.signal(signal.SIGINT, handle_term)
 
-    Gio.bus_own_name(
+    owner = Gio.bus_own_name(
         Gio.BusType.SYSTEM,
         "org.freedesktop.login1",
         Gio.BusNameOwnerFlags.REPLACE | Gio.BusNameOwnerFlags.ALLOW_REPLACEMENT,
@@ -693,7 +761,12 @@ def main():
         on_name_acquired,
         on_name_lost,
     )
-    loop.run()
+    try:
+        loop.run()
+    finally:
+        if service[0] is not None:
+            service[0].close()
+        Gio.bus_unown_name(owner)
 
 
 if __name__ == "__main__":

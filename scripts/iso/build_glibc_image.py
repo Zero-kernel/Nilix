@@ -13,8 +13,9 @@ plus the Nilix native init/network/firewall system suite:
                 GTK3/NSS/GBM/ALSA/Wayland runtime libraries ready for upstream
                 Electron / VSCodium / VS Code / Chromium / Firefox)
 
-All `.deb` downloads are SHA-256 verified against the Debian `Packages.xz`
-index, extracted rootlessly in pure Python (with `zstd` for `data.tar.zst`),
+All `.deb` downloads are SHA-256 verified against a Debian `Packages.xz`
+index authenticated by gpgv or an explicit SHA-256 pin. Packages are
+extracted rootlessly in pure Python (with `zstd` for `data.tar.zst`),
 and normalized to UID/GID 0 with `SOURCE_DATE_EPOCH`.
 
 Outputs under `--out-dir`:
@@ -26,6 +27,7 @@ Outputs under `--out-dir`:
 from __future__ import annotations
 
 import argparse
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import gzip
 import hashlib
@@ -52,6 +54,8 @@ import build_desktop_image  # noqa: E402
 import build_live_iso  # noqa: E402
 import build_release_images  # noqa: E402
 import registry as distro_registry  # noqa: E402
+from package_indexes import debian_packages_digest  # noqa: E402
+from rootfs_paths import safe_dest_path as _safe_dest_path  # noqa: E402
 
 DISTRO_REGISTRY = distro_registry.DistroRegistry(REPO_ROOT / "distro")
 _GLIBC_SUBSTRATE = DISTRO_REGISTRY.substrates["glibc-debian-trixie"]
@@ -110,7 +114,10 @@ PROFILES: dict[str, tuple[str, ...]] = {
     ed: _GLIBC_PRESETS[ed].packages for ed in VALID_EDITIONS
 }
 
-_DEP_TOKEN_RE = re.compile(r"^\s*([a-z0-9][a-z0-9+.-]*)(?::[a-z0-9-]+)?")
+_DEP_TOKEN_RE = re.compile(
+    r"\s*(?P<name>[a-z0-9][a-z0-9+.-]*)(?::(?P<arch>[a-z0-9-]+))?"
+    r"(?:\s*\(\s*(?P<op>=|>=|<=|>>|<<)\s*(?P<version>[a-zA-Z0-9.+:~-]+)\s*\))?\s*\Z"
+)
 
 
 def _download_atomic(url: str, dst: Path, expected_sha256: str | None = None) -> None:
@@ -166,35 +173,64 @@ def load_debian_index(
     arch: str,
     cache_dir: Path,
     packages_sha256: str | None = None,
+    *,
+    package_pins: dict[str, str] | None = None,
 ) -> tuple[dict[str, dict[str, str]], dict[str, list[str]]]:
-    """Download/cache and parse Debian `Packages.xz` index."""
+    """Authenticate both cached and newly downloaded indexes before parsing."""
+    packages, provides, _ = _load_debian_index_with_snapshot(
+        mirror, suite, arch, cache_dir, packages_sha256, package_pins=package_pins
+    )
+    return packages, provides
+
+
+def _load_debian_index_with_snapshot(
+    mirror: str,
+    suite: str,
+    arch: str,
+    cache_dir: Path,
+    packages_sha256: str | None,
+    *,
+    package_pins: dict[str, str] | None,
+) -> tuple[dict[str, dict[str, str]], dict[str, list[str]], str]:
+    """Bind the lockfile snapshot to the exact bytes verified and parsed here."""
+    expected = _GLIBC_SUBSTRATE.index_sha256
+    expected_size = None
+    if packages_sha256 is not None:
+        if not re.fullmatch(r"[0-9a-fA-F]{64}", packages_sha256):
+            raise ValueError("invalid Packages.xz SHA-256 pin")
+        if expected is not None and expected != packages_sha256.lower():
+            raise ValueError("Packages.xz SHA-256 conflicts with substrate pin")
+        expected = packages_sha256.lower()
+    base = f"{mirror.rstrip('/')}/dists/{suite}"
+    if expected is None:
+        signed = cache_dir / f"InRelease-{suite}"
+        if not signed.exists():
+            _download_atomic(f"{base}/InRelease", signed)
+        expected, expected_size = debian_packages_digest(
+            signed.read_bytes(), _GLIBC_SUBSTRATE, suite, arch
+        )
     idx_path = cache_dir / f"Packages-{suite}-{arch}.xz"
-    need_download = True
-    if idx_path.exists():
-        if packages_sha256 is None:
-            need_download = False
-        else:
-            try:
-                if _sha256_file(idx_path) == packages_sha256.lower():
-                    need_download = False
-            except FileNotFoundError:
-                need_download = True
-    if need_download:
-        url = f"{mirror.rstrip('/')}/dists/{suite}/main/binary-{arch}/Packages.xz"
+    if not idx_path.exists():
+        url = f"{base}/main/binary-{arch}/Packages.xz"
         print(f"Downloading {url} ...")
-        _download_atomic(url, idx_path, expected_sha256=packages_sha256)
+        _download_atomic(url, idx_path, expected_sha256=expected)
+    compressed = idx_path.read_bytes()
+    if hashlib.sha256(compressed).hexdigest() != expected:
+        raise RuntimeError(f"SHA-256 mismatch for Debian index {idx_path}")
+    if expected_size is not None and len(compressed) != expected_size:
+        raise RuntimeError(f"size mismatch for Debian index {idx_path}")
 
     packages: dict[str, dict[str, str]] = {}
     provides: dict[str, list[str]] = {}
 
-    with lzma.open(idx_path, "rt", encoding="utf-8", errors="replace") as f:
+    with lzma.open(io.BytesIO(compressed), "rt", encoding="utf-8", errors="replace") as f:
         stanza: dict[str, str] = {}
         last_key: str | None = None
         for raw_line in f:
             line = raw_line.rstrip("\r\n")
             if not line:
                 if stanza:
-                    _record_stanza(stanza, packages, provides)
+                    _record_stanza(stanza, packages, provides, package_pins)
                     stanza = {}
                     last_key = None
                 continue
@@ -207,24 +243,107 @@ def load_debian_index(
                 stanza[key] = val.strip()
                 last_key = key
         if stanza:
-            _record_stanza(stanza, packages, provides)
+            _record_stanza(stanza, packages, provides, package_pins)
 
+    for name, version in (package_pins or {}).items():
+        if name not in packages:
+            raise RuntimeError(f"pinned Debian package {name}={version} not found in index")
     for prov_list in provides.values():
         prov_list.sort()
-    return packages, provides
+    snapshot = (
+        _GLIBC_SUBSTRATE.verified_snapshot
+        if _GLIBC_SUBSTRATE.index_sha256 is not None
+        else f"unpinned:sha256:{expected}"
+    )
+    return packages, provides, snapshot
+
+
+def _compare_version_part(left: str, right: str) -> int:
+    """Compare alternating non-digit and numeric runs (Debian Policy §5.6.12)."""
+    def order(char: str) -> int:
+        if char == "~":
+            return -1
+        if not char or char.isdigit():
+            return 0
+        return ord(char) if char.isalpha() else ord(char) + 256
+
+    i = j = 0
+    while i < len(left) or j < len(right):
+        while (i < len(left) and not left[i].isdigit()) or (
+            j < len(right) and not right[j].isdigit()
+        ):
+            a, b = order(left[i:i + 1]), order(right[j:j + 1])
+            if a != b:
+                return 1 if a > b else -1
+            i += 1
+            j += 1
+
+        # Compare significant lengths first, without a limit on integer size.
+        start_i, start_j = i, j
+        while i < len(left) and left[i].isdigit():
+            i += 1
+        while j < len(right) and right[j].isdigit():
+            j += 1
+        x, y = left[start_i:i].lstrip("0"), right[start_j:j].lstrip("0")
+        if x != y:
+            return 1 if (len(x), x) > (len(y), y) else -1
+    return 0
+
+
+def compare_debian_versions(left: str, right: str) -> int:
+    """Return -1, 0 or 1 in dpkg version order."""
+    def split(version: str) -> tuple[int, str, str]:
+        epoch, sep, rest = version.partition(":")
+        if not sep:
+            epoch, rest = "0", version
+        upstream, sep, revision = rest.rpartition("-")
+        if not sep:
+            upstream, revision = rest, "0"
+        if not epoch.isdigit() or not upstream or not revision:
+            raise ValueError(f"invalid Debian version: {version!r}")
+        return int(epoch), upstream, revision
+
+    e1, u1, r1 = split(left)
+    e2, u2, r2 = split(right)
+    if e1 != e2:
+        return 1 if e1 > e2 else -1
+    return _compare_version_part(u1, u2) or _compare_version_part(r1, r2)
+
+
+def _provided_versions(meta: dict[str, str]) -> dict[str, str | None]:
+    provided = {}
+    for item in meta.get("Provides", "").split(","):
+        match = _DEP_TOKEN_RE.fullmatch(item)
+        if match and match["op"] in (None, "="):
+            provided[match["name"]] = match["version"]
+    return provided
 
 
 def _record_stanza(
     stanza: dict[str, str],
     packages: dict[str, dict[str, str]],
     provides: dict[str, list[str]],
+    package_pins: dict[str, str] | None = None,
 ) -> None:
     name = stanza.get("Package")
-    if not name or "Filename" not in stanza or "SHA256" not in stanza:
+    version = stanza.get("Version")
+    if not name or not version or "Filename" not in stanza or "SHA256" not in stanza:
         return
+    pin = (package_pins or {}).get(name)
+    if pin is not None and version != pin:
+        return
+    previous = packages.get(name)
+    if previous is not None:
+        if pin is None and compare_debian_versions(version, previous["Version"]) <= 0:
+            return
+        # An older stanza's virtual packages must not outlive that version.
+        for virtual in _provided_versions(previous):
+            provides[virtual].remove(name)
+            if not provides[virtual]:
+                del provides[virtual]
     packages[name] = {
         "Package": name,
-        "Version": stanza.get("Version", ""),
+        "Version": version,
         "Architecture": stanza.get("Architecture", ""),
         "Size": stanza.get("Size", "0"),
         "Filename": stanza["Filename"],
@@ -233,28 +352,20 @@ def _record_stanza(
         "Depends": stanza.get("Depends", ""),
         "Provides": stanza.get("Provides", ""),
     }
-    prov_str = stanza.get("Provides", "")
-    if prov_str:
-        for item in prov_str.split(","):
-            m = _DEP_TOKEN_RE.match(item)
-            if m:
-                virt = m.group(1)
-                provides.setdefault(virt, []).append(name)
+    for virtual in _provided_versions(stanza):
+        provides.setdefault(virtual, []).append(name)
 
 
-def _parse_dep_groups(field: str) -> list[list[str]]:
-    groups: list[list[str]] = []
-    if not field:
-        return groups
-    for clause in field.split(","):
-        alts: list[str] = []
-        for alt in clause.split("|"):
-            m = _DEP_TOKEN_RE.match(alt)
-            if m:
-                alts.append(m.group(1))
-        if alts:
-            groups.append(alts)
-    return groups
+def _satisfies_version(dep: re.Match[str], version: str | None) -> bool:
+    if not dep["op"]:
+        return True
+    if not version:
+        return False
+    cmp = compare_debian_versions(version, dep["version"])
+    return {
+        "=": cmp == 0, ">=": cmp >= 0, "<=": cmp <= 0,
+        ">>": cmp > 0, "<<": cmp < 0,
+    }[dep["op"]]
 
 
 def resolve_packages(
@@ -264,55 +375,66 @@ def resolve_packages(
     *,
     skip_packages: frozenset[str] = SKIP_PACKAGES,
 ) -> list[dict[str, str]]:
-    """Resolve `Pre-Depends` and `Depends` closure deterministically."""
+    """Resolve versioned Pre-Depends and Depends, including virtual packages."""
     selected: dict[str, dict[str, str]] = {}
-    queue: list[str] = []
+    queue: deque[str] = deque()
 
-    def enqueue(pkg_name: str) -> None:
-        if pkg_name in selected or pkg_name in skip_packages:
+    def enqueue(name: str) -> None:
+        if name not in selected:
+            selected[name] = packages[name]
+            queue.append(name)
+
+    def require(clause: str, context: str) -> None:
+        concrete: list[str] = []
+        virtual: list[str] = []
+        required = False
+        for alt in clause.split("|"):
+            dep = _DEP_TOKEN_RE.fullmatch(alt)
+            if dep is None:
+                raise RuntimeError(f"{context}: invalid Debian dependency {alt!r}")
+            name = dep["name"]
+            if name in skip_packages:
+                continue
+            required = True
+            for candidate in (name, *provides.get(name, ())):
+                meta = packages.get(candidate)
+                if not meta or candidate in skip_packages:
+                    continue
+                arch = meta.get("Architecture") or DEFAULT_ARCH
+                if dep["arch"] not in (None, "native", "any", DEFAULT_ARCH if arch == "all" else arch):
+                    continue
+                if candidate == name:
+                    version = meta.get("Version")
+                else:
+                    # A versioned dependency needs a versioned Provides. The
+                    # provider's own package version has no bearing on it.
+                    version = _provided_versions(meta).get(name)
+                if _satisfies_version(dep, version):
+                    if candidate in selected:
+                        return
+                    (concrete if candidate == name else virtual).append(candidate)
+        if not required:
             return
-        meta = packages.get(pkg_name)
-        if meta is None:
-            providers = [p for p in provides.get(pkg_name, ()) if p not in skip_packages]
-            if not providers:
-                raise RuntimeError(f"Debian package not found in index: {pkg_name}")
-            pkg_name = providers[0]
-            if pkg_name in selected:
-                return
-            meta = packages[pkg_name]
-        selected[pkg_name] = meta
-        queue.append(pkg_name)
+        if not concrete and not virtual:
+            raise RuntimeError(f"{context}: unsatisfied Debian dependency {clause.strip()!r}")
+        enqueue((concrete or virtual)[0])
 
     for root in roots:
-        enqueue(root)
-
-    idx = 0
-    while idx < len(queue):
-        cur = selected[queue[idx]]
-        idx += 1
+        if root in skip_packages:
+            continue
+        # An explicitly requested concrete package must be installed even
+        # when another root already provides the same name virtually.
+        if root in packages:
+            enqueue(root)
+        else:
+            require(root, "Debian root package")
+    while queue:
+        name = queue.popleft()
         for field in ("Pre-Depends", "Depends"):
-            for alts in _parse_dep_groups(cur.get(field, "")):
-                if any(a in selected for a in alts):
-                    continue
-                if all(a in skip_packages for a in alts):
-                    continue
-                chosen: str | None = None
-                for a in alts:
-                    if a in skip_packages:
-                        continue
-                    if a in packages:
-                        chosen = a
-                        break
-                if chosen is None:
-                    for a in alts:
-                        if a in skip_packages:
-                            continue
-                        provs = [p for p in provides.get(a, ()) if p not in skip_packages]
-                        if provs:
-                            chosen = provs[0]
-                            break
-                if chosen is not None:
-                    enqueue(chosen)
+            value = selected[name].get(field, "")
+            if value.strip():
+                for clause in value.split(","):
+                    require(clause, f"{name} {field}")
 
     return [selected[k] for k in sorted(selected)]
 
@@ -403,51 +525,6 @@ def _normalize_member_relpath(raw_name: str) -> str | None:
             return None
         parts = ["usr", *parts]
     return "/".join(parts)
-
-
-def _safe_dest_path(rootfs: Path, rel: str) -> Path:
-    """Walk parent components confined strictly to `rootfs`, resolving symlinks as chroot."""
-    root_resolved = rootfs.resolve()
-    parts = rel.split("/")
-    cur_parts: list[str] = []
-    pending: list[str] = list(parts[:-1])
-    symlink_hops = 0
-
-    while pending:
-        comp = pending.pop(0)
-        if comp in ("", "."):
-            continue
-        if comp == "..":
-            if not cur_parts:
-                raise RuntimeError(f"symlink escape detected during extraction: {rel}")
-            cur_parts.pop()
-            continue
-        nxt = root_resolved.joinpath(*cur_parts, comp)
-        if nxt.is_symlink():
-            symlink_hops += 1
-            if symlink_hops > 40:
-                raise RuntimeError(f"symlink loop detected during extraction: {rel}")
-            target = os.readlink(nxt)
-            if "\x00" in target:
-                raise RuntimeError(f"invalid NUL byte in symlink target for {rel}")
-            target_parts = [p for p in target.split("/") if p not in ("", ".")]
-            if target.startswith("/"):
-                cur_parts = []
-            pending = target_parts + pending
-            continue
-        if os.path.lexists(nxt):
-            if not nxt.is_dir():
-                raise RuntimeError(f"non-directory parent component during extraction: {rel}")
-        else:
-            nxt.mkdir(mode=0o755)
-            os.chmod(nxt, 0o755)
-        cur_parts.append(comp)
-
-    dest_dir = root_resolved.joinpath(*cur_parts) if cur_parts else root_resolved
-    dest = dest_dir / parts[-1]
-    if dest.parent != root_resolved and root_resolved not in dest.parent.parents:
-        raise RuntimeError(f"destination escapes rootfs: {rel}")
-    return dest
 
 
 def extract_deb_into_rootfs(
@@ -566,7 +643,11 @@ def _filter_dep_field(
     skip_packages: frozenset[str],
     available_providers: frozenset[str] | None = None,
 ) -> str:
-    """Remove excluded or unsatisfied bootstrap/virtual alternatives from a Debian dependency field."""
+    """Remove only explicitly skipped alternatives.
+
+    Accept the legacy available_providers argument without using the current
+    inventory to weaken the package's declared dependencies.
+    """
     if not field_val.strip():
         return ""
     kept_clauses: list[str] = []
@@ -576,46 +657,13 @@ def _filter_dep_field(
             alt = raw_alt.strip()
             if not alt:
                 continue
-            m = _DEP_TOKEN_RE.match(alt)
-            if m:
-                pkg = m.group(1)
-                if pkg in skip_packages:
-                    continue
-                if available_providers is not None and pkg not in available_providers:
-                    continue
+            m = _DEP_TOKEN_RE.fullmatch(alt)
+            if m and m["name"] in skip_packages:
+                continue
             kept_alts.append(alt)
         if kept_alts:
             kept_clauses.append(" | ".join(kept_alts))
     return ", ".join(kept_clauses)
-
-
-def _collect_seeded_dpkg_providers(deb_records: list[dict[str, object]]) -> frozenset[str]:
-    """Return every concrete package and virtual `Provides` name present in the seeded dpkg status."""
-    providers: set[str] = {"nilix-init-compat", *(name for name, _ in _NILIX_COMPAT_PROVIDES)}
-    for rec in deb_records:
-        meta = rec.get("meta")
-        if isinstance(meta, dict):
-            if meta.get("Package"):
-                providers.add(str(meta["Package"]))
-            if meta.get("Provides"):
-                for item in str(meta["Provides"]).split(","):
-                    m = _DEP_TOKEN_RE.match(item)
-                    if m:
-                        providers.add(m.group(1))
-        control_raw = str(rec.get("control") or "")
-        for raw_line in control_raw.splitlines():
-            if not raw_line.strip():
-                break
-            if raw_line.startswith("Package:"):
-                pkg = raw_line.split(":", 1)[1].strip()
-                if pkg:
-                    providers.add(pkg)
-            elif raw_line.startswith("Provides:"):
-                for item in raw_line.split(":", 1)[1].split(","):
-                    m = _DEP_TOKEN_RE.match(item)
-                    if m:
-                        providers.add(m.group(1))
-    return frozenset(providers)
 
 
 def _format_dpkg_status_stanza(
@@ -623,7 +671,6 @@ def _format_dpkg_status_stanza(
     rootfs: Path,
     default_arch: str,
     skip_packages: frozenset[str],
-    available_providers: frozenset[str] | None = None,
 ) -> tuple[str, str, str]:
     """Return `(pkg_name, info_stem, status_stanza)` for an extracted `.deb`."""
     control_raw = str(record.get("control") or "")
@@ -678,7 +725,7 @@ def _format_dpkg_status_stanza(
         if k in ("Status", "Conffiles", "Filename", "Size", "MD5sum", "SHA1", "SHA256"):
             continue
         if k in ("Pre-Depends", "Depends"):
-            filtered = _filter_dep_field(v, skip_packages, available_providers)
+            filtered = _filter_dep_field(v, skip_packages)
             if not filtered:
                 continue
             v = filtered
@@ -753,12 +800,11 @@ def initialize_dpkg_database(
         _ensure_dir(rootfs, rel, 0o755)
 
     trimmed_prefixes = tuple("/" + t.strip("/") for t in TRIM_DIRS if t.strip("/"))
-    available_providers = _collect_seeded_dpkg_providers(deb_records)
     stanzas: list[tuple[str, str]] = []
     pkg_arches: dict[str, str] = {}
     for rec in deb_records:
         pkg_name, info_stem, stanza = _format_dpkg_status_stanza(
-            rec, rootfs, arch, skip_packages, available_providers
+            rec, rootfs, arch, skip_packages
         )
         if not pkg_name:
             continue
@@ -1876,8 +1922,6 @@ def build_glibc_edition(
             f"unsupported suite/arch override {suite!r}/{arch!r} for substrate "
             f"{_GLIBC_SUBSTRATE.id!r} (expected {_GLIBC_SUBSTRATE.suite!r}/{_GLIBC_SUBSTRATE.arch!r})"
         )
-    effective_packages_sha256 = packages_sha256 or _GLIBC_SUBSTRATE.index_sha256
-
     old_umask = os.umask(0o022)
     try:
         if userspace_dir is None:
@@ -1887,17 +1931,13 @@ def build_glibc_edition(
             build_live_iso.ensure_system_dist(userspace_dir, reuse_prebuilt=True)
 
         preset_profile = _GLIBC_PRESETS[edition].with_extra_install(extra_pkgs)
-        packages, provides = load_debian_index(
-            mirror, suite, arch, cache_dir, packages_sha256=effective_packages_sha256
+        packages, provides, lock_snapshot = _load_debian_index_with_snapshot(
+            mirror, suite, arch, cache_dir, packages_sha256=packages_sha256,
+            package_pins={
+                name: version for name, version in preset_profile.package_pins.items()
+                if name not in preset_profile.excluded_packages
+            },
         )
-        actual_index_sha256 = _sha256_file(cache_dir / f"Packages-{suite}-{arch}.xz")
-        if (
-            _GLIBC_SUBSTRATE.index_sha256 is not None
-            and actual_index_sha256 == _GLIBC_SUBSTRATE.index_sha256
-        ):
-            lock_snapshot = _GLIBC_SUBSTRATE.verified_snapshot
-        else:
-            lock_snapshot = f"unpinned:sha256:{actual_index_sha256}"
         roots = list(preset_profile.packages)
         resolved = resolve_packages(
             roots, packages, provides, skip_packages=preset_profile.excluded_packages
