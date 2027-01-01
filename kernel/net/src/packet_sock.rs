@@ -144,6 +144,11 @@ static NEXT_PACKET_SOCK_ID: AtomicU64 = AtomicU64::new(1);
 static ACTIVE_PACKET_SOCKS: AtomicUsize = AtomicUsize::new(0);
 static ACTIVE_RAW_IPV4_SOCKS: AtomicUsize = AtomicUsize::new(0);
 static PACKET_SOCK_REGISTRY: RwLock<PacketSockRegistry> = RwLock::new(PacketSockRegistry::new());
+
+/// Serializes hosted tests that open global `AF_PACKET` sockets or observe
+/// `has_active_taps()` so concurrent test threads never perturb each other.
+#[cfg(test)]
+pub(crate) static PACKET_SOCK_TEST_LOCK: spin::Mutex<()> = spin::Mutex::new(());
 static PACKET_WAKE_HOOK: Once<fn(u64)> = Once::new();
 
 /// Register the kernel wait-key wakeup callback for packet/raw sockets (called at boot).
@@ -587,6 +592,13 @@ pub fn set_packet_socket_bpf_filter(
     Ok(())
 }
 
+/// True when at least one `AF_PACKET` socket is active and outgoing frames
+/// must present finalized wire checksums before tapping.
+#[inline]
+pub fn has_active_taps() -> bool {
+    ACTIVE_PACKET_SOCKS.load(Ordering::Acquire) != 0
+}
+
 /// Tap an L2 Ethernet frame for matching `AF_PACKET` sockets in `net_ns_id`.
 ///
 /// Zero-cost when no `AF_PACKET` sockets exist; slow path is `#[inline(never)]`
@@ -1002,6 +1014,7 @@ mod tests {
 
     #[test]
     fn packet_and_raw_ipv4_capture_respects_ns_and_filters() {
+        let _tap_serial = PACKET_SOCK_TEST_LOCK.lock();
         let ns_a = 8401;
         let ns_b = 8402;
         let raw_pkt_id = create_packet_socket(ns_a, PacketSockKind::PacketRaw, ETH_P_ALL)
@@ -1066,6 +1079,7 @@ mod tests {
 
     #[test]
     fn inet_raw_fionread_reports_next_packet_and_ignores_af_packet() {
+        let _tap_serial = PACKET_SOCK_TEST_LOCK.lock();
         let ns = 0x51a0u64;
         let raw_pkt_id = create_packet_socket(ns, PacketSockKind::PacketRaw, ETH_P_ALL)
             .expect("create AF_PACKET RAW");

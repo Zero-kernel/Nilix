@@ -328,6 +328,8 @@ pub fn segment_tcp_v4_gso(
 pub struct VirtioNetDevice {
     /// Device name (e.g., "virtio-net0")
     name: String,
+    /// Per-device isolated IOMMU DMA domain ID (`0` in Legacy / MMIO mode).
+    dma_domain: mm::dma::DomainId,
     /// VirtIO transport (MMIO or PCI)
     transport: VirtioTransport,
     /// Receive virtqueue
@@ -447,7 +449,7 @@ impl VirtioNetDevice {
         let transport =
             MmioTransport::probe(mmio_phys, virt_offset).ok_or(NetError::NotInitialized)?;
         let mut device =
-            Self::init_with_transport(VirtioTransport::Mmio(transport), virt_offset, name)?;
+            Self::init_with_transport(VirtioTransport::Mmio(transport), virt_offset, 0, name)?;
         device.activate_dma()?;
         Ok(device)
     }
@@ -459,17 +461,24 @@ impl VirtioNetDevice {
     pub unsafe fn probe_pci(
         pci_addrs: VirtioPciAddrs,
         virt_offset: u64,
+        dma_domain: mm::dma::DomainId,
         name: &str,
     ) -> Result<Self, NetError> {
         let transport =
             VirtioPciTransport::from_addrs(pci_addrs, virt_offset).ok_or(NetError::NotSupported)?;
-        Self::init_with_transport(VirtioTransport::Pci(transport), virt_offset, name)
+        Self::init_with_transport(
+            VirtioTransport::Pci(transport),
+            virt_offset,
+            dma_domain,
+            name,
+        )
     }
 
     /// Initialize the device with a given transport.
     unsafe fn init_with_transport(
         transport: VirtioTransport,
         _virt_offset: u64, // Not used - we use PHYSICAL_MEMORY_OFFSET for DMA memory
+        dma_domain: mm::dma::DomainId,
         name: &str,
     ) -> Result<Self, NetError> {
         // Verify device type
@@ -511,13 +520,13 @@ impl VirtioNetDevice {
         // Setup RX queue (use PHYSICAL_MEMORY_OFFSET for DMA memory mapping)
         // Store DmaBuffer ownership instead of leaking
         let (rx_queue, rx_queue_dma) =
-            Self::setup_queue(&transport, QUEUE_RX, PHYSICAL_MEMORY_OFFSET)?;
+            Self::setup_queue(&transport, QUEUE_RX, PHYSICAL_MEMORY_OFFSET, dma_domain)?;
         let rx_size = rx_queue.size() as usize;
 
         // Setup TX queue
         // Store DmaBuffer ownership instead of leaking
         let (tx_queue, tx_queue_dma) =
-            Self::setup_queue(&transport, QUEUE_TX, PHYSICAL_MEMORY_OFFSET)?;
+            Self::setup_queue(&transport, QUEUE_TX, PHYSICAL_MEMORY_OFFSET, dma_domain)?;
         let tx_size = tx_queue.size() as usize;
 
         // Prepare every fallible owner before PCI grants bus-master authority or
@@ -567,6 +576,7 @@ impl VirtioNetDevice {
 
         Ok(Self {
             name: owned_name,
+            dma_domain,
             transport,
             rx_queue,
             tx_queue,
@@ -637,6 +647,7 @@ impl VirtioNetDevice {
         transport: &VirtioTransport,
         queue_idx: u16,
         virt_offset: u64,
+        dma_domain: mm::dma::DomainId,
     ) -> Result<(VirtQueue, DmaBuffer), NetError> {
         let max_size = transport.queue_max(queue_idx);
         let queue_size = max_size.min(DEFAULT_QUEUE_SIZE);
@@ -645,10 +656,14 @@ impl VirtioNetDevice {
             return Err(NetError::InvalidConfig);
         }
 
-        // Allocate DMA memory for the queue
-        // Keep ownership of DmaBuffer instead of leaking
+        // Allocate DMA memory for the queue in this device's isolated domain.
         let mem_size = VirtQueue::layout_size(queue_size);
-        let dma_buf = mm::dma::alloc_dma_buffer(mem_size).map_err(|_| NetError::IoError)?;
+        let dma_buf = mm::dma::alloc_dma_buffer_for_domain(
+            dma_domain,
+            mem_size,
+            mm::dma::DmaDirection::Bidirectional,
+        )
+        .map_err(|_| NetError::IoError)?;
         let mem_phys = dma_buf.phys();
 
         // Get notify offset
@@ -1014,6 +1029,10 @@ impl NetDevice for VirtioNetDevice {
         } else {
             false
         }
+    }
+
+    fn dma_domain_id(&self) -> mm::dma::DomainId {
+        self.dma_domain
     }
 
     fn rollback_unpublished(&mut self) -> bool {

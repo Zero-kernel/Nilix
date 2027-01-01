@@ -95,7 +95,6 @@ fn translate_credentials_for_user_ns(
         cap_bounding: creds.cap_bounding,
         cap_ambient: creds.cap_ambient,
         keepcaps: creds.keepcaps,
-        setgroups_denied: creds.setgroups_denied,
         supplementary_groups: groups,
         dac_origins: Default::default(),
     })

@@ -319,6 +319,9 @@ pub struct FuseInode {
     /// overwrite), so `Drop` retires inode-scoped `inotify`/`fanotify` watches
     /// at actual final reclamation even if an open FD survived publication.
     unlinked: AtomicBool,
+    /// Per-inode sleepable lock serializing concurrent `O_APPEND`
+    /// `stat() + rlimit_clamp + write_at()` sequences across threads.
+    append_lock: crate::traits::SleepableInodeLock,
 }
 
 impl FuseFs {
@@ -366,6 +369,7 @@ impl FuseFs {
             nlookup: AtomicU64::new(1),
             final_forget: None,
             unlinked: AtomicBool::new(false),
+            append_lock: crate::traits::SleepableInodeLock::new(),
         })
         .map_err(|_| FsError::NoMem)?;
 
@@ -756,6 +760,7 @@ impl FuseFs {
             nlookup: AtomicU64::new(0),
             final_forget: Some(final_forget),
             unlinked: AtomicBool::new(false),
+            append_lock: crate::traits::SleepableInodeLock::new(),
         })
         .map_err(|_| FsError::NoMem)?;
         map.try_insert(nodeid, Arc::downgrade(&inode))
@@ -2344,6 +2349,7 @@ impl FuseInode {
         if self.is_dir() {
             return Err(FsError::IsDir);
         }
+        let _append_guard = self.append_lock.lock();
         let st = self.stat()?;
         let n = self.write_at_with_fh(fh, open_id, st.size, data)?;
         let new_end = st.size.checked_add(n as u64).ok_or(FsError::Invalid)?;
@@ -2769,6 +2775,32 @@ impl Inode for FuseInode {
 
     fn append_write(&self, data: &[u8]) -> Result<(usize, u64), FsError> {
         self.append_write_with_fh(0, 0, data)
+    }
+
+    fn append_write_limited(
+        &self,
+        data: &[u8],
+        max_file_size: u64,
+        direct_align: Option<usize>,
+        _sync: bool,
+    ) -> Result<Option<(usize, u64)>, FsError> {
+        if self.is_dir() {
+            return Err(FsError::IsDir);
+        }
+        let fs = self.fs.upgrade().ok_or(FsError::Io)?;
+        if fs.opts.readonly {
+            return Err(FsError::ReadOnly);
+        }
+        let _append_guard = self.append_lock.lock();
+        let st = self.stat()?;
+        let Some(allowed) =
+            crate::traits::rlimit_fsize_clamp_len(max_file_size, st.size, data.len(), direct_align)
+        else {
+            return Ok(None);
+        };
+        let n = self.write_at_with_fh(0, 0, st.size, &data[..allowed])?;
+        let new_end = st.size.checked_add(n as u64).ok_or(FsError::Invalid)?;
+        Ok(Some((n, new_end)))
     }
 
     fn truncate(&self, len: u64) -> Result<(), FsError> {

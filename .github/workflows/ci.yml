@@ -121,7 +121,7 @@ jobs:
     runs-on: ubuntu-24.04
     # Discovery compiles the exact base as well as the candidate, without
     # running base test bodies. Leave room for cold caches on both revisions.
-    timeout-minutes: 75
+    timeout-minutes: 105
     strategy:
       fail-fast: false
       matrix:

@@ -256,6 +256,14 @@ pub trait NetDevice: Send {
         true
     }
 
+    /// IOMMU DMA domain ID assigned to this device (`0` in Legacy / non-DMA
+    /// synthetic mode, or a dedicated per-device isolated domain `>= 1` when
+    /// VT-d is active).
+    #[inline]
+    fn dma_domain_id(&self) -> mm::dma::DomainId {
+        0
+    }
+
     // ========================================================================
     // Device Identity & Configuration
     // ========================================================================

@@ -447,6 +447,15 @@ impl Drop for DmaBuffer {
         // Step 1: Unmap from IOMMU domain first (prevents DMA into freed memory).
         // Consult hooks only when this exact buffer successfully
         // published a mapping. Legacy buffers can outlive later hook install.
+        #[cfg(all(test, feature = "host_harness"))]
+        if let Some(ops) = tests::current_thread_mock_ops() {
+            if self.iommu_mapped && (ops.unmap_range)(self.domain_id, self.iova, self.size).is_err()
+            {
+                return;
+            }
+            tests::record_mock_frame_free(self.phys, pages);
+            return;
+        }
         if self.iommu_mapped {
             let Some(ops) = IOMMU_OPS.get() else {
                 scrub_range(self.phys, alloc_bytes);
@@ -519,30 +528,59 @@ fn scrub_range(phys: u64, bytes: usize) {
     compiler_fence(Ordering::SeqCst);
 }
 
-/// Allocate a DMA buffer of at least `size` bytes.
+/// DMA transfer direction for IOMMU page-table permissions (`iommu-5`).
 ///
-/// The returned buffer:
-/// - Has its size rounded up to 4KiB alignment
-/// - Is zeroed (defense-in-depth)
-/// - Is mapped into the kernel IOMMU domain (if IOMMU is enabled)
-/// - Uses identity IOVA mapping (iova == phys) for simplicity
+/// Maps device-read-only (`ToDevice`) buffers without the VT-d second-level
+/// `WRITE` permission bit so a compromised PCI device cannot alter outbound
+/// payloads, command tables, or submission queues in memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DmaDirection {
+    /// Host writes memory, device only reads (mapped read-only in IOMMU SLPT).
+    ToDevice,
+    /// Device writes memory, host reads (mapped read-write in IOMMU SLPT).
+    FromDevice,
+    /// Both host and device read/write (e.g. shared descriptor rings).
+    Bidirectional,
+}
+
+impl DmaDirection {
+    /// Returns `true` iff the device requires write access to the DMA buffer.
+    #[inline]
+    pub const fn device_writable(self) -> bool {
+        !matches!(self, DmaDirection::ToDevice)
+    }
+}
+
+/// Allocate a DMA buffer of at least `size` bytes in the default kernel domain.
 ///
-/// # Arguments
-///
-/// * `size` - Minimum buffer size in bytes (must be > 0)
-///
-/// # Returns
-///
-/// * `Ok(DmaBuffer)` - Successfully allocated and mapped buffer
-/// * `Err(DmaError)` - Allocation or mapping failed
-///
-/// # Security
-///
-/// - On-demand mapping: Only this buffer is accessible to devices, not all
-///   of the 0-1GiB region.
-/// - Fail-safe: On mapping failure, memory is scrubbed and leaked (not reused).
-/// - Scrubbed: Buffer is always zeroed before returning.
+/// Prefer [`alloc_dma_buffer_for_domain`] for PCI device drivers so each device
+/// maps buffers strictly in its own isolated IOMMU domain with least-privilege
+/// transfer direction permissions.
 pub fn alloc_dma_buffer(size: usize) -> Result<DmaBuffer, DmaError> {
+    alloc_dma_buffer_inner(None, size, DmaDirection::Bidirectional)
+}
+
+/// Allocate a DMA buffer of at least `size` bytes mapped strictly into
+/// `domain_id` with permissions determined by `direction`.
+///
+/// In Legacy mode (no IOMMU hardware), `domain_id` and `direction` are ignored
+/// and an unmapped physical buffer (`domain_id == 0`) is returned. In Active
+/// IOMMU mode, the buffer is mapped exclusively into `domain_id` with
+/// `write = direction.device_writable()` and unmapped strictly from `domain_id`
+/// on `Drop`.
+pub fn alloc_dma_buffer_for_domain(
+    domain_id: DomainId,
+    size: usize,
+    direction: DmaDirection,
+) -> Result<DmaBuffer, DmaError> {
+    alloc_dma_buffer_inner(Some(domain_id), size, direction)
+}
+
+fn alloc_dma_buffer_inner(
+    explicit_domain: Option<DomainId>,
+    size: usize,
+    direction: DmaDirection,
+) -> Result<DmaBuffer, DmaError> {
     if size == 0 {
         return Err(DmaError::InvalidSize);
     }
@@ -552,6 +590,26 @@ pub fn alloc_dma_buffer(size: usize) -> Result<DmaBuffer, DmaError> {
     let pages = size / DMA_PAGE_SIZE;
     if pages == 0 {
         return Err(DmaError::InvalidSize);
+    }
+
+    #[cfg(all(test, feature = "host_harness"))]
+    if let Some((active_ops, phys)) = tests::alloc_mock_dma_frame(pages) {
+        let iova = phys;
+        let domain_id = explicit_domain.unwrap_or(active_ops.kernel_domain_id);
+        let writable = direction.device_writable();
+        if let Err(e) = (active_ops.map_range)(domain_id, iova, phys, size, writable) {
+            if matches!(e, DmaError::IommuMapRejected) {
+                tests::record_mock_frame_free(phys, pages);
+            }
+            return Err(e);
+        }
+        return Ok(DmaBuffer {
+            phys,
+            iova,
+            size,
+            domain_id,
+            iommu_mapped: true,
+        });
     }
 
     // Fast rejection before touching the buddy allocator. The final decision
@@ -645,11 +703,12 @@ pub fn alloc_dma_buffer(size: usize) -> Result<DmaBuffer, DmaError> {
             },
         }
     };
-    let domain_id = active_ops.kernel_domain_id;
+    let domain_id = explicit_domain.unwrap_or(active_ops.kernel_domain_id);
+    let writable = direction.device_writable();
 
     // Active mode requires an on-demand IOMMU mapping. Only a successful map
     // sets the buffer's ownership bit used by Drop.
-    if let Err(e) = (active_ops.map_range)(domain_id, iova, phys, size, true) {
+    if let Err(e) = (active_ops.map_range)(domain_id, iova, phys, size, writable) {
         // Always scrub before handling error
         scrub_range(phys, alloc_bytes);
 
@@ -789,5 +848,185 @@ mod tests {
         // Default hosted state starts in Legacy with no IOMMU hooks installed.
         assert!(super::is_iommu_legacy());
         assert!(!super::is_iommu_enabled());
+    }
+
+    #[test]
+    fn dma_direction_enforces_read_only_for_to_device() {
+        assert!(!DmaDirection::ToDevice.device_writable());
+        assert!(DmaDirection::FromDevice.device_writable());
+        assert!(DmaDirection::Bidirectional.device_writable());
+    }
+
+    #[cfg(feature = "host_harness")]
+    struct MockDmaState {
+        ops: IommuOps,
+        next_phys: u64,
+        fail_next_map: Option<DmaError>,
+        mapped: alloc::vec::Vec<(DomainId, u64, u64, usize, bool)>,
+        unmapped: alloc::vec::Vec<(DomainId, u64, usize)>,
+        freed: alloc::vec::Vec<(u64, usize)>,
+    }
+
+    #[cfg(feature = "host_harness")]
+    std::thread_local! {
+        static MOCK_DMA_STATE: std::cell::RefCell<Option<MockDmaState>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    #[cfg(feature = "host_harness")]
+    pub(super) fn current_thread_mock_ops() -> Option<IommuOps> {
+        MOCK_DMA_STATE.with(|slot| slot.borrow().as_ref().map(|s| s.ops))
+    }
+
+    #[cfg(feature = "host_harness")]
+    pub(super) fn alloc_mock_dma_frame(pages: usize) -> Option<(IommuOps, u64)> {
+        let alloc_pages = pages.checked_next_power_of_two()?;
+        let alloc_bytes = alloc_pages.checked_mul(DMA_PAGE_SIZE)?;
+        MOCK_DMA_STATE.with(|slot| {
+            let mut guard = slot.borrow_mut();
+            let state = guard.as_mut()?;
+            let phys = state.next_phys;
+            state.next_phys = state.next_phys.checked_add(alloc_bytes as u64)?;
+            Some((state.ops, phys))
+        })
+    }
+
+    #[cfg(feature = "host_harness")]
+    pub(super) fn record_mock_frame_free(phys: u64, pages: usize) {
+        MOCK_DMA_STATE.with(|slot| {
+            if let Some(state) = slot.borrow_mut().as_mut() {
+                state.freed.push((phys, pages));
+            }
+        });
+    }
+
+    #[cfg(feature = "host_harness")]
+    fn mock_map_range(
+        domain_id: DomainId,
+        iova: u64,
+        phys: u64,
+        size: usize,
+        writable: bool,
+    ) -> Result<(), DmaError> {
+        MOCK_DMA_STATE.with(|slot| {
+            let mut guard = slot.borrow_mut();
+            let state = guard.as_mut().expect("mock DMA state installed");
+            if let Some(err) = state.fail_next_map.take() {
+                return Err(err);
+            }
+            state.mapped.push((domain_id, iova, phys, size, writable));
+            Ok(())
+        })
+    }
+
+    #[cfg(feature = "host_harness")]
+    fn mock_unmap_range(domain_id: DomainId, iova: u64, size: usize) -> Result<(), DmaError> {
+        MOCK_DMA_STATE.with(|slot| {
+            let mut guard = slot.borrow_mut();
+            let state = guard.as_mut().expect("mock DMA state installed");
+            state.unmapped.push((domain_id, iova, size));
+            Ok(())
+        })
+    }
+
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn alloc_dma_buffer_for_domain_forwards_direction_and_drop_unmaps_exact_domain() {
+        struct MockGuard;
+        impl Drop for MockGuard {
+            fn drop(&mut self) {
+                MOCK_DMA_STATE.with(|slot| {
+                    *slot.borrow_mut() = None;
+                });
+            }
+        }
+
+        const KERNEL_DID: DomainId = 0;
+        MOCK_DMA_STATE.with(|slot| {
+            *slot.borrow_mut() = Some(MockDmaState {
+                ops: IommuOps {
+                    kernel_domain_id: KERNEL_DID,
+                    map_range: mock_map_range,
+                    unmap_range: mock_unmap_range,
+                },
+                next_phys: 0x2000_0000,
+                fail_next_map: None,
+                mapped: alloc::vec::Vec::new(),
+                unmapped: alloc::vec::Vec::new(),
+                freed: alloc::vec::Vec::new(),
+            });
+        });
+        let _guard = MockGuard;
+
+        // Global IOMMU state remains untouched for parallel tests.
+        assert!(super::is_iommu_legacy());
+
+        // 1. ToDevice maps read-only (writable = false) into exact domain 7.
+        let tx_buf = alloc_dma_buffer_for_domain(7, DMA_PAGE_SIZE, DmaDirection::ToDevice)
+            .expect("ToDevice DMA alloc");
+        assert_eq!(tx_buf.domain_id(), 7);
+        assert!(tx_buf.is_iommu_mapped());
+        let tx_iova = tx_buf.iova();
+        let tx_phys = tx_buf.phys();
+
+        // 2. FromDevice maps read-write (writable = true) into exact domain 11.
+        let rx_buf = alloc_dma_buffer_for_domain(11, DMA_PAGE_SIZE, DmaDirection::FromDevice)
+            .expect("FromDevice DMA alloc");
+        assert_eq!(rx_buf.domain_id(), 11);
+        assert!(rx_buf.is_iommu_mapped());
+        let rx_iova = rx_buf.iova();
+        let rx_phys = rx_buf.phys();
+
+        // 3. Default alloc_dma_buffer maps writable into kernel_domain_id (0).
+        let kern_buf = alloc_dma_buffer(DMA_PAGE_SIZE).expect("default kernel DMA alloc");
+        assert_eq!(kern_buf.domain_id(), KERNEL_DID);
+        let kern_iova = kern_buf.iova();
+        let kern_phys = kern_buf.phys();
+
+        // 4. Safe IommuMapRejected releases the physical frame without unmap.
+        MOCK_DMA_STATE.with(|slot| {
+            slot.borrow_mut().as_mut().unwrap().fail_next_map = Some(DmaError::IommuMapRejected);
+        });
+        assert_eq!(
+            alloc_dma_buffer_for_domain(13, DMA_PAGE_SIZE, DmaDirection::ToDevice).unwrap_err(),
+            DmaError::IommuMapRejected
+        );
+
+        MOCK_DMA_STATE.with(|slot| {
+            let guard = slot.borrow();
+            let s = guard.as_ref().unwrap();
+            assert_eq!(
+                s.mapped.as_slice(),
+                &[
+                    (7, tx_iova, tx_phys, DMA_PAGE_SIZE, false),
+                    (11, rx_iova, rx_phys, DMA_PAGE_SIZE, true),
+                    (KERNEL_DID, kern_iova, kern_phys, DMA_PAGE_SIZE, true),
+                ]
+            );
+            assert!(s.unmapped.is_empty());
+            assert_eq!(s.freed.len(), 1);
+        });
+
+        // 5. Dropping each DmaBuffer unmaps strictly from its own domain_id and frees its pages.
+        drop(rx_buf);
+        drop(tx_buf);
+        drop(kern_buf);
+
+        MOCK_DMA_STATE.with(|slot| {
+            let guard = slot.borrow();
+            let s = guard.as_ref().unwrap();
+            assert_eq!(
+                s.unmapped.as_slice(),
+                &[
+                    (11, rx_iova, DMA_PAGE_SIZE),
+                    (7, tx_iova, DMA_PAGE_SIZE),
+                    (KERNEL_DID, kern_iova, DMA_PAGE_SIZE),
+                ]
+            );
+            assert_eq!(s.freed.len(), 4);
+            assert_eq!(s.freed[1], (rx_phys, 1));
+            assert_eq!(s.freed[2], (tx_phys, 1));
+            assert_eq!(s.freed[3], (kern_phys, 1));
+        });
     }
 }

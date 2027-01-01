@@ -36,6 +36,52 @@ static UNTARGETED_WRITE_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// checks (such as single-file `move_mount`) can detect both completed
 /// mutations (`STRUCTURAL_SEQ`) and still-in-flight RPCs.
 static INFLIGHT_UNLOCKED_MUTATIONS: AtomicUsize = AtomicUsize::new(0);
+/// Count of live `Mount` instances backed by a disk filesystem
+/// (`FileSystem::is_disk_backed_fs() == true`). When non-zero, single-lock
+/// fast-path mutations (`fast_*_abs`) and preflight-skip paths defer to the
+/// unlocked per-entry mutation pipeline so disk/journal I/O never executes
+/// under the global `TOPOLOGY` write spinlock.
+static ACTIVE_DISK_FS_MOUNTS: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+pub(crate) fn inc_active_disk_fs_mounts() {
+    // Bounded by live disk-backed mount instances, never an identity. lint-fetch-add: allow
+    ACTIVE_DISK_FS_MOUNTS.fetch_add(1, Ordering::AcqRel);
+}
+
+#[inline]
+pub(crate) fn dec_active_disk_fs_mounts() {
+    ACTIVE_DISK_FS_MOUNTS.fetch_sub(1, Ordering::AcqRel);
+}
+
+#[inline]
+pub(crate) fn has_active_disk_fs_mounts() -> bool {
+    ACTIVE_DISK_FS_MOUNTS.load(Ordering::Acquire) != 0
+}
+
+/// RAII lifetime tracker attached to `Mount` so `ACTIVE_DISK_FS_MOUNTS` is
+/// always paired 1:1 with mount construction and destruction (including OOM
+/// rollback during `Arc::try_new`).
+pub(crate) struct DiskFsMountTrack(bool);
+
+impl DiskFsMountTrack {
+    #[inline]
+    pub(crate) fn new(is_disk_backed: bool) -> Self {
+        if is_disk_backed {
+            inc_active_disk_fs_mounts();
+        }
+        Self(is_disk_backed)
+    }
+}
+
+impl Drop for DiskFsMountTrack {
+    #[inline]
+    fn drop(&mut self) {
+        if self.0 {
+            dec_active_disk_fs_mounts();
+        }
+    }
+}
 
 #[inline]
 pub(crate) fn has_inflight_unlocked_mutations() -> bool {

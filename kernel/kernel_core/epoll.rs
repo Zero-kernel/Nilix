@@ -220,11 +220,15 @@ impl EpollTarget {
         )
     }
 
-    /// Return the per-open-file-description `evdev` client ID, if applicable.
+    /// Return the per-open-file-description instance ID for targets that share
+    /// a `WaitKey` across distinct open file descriptions (`Evdev` clients share
+    /// `WaitKey::Evdev(0)`; independent `PidFd`s for the same process share
+    /// `WaitKey::PidFd(target_tgid)`).
     #[inline]
-    pub const fn evdev_client_id(&self) -> Option<u64> {
+    pub const fn watch_instance_id(&self) -> Option<u64> {
         match self {
             Self::Evdev { client_id } => Some(*client_id),
+            Self::PidFd { pidfd_id } => Some(*pidfd_id),
             _ => None,
         }
     }
@@ -2974,12 +2978,7 @@ fn check_nested_epoll_acyclic_and_depth(
                         if inner.closed {
                             break;
                         }
-                        for w in inner.watches.iter() {
-                            if let Some(prev) = last_watch_id {
-                                if w.watch_id <= prev {
-                                    continue;
-                                }
-                            }
+                        for w in inner.watches.iter_after(last_watch_id) {
                             if let EpollTarget::Epoll { epoll_id: sub_id } = w.target {
                                 if child_cnt == child_ids.len() {
                                     more = true;
@@ -2990,6 +2989,8 @@ fn check_nested_epoll_acyclic_and_depth(
                                     child_ids[child_cnt] = sub_id;
                                     child_cnt += 1;
                                 }
+                            } else {
+                                last_watch_id = Some(w.watch_id);
                             }
                         }
                     }
@@ -4054,13 +4055,13 @@ pub fn epoll_ctl_mod(
     epoll_ctl_mod_for_target(ep, fd, wait_key, write_end, None, raw_events, data)
 }
 
-/// Modify an existing watch matching `(fd, wait_key, write_end, evdev_client_id)`.
+/// Modify an existing watch matching `(fd, wait_key, write_end, instance_id)`.
 pub fn epoll_ctl_mod_for_target(
     ep: &Arc<EpollInstance>,
     fd: i32,
     wait_key: WaitKey,
     write_end: bool,
-    evdev_client_id: Option<u64>,
+    instance_id: Option<u64>,
     raw_events: u32,
     data: u64,
 ) -> Result<(), SyscallError> {
@@ -4088,7 +4089,7 @@ pub fn epoll_ctl_mod_for_target(
                 fd,
                 wait_key,
                 write_end,
-                evdev_client_id,
+                instance_id,
             }) else {
                 if let Some(sec_key) = pre_subscribed {
                     drop(inner);
@@ -4155,13 +4156,13 @@ pub fn epoll_ctl_del(
     epoll_ctl_del_for_target(ep, fd, wait_key, write_end, None)
 }
 
-/// Delete a watch matching `(fd, wait_key, write_end, evdev_client_id)`.
+/// Delete a watch matching `(fd, wait_key, write_end, instance_id)`.
 pub fn epoll_ctl_del_for_target(
     ep: &Arc<EpollInstance>,
     fd: i32,
     wait_key: WaitKey,
     write_end: bool,
-    evdev_client_id: Option<u64>,
+    instance_id: Option<u64>,
 ) -> Result<(), SyscallError> {
     let track_dedup = tracks_dedup_key(wait_key) || matches!(wait_key, WaitKey::Epoll(_));
     let removed = {
@@ -4181,7 +4182,7 @@ pub fn epoll_ctl_del_for_target(
                     fd,
                     wait_key,
                     write_end,
-                    evdev_client_id,
+                    instance_id,
                 })
                 .ok_or(SyscallError::ENOENT)?
         };
@@ -5332,7 +5333,14 @@ mod tests {
     fn epoll_ctl_index_failure_identity_and_long_common_prefix() {
         let _serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
         mm::publish_heap_budgets();
+        struct CloseEpollGuard(u64);
+        impl Drop for CloseEpollGuard {
+            fn drop(&mut self) {
+                close_epoll_instance(self.0);
+            }
+        }
         let ep = create_epoll_instance().unwrap();
+        let ep_guard = CloseEpollGuard(ep.id);
         let active = TOTAL_EPOLL_WATCHES.load(Ordering::Acquire);
         let subs = wait_key::active_epoll_subs_for_test();
         let evdev = WaitKey::Evdev(0);
@@ -5369,15 +5377,19 @@ mod tests {
         assert_eq!(wait_key::active_epoll_subs_for_test(), subs);
 
         // The fd cancels the rotated object ID in the first routing word.
+        // Use a high synthetic EventFd ID base so concurrent `event_fd` tests
+        // closing real low-numbered EventFds cannot detach our watches.
         // Cross the word boundary, promote internal nodes in a permutation,
         // and reuse every vacated slot without conflating any identities.
+        const SYNTH_EVENTFD_BASE: u64 = 0x1000_0000;
         let add = |i: u64| {
+            let eid = SYNTH_EVENTFD_BASE + i;
             epoll_ctl_add(
                 &ep,
-                (i * 2) as i32,
-                WaitKey::EventFd(i),
+                (eid * 2) as i32,
+                WaitKey::EventFd(eid),
                 42,
-                EpollTarget::EventFd { eventfd_id: i },
+                EpollTarget::EventFd { eventfd_id: eid },
                 EPOLLIN,
                 i,
             )
@@ -5387,15 +5399,17 @@ mod tests {
         }
         for j in 0..96 {
             let i = j * 37 % 96;
-            epoll_ctl_del(&ep, (i * 2) as i32, WaitKey::EventFd(i), false).unwrap();
+            let eid = SYNTH_EVENTFD_BASE + i;
+            epoll_ctl_del(&ep, (eid * 2) as i32, WaitKey::EventFd(eid), false).unwrap();
             add(i).unwrap();
         }
         for i in 0..96 {
+            let eid = SYNTH_EVENTFD_BASE + i;
             assert_eq!(add(i), Err(SyscallError::EEXIST));
             epoll_ctl_mod(
                 &ep,
-                (i * 2) as i32,
-                WaitKey::EventFd(i),
+                (eid * 2) as i32,
+                WaitKey::EventFd(eid),
                 false,
                 EPOLLOUT,
                 i + 1,
@@ -5409,7 +5423,7 @@ mod tests {
             .iter()
             .enumerate()
             .all(|(j, w)| w.data == (j * 37 % 96 + 1) as u64));
-        close_epoll_instance(ep.id);
+        drop(ep_guard);
         assert_eq!(TOTAL_EPOLL_WATCHES.load(Ordering::Acquire), active);
         assert_eq!(wait_key::active_epoll_subs_for_test(), subs);
     }
@@ -5763,6 +5777,69 @@ mod tests {
 
         crate::event_fd::close_pidfd(pfd_b.id);
         assert_eq!(ep.collect_ready_events(4, &mut ev).unwrap(), 0);
+
+        // Two distinct pidfds for the same target reused on the SAME fd number
+        // must have distinct WatchKeys (no spurious EEXIST, MOD/DEL target only
+        // the matching pidfd_id), and `try_pin_pidfd` must defer final detach
+        // across a concurrent close until the pin drops.
+        let pfd_c =
+            crate::event_fd::create_pidfd(target_pid, target_gen, false).expect("create pidfd C");
+        let pfd_d =
+            crate::event_fd::create_pidfd(target_pid, target_gen, false).expect("create pidfd D");
+        epoll_ctl_add(
+            &ep,
+            10,
+            WaitKey::PidFd(target_pid as u64),
+            1,
+            EpollTarget::PidFd { pidfd_id: pfd_c.id },
+            EPOLLIN,
+            0xC003,
+        )
+        .expect("add pidfd C on fd 10");
+        epoll_ctl_add(
+            &ep,
+            10,
+            WaitKey::PidFd(target_pid as u64),
+            1,
+            EpollTarget::PidFd { pidfd_id: pfd_d.id },
+            EPOLLIN,
+            0xD004,
+        )
+        .expect("add pidfd D on recycled fd 10 without EEXIST");
+        epoll_ctl_mod_for_target(
+            &ep,
+            10,
+            WaitKey::PidFd(target_pid as u64),
+            false,
+            Some(pfd_d.id),
+            EPOLLIN,
+            0xD044,
+        )
+        .expect("mod pidfd D only");
+        epoll_ctl_del_for_target(
+            &ep,
+            10,
+            WaitKey::PidFd(target_pid as u64),
+            false,
+            Some(pfd_c.id),
+        )
+        .expect("del pidfd C only");
+        let n2 = ep.collect_ready_events(4, &mut ev).unwrap();
+        assert_eq!(n2, 1);
+        assert_eq!(ev[0].data, 0xD044);
+
+        // Simulate `EPOLL_CTL_ADD` pin racing final `close(pidfd)`: decrementing
+        // the FD refcount while pinned leaves the pidfd registered until pin drop,
+        // which then runs `close_pidfd` + `detach_watches_for_pidfd`.
+        let pin = crate::event_fd::try_pin_pidfd(pfd_d.id).expect("pin live pidfd D");
+        assert_eq!(pfd_d.decrement_refcount(), 1);
+        assert!(crate::event_fd::get_pidfd(pfd_d.id).is_some());
+        drop(pin);
+        assert!(crate::event_fd::get_pidfd(pfd_d.id).is_none());
+        assert!(crate::event_fd::try_pin_pidfd(pfd_d.id).is_none());
+        assert_eq!(ep.collect_ready_events(4, &mut ev).unwrap(), 0);
+
+        crate::event_fd::close_pidfd(pfd_c.id);
         close_epoll_instance(ep.id);
         crate::process::remove_process_for_test(target_pid, &target_pcb);
     }
@@ -6001,6 +6078,172 @@ mod tests {
         drop(ballast);
         drop(_owner_guard);
         drop(epoll_cleanup);
+    }
+
+    #[test]
+    fn nested_epoll_graph_check_advances_cursor_across_non_epoll_watches_and_detects_cycles() {
+        let _serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        let _cpu_serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        // Build `ep_grandparent -> ep_parent -> ep_leaf` where `ep_parent` holds
+        // >16 (17 before + 4 after = 21) non-epoll watches alongside its nested
+        // epoll watch. All filler watches share one `WaitKey::EventFd` via
+        // distinct FD numbers (like `dup()`), exercising `inner.watches` cursor
+        // advancement across >16 non-epoll watches without permanently expanding
+        // `WAIT_KEY_HUB`'s `SocketObject` map.
+        const FILLER_EFD_ID: u64 = 882_100;
+        let ep_grandparent = create_epoll_instance().expect("ep_grandparent");
+        let ep_parent = create_epoll_instance().expect("ep_parent");
+        let ep_leaf = create_epoll_instance().expect("ep_leaf");
+
+        // Add 17 non-epoll watches (> 16) before adding the nested epoll watch.
+        for i in 0..17i32 {
+            epoll_ctl_add(
+                &ep_parent,
+                100 + i,
+                WaitKey::EventFd(FILLER_EFD_ID),
+                1,
+                EpollTarget::EventFd {
+                    eventfd_id: FILLER_EFD_ID,
+                },
+                EPOLLIN,
+                (100 + i) as u64,
+            )
+            .expect("add non-epoll pre watch");
+        }
+
+        // Add nested epoll watch `ep_parent -> ep_leaf`.
+        epoll_ctl_add(
+            &ep_parent,
+            500,
+            WaitKey::Epoll(ep_leaf.id),
+            1,
+            EpollTarget::Epoll {
+                epoll_id: ep_leaf.id,
+            },
+            EPOLLIN,
+            500,
+        )
+        .expect("link ep_parent -> ep_leaf");
+
+        // Add 4 more non-epoll watches after the nested epoll watch.
+        for i in 0..4i32 {
+            epoll_ctl_add(
+                &ep_parent,
+                200 + i,
+                WaitKey::EventFd(FILLER_EFD_ID),
+                1,
+                EpollTarget::EventFd {
+                    eventfd_id: FILLER_EFD_ID,
+                },
+                EPOLLIN,
+                (200 + i) as u64,
+            )
+            .expect("add non-epoll post watch");
+        }
+
+        // 1. Linking `ep_grandparent -> ep_parent` exercises
+        //    `check_nested_epoll_acyclic_and_depth` scanning `ep_parent` past all
+        //    44 non-epoll watches to discover `ep_leaf` (depth 2 <= EPOLL_MAX_DEPTH).
+        assert_eq!(
+            epoll_ctl_add(
+                &ep_grandparent,
+                600,
+                WaitKey::Epoll(ep_parent.id),
+                1,
+                EpollTarget::Epoll {
+                    epoll_id: ep_parent.id,
+                },
+                EPOLLIN,
+                600,
+            ),
+            Ok(())
+        );
+
+        // 2. Attempting a cycle back through `ep_parent` (`ep_leaf -> ep_grandparent`
+        //    and `ep_leaf -> ep_parent`) MUST be detected and rejected with ELOOP.
+        assert_eq!(
+            epoll_ctl_add(
+                &ep_leaf,
+                601,
+                WaitKey::Epoll(ep_grandparent.id),
+                1,
+                EpollTarget::Epoll {
+                    epoll_id: ep_grandparent.id,
+                },
+                EPOLLIN,
+                601,
+            ),
+            Err(SyscallError::ELOOP),
+            "cycle ep_leaf -> ep_grandparent -> ep_parent -> ep_leaf must return ELOOP"
+        );
+        assert_eq!(
+            epoll_ctl_add(
+                &ep_leaf,
+                602,
+                WaitKey::Epoll(ep_parent.id),
+                1,
+                EpollTarget::Epoll {
+                    epoll_id: ep_parent.id,
+                },
+                EPOLLIN,
+                602,
+            ),
+            Err(SyscallError::ELOOP),
+            "cycle ep_leaf -> ep_parent -> ep_leaf must return ELOOP"
+        );
+
+        // 3. Depth bound check across `ep_parent` (with its 44 non-epoll watches):
+        //    current chain is ep_grandparent -> ep_parent -> ep_leaf (depth 2).
+        //    Extend upward to depth 5 (`EPOLL_MAX_DEPTH`) -> Ok, then depth 6 -> ELOOP!
+        let ep_d3 = create_epoll_instance().expect("ep_d3");
+        let ep_d4 = create_epoll_instance().expect("ep_d4");
+        let ep_d5 = create_epoll_instance().expect("ep_d5");
+        let ep_d6 = create_epoll_instance().expect("ep_d6");
+        for (parent, child, fd) in [
+            (&ep_d3, &ep_grandparent, 701),
+            (&ep_d4, &ep_d3, 702),
+            (&ep_d5, &ep_d4, 703),
+        ] {
+            assert_eq!(
+                epoll_ctl_add(
+                    parent,
+                    fd,
+                    WaitKey::Epoll(child.id),
+                    1,
+                    EpollTarget::Epoll { epoll_id: child.id },
+                    EPOLLIN,
+                    fd as u64,
+                ),
+                Ok(())
+            );
+        }
+        assert_eq!(
+            epoll_ctl_add(
+                &ep_d6,
+                704,
+                WaitKey::Epoll(ep_d5.id),
+                1,
+                EpollTarget::Epoll { epoll_id: ep_d5.id },
+                EPOLLIN,
+                704,
+            ),
+            Err(SyscallError::ELOOP),
+            "chain exceeding EPOLL_MAX_DEPTH through non-epoll-heavy ep_parent must return ELOOP"
+        );
+
+        for id in [
+            ep_d6.id,
+            ep_d5.id,
+            ep_d4.id,
+            ep_d3.id,
+            ep_grandparent.id,
+            ep_parent.id,
+            ep_leaf.id,
+        ] {
+            close_epoll_instance(id);
+        }
     }
 }
 

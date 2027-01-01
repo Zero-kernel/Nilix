@@ -1446,6 +1446,7 @@ unsafe extern "C" fn reschedule_ipi_stub() -> ! {
     );
 }
 define_hw_irq_stub!(tlb_shootdown_ipi_stub, tlb_shootdown_ipi_handler);
+define_hw_irq_stub!(membarrier_ipi_stub, membarrier_ipi_handler);
 define_idt_stub_no_err!(panic_ipi_stub, panic_ipi_handler);
 define_idt_stub_no_err!(spurious_interrupt_stub, spurious_interrupt_handler);
 define_hw_irq_stub!(pmu_overflow_stub, pmu_overflow_handler);
@@ -1789,6 +1790,8 @@ unsafe fn populate_external_idt_entries(idt: &mut InterruptDescriptorTable) {
         .set_handler_addr(x86_64::VirtAddr::new(reschedule_ipi_stub as u64));
     idt[ipi::IPI_VECTOR_TLB_SHOOTDOWN]
         .set_handler_addr(x86_64::VirtAddr::new(tlb_shootdown_ipi_stub as u64));
+    idt[ipi::IPI_VECTOR_MEMBARRIER]
+        .set_handler_addr(x86_64::VirtAddr::new(membarrier_ipi_stub as u64));
     // Register panic IPI handler (vector 0xFD, moved from 0xFF)
     idt[ipi::IPI_VECTOR_PANIC].set_handler_addr(x86_64::VirtAddr::new(panic_ipi_stub as u64));
 
@@ -6246,11 +6249,18 @@ extern "C" fn serial_interrupt_handler(_stack_frame: &mut InterruptStackFrameVal
             if tlb_shootdown::has_pending_shootdown() {
                 tlb_shootdown::handle_shootdown_ipi();
             }
+            if tlb_shootdown::has_pending_membarrier() {
+                tlb_shootdown::handle_membarrier_ipi();
+            }
             let yield_to_lapic = tlb_shootdown::has_pending_shootdown()
+                || tlb_shootdown::has_pending_membarrier()
                 || current_cpu().need_resched.load(Ordering::Acquire);
             drivers::vga_buffer::serial_tx_irq_drain(yield_to_lapic);
             if tlb_shootdown::has_pending_shootdown() {
                 tlb_shootdown::handle_shootdown_ipi();
+            }
+            if tlb_shootdown::has_pending_membarrier() {
+                tlb_shootdown::handle_membarrier_ipi();
             }
         }
 
@@ -6730,6 +6740,27 @@ extern "C" fn tlb_shootdown_ipi_handler(_stack_frame: &mut InterruptStackFrameVa
     }
 
     // Mark leaving IRQ context
+    current_cpu().irq_exit();
+}
+
+/// Membarrier Barrier-Only IPI Handler (vector 0xF8)
+///
+/// Executes a full memory barrier (`SeqCst` fence) and core-serializing
+/// interrupt return (`iretq`) WITHOUT reloading CR3, flushing TLB entries,
+/// or touching `STATS_FULL_FLUSHES`.
+extern "C" fn membarrier_ipi_handler(_stack_frame: &mut InterruptStackFrameValue) {
+    clac_if_smap();
+
+    let this_cpu = current_cpu();
+    this_cpu.irq_enter();
+    kernel_core::process::note_ipi_handled(this_cpu.cpu_id.load(Ordering::Relaxed));
+
+    tlb_shootdown::handle_membarrier_ipi();
+
+    unsafe {
+        apic::lapic_eoi();
+    }
+
     current_cpu().irq_exit();
 }
 

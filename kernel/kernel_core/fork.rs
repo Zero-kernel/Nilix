@@ -3286,9 +3286,9 @@ fn fork_prepare_child_state(
     // the parent's rlimits, using the exact authoritative `RLIMIT_NPROC` pair
     // synchronized with standalone admission so concurrent `prlimit64` cannot
     // cause admission/inheritance skew).
-    child.rlimits = parent.rlimits;
-    child.rlimits[crate::process::RLIMIT_NPROC] = inherited_rlimit_nproc;
-    child.thread_group.set_rlimit_nproc(inherited_rlimit_nproc);
+    let mut inherited_rlimits = parent.effective_rlimits();
+    inherited_rlimits[crate::process::RLIMIT_NPROC] = inherited_rlimit_nproc;
+    child.thread_group.set_rlimits(inherited_rlimits);
 
     // M0 item 5: inherit signal dispositions + blocked mask across fork (POSIX).
     // Child is unpublished, so use `copy_from_unpublished` (or reset caught

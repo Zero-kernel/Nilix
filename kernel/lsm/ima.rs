@@ -150,6 +150,22 @@ impl LsmPolicy for StackedLsmPolicy {
         false
     }
 
+    fn has_path_hash_hooks(&self) -> bool {
+        // An empty stack fails closed in `eval_all()` (`Err(LsmError::Denied)`),
+        // so it must keep `file_lookup` active rather than skipping hooks.
+        if self.count == 0 {
+            return true;
+        }
+        for i in 0..self.count {
+            if let Some(p) = self.policies[i] {
+                if p.has_path_hash_hooks() {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     fn syscall_enter(&self, ctx: &SyscallCtx) -> LsmResult {
         self.eval_all(|p| p.syscall_enter(ctx))
     }
@@ -178,6 +194,10 @@ impl LsmPolicy for StackedLsmPolicy {
         self.eval_all(|p| p.task_setresuid(task, ruid, euid, suid))
     }
 
+    fn task_setresgid(&self, task: &ProcessCtx, rgid: u32, egid: u32, sgid: u32) -> LsmResult {
+        self.eval_all(|p| p.task_setresgid(task, rgid, egid, sgid))
+    }
+
     fn task_setgroups(&self, task: &ProcessCtx, groups: &[u32]) -> LsmResult {
         self.eval_all(|p| p.task_setgroups(task, groups))
     }
@@ -196,6 +216,16 @@ impl LsmPolicy for StackedLsmPolicy {
 
     fn task_cap_modify(&self, task: &ProcessCtx, cap_id: CapId, op: u32) -> LsmResult {
         self.eval_all(|p| p.task_cap_modify(task, cap_id, op))
+    }
+
+    fn task_capset(
+        &self,
+        task: &ProcessCtx,
+        effective: u64,
+        permitted: u64,
+        inheritable: u64,
+    ) -> LsmResult {
+        self.eval_all(|p| p.task_capset(task, effective, permitted, inheritable))
     }
 
     fn task_set_self_attr(
@@ -921,6 +951,10 @@ impl LsmPolicy for ImaPolicy {
     }
 
     fn has_syscall_hooks(&self) -> bool {
+        false
+    }
+
+    fn has_path_hash_hooks(&self) -> bool {
         false
     }
 

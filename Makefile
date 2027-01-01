@@ -86,7 +86,7 @@ build:
 
 	@echo "=== 构建 Kernel (Bare Metal) ==="
 	cd kernel && \
-	CARGO_TARGET_DIR=../kernel-target RUSTFLAGS="-C link-arg=-T$(KERNEL_LD) -C link-arg=-nostdlib -C link-arg=-static -C link-arg=-pie -C relocation-model=pie -C code-model=kernel -C panic=abort -Z retpoline --cfg nilix_retpoline" \
+	CARGO_TARGET_DIR=../kernel-target RUSTFLAGS="-C link-arg=-T$(KERNEL_LD) -C link-arg=-nostdlib -C link-arg=-static -C link-arg=-pie -C relocation-model=pie -C code-model=kernel -C panic=abort -Z retpoline --cfg nilix_retpoline -Z stack-protector=strong" \
 	cargo build --release --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins --features $(KERNEL_FEATURES)
 
 	@echo "=== 准备 EFI ESP 目录 ==="
@@ -128,7 +128,7 @@ build-shell:
 
 	@echo "=== 构建 Kernel (Bare Metal) with Shell ==="
 	cd kernel && \
-	CARGO_TARGET_DIR=../kernel-target RUSTFLAGS="-C link-arg=-T$(KERNEL_LD) -C link-arg=-nostdlib -C link-arg=-static -C link-arg=-pie -C relocation-model=pie -C code-model=kernel -C panic=abort -Z retpoline --cfg nilix_retpoline" \
+	CARGO_TARGET_DIR=../kernel-target RUSTFLAGS="-C link-arg=-T$(KERNEL_LD) -C link-arg=-nostdlib -C link-arg=-static -C link-arg=-pie -C relocation-model=pie -C code-model=kernel -C panic=abort -Z retpoline --cfg nilix_retpoline -Z stack-protector=strong" \
 	cargo build --release --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins --features retpoline,shell
 
 	@echo "=== 准备 EFI ESP 目录 ==="
@@ -157,7 +157,7 @@ build-syscall-test:
 
 	@echo "=== 构建 Kernel (Bare Metal) with Syscall Test ==="
 	cd kernel && \
-	CARGO_TARGET_DIR=../kernel-target RUSTFLAGS="-C link-arg=-T$(KERNEL_LD) -C link-arg=-nostdlib -C link-arg=-static -C link-arg=-pie -C relocation-model=pie -C code-model=kernel -C panic=abort -Z retpoline --cfg nilix_retpoline" \
+	CARGO_TARGET_DIR=../kernel-target RUSTFLAGS="-C link-arg=-T$(KERNEL_LD) -C link-arg=-nostdlib -C link-arg=-static -C link-arg=-pie -C relocation-model=pie -C code-model=kernel -C panic=abort -Z retpoline --cfg nilix_retpoline -Z stack-protector=strong" \
 	cargo build --release --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins --features retpoline,syscall_test
 
 	@echo "=== 准备 EFI ESP 目录 ==="
@@ -197,7 +197,7 @@ build-musl-test:
 	# output hardlink. Cargo may reuse a fresh feature artifact without replacing
 	# a top-level binary most recently written by a different feature set.
 	cd kernel && \
-	CARGO_TARGET_DIR=../$(MUSL_TARGET_DIR) RUSTFLAGS="-C link-arg=-T$(KERNEL_LD) -C link-arg=-nostdlib -C link-arg=-static -C link-arg=-pie -C relocation-model=pie -C code-model=kernel -C panic=abort -Z retpoline --cfg nilix_retpoline" \
+	CARGO_TARGET_DIR=../$(MUSL_TARGET_DIR) RUSTFLAGS="-C link-arg=-T$(KERNEL_LD) -C link-arg=-nostdlib -C link-arg=-static -C link-arg=-pie -C relocation-model=pie -C code-model=kernel -C panic=abort -Z retpoline --cfg nilix_retpoline -Z stack-protector=strong" \
 	cargo build --release --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins --features retpoline,musl_test
 
 	@echo "=== 准备 EFI ESP 目录 ==="
@@ -247,7 +247,7 @@ build-clone-test:
 
 	@echo "=== 构建 Kernel (Bare Metal) with Clone Test ==="
 	cd kernel && \
-	CARGO_TARGET_DIR=../kernel-target RUSTFLAGS="-C link-arg=-T$(KERNEL_LD) -C link-arg=-nostdlib -C link-arg=-static -C link-arg=-pie -C relocation-model=pie -C code-model=kernel -C panic=abort -Z retpoline --cfg nilix_retpoline" \
+	CARGO_TARGET_DIR=../kernel-target RUSTFLAGS="-C link-arg=-T$(KERNEL_LD) -C link-arg=-nostdlib -C link-arg=-static -C link-arg=-pie -C relocation-model=pie -C code-model=kernel -C panic=abort -Z retpoline --cfg nilix_retpoline -Z stack-protector=strong" \
 	cargo build --release --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins --features retpoline,clone_test
 
 	@echo "=== 准备 EFI ESP 目录 ==="
@@ -292,7 +292,7 @@ build-stress: build-stress-runner
 	@echo "=== Building isolated Ring-3 stress kernel ==="
 	cd kernel && \
 	CARGO_TARGET_DIR=../$(STRESS_TARGET_DIR) \
-	RUSTFLAGS="-C link-arg=-T$(KERNEL_LD) -C link-arg=-nostdlib -C link-arg=-static -C link-arg=-pie -C relocation-model=pie -C code-model=kernel -C panic=abort -Z retpoline --cfg nilix_retpoline" \
+	RUSTFLAGS="-C link-arg=-T$(KERNEL_LD) -C link-arg=-nostdlib -C link-arg=-static -C link-arg=-pie -C relocation-model=pie -C code-model=kernel -C panic=abort -Z retpoline --cfg nilix_retpoline -Z stack-protector=strong" \
 	cargo build --release --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins --features retpoline,stress_runner
 
 	@echo "=== Preparing isolated stress ESP ==="
@@ -326,7 +326,7 @@ build-conformance: build-conformance-runner
 	cd kernel && \
 	CARGO_TARGET_DIR=../$(CONFORMANCE_TARGET_DIR) \
 	ZERO_OS_CONFORMANCE_RUNNER_ELF="$(CONFORMANCE_RUNNER_ELF)" \
-	RUSTFLAGS="-C link-arg=-T$(KERNEL_LD) -C link-arg=-nostdlib -C link-arg=-static -C link-arg=-pie -C relocation-model=pie -C code-model=kernel -C panic=abort -Z retpoline --cfg nilix_retpoline" \
+	RUSTFLAGS="-C link-arg=-T$(KERNEL_LD) -C link-arg=-nostdlib -C link-arg=-static -C link-arg=-pie -C relocation-model=pie -C code-model=kernel -C panic=abort -Z retpoline --cfg nilix_retpoline -Z stack-protector=strong" \
 	cargo build --release --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins --features retpoline,conformance_runner
 
 	@echo "=== Preparing isolated conformance ESP ==="
@@ -384,7 +384,7 @@ build-busybox: build-busybox-init
 	cd kernel && \
 	CARGO_TARGET_DIR=../$(BUSYBOX_TARGET_DIR) \
 	ZERO_OS_BUSYBOX_INIT_ELF="$(BUSYBOX_INIT_ELF)" \
-	RUSTFLAGS="-C link-arg=-T$(KERNEL_LD) -C link-arg=-nostdlib -C link-arg=-static -C link-arg=-pie -C relocation-model=pie -C code-model=kernel -C panic=abort -Z retpoline --cfg nilix_retpoline" \
+	RUSTFLAGS="-C link-arg=-T$(KERNEL_LD) -C link-arg=-nostdlib -C link-arg=-static -C link-arg=-pie -C relocation-model=pie -C code-model=kernel -C panic=abort -Z retpoline --cfg nilix_retpoline -Z stack-protector=strong" \
 	cargo build --release --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins --features retpoline,busybox_gate,ci_fault_diagnostics
 
 	@echo "=== Preparing isolated BusyBox ESP ==="
@@ -1322,7 +1322,7 @@ build-mitigation-probe:
 	python3 -c 'import hashlib,json,os,pathlib,subprocess,sys; \
 	root=pathlib.Path(sys.argv[1]); out=(root/sys.argv[2]).resolve(); boot=(root/sys.argv[3]).resolve(); record=root/sys.argv[4]; linker=sys.argv[5]; \
 	guest=out/"mitigation_probe.elf"; kernel=out/"x86_64-unknown-none/release/kernel"; loader=boot/"x86_64-unknown-uefi/release/bootloader.efi"; esp=out/"esp"; \
-	flags="-C link-arg=-T"+linker+" -C link-arg=-nostdlib -C link-arg=-static -C link-arg=-pie -C relocation-model=pie -C code-model=kernel -C panic=abort -Z retpoline --cfg nilix_retpoline"; \
+	flags="-C link-arg=-T"+linker+" -C link-arg=-nostdlib -C link-arg=-static -C link-arg=-pie -C relocation-model=pie -C code-model=kernel -C panic=abort -Z retpoline --cfg nilix_retpoline -Z stack-protector=strong"; \
 	steps=[{"cwd":str(root),"argv":["musl-gcc","-std=c11","-static","-O2","-Wall","-Wextra","-Werror","-o",str(guest),"userspace/mitigation_probe.c"],"env":{}}, \
 	{"cwd":str(root/"bootloader"),"argv":["cargo","+nightly-2025-12-08","build","--release","--target","x86_64-unknown-uefi","--features","kaslr","--locked"],"env":{"CARGO_TARGET_DIR":str(boot),"RUSTFLAGS":"","CARGO_ENCODED_RUSTFLAGS":""}}, \
 	{"cwd":str(root/"kernel"),"argv":["cargo","+nightly-2025-12-08","build","--release","--target","x86_64-unknown-none","-Z","build-std=core,alloc,compiler_builtins","--features","mitigation_probe","--locked"],"env":{"CARGO_TARGET_DIR":str(out),"RUSTFLAGS":flags,"CARGO_ENCODED_RUSTFLAGS":"\x1f".join(flags.split()),"ZERO_OS_MITIGATION_PROBE_ELF":str(guest)}}, \
@@ -1585,7 +1585,7 @@ build-kcov: build-kcov-runner
 	@echo "=== 构建 Kernel (Bare Metal) with KCOV ==="
 	cd kernel && \
 	CARGO_TARGET_DIR=../$(KCOV_TARGET_DIR) \
-	RUSTFLAGS="-C link-arg=-T$(KERNEL_LD) -C link-arg=-nostdlib -C link-arg=-static -C link-arg=-pie -C relocation-model=pie -C code-model=kernel -C panic=abort -Z retpoline --cfg nilix_retpoline" \
+	RUSTFLAGS="-C link-arg=-T$(KERNEL_LD) -C link-arg=-nostdlib -C link-arg=-static -C link-arg=-pie -C relocation-model=pie -C code-model=kernel -C panic=abort -Z retpoline --cfg nilix_retpoline -Z stack-protector=strong" \
 	cargo build --release --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins --features retpoline,kcov,fuzz_runner
 
 	@echo "=== Preparing isolated KCOV ESP ==="
@@ -1641,7 +1641,7 @@ build-syz-kcov: build-syz-executor-embedded
 	@echo "=== Building isolated syz-executor kernel ==="
 	cd kernel && \
 	CARGO_TARGET_DIR=../$(SYZ_TARGET_DIR) \
-	RUSTFLAGS="-C link-arg=-T$(KERNEL_LD) -C link-arg=-nostdlib -C link-arg=-static -C link-arg=-pie -C relocation-model=pie -C code-model=kernel -C panic=abort -Z retpoline --cfg nilix_retpoline" \
+	RUSTFLAGS="-C link-arg=-T$(KERNEL_LD) -C link-arg=-nostdlib -C link-arg=-static -C link-arg=-pie -C relocation-model=pie -C code-model=kernel -C panic=abort -Z retpoline --cfg nilix_retpoline -Z stack-protector=strong" \
 	cargo build --release --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins --features retpoline,kcov,syz_executor
 
 	@echo "=== Preparing isolated syz-executor ESP ==="

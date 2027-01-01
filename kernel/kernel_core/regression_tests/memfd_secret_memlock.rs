@@ -52,10 +52,13 @@ fn make_test_process(
     let creds_arc = {
         let mut p = proc_arc.lock();
         p.tgid = pid;
-        p.rlimits[RLIMIT_MEMLOCK] = RLimit {
-            rlim_cur,
-            rlim_max: rlim_cur,
-        };
+        p.set_rlimit(
+            RLIMIT_MEMLOCK,
+            RLimit {
+                rlim_cur,
+                rlim_max: rlim_cur,
+            },
+        );
         let mut creds = if with_cap_ipc_lock {
             Credentials::with_ids(0, 0, 0, 0)
         } else {
@@ -191,6 +194,7 @@ fn injected_unmap_failure_rolls_back_chunk_and_refunds_memlock_charge() {
 
 #[test]
 fn secretmem_rlimit_memlock_lifecycle_and_map_fixed_displacement() {
+    let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
     mm::publish_heap_budgets();
 
     // 1. rlim == 0 returns EPERM for unprivileged caller; CAP_IPC_LOCK bypasses limit
@@ -430,6 +434,7 @@ fn secretmem_rlimit_memlock_lifecycle_and_map_fixed_displacement() {
 
 #[test]
 fn reserve_secretmem_memlock_propagates_eagain_on_credential_contention() {
+    let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
     mm::publish_heap_budgets();
 
     let (proc_arc, creds_arc) = make_test_process(0, true);

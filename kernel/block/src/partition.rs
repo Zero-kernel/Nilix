@@ -1167,6 +1167,17 @@ impl BlockDevice for PartitionBlockDevice {
         self.parent.read_sync(phys_sector, buf)
     }
 
+    fn read_sync_sleepable(&self, sector: u64, buf: &mut [u8]) -> Result<usize, BlockError> {
+        let _io_guard = self.try_begin_io()?;
+        let ss = self.sector_size as usize;
+        if buf.is_empty() || ss == 0 || (buf.len() % ss) != 0 {
+            return Err(BlockError::Invalid);
+        }
+        let n_sectors = (buf.len() / ss) as u64;
+        let phys_sector = self.translate_range(sector, n_sectors)?;
+        self.parent.read_sync_sleepable(phys_sector, buf)
+    }
+
     fn write_sync(&self, sector: u64, buf: &[u8]) -> Result<usize, BlockError> {
         let _io_guard = self.try_begin_io()?;
         if self.is_read_only() {
@@ -1179,6 +1190,20 @@ impl BlockDevice for PartitionBlockDevice {
         let n_sectors = (buf.len() / ss) as u64;
         let phys_sector = self.translate_range(sector, n_sectors)?;
         self.parent.write_sync(phys_sector, buf)
+    }
+
+    fn write_sync_sleepable(&self, sector: u64, buf: &[u8]) -> Result<usize, BlockError> {
+        let _io_guard = self.try_begin_io()?;
+        if self.is_read_only() {
+            return Err(BlockError::ReadOnly);
+        }
+        let ss = self.sector_size as usize;
+        if buf.is_empty() || ss == 0 || (buf.len() % ss) != 0 {
+            return Err(BlockError::Invalid);
+        }
+        let n_sectors = (buf.len() / ss) as u64;
+        let phys_sector = self.translate_range(sector, n_sectors)?;
+        self.parent.write_sync_sleepable(phys_sector, buf)
     }
 
     fn read_bytes_at(&self, offset: u64, buf: &mut [u8]) -> Option<Result<usize, BlockError>> {
@@ -1286,6 +1311,11 @@ impl BlockDevice for PartitionBlockDevice {
     fn flush(&self) -> Result<(), BlockError> {
         let _io_guard = self.try_begin_io()?;
         self.parent.flush()
+    }
+
+    fn flush_sleepable(&self) -> Result<(), BlockError> {
+        let _io_guard = self.try_begin_io()?;
+        self.parent.flush_sleepable()
     }
 
     fn durability(&self) -> DurabilityGuarantee {

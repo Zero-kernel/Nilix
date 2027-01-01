@@ -20,7 +20,7 @@
 
 use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicUsize, Ordering};
 
 const NO_OWNER: usize = usize::MAX;
 
@@ -96,6 +96,10 @@ fn cpu_token_exception() -> usize {
 pub struct OwnerCpuMutex<T: ?Sized> {
     owner: AtomicUsize,
     locked: AtomicBool,
+    /// Optional 16-bit atomic metadata for wrappers such as `MmLock` (`mm_users`).
+    /// Packs into the existing 3-byte padding between `locked` and
+    /// `write_generation` with zero size growth to `OwnerCpuMutex<T>`.
+    aux_u16: AtomicU16,
     /// Optional write tracking for wrappers such as MmLock. Fits alongside
     /// `locked` in the existing header for MmState and Process payloads.
     write_generation: AtomicU32,
@@ -122,6 +126,7 @@ impl<T> OwnerCpuMutex<T> {
         Self {
             owner: AtomicUsize::new(NO_OWNER),
             locked: AtomicBool::new(false),
+            aux_u16: AtomicU16::new(0),
             write_generation: AtomicU32::new(0),
             data: UnsafeCell::new(value),
         }
@@ -141,6 +146,7 @@ impl<T> OwnerCpuMutex<T> {
     pub unsafe fn init_in_place(slot: *mut Self, init_data: impl FnOnce(*mut T)) {
         core::ptr::addr_of_mut!((*slot).owner).write(AtomicUsize::new(NO_OWNER));
         core::ptr::addr_of_mut!((*slot).locked).write(AtomicBool::new(false));
+        core::ptr::addr_of_mut!((*slot).aux_u16).write(AtomicU16::new(0));
         core::ptr::addr_of_mut!((*slot).write_generation).write(AtomicU32::new(0));
         let data_ptr = UnsafeCell::raw_get(core::ptr::addr_of!((*slot).data));
         init_data(data_ptr);
@@ -199,6 +205,11 @@ impl<T: ?Sized> OwnerCpuMutex<T> {
     #[inline]
     pub fn get_mut(&mut self) -> &mut T {
         self.data.get_mut()
+    }
+
+    #[inline]
+    pub(crate) fn aux_u16(&self) -> &AtomicU16 {
+        &self.aux_u16
     }
 }
 
@@ -299,6 +310,24 @@ impl AlignedReaderSlot {
 ///   of writers), and drain every online CPU's reader counter to 0.
 /// - **Exception re-entry (`held_by_current_cpu`)**: reports `true` whenever
 ///   this CPU holds either the write lock or an active read guard.
+#[cfg(all(test, feature = "host_harness", not(target_os = "none")))]
+extern crate std;
+
+#[cfg(all(test, feature = "host_harness", not(target_os = "none")))]
+std::thread_local! {
+    static RWLOCK_WRITE_LOCK_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(all(test, feature = "host_harness", not(target_os = "none")))]
+pub(crate) fn reset_rwlock_write_lock_count_for_test() {
+    RWLOCK_WRITE_LOCK_COUNT.with(|n| n.set(0));
+}
+
+#[cfg(all(test, feature = "host_harness", not(target_os = "none")))]
+pub(crate) fn rwlock_write_lock_count_for_test() -> usize {
+    RWLOCK_WRITE_LOCK_COUNT.with(|n| n.get())
+}
+
 pub struct OwnerCpuRwLock<T: ?Sized> {
     writer_lock: OwnerCpuMutex<()>,
     writer_active: AtomicBool,
@@ -438,6 +467,12 @@ impl<T: ?Sized> OwnerCpuRwLock<T> {
     /// Acquire the exclusive write guard (keeps `.lock()` naming for mutators).
     #[inline]
     pub fn lock(&self) -> OwnerCpuRwWriteGuard<'_, T> {
+        #[cfg(all(test, feature = "host_harness", not(target_os = "none")))]
+        if (self as *const Self as *const () as usize)
+            == (&*crate::process::PROCESS_TABLE as *const _ as *const () as usize)
+        {
+            RWLOCK_WRITE_LOCK_COUNT.with(|n| n.set(n.get() + 1));
+        }
         let writer_guard = self.writer_lock.lock();
         // Dekker store-load ordering: publish writer_active before scanning readers.
         self.writer_active.store(true, Ordering::SeqCst);
@@ -459,6 +494,12 @@ impl<T: ?Sized> OwnerCpuRwLock<T> {
     #[inline]
     pub fn try_lock(&self) -> Option<OwnerCpuRwWriteGuard<'_, T>> {
         let writer_guard = self.writer_lock.try_lock()?;
+        #[cfg(all(test, feature = "host_harness", not(target_os = "none")))]
+        if (self as *const Self as *const () as usize)
+            == (&*crate::process::PROCESS_TABLE as *const _ as *const () as usize)
+        {
+            RWLOCK_WRITE_LOCK_COUNT.with(|n| n.set(n.get() + 1));
+        }
         self.writer_active.store(true, Ordering::SeqCst);
         let mut mask = rwlock_drain_mask();
         while mask != 0 {

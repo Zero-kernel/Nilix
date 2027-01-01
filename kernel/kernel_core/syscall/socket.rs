@@ -17,18 +17,50 @@ use super::*;
 /// under the lock, and an OOM there hit the alloc-error path on a recoverable
 /// path). Decoupled from `STDIN_WAITERS` (`WAITER_REGISTRY_MAX_ENTRIES = 512`)
 /// so raising socket waiters to 4,096 costs zero boot heap (224 KiB in `.bss`).
-pub(super) const SOCKET_WAITER_SLOTS: usize = 4096;
+/// Number of independent hash shards partitioning `SOCKET_WAITERS` by
+/// `queue_addr` (`#449` kc-socket-syscalls-6).
+pub(super) const SOCKET_WAITER_SHARDS: usize = 64;
 
-/// One fixed slot in the flat SocketWaiters registry. `Copy` and all-zero when
-/// empty (`SLOT_OCCUPIED == 0`), so the whole array is a const-initializable
-/// `.bss` value with no heap backing and compact 56-byte slots.
+/// Fixed slots per shard (`64 * 128 = 8,192` total waiters, ~448 KiB in `.bss`,
+/// zero boot heap and zero allocation under shard spinlocks).
+pub(super) const SOCKET_WAITER_SLOTS_PER_SHARD: usize = 128;
+
+/// Maximum slots a single non-root UID may occupy within any single shard
+/// (`3/4` of shard capacity), preserving 32 slots per shard for other UIDs and
+/// root so one user cannot crowd unrelated users into bounded timer fallback.
+pub(super) const SOCKET_WAITER_SHARD_NON_ROOT_CAP: usize = 96;
+
+/// Total capacity across all shards.
+pub(super) const SOCKET_WAITER_SLOTS: usize = SOCKET_WAITER_SHARDS * SOCKET_WAITER_SLOTS_PER_SHARD;
+
+/// Mix `queue_addr` into a shard index in `0..SOCKET_WAITER_SHARDS` using a
+/// SplitMix64 finalizer so cache-line-aligned `WaitQueue` pointers distribute
+/// uniformly across all 64 shards.
+#[inline]
+pub(super) const fn socket_waiter_shard_index(queue_addr: usize) -> usize {
+    let mut x = queue_addr as u64;
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^= x >> 31;
+    (x as usize) & (SOCKET_WAITER_SHARDS - 1)
+}
+
+/// One fixed slot in a `SocketWaiterShard`. `Copy` and all-zero when empty
+/// (`SLOT_OCCUPIED == 0`), so the whole sharded registry is a const-initializable
+/// `.bss` value with zero heap backing and compact 56-byte slots.
 const SLOT_OCCUPIED: u8 = 1 << 0;
 const SLOT_HAS_DEADLINE: u8 = 1 << 1;
 const SLOT_HAS_DEADLINE_MONO: u8 = 1 << 2;
+const SLOT_IS_ROOT: u8 = 1 << 3;
 
 #[derive(Clone, Copy)]
 pub(super) struct SocketWaiterSlot {
     pub(super) flags: u8,
+    /// Host UID of the blocked task (`UNMAPPED_HOST_UID` if unmapped).
+    /// Occupies existing struct padding before `queue_addr` (keeps size = 56B).
+    pub(super) owner_uid: u32,
     pub(super) queue_addr: usize,
     pub(super) pid: ProcessId,
     pub(super) generation: u64,
@@ -37,13 +69,14 @@ pub(super) struct SocketWaiterSlot {
     /// LAPIC TSC-deadline hrtimers are active (eliminates 1 ms tick oversleep on
     /// `poll` / `epoll_wait` while never waking early).
     pub(super) deadline_mono: u64,
-    /// Monotonic insertion order, for FIFO wake within a queue.
+    /// Monotonic insertion order within this shard, for FIFO wake within a queue.
     pub(super) seq: u64,
 }
 
 impl SocketWaiterSlot {
     const EMPTY: SocketWaiterSlot = SocketWaiterSlot {
         flags: 0,
+        owner_uid: 0,
         queue_addr: 0,
         pid: 0,
         generation: 0,
@@ -55,6 +88,16 @@ impl SocketWaiterSlot {
     #[inline]
     fn is_occupied(&self) -> bool {
         (self.flags & SLOT_OCCUPIED) != 0
+    }
+
+    #[inline]
+    fn is_root(&self) -> bool {
+        (self.flags & SLOT_IS_ROOT) != 0
+    }
+
+    #[inline]
+    fn has_deadline(&self) -> bool {
+        (self.flags & (SLOT_HAS_DEADLINE | SLOT_HAS_DEADLINE_MONO)) != 0
     }
 
     #[inline]
@@ -93,36 +136,47 @@ impl SocketWaiterSlot {
     }
 }
 
-/// Per-queue waiter tracking for socket blocking operations (flat `.bss` registry).
+/// One hash shard of the socket waiter registry (flat `.bss` slot array).
 ///
 /// Uses the WaitQueue address as the queue identifier. Waiters on the same queue
-/// are woken in FIFO order (lowest `seq` first). Strict leaf lock: callers pop
-/// PIDs under `SOCKET_WAITERS` and perform `get_process` / `Process::lock()`
-/// AFTER dropping `SOCKET_WAITERS` and restoring interrupts.
-pub(super) struct SocketWaiters {
-    pub(super) slots: [SocketWaiterSlot; SOCKET_WAITER_SLOTS],
-    /// Live occupied slot count (enables O(1) empty fast paths).
+/// always hash into the same shard and are woken in FIFO order (lowest `seq`
+/// first). Strict leaf lock: callers pop PIDs under the shard lock and perform
+/// `get_process` / `Process::lock()` AFTER dropping the shard lock and restoring
+/// interrupts.
+pub(super) struct SocketWaiterShard {
+    pub(super) slots: [SocketWaiterSlot; SOCKET_WAITER_SLOTS_PER_SHARD],
+    /// Live occupied slot count in this shard (enables O(1) empty fast paths).
     pub(super) active_count: usize,
+    /// Number of occupied slots in this shard with a tick or monotonic deadline.
+    pub(super) timed_count: usize,
     /// Exclusive upper index bound of all occupied slots (`0..high_water`).
     pub(super) high_water: usize,
-    /// Monotonic insertion sequence, for FIFO wake ordering within a queue.
+    /// Conservative lower bound of tick-only deadlines in this shard (`0` = none).
+    /// All-zero init keeps the entire sharded static in ELF `.bss`.
+    pub(super) min_deadline_tick: u64,
+    /// Conservative lower bound of monotonic deadlines in this shard (`0` = none).
+    pub(super) min_deadline_mono: u64,
+    /// Monotonic insertion sequence within this shard, for FIFO wake ordering.
     pub(super) next_seq: u64,
 }
 
-impl SocketWaiters {
+impl SocketWaiterShard {
     pub(super) const fn new() -> Self {
-        SocketWaiters {
-            slots: [SocketWaiterSlot::EMPTY; SOCKET_WAITER_SLOTS],
+        SocketWaiterShard {
+            slots: [SocketWaiterSlot::EMPTY; SOCKET_WAITER_SLOTS_PER_SHARD],
             active_count: 0,
+            timed_count: 0,
             high_water: 0,
+            min_deadline_tick: 0,
+            min_deadline_mono: 0,
             // Zero-initialized so static `SOCKET_WAITERS` resides in ELF `.bss`
-            // (0 bytes on disk); `add_or_refresh_waiter` pre-increments before use.
+            // (0 bytes on disk); `add_or_refresh_waiter_mono` pre-increments before use.
             next_seq: 0,
         }
     }
 
-    /// Heap-allocate a fresh `SocketWaiters` directly in zeroed memory for
-    /// self-tests without placing a 224 KiB array on the kernel stack.
+    /// Heap-allocate a fresh `SocketWaiterShard` directly in zeroed memory for
+    /// self-tests (~7 KiB, zero stack bloat).
     pub(super) fn new_boxed() -> alloc::boxed::Box<Self> {
         let mut uninit = alloc::boxed::Box::<Self>::new_uninit();
         // SAFETY: `SocketWaiterSlot::EMPTY` and all counters (including
@@ -134,10 +188,36 @@ impl SocketWaiters {
     }
 
     #[inline]
+    fn note_deadlines(&mut self, deadline: Option<u64>, deadline_mono: Option<u64>) {
+        // High-res timed slots expire exclusively via `deadline_mono`; tick-only
+        // timed slots expire via `deadline`. Track each min separately so
+        // `check_socket_timeouts` never wakes a shard on a mismatched clock.
+        if let Some(dm) = deadline_mono {
+            let clamped = dm.max(1);
+            if self.min_deadline_mono == 0 || clamped < self.min_deadline_mono {
+                self.min_deadline_mono = clamped;
+            }
+        } else if let Some(d) = deadline {
+            let clamped = d.max(1);
+            if self.min_deadline_tick == 0 || clamped < self.min_deadline_tick {
+                self.min_deadline_tick = clamped;
+            }
+        }
+    }
+
+    #[inline]
     fn clear_slot(&mut self, idx: usize) {
         if self.slots[idx].is_occupied() {
+            let was_timed = self.slots[idx].has_deadline();
             self.slots[idx].flags = 0;
             self.active_count = self.active_count.saturating_sub(1);
+            if was_timed {
+                self.timed_count = self.timed_count.saturating_sub(1);
+                if self.timed_count == 0 {
+                    self.min_deadline_tick = 0;
+                    self.min_deadline_mono = 0;
+                }
+            }
             if self.active_count == 0 {
                 self.high_water = 0;
             } else if idx + 1 == self.high_water {
@@ -151,7 +231,8 @@ impl SocketWaiters {
     }
 
     /// Add the current process to a wait queue, or refresh its generation and
-    /// deadline if it is already queued.
+    /// deadline if it is already queued (root-exempt test/internal wrapper).
+    #[allow(dead_code)]
     pub(super) fn add_or_refresh_waiter(
         &mut self,
         queue_addr: usize,
@@ -159,33 +240,66 @@ impl SocketWaiters {
         generation: u64,
         deadline: Option<u64>,
     ) -> bool {
-        self.add_or_refresh_waiter_mono(queue_addr, pid, generation, deadline, None)
+        self.add_or_refresh_waiter_mono(queue_addr, pid, generation, 0, true, deadline, None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn add_or_refresh_waiter_mono(
         &mut self,
         queue_addr: usize,
         pid: ProcessId,
         generation: u64,
+        owner_uid: u32,
+        is_root: bool,
         deadline: Option<u64>,
         deadline_mono: Option<u64>,
     ) -> bool {
+        let now_timed = deadline.is_some() || deadline_mono.is_some();
         // REFRESH arm: an existing (queue,pid) slot keeps its FIFO seq; only gen +
-        // deadline are updated. Never consumes a new slot.
+        // deadline are updated. Never consumes a new slot. Simultaneously track
+        // `first_free` and per-UID occupancy in the same O(high_water <= 128) pass.
         let mut first_free: Option<usize> = None;
+        let mut uid_slots: usize = 0;
         for (i, slot) in self.slots[..self.high_water].iter_mut().enumerate() {
             if slot.is_occupied() {
                 if slot.queue_addr == queue_addr && slot.pid == pid {
+                    let was_timed = slot.has_deadline();
                     slot.generation = generation;
                     slot.set_deadlines(deadline, deadline_mono);
+                    match (was_timed, now_timed) {
+                        (false, true) => {
+                            self.timed_count += 1;
+                            self.note_deadlines(deadline, deadline_mono);
+                        }
+                        (true, false) => {
+                            self.timed_count = self.timed_count.saturating_sub(1);
+                            if self.timed_count == 0 {
+                                self.min_deadline_tick = 0;
+                                self.min_deadline_mono = 0;
+                            }
+                        }
+                        (true, true) => {
+                            self.note_deadlines(deadline, deadline_mono);
+                        }
+                        (false, false) => {}
+                    }
                     return true;
+                }
+                if !is_root && !slot.is_root() && slot.owner_uid == owner_uid {
+                    uid_slots += 1;
                 }
             } else if first_free.is_none() {
                 first_free = Some(i);
             }
         }
+        // Per-UID fairness guard: cap any single non-root UID at 3/4 of this
+        // shard so other users and root retain guaranteed waiter slots even
+        // under a single-queue or single-user flood (#449 kc-socket-syscalls-6).
+        if !is_root && uid_slots >= SOCKET_WAITER_SHARD_NON_ROOT_CAP {
+            return false;
+        }
         // NEW-entry arm: claim the lowest free slot (reusing holes below high_water
-        // first, then expanding high_water up to SOCKET_WAITER_SLOTS).
+        // first, then expanding high_water up to SOCKET_WAITER_SLOTS_PER_SHARD).
         let idx = if let Some(i) = first_free {
             i
         } else if self.high_water < self.slots.len() {
@@ -198,7 +312,8 @@ impl SocketWaiters {
         self.next_seq = self.next_seq.wrapping_add(1);
         let seq = self.next_seq;
         let mut slot = SocketWaiterSlot {
-            flags: SLOT_OCCUPIED,
+            flags: SLOT_OCCUPIED | if is_root { SLOT_IS_ROOT } else { 0 },
+            owner_uid,
             queue_addr,
             pid,
             generation,
@@ -209,10 +324,14 @@ impl SocketWaiters {
         slot.set_deadlines(deadline, deadline_mono);
         self.slots[idx] = slot;
         self.active_count += 1;
+        if now_timed {
+            self.timed_count += 1;
+            self.note_deadlines(deadline, deadline_mono);
+        }
         true
     }
 
-    /// Total occupied slots.
+    /// Total occupied slots in this shard.
     pub(super) fn total_entries(&self) -> usize {
         self.active_count
     }
@@ -322,49 +441,81 @@ impl SocketWaiters {
         }
     }
 
-    /// Check and wake timed-out waiters. Called from the timer interrupt.
-    pub(super) fn check_timeouts(&mut self, current_ticks: u64) {
-        if self.active_count == 0 {
-            return;
+    /// Check and wake timed-out waiters in this shard. Called from timer IRQ /
+    /// hrtimer callback.
+    ///
+    /// Never calls `try_get_process()` for untimed or unexpired slots (`#449`
+    /// kc-socket-syscalls-6). Recomputes exact `(min_deadline_tick, min_deadline_mono)`
+    /// whenever the full shard scan completes within `budget`.
+    pub(super) fn check_timeouts_with_lookup<F>(
+        &mut self,
+        current_ticks: u64,
+        now_mono: u64,
+        budget: &mut usize,
+        mut lookup_proc: F,
+    ) -> usize
+    where
+        F: FnMut(ProcessId) -> Option<Option<ProcessArc>>,
+    {
+        if self.timed_count == 0 {
+            self.min_deadline_tick = 0;
+            self.min_deadline_mono = 0;
+            return 0;
         }
-        // Cap the wakes per tick to bound time spent in the IRQ.
-        const MAX_TIMEOUTS_PER_TICK: usize = 16;
-        let mut count = 0;
+        let mut woken = 0usize;
+        let mut next_min_tick = 0u64;
+        let mut next_min_mono = 0u64;
+        let mut completed_full_scan = true;
 
-        let now_mono = crate::time::monotonic_ns();
         let limit = self.high_water;
         for i in 0..limit {
-            if count >= MAX_TIMEOUTS_PER_TICK {
+            if *budget == 0 {
+                completed_full_scan = false;
                 break; // remaining caught on the next tick
             }
             if !self.slots[i].is_occupied() {
                 continue;
             }
-            let pid = self.slots[i].pid;
-            let generation = self.slots[i].generation;
             let deadline = self.slots[i].deadline();
             let deadline_mono = self.slots[i].deadline_mono();
+            if deadline.is_none() && deadline_mono.is_none() {
+                continue;
+            }
             let is_timeout = if let Some(dl_mono) = deadline_mono {
                 now_mono >= dl_mono
             } else {
-                deadline.map(|dl| current_ticks >= dl).unwrap_or(false)
+                deadline.is_some_and(|dl| current_ticks >= dl)
             };
-            // tri-state try_get_process — NEVER block PROCESS_TABLE in IRQ.
-            // A contended table (None) is NOT "exited": leave the slot, retry next tick.
-            let tri = try_get_process(pid);
-            let is_exited = matches!(tri, Some(None));
-            if !(is_timeout || is_exited) {
+            if !is_timeout {
+                // Unexpired slot: skip `try_get_process` completely and fold
+                // into the exact recomputed lower bound for this shard.
+                if let Some(dl_mono) = deadline_mono {
+                    let dm = dl_mono.max(1);
+                    if next_min_mono == 0 || dm < next_min_mono {
+                        next_min_mono = dm;
+                    }
+                } else if let Some(dl) = deadline {
+                    let d = dl.max(1);
+                    if next_min_tick == 0 || d < next_min_tick {
+                        next_min_tick = d;
+                    }
+                }
                 continue;
             }
-            match tri {
-                None => continue, // contended table — defer this slot
+            let pid = self.slots[i].pid;
+            let generation = self.slots[i].generation;
+            let mut cleared = false;
+            // tri-state try_get_process — NEVER block PROCESS_TABLE in IRQ.
+            // A contended table (None) is NOT "exited": leave the slot, retry next tick.
+            match lookup_proc(pid) {
+                None => {} // contended table — defer this slot
                 // Process gone — clear membership; set NO marker.
                 Some(None) => {
                     self.clear_slot(i);
-                    count += 1;
+                    cleared = true;
                 }
                 Some(Some(proc_arc)) => {
-                    // try_lock BEFORE clearing. Contended → leave the slot.
+                    // try_lock BEFORE clearing. Contended -> leave the slot.
                     if let Some(mut proc) = proc_arc.try_lock() {
                         if proc.state == ProcessState::Blocked
                             && proc
@@ -372,48 +523,160 @@ impl SocketWaiters {
                                 .load(core::sync::atomic::Ordering::Relaxed)
                                 == generation
                         {
-                            if is_timeout {
-                                proc.socket_timeout_marker.store(
-                                    crate::process::pack_timeout_marker(generation),
-                                    core::sync::atomic::Ordering::Release,
-                                );
-                            }
+                            proc.socket_timeout_marker.store(
+                                crate::process::pack_timeout_marker(generation),
+                                core::sync::atomic::Ordering::Release,
+                            );
                             proc.active_socket_wait_gen
                                 .store(0, core::sync::atomic::Ordering::Release);
-                            proc.enter_ready_at(crate::get_ticks());
+                            proc.enter_ready_at(current_ticks);
                         }
                         // Lock succeeded — clear our exact slot (woken or stale).
                         self.clear_slot(i);
-                        count += 1;
-                    } else {
-                        continue; // contended proc lock: retry next tick
+                        cleared = true;
                     }
                 }
             }
+            if cleared {
+                woken += 1;
+                *budget -= 1;
+            } else if let Some(dl_mono) = deadline_mono {
+                let dm = dl_mono.max(1);
+                if next_min_mono == 0 || dm < next_min_mono {
+                    next_min_mono = dm;
+                }
+            } else if let Some(dl) = deadline {
+                let d = dl.max(1);
+                if next_min_tick == 0 || d < next_min_tick {
+                    next_min_tick = d;
+                }
+            }
         }
+
+        if self.timed_count == 0 {
+            self.min_deadline_tick = 0;
+            self.min_deadline_mono = 0;
+        } else if completed_full_scan {
+            self.min_deadline_tick = next_min_tick;
+            self.min_deadline_mono = next_min_mono;
+        }
+        woken
+    }
+
+    pub(super) fn check_timeouts(
+        &mut self,
+        current_ticks: u64,
+        now_mono: u64,
+        budget: &mut usize,
+    ) -> usize {
+        self.check_timeouts_with_lookup(current_ticks, now_mono, budget, try_get_process)
     }
 
     /// R2: with the flat `.bss` slot array there are no BTreeMap nodes to
     /// free, so the former M4-1c deferred reap is a no-op. Retained (returning 0)
     /// only so external callers compile.
+    #[allow(dead_code)]
     pub(super) fn reap_empty_queues(&mut self) -> usize {
         0
     }
 
     /// R2: no-op (see `reap_empty_queues`).
+    #[allow(dead_code)]
     pub(super) fn drain_empty_queues(&mut self) {
         let _ = SOCKET_WAITER_CLEANUP_PENDING.swap(false, AtomicOrdering::AcqRel);
     }
 }
 
-/// Global socket waiter tracking.
-pub(super) static SOCKET_WAITERS: spin::Mutex<SocketWaiters> =
-    spin::Mutex::new(SocketWaiters::new());
+/// Cache-line-aligned shard cell pairing an independent spinlock with lock-free
+/// atomic deadline hints so `check_socket_timeouts` skips idle or unexpired
+/// shards with zero lock acquisitions and zero false sharing across CPUs.
+#[repr(align(64))]
+pub(super) struct SocketWaiterShardCell {
+    pub(super) lock: spin::Mutex<SocketWaiterShard>,
+    pub(super) min_deadline_tick: core::sync::atomic::AtomicU64,
+    pub(super) min_deadline_mono: core::sync::atomic::AtomicU64,
+}
 
-/// Lock-free mirror of `SOCKET_WAITERS.active_count` so `check_socket_timeouts`
-/// skips `SOCKET_WAITERS.try_lock()` completely on ticks with 0 active waiters.
-static SOCKET_WAITER_COUNT: core::sync::atomic::AtomicUsize =
+impl SocketWaiterShardCell {
+    const fn new() -> Self {
+        Self {
+            lock: spin::Mutex::new(SocketWaiterShard::new()),
+            min_deadline_tick: core::sync::atomic::AtomicU64::new(0),
+            min_deadline_mono: core::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// Mirror `shard`'s timed summary into lock-free atomics and update this
+    /// shard's bit in `SOCKET_TIMED_SHARDS_MASK`. MUST be called while holding
+    /// `self.lock`.
+    #[inline]
+    fn sync_hints(&self, shard: &SocketWaiterShard, shard_idx: usize) {
+        self.min_deadline_tick.store(
+            shard.min_deadline_tick,
+            core::sync::atomic::Ordering::Release,
+        );
+        self.min_deadline_mono.store(
+            shard.min_deadline_mono,
+            core::sync::atomic::Ordering::Release,
+        );
+        let bit = 1u64 << shard_idx;
+        if shard.timed_count > 0 {
+            if (SOCKET_TIMED_SHARDS_MASK.load(core::sync::atomic::Ordering::Relaxed) & bit) == 0 {
+                SOCKET_TIMED_SHARDS_MASK.fetch_or(bit, core::sync::atomic::Ordering::Release);
+            }
+        } else if (SOCKET_TIMED_SHARDS_MASK.load(core::sync::atomic::Ordering::Relaxed) & bit) != 0
+        {
+            SOCKET_TIMED_SHARDS_MASK.fetch_and(!bit, core::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+/// Sharded global socket waiter registry (64 independent `.bss` shards).
+pub(super) static SOCKET_WAITERS: [SocketWaiterShardCell; SOCKET_WAITER_SHARDS] =
+    [const { SocketWaiterShardCell::new() }; SOCKET_WAITER_SHARDS];
+
+/// 64-bit lock-free summary mask where bit `s` is set iff shard `s` currently
+/// holds at least one timed waiter (`timed_count > 0`). Only modified by the
+/// holder of `SOCKET_WAITERS[s].lock`, so untimed waits/wakes never dirty any
+/// global cache line and `check_socket_timeouts` skips idle systems in 1 load.
+static SOCKET_TIMED_SHARDS_MASK: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+/// Rotating start shard for `check_socket_timeouts` so a busy shard hitting the
+/// per-tick wake budget cannot starve expired waiters in later shards.
+static CHECK_TIMEOUT_SHARD_CURSOR: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);
+
+#[inline]
+fn socket_waiter_shard_cell(queue_addr: usize) -> (usize, &'static SocketWaiterShardCell) {
+    let idx = socket_waiter_shard_index(queue_addr);
+    (idx, &SOCKET_WAITERS[idx])
+}
+
+#[inline]
+fn socket_without_interrupts<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(target_os = "none")]
+    {
+        x86_64::instructions::interrupts::without_interrupts(f)
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        f()
+    }
+}
+
+#[inline]
+fn remove_socket_waiter_irqsafe(queue_addr: usize, pid: ProcessId, expected: Option<u64>) -> bool {
+    let (shard_idx, cell) = socket_waiter_shard_cell(queue_addr);
+    socket_without_interrupts(|| {
+        let mut shard = cell.lock.lock();
+        let removed = shard.remove_waiter(queue_addr, pid, expected);
+        if removed {
+            cell.sync_hints(&shard, shard_idx);
+        }
+        removed
+    })
+}
 
 /// lock-free hint that `check_timeouts` (timer IRQ) emptied at least one wait
 /// queue, so `SocketWaiters.waiters` has empty BTreeMap nodes to reap in process
@@ -470,6 +733,11 @@ impl KernelSocketWaitHooks {
         let Some(proc_arc) = get_process(pid) else {
             return net::WaitOutcome::NoProcess;
         };
+        let principal = crate::resource_owner::resolve_effective_host_principal(&proc_arc);
+        let owner_uid = principal
+            .host_uid()
+            .unwrap_or(mm::resource_ledger::UNMAPPED_HOST_UID);
+        let is_root = principal.in_initial_user_ns && owner_uid == 0;
 
         // Calculate deadline in ticks (if timeout specified)
         // Timer tick is 1ms (time::on_timer_tick increments every millisecond)
@@ -622,29 +890,36 @@ impl KernelSocketWaitHooks {
             wd_guard
         };
 
-        let (immediate_woken, registry_full) =
-            x86_64::instructions::interrupts::without_interrupts(|| {
-                let mut waiters = SOCKET_WAITERS.lock();
-                if !waiters.add_or_refresh_waiter_mono(
+        let (immediate_woken, registry_full) = {
+            let (shard_idx, cell) = socket_waiter_shard_cell(queue_addr);
+            socket_without_interrupts(|| {
+                let mut shard = cell.lock.lock();
+                if !shard.add_or_refresh_waiter_mono(
                     queue_addr,
                     pid,
                     my_gen,
+                    owner_uid,
+                    is_root,
                     deadline,
                     deadline_mono,
                 ) {
-                    return (false, true);
+                    let woken = match expected_epoch {
+                        Some(epoch) => queue.wake_epoch() != epoch,
+                        None => queue.try_consume_wakeup(),
+                    };
+                    return (woken, !woken);
                 }
                 let woken = match expected_epoch {
                     Some(epoch) => queue.wake_epoch() != epoch,
                     None => queue.try_consume_wakeup(),
                 };
                 if woken {
-                    waiters.remove_waiter(queue_addr, pid, Some(my_gen));
+                    shard.remove_waiter(queue_addr, pid, Some(my_gen));
                 }
-                SOCKET_WAITER_COUNT
-                    .store(waiters.active_count, core::sync::atomic::Ordering::Release);
+                cell.sync_hints(&shard, shard_idx);
                 (woken, false)
-            });
+            })
+        };
 
         if registry_full || immediate_woken {
             {
@@ -664,7 +939,14 @@ impl KernelSocketWaitHooks {
                     .store(0, core::sync::atomic::Ordering::Release);
             }
             if registry_full {
-                return sleep_current_bounded_step(pid, queue, expected_epoch, deadline, mode);
+                return sleep_current_bounded_step(
+                    pid,
+                    queue,
+                    expected_epoch,
+                    deadline,
+                    deadline_mono,
+                    mode,
+                );
             }
             return net::WaitOutcome::Woken;
         }
@@ -711,12 +993,7 @@ impl KernelSocketWaitHooks {
                 if mode == SocketWaitMode::Interruptible {
                     if crate::process::wait_abort_locked(&proc) {
                         drop(proc);
-                        x86_64::instructions::interrupts::without_interrupts(|| {
-                            let mut w = SOCKET_WAITERS.lock();
-                            w.remove_waiter(queue_addr, pid, Some(my_gen));
-                            SOCKET_WAITER_COUNT
-                                .store(w.active_count, core::sync::atomic::Ordering::Release);
-                        });
+                        let _ = remove_socket_waiter_irqsafe(queue_addr, pid, Some(my_gen));
                         {
                             let mut proc = proc_arc.lock();
                             if proc
@@ -735,12 +1012,7 @@ impl KernelSocketWaitHooks {
                         WaitStep::Break
                     } else if crate::signal::should_abort_pending_block(&proc) {
                         drop(proc);
-                        x86_64::instructions::interrupts::without_interrupts(|| {
-                            let mut w = SOCKET_WAITERS.lock();
-                            w.remove_waiter(queue_addr, pid, Some(my_gen));
-                            SOCKET_WAITER_COUNT
-                                .store(w.active_count, core::sync::atomic::Ordering::Release);
-                        });
+                        let _ = remove_socket_waiter_irqsafe(queue_addr, pid, Some(my_gen));
                         {
                             let mut proc = proc_arc.lock();
                             if proc
@@ -766,18 +1038,19 @@ impl KernelSocketWaitHooks {
                             proc.active_socket_wait_gen
                                 .store(0, core::sync::atomic::Ordering::Release);
                         }
+                        drop(proc);
+                        // Unconditionally clear our `(queue_addr, pid, my_gen)` waiter
+                        // slot: untimed slots are not reaped by `check_socket_timeouts`,
+                        // and either a consumed process signal or a contended
+                        // `try_wake_*` can wake `proc.state` while leaving the slot live.
+                        let _ = remove_socket_waiter_irqsafe(queue_addr, pid, Some(my_gen));
                         WaitStep::Break
                     } else {
                         WaitStep::Continue
                     }
                 } else if mode == SocketWaitMode::Killable && killable_abort_locked(&proc) {
                     drop(proc);
-                    x86_64::instructions::interrupts::without_interrupts(|| {
-                        let mut w = SOCKET_WAITERS.lock();
-                        w.remove_waiter(queue_addr, pid, Some(my_gen));
-                        SOCKET_WAITER_COUNT
-                            .store(w.active_count, core::sync::atomic::Ordering::Release);
-                    });
+                    let _ = remove_socket_waiter_irqsafe(queue_addr, pid, Some(my_gen));
                     {
                         let mut proc = proc_arc.lock();
                         if proc
@@ -819,13 +1092,7 @@ impl KernelSocketWaitHooks {
                     }
                     drop(proc);
                     if genuine_wake {
-                        let removed = x86_64::instructions::interrupts::without_interrupts(|| {
-                            let mut w = SOCKET_WAITERS.lock();
-                            let r = w.remove_waiter(queue_addr, pid, Some(my_gen));
-                            SOCKET_WAITER_COUNT
-                                .store(w.active_count, core::sync::atomic::Ordering::Release);
-                            r
-                        });
+                        let removed = remove_socket_waiter_irqsafe(queue_addr, pid, Some(my_gen));
                         if timed_out_now
                             && removed
                             && !queue.is_closed()
@@ -894,26 +1161,22 @@ impl KernelSocketWaitHooks {
                         }
                     };
                     if abort_reblock {
-                        x86_64::instructions::interrupts::without_interrupts(|| {
-                            let mut w = SOCKET_WAITERS.lock();
-                            w.remove_waiter(queue_addr, pid, Some(my_gen));
-                            SOCKET_WAITER_COUNT
-                                .store(w.active_count, core::sync::atomic::Ordering::Release);
-                        });
+                        let _ = remove_socket_waiter_irqsafe(queue_addr, pid, Some(my_gen));
                         false
                     } else {
-                        let (full, wake_now, timed_out_reblock) =
-                            x86_64::instructions::interrupts::without_interrupts(|| {
-                                let mut waiters = SOCKET_WAITERS.lock();
-                                if !waiters.add_or_refresh_waiter_mono(
+                        let (full, wake_now, timed_out_reblock) = {
+                            let (shard_idx, cell) = socket_waiter_shard_cell(queue_addr);
+                            socket_without_interrupts(|| {
+                                let mut shard = cell.lock.lock();
+                                let inserted = shard.add_or_refresh_waiter_mono(
                                     queue_addr,
                                     pid,
                                     my_gen,
+                                    owner_uid,
+                                    is_root,
                                     deadline,
                                     deadline_mono,
-                                ) {
-                                    return (true, false, false);
-                                }
+                                );
                                 let reblock_expired = if let Some(dl_mono) = deadline_mono {
                                     crate::time::monotonic_ns() >= dl_mono
                                 } else {
@@ -923,19 +1186,22 @@ impl KernelSocketWaitHooks {
                                 let epoch_moved =
                                     expected_epoch.is_some_and(|epoch| queue.wake_epoch() != epoch);
                                 let wake_now = closed || epoch_moved || reblock_expired;
+                                if !inserted {
+                                    let timed_out_reblock =
+                                        reblock_expired && !closed && !epoch_moved;
+                                    return (!wake_now, wake_now, timed_out_reblock);
+                                }
                                 let removed = if wake_now {
-                                    waiters.remove_waiter(queue_addr, pid, Some(my_gen))
+                                    shard.remove_waiter(queue_addr, pid, Some(my_gen))
                                 } else {
                                     false
                                 };
                                 let timed_out_reblock =
                                     reblock_expired && removed && !closed && !epoch_moved;
-                                SOCKET_WAITER_COUNT.store(
-                                    waiters.active_count,
-                                    core::sync::atomic::Ordering::Release,
-                                );
+                                cell.sync_hints(&shard, shard_idx);
                                 (false, wake_now, timed_out_reblock)
-                            });
+                            })
+                        };
                         if full || wake_now {
                             let mut proc2 = proc_arc.lock();
                             if proc2
@@ -968,12 +1234,7 @@ impl KernelSocketWaitHooks {
                 }
                 WaitStep::Continue => {
                     if queue.is_closed() {
-                        x86_64::instructions::interrupts::without_interrupts(|| {
-                            let mut w = SOCKET_WAITERS.lock();
-                            w.remove_waiter(queue_addr, pid, Some(my_gen));
-                            SOCKET_WAITER_COUNT
-                                .store(w.active_count, core::sync::atomic::Ordering::Release);
-                        });
+                        let _ = remove_socket_waiter_irqsafe(queue_addr, pid, Some(my_gen));
                         {
                             let mut proc = proc_arc.lock();
                             if proc
@@ -997,15 +1258,7 @@ impl KernelSocketWaitHooks {
                         };
                         if expired_now {
                             let we_timed_out =
-                                x86_64::instructions::interrupts::without_interrupts(|| {
-                                    let mut waiters = SOCKET_WAITERS.lock();
-                                    let r = waiters.remove_waiter(queue_addr, pid, Some(my_gen));
-                                    SOCKET_WAITER_COUNT.store(
-                                        waiters.active_count,
-                                        core::sync::atomic::Ordering::Release,
-                                    );
-                                    r
-                                });
+                                remove_socket_waiter_irqsafe(queue_addr, pid, Some(my_gen));
                             let mut proc = proc_arc.lock();
                             if proc
                                 .active_socket_wait_gen
@@ -1073,7 +1326,14 @@ impl KernelSocketWaitHooks {
 
         if reblock_registry_full {
             crate::process::consume_socket_timeout(pid, my_gen);
-            return sleep_current_bounded_step(pid, queue, expected_epoch, deadline, mode);
+            return sleep_current_bounded_step(
+                pid,
+                queue,
+                expected_epoch,
+                deadline,
+                deadline_mono,
+                mode,
+            );
         }
 
         // A pending-kill abort takes precedence over a coincident
@@ -1109,11 +1369,7 @@ impl KernelSocketWaitHooks {
             // Dequeue our exact `(queue_addr, pid, my_gen)` waiter BEFORE
             // parking for ptrace or returning so an abandoned wait never leaves
             // a stale slot on the socket wait queue.
-            x86_64::instructions::interrupts::without_interrupts(|| {
-                let mut w = SOCKET_WAITERS.lock();
-                w.remove_waiter(queue_addr, pid, Some(my_gen));
-                SOCKET_WAITER_COUNT.store(w.active_count, core::sync::atomic::Ordering::Release);
-            });
+            let _ = remove_socket_waiter_irqsafe(queue_addr, pid, Some(my_gen));
             {
                 let proc = proc_arc.lock();
                 if proc
@@ -1161,13 +1417,15 @@ impl net::SocketWaitHooks for KernelSocketWaitHooks {
     fn wake_one(&self, queue: &net::WaitQueue) {
         if queue.has_waiters() {
             let queue_addr = queue as *const _ as usize;
+            let (shard_idx, cell) = socket_waiter_shard_cell(queue_addr);
             let now = crate::get_ticks();
             loop {
-                let entry = x86_64::instructions::interrupts::without_interrupts(|| {
-                    let mut waiters = SOCKET_WAITERS.lock();
-                    let p = waiters.pop_one(queue_addr);
-                    SOCKET_WAITER_COUNT
-                        .store(waiters.active_count, core::sync::atomic::Ordering::Release);
+                let entry = socket_without_interrupts(|| {
+                    let mut shard = cell.lock.lock();
+                    let p = shard.pop_one(queue_addr);
+                    if p.is_some() {
+                        cell.sync_hints(&shard, shard_idx);
+                    }
                     p
                 });
                 let Some((pid, wait_gen)) = entry else {
@@ -1205,14 +1463,16 @@ impl net::SocketWaitHooks for KernelSocketWaitHooks {
     fn wake_all(&self, queue: &net::WaitQueue) {
         if queue.has_waiters() {
             let queue_addr = queue as *const _ as usize;
+            let (shard_idx, cell) = socket_waiter_shard_cell(queue_addr);
             let now = crate::get_ticks();
             loop {
                 let mut batch = [(0usize, 0u64); 64];
-                let count = x86_64::instructions::interrupts::without_interrupts(|| {
-                    let mut waiters = SOCKET_WAITERS.lock();
-                    let n = waiters.pop_batch(queue_addr, &mut batch);
-                    SOCKET_WAITER_COUNT
-                        .store(waiters.active_count, core::sync::atomic::Ordering::Release);
+                let count = socket_without_interrupts(|| {
+                    let mut shard = cell.lock.lock();
+                    let n = shard.pop_batch(queue_addr, &mut batch);
+                    if n > 0 {
+                        cell.sync_hints(&shard, shard_idx);
+                    }
                     n
                 });
                 if count == 0 {
@@ -1263,14 +1523,16 @@ pub(crate) fn wake_unix_queue_one_sync(queue: &net::WaitQueue) {
     queue.bump_wake_epoch();
     if queue.has_waiters() {
         let queue_addr = queue as *const _ as usize;
+        let (shard_idx, cell) = socket_waiter_shard_cell(queue_addr);
         let now = crate::get_ticks();
         let mut woken_sync: Option<(ProcessId, u64)> = None;
         loop {
             let entry = x86_64::instructions::interrupts::without_interrupts(|| {
-                let mut waiters = SOCKET_WAITERS.lock();
-                let p = waiters.pop_one(queue_addr);
-                SOCKET_WAITER_COUNT
-                    .store(waiters.active_count, core::sync::atomic::Ordering::Release);
+                let mut shard = cell.lock.lock();
+                let p = shard.pop_one(queue_addr);
+                if p.is_some() {
+                    cell.sync_hints(&shard, shard_idx);
+                }
                 p
             });
             let Some((pid, wait_gen)) = entry else {
@@ -1314,16 +1576,18 @@ pub(crate) fn wake_unix_queue_all_sync(queue: &net::WaitQueue) {
     queue.bump_wake_epoch();
     if queue.has_waiters() {
         let queue_addr = queue as *const _ as usize;
+        let (shard_idx, cell) = socket_waiter_shard_cell(queue_addr);
         let now = crate::get_ticks();
         let mut woken_count = 0usize;
         let mut single_woken: Option<(ProcessId, u64)> = None;
         loop {
             let mut batch = [(0usize, 0u64); 64];
             let count = x86_64::instructions::interrupts::without_interrupts(|| {
-                let mut waiters = SOCKET_WAITERS.lock();
-                let n = waiters.pop_batch(queue_addr, &mut batch);
-                SOCKET_WAITER_COUNT
-                    .store(waiters.active_count, core::sync::atomic::Ordering::Release);
+                let mut shard = cell.lock.lock();
+                let n = shard.pop_batch(queue_addr, &mut batch);
+                if n > 0 {
+                    cell.sync_hints(&shard, shard_idx);
+                }
                 n
             });
             if count == 0 {
@@ -1370,17 +1634,25 @@ pub(crate) fn wake_unix_queue_all_sync(queue: &net::WaitQueue) {
 /// Static instance of KernelSocketWaitHooks for registration.
 pub(super) static KERNEL_SOCKET_WAIT_HOOKS: KernelSocketWaitHooks = KernelSocketWaitHooks;
 
-/// Per-PCB bounded scheduler-timed sleep fallback used when all 512
-/// `SOCKET_WAITERS` slots are occupied during a kernel wait.
+#[cfg(test)]
+static TEST_BOUNDED_STEP_AFTER_CONSUME_HOOK: spin::Mutex<Option<fn(&net::WaitQueue)>> =
+    spin::Mutex::new(None);
+
+/// Per-PCB bounded scheduler-timed sleep fallback used when a waiter shard is
+/// full or a non-root UID hits its per-shard cap during a kernel wait (`#449`
+/// kc-socket-syscalls-6).
 ///
-/// Consumes zero global table slots. For `Uninterruptible` and `Killable` waits,
-/// updates `Process::sleep_mode` so catchable signals do not spin the
-/// task while sleeping until `queue` is notified/closed or the bounded tick expires.
+/// Consumes zero global table slots and sleeps genuinely off the runqueue via
+/// `Process::sleep_until_tick` in bounded slices (2 -> 4 -> 8 ticks, clamped to
+/// `deadline`) until `queue` is closed, its `wake_epoch` advances, a signal/kill
+/// interrupts the wait, or `deadline`/`deadline_mono` expires — never returning
+/// a spurious `Woken` and never busy-spinning while runnable.
 fn sleep_current_bounded_step(
     pid: ProcessId,
     queue: &net::WaitQueue,
     expected_epoch: Option<u64>,
     deadline: Option<u64>,
+    deadline_mono: Option<u64>,
     mode: SocketWaitMode,
 ) -> net::WaitOutcome {
     struct BoundedSleepGuard {
@@ -1389,6 +1661,7 @@ fn sleep_current_bounded_step(
     }
     impl BoundedSleepGuard {
         fn arm(&self, wake_tick: u64) {
+            let now = crate::get_ticks();
             let _ = crate::process::with_process_ref(self.pid, |proc_arc| {
                 let proc = proc_arc.lock();
                 match self.mode {
@@ -1396,18 +1669,17 @@ fn sleep_current_bounded_step(
                     SocketWaitMode::Killable => proc.set_sleep_killable(true),
                     SocketWaitMode::Interruptible => {}
                 }
-                proc.sleep_until_tick
-                    .store(wake_tick, core::sync::atomic::Ordering::Release);
+                proc.set_sleep_until_tick_locked(wake_tick, now);
             });
             crate::process::note_sleep_wake_tick(cpu_local::current_cpu_id(), wake_tick);
         }
 
         fn disarm(&self) {
             let is_current = current_pid() == Some(self.pid);
+            let now = crate::get_ticks();
             let _ = crate::process::with_process_ref(self.pid, |proc_arc| {
                 let mut proc = proc_arc.lock();
-                proc.sleep_until_tick
-                    .store(0, core::sync::atomic::Ordering::Release);
+                proc.clear_sleep_deadlines_locked(now);
                 if self.mode != SocketWaitMode::Interruptible {
                     proc.clear_sleep_mode();
                 }
@@ -1431,12 +1703,42 @@ fn sleep_current_bounded_step(
         }
     }
 
-    let now = crate::get_ticks();
-    let wake_tick = match deadline {
-        Some(dl) if dl <= now => return net::WaitOutcome::TimedOut,
-        Some(dl) => dl.min(now.saturating_add(2)).max(now.saturating_add(1)),
-        None => now.saturating_add(2),
+    if queue.is_closed() {
+        return net::WaitOutcome::Closed;
+    }
+    let fallback_epoch = match expected_epoch {
+        Some(e) => {
+            if queue.wake_epoch() != e {
+                return net::WaitOutcome::Woken;
+            }
+            e
+        }
+        None => {
+            // Snapshot `wake_epoch()` strictly BEFORE `try_consume_wakeup()` so
+            // a wakeup arriving across `try_consume_wakeup()` cannot be missed
+            // and strand an untimed waiter forever.
+            let ep = queue.wake_epoch();
+            if queue.try_consume_wakeup() {
+                return net::WaitOutcome::Woken;
+            }
+            #[cfg(test)]
+            if let Some(hook) = *TEST_BOUNDED_STEP_AFTER_CONSUME_HOOK.lock() {
+                hook(queue);
+            }
+            ep
+        }
     };
+    let is_expired = |now_ticks: u64| -> bool {
+        if let Some(dl_mono) = deadline_mono {
+            crate::time::monotonic_ns() >= dl_mono
+        } else {
+            deadline.is_some_and(|dl| now_ticks >= dl)
+        }
+    };
+    if is_expired(crate::get_ticks()) {
+        return net::WaitOutcome::TimedOut;
+    }
+
     let guard = BoundedSleepGuard { pid, mode };
     struct FallbackUninterruptibleGuard {
         handle: Option<trace::watchdog::WatchdogHandle>,
@@ -1462,33 +1764,28 @@ fn sleep_current_bounded_step(
         None
     };
     let fallback_since_ms = crate::time::monotonic_ns() / 1_000_000;
-    let fallback_until_ms = fallback_since_ms.saturating_add(wake_tick.saturating_sub(now));
     if let Some(ref h) = fallback_wd_handle {
         let _ = trace::watchdog::enter_uninterruptible_wait_bounded(
             h,
             fallback_since_ms,
-            fallback_until_ms,
+            fallback_since_ms.saturating_add(2),
         );
     }
     let _fallback_wd_guard = FallbackUninterruptibleGuard {
         handle: fallback_wd_handle,
         since_ms: fallback_since_ms,
     };
-    while crate::get_ticks() < wake_tick {
-        if let Some(ref h) = _fallback_wd_guard.handle {
-            let now_ms = crate::time::monotonic_ns() / 1_000_000;
-            let rem_ms = wake_tick.saturating_sub(crate::get_ticks());
-            let _ = trace::watchdog::resume_uninterruptible_wait_bounded(
-                h,
-                _fallback_wd_guard.since_ms,
-                now_ms.saturating_add(rem_ms),
-            );
-        }
+
+    let mut slice_ticks: u64 = 2;
+    loop {
         if queue.is_closed() {
             drop(guard);
             return net::WaitOutcome::Closed;
         }
-        if expected_epoch.is_some_and(|e| queue.wake_epoch() != e) {
+        if queue.wake_epoch() != fallback_epoch {
+            if expected_epoch.is_none() {
+                let _ = queue.try_consume_wakeup();
+            }
             drop(guard);
             return net::WaitOutcome::Woken;
         }
@@ -1510,39 +1807,101 @@ fn sleep_current_bounded_step(
                 }
             }
         }
-        guard.arm(wake_tick);
-        crate::drain_and_force_reschedule();
-        if queue.is_closed() {
+        let now = crate::get_ticks();
+        if is_expired(now) {
             drop(guard);
-            return net::WaitOutcome::Closed;
+            return net::WaitOutcome::TimedOut;
         }
-        if expected_epoch.is_some_and(|e| queue.wake_epoch() != e) {
-            drop(guard);
-            return net::WaitOutcome::Woken;
+        let wake_tick = match deadline {
+            Some(dl) => dl
+                .min(now.saturating_add(slice_ticks))
+                .max(now.saturating_add(1)),
+            None => now.saturating_add(slice_ticks),
+        };
+        while crate::get_ticks() < wake_tick {
+            if let Some(ref h) = _fallback_wd_guard.handle {
+                let now_ms = crate::time::monotonic_ns() / 1_000_000;
+                let rem_ms = wake_tick.saturating_sub(crate::get_ticks());
+                let _ = trace::watchdog::resume_uninterruptible_wait_bounded(
+                    h,
+                    _fallback_wd_guard.since_ms,
+                    now_ms.saturating_add(rem_ms),
+                );
+            }
+            if queue.is_closed() {
+                drop(guard);
+                return net::WaitOutcome::Closed;
+            }
+            if queue.wake_epoch() != fallback_epoch {
+                if expected_epoch.is_none() {
+                    let _ = queue.try_consume_wakeup();
+                }
+                drop(guard);
+                return net::WaitOutcome::Woken;
+            }
+            match mode {
+                SocketWaitMode::Uninterruptible => {}
+                SocketWaitMode::Killable => {
+                    if crate::process::wait_should_abort(pid)
+                        || crate::signal::has_pending_sigkill(pid)
+                    {
+                        drop(guard);
+                        return net::WaitOutcome::Interrupted;
+                    }
+                }
+                SocketWaitMode::Interruptible => {
+                    if crate::process::wait_should_abort(pid)
+                        || crate::signal::has_deliverable_signal(pid)
+                    {
+                        drop(guard);
+                        return net::WaitOutcome::Interrupted;
+                    }
+                }
+            }
+            if is_expired(crate::get_ticks()) {
+                drop(guard);
+                return net::WaitOutcome::TimedOut;
+            }
+            guard.arm(wake_tick);
+            crate::drain_and_force_reschedule();
+            if queue.is_closed() {
+                drop(guard);
+                return net::WaitOutcome::Closed;
+            }
+            if queue.wake_epoch() != fallback_epoch {
+                if expected_epoch.is_none() {
+                    let _ = queue.try_consume_wakeup();
+                }
+                drop(guard);
+                return net::WaitOutcome::Woken;
+            }
+            let cur_ticks = crate::get_ticks();
+            if cur_ticks >= wake_tick || is_expired(cur_ticks) {
+                break;
+            }
+            let snapshot = crate::wait_kick::snapshot();
+            let abort_pending = match mode {
+                SocketWaitMode::Uninterruptible => false,
+                SocketWaitMode::Killable => {
+                    crate::process::wait_should_abort(pid)
+                        || crate::signal::has_pending_sigkill(pid)
+                }
+                SocketWaitMode::Interruptible => {
+                    crate::process::wait_should_abort(pid)
+                        || crate::signal::has_deliverable_signal(pid)
+                }
+            };
+            if crate::get_ticks() < wake_tick
+                && !abort_pending
+                && !queue.is_closed()
+                && queue.wake_epoch() == fallback_epoch
+            {
+                crate::wait_kick::halt_blocked_wait(snapshot);
+            }
         }
-        if crate::get_ticks() >= wake_tick {
-            break;
-        }
-        let snapshot = crate::wait_kick::snapshot();
-        let kill_pending = mode == SocketWaitMode::Killable
-            && (crate::process::wait_should_abort(pid) || crate::signal::has_pending_sigkill(pid));
-        if crate::get_ticks() < wake_tick
-            && !kill_pending
-            && !queue.is_closed()
-            && expected_epoch.is_none_or(|e| queue.wake_epoch() == e)
-        {
-            crate::wait_kick::halt_blocked_wait(snapshot);
-        }
-    }
-    drop(guard);
-    if queue.is_closed() {
-        net::WaitOutcome::Closed
-    } else if expected_epoch.is_some_and(|e| queue.wake_epoch() != e) {
-        net::WaitOutcome::Woken
-    } else if deadline.is_some_and(|dl| crate::get_ticks() >= dl) {
-        net::WaitOutcome::TimedOut
-    } else {
-        net::WaitOutcome::Woken
+        // Exponentially back off sleep slice (2 -> 4 -> 8 ticks) to minimize
+        // wake overhead while keeping latency bounded.
+        slice_ticks = (slice_ticks.saturating_mul(2)).min(8);
     }
 }
 
@@ -1564,11 +1923,12 @@ pub(crate) fn try_wake_all_socket_waiters(queue: &net::WaitQueue) -> bool {
     let mut all_ok = true;
     if queue.has_waiters() {
         let queue_addr = queue as *const _ as usize;
+        let (shard_idx, cell) = socket_waiter_shard_cell(queue_addr);
         let now = crate::get_ticks();
         let mut batch = [(0usize, 0usize, 0u64); 64];
         let snap = x86_64::instructions::interrupts::without_interrupts(|| {
-            let waiters = SOCKET_WAITERS.try_lock()?;
-            Some(waiters.peek_batch(queue_addr, &mut batch))
+            let shard = cell.lock.try_lock()?;
+            Some(shard.peek_batch(queue_addr, &mut batch))
         });
         let Some((count, truncated)) = snap else {
             return false;
@@ -1612,17 +1972,16 @@ pub(crate) fn try_wake_all_socket_waiters(queue: &net::WaitQueue) -> bool {
         }
         if any_cleared {
             let cleared_ok = x86_64::instructions::interrupts::without_interrupts(|| {
-                let Some(mut waiters) = SOCKET_WAITERS.try_lock() else {
+                let Some(mut shard) = cell.lock.try_lock() else {
                     return false;
                 };
                 for i in 0..count {
                     if cleared[i] {
                         let (slot_idx, pid, wait_gen) = batch[i];
-                        waiters.clear_slot_if_matching(slot_idx, queue_addr, pid, wait_gen);
+                        shard.clear_slot_if_matching(slot_idx, queue_addr, pid, wait_gen);
                     }
                 }
-                SOCKET_WAITER_COUNT
-                    .store(waiters.active_count, core::sync::atomic::Ordering::Release);
+                cell.sync_hints(&shard, shard_idx);
                 true
             });
             if !cleared_ok {
@@ -1649,11 +2008,12 @@ pub(crate) fn try_wake_one_socket_waiter(queue: &net::WaitQueue) -> bool {
     let mut ok = true;
     if queue.has_waiters() {
         let queue_addr = queue as *const _ as usize;
+        let (shard_idx, cell) = socket_waiter_shard_cell(queue_addr);
         let now = crate::get_ticks();
         let mut batch = [(0usize, 0usize, 0u64); 16];
         let snap = x86_64::instructions::interrupts::without_interrupts(|| {
-            let waiters = SOCKET_WAITERS.try_lock()?;
-            Some(waiters.peek_batch(queue_addr, &mut batch))
+            let shard = cell.lock.try_lock()?;
+            Some(shard.peek_batch(queue_addr, &mut batch))
         });
         let Some((count, truncated)) = snap else {
             return false;
@@ -1704,17 +2064,16 @@ pub(crate) fn try_wake_one_socket_waiter(queue: &net::WaitQueue) -> bool {
         }
         if any_cleared {
             let cleared_ok = x86_64::instructions::interrupts::without_interrupts(|| {
-                let Some(mut waiters) = SOCKET_WAITERS.try_lock() else {
+                let Some(mut shard) = cell.lock.try_lock() else {
                     return false;
                 };
                 for i in 0..count {
                     if cleared[i] {
                         let (slot_idx, pid, wait_gen) = batch[i];
-                        waiters.clear_slot_if_matching(slot_idx, queue_addr, pid, wait_gen);
+                        shard.clear_slot_if_matching(slot_idx, queue_addr, pid, wait_gen);
                     }
                 }
-                SOCKET_WAITER_COUNT
-                    .store(waiters.active_count, core::sync::atomic::Ordering::Release);
+                cell.sync_hints(&shard, shard_idx);
                 true
             });
             if !cleared_ok {
@@ -1966,58 +2325,69 @@ pub fn register_netns_device_hooks() {
     net::register_netns_device_hooks(&KERNEL_NETNS_DEVICE_HOOKS);
 }
 
-/// Timer callback to check socket wait timeouts.
+/// Timer callback to check socket wait timeouts across sharded waiter tables.
 ///
-/// Called from scheduler tick to wake processes whose timeouts have expired.
+/// Called from scheduler tick and hrtimer callbacks to wake processes whose
+/// deadlines have expired. Visits ONLY shards with set bits in
+/// `SOCKET_TIMED_SHARDS_MASK` whose lock-free `min_deadline_*` has expired,
+/// skipping idle or unexpired shards with zero lock acquisitions (`#449`).
 pub fn check_socket_timeouts() {
-    if SOCKET_WAITER_COUNT.load(core::sync::atomic::Ordering::Acquire) == 0 {
+    let mask = SOCKET_TIMED_SHARDS_MASK.load(core::sync::atomic::Ordering::Acquire);
+    if mask == 0 {
         return;
     }
     let current_ticks = crate::get_ticks();
-    // Use try_lock to avoid blocking in IRQ context
-    if let Some(mut waiters) = SOCKET_WAITERS.try_lock() {
-        waiters.check_timeouts(current_ticks);
-        SOCKET_WAITER_COUNT.store(waiters.active_count, core::sync::atomic::Ordering::Release);
-    }
-}
+    let now_mono = crate::time::monotonic_ns();
+    const MAX_TIMEOUTS_PER_TICK: usize = 32;
+    let mut budget = MAX_TIMEOUTS_PER_TICK;
 
-/// process-context drain of deferred empty wait-queue nodes (the BTreeMap
-/// node free moved off the timer IRQ — R151-5 dealloc class).
-///
-/// Called from the UNCONDITIONAL `scheduler_hook::reschedule_if_needed` deferred-work
-/// drain (IRQs ENABLED, runs on every syscall return + nanosleep + BSP/AP idle), so a
-/// quiet system — or a socket dropped without `close()` (SocketState::drop does NOT
-/// `wake_all`, so it never triggers the process-context `wake_all`/`remove_waiter`
-/// node free) — still reclaims the nodes with bounded latency, not only on a future
-/// blocking `wait()`.
-///
-/// The fast path is a lock-free `load`, so the hot SOCKET_WAITERS lock is untouched
-/// when nothing emptied. Uses `try_lock` (NEVER a blocking lock from this hot drain):
-/// a contended tick simply defers to the next reschedule — the pending flag stays set
-/// (we only `swap(false)` it once we actually hold the lock, inside
-/// `drain_empty_queues`), so the reap is never lost. `without_interrupts` so a
-/// same-CPU timer IRQ cannot fire mid-reap (it would `try_lock`-fail and skip a
-/// timeout tick).
-pub fn drain_socket_waiter_cleanup() {
-    if !SOCKET_WAITER_CLEANUP_PENDING.load(AtomicOrdering::Acquire) {
-        return;
-    }
-    x86_64::instructions::interrupts::without_interrupts(|| {
-        if let Some(mut waiters) = SOCKET_WAITERS.try_lock() {
-            waiters.drain_empty_queues();
+    let start = CHECK_TIMEOUT_SHARD_CURSOR.load(core::sync::atomic::Ordering::Relaxed)
+        & (SOCKET_WAITER_SHARDS - 1);
+    let mut rot = mask.rotate_right(start as u32);
+    let mut next_cursor = start;
+    while rot != 0 && budget > 0 {
+        let tz = rot.trailing_zeros() as usize;
+        let shard_idx = (start + tz) & (SOCKET_WAITER_SHARDS - 1);
+        rot &= rot - 1;
+        next_cursor = (shard_idx + 1) & (SOCKET_WAITER_SHARDS - 1);
+
+        let cell = &SOCKET_WAITERS[shard_idx];
+        let min_tick = cell
+            .min_deadline_tick
+            .load(core::sync::atomic::Ordering::Acquire);
+        let min_mono = cell
+            .min_deadline_mono
+            .load(core::sync::atomic::Ordering::Acquire);
+        let maybe_expired =
+            (min_tick != 0 && current_ticks >= min_tick) || (min_mono != 0 && now_mono >= min_mono);
+        if !maybe_expired {
+            continue;
         }
-    });
+        // Use try_lock to avoid blocking in IRQ context.
+        if let Some(mut shard) = cell.lock.try_lock() {
+            shard.check_timeouts(current_ticks, now_mono, &mut budget);
+            cell.sync_hints(&shard, shard_idx);
+        }
+    }
+    CHECK_TIMEOUT_SHARD_CURSOR.store(next_cursor, core::sync::atomic::Ordering::Relaxed);
 }
 
-/// R2 self-test: the flat `.bss` SocketWaiters registry. Drives a LOCAL
-/// `SocketWaiters` (same module) — no global, no PROCESS_TABLE. Pins add / refresh
-/// (no new slot) / generation-matched remove / unconditional remove / capacity
-/// refusal WITHOUT allocation — the properties a green build/boot cannot catch.
+/// R2 no-op deferred cleanup retained so external scheduler hooks compile.
+pub fn drain_socket_waiter_cleanup() {
+    if SOCKET_WAITER_CLEANUP_PENDING.load(AtomicOrdering::Acquire) {
+        let _ = SOCKET_WAITER_CLEANUP_PENDING.swap(false, AtomicOrdering::AcqRel);
+    }
+}
+
+/// R2 / #449 self-test: sharded flat `.bss` `SocketWaiterShard` registry.
+/// Drives a LOCAL `SocketWaiterShard` (~7 KiB boxed) — no global, no PROCESS_TABLE.
+/// Pins add / refresh / generation-matched remove / per-UID non-root cap / capacity
+/// refusal WITHOUT allocation and FIFO pop ordering.
 pub fn run_socket_waiter_deferred_free_self_test() {
     let q1: usize = 0xFFFF_FFFF_8000_1000;
     let q2: usize = 0xFFFF_FFFF_8000_2000;
 
-    let mut sw = SocketWaiters::new_boxed();
+    let mut sw = SocketWaiterShard::new_boxed();
 
     // (1) ADD + occupancy count.
     assert!(sw.add_or_refresh_waiter(q1, 7, 1, None));
@@ -2025,7 +2395,7 @@ pub fn run_socket_waiter_deferred_free_self_test() {
     assert!(sw.add_or_refresh_waiter(q2, 9, 1, None));
     assert!(
         sw.total_entries() == 3,
-        "flat registry must hold 3 occupied slots"
+        "shard registry must hold 3 occupied slots"
     );
 
     // (2) REFRESH: an existing (queue,pid) updates gen/deadline WITHOUT a new slot.
@@ -2034,6 +2404,8 @@ pub fn run_socket_waiter_deferred_free_self_test() {
         sw.total_entries() == 3,
         "refresh of an existing waiter must not consume a slot"
     );
+    assert_eq!(sw.timed_count, 1);
+    assert_eq!(sw.min_deadline_tick, 42);
 
     // (3) GENERATION-MATCHED remove: wrong gen is a no-op; exact gen clears the slot.
     assert!(
@@ -2045,38 +2417,48 @@ pub fn run_socket_waiter_deferred_free_self_test() {
         "exact-generation remove must succeed"
     );
     assert!(sw.total_entries() == 2, "one slot cleared");
+    assert_eq!(sw.timed_count, 0);
+    assert_eq!(sw.min_deadline_tick, 0);
 
     // (4) UNCONDITIONAL remove (expected == None).
     assert!(sw.remove_waiter(q2, 9, None));
     assert!(sw.total_entries() == 1);
     // removing a gone entry is a no-op.
     assert!(!sw.remove_waiter(q2, 9, None));
-    // Release `sw` before allocating `full` so 1x 2 MiB boot heap never holds
-    // multiple 224 KiB boxed test registries simultaneously.
     drop(sw);
 
-    // (5) CAPACITY REFUSAL without allocation: fill every slot, then a NEW waiter
-    // must be refused (false) while a REFRESH of an existing one still succeeds.
-    let mut full = SocketWaiters::new_boxed();
-    for i in 0..SOCKET_WAITER_SLOTS {
+    // (5) CAPACITY & PER-UID REFUSAL without allocation.
+    let mut full = SocketWaiterShard::new_boxed();
+    for i in 0..SOCKET_WAITER_SHARD_NON_ROOT_CAP {
         assert!(
-            full.add_or_refresh_waiter(0xDEAD_0000 + i, 1000 + i, 1, None),
-            "slot {i} must be accepted below capacity"
+            full.add_or_refresh_waiter_mono(0xDEAD_0000 + i, 1000 + i, 1, 1000, false, None, None),
+            "non-root slot {i} below per-UID shard cap must be accepted"
         );
     }
-    assert!(full.total_entries() == SOCKET_WAITER_SLOTS);
+    assert!(
+        !full.add_or_refresh_waiter_mono(0xDEAD_9999, 9998, 1, 1000, false, None, None),
+        "same non-root UID past per-UID shard cap must be refused"
+    );
+    // Another UID can still claim the remaining reserved slots in the same shard.
+    for i in SOCKET_WAITER_SHARD_NON_ROOT_CAP..SOCKET_WAITER_SLOTS_PER_SHARD {
+        assert!(
+            full.add_or_refresh_waiter_mono(0xDEAD_0000 + i, 1000 + i, 1, 1001, false, None, None),
+            "other UID slot {i} must still succeed in reserved tail"
+        );
+    }
+    assert!(full.total_entries() == SOCKET_WAITER_SLOTS_PER_SHARD);
     assert!(
         !full.add_or_refresh_waiter(0xBEEF_0000, 9999, 1, None),
-        "a NEW waiter past capacity must be refused (no allocation)"
+        "a NEW waiter past shard capacity must be refused (no allocation)"
     );
     assert!(
-        full.add_or_refresh_waiter(0xDEAD_0000, 1000, 2, Some(7)),
+        full.add_or_refresh_waiter_mono(0xDEAD_0000, 1000, 2, 1000, false, Some(7), None),
         "a REFRESH of an existing waiter must still succeed at capacity"
     );
     drop(full);
 
     // (6) Leaf-only FIFO pop_one & pop_batch + high_water shrink.
-    let mut fifo = SocketWaiters::new_boxed();
+    let mut fifo = SocketWaiterShard::new_boxed();
     assert!(fifo.add_or_refresh_waiter(q1, 10, 101, None));
     assert!(fifo.add_or_refresh_waiter(q1, 20, 102, None));
     assert!(fifo.add_or_refresh_waiter(q1, 30, 103, None));
@@ -3352,18 +3734,6 @@ pub(super) fn sys_accept4_file_nonblock_for_proc(
     if flags & !(SOCK_CLOEXEC | SOCK_NONBLOCK) != 0 {
         return Err(SyscallError::EINVAL);
     }
-    if let Some(mut vsock) =
-        super::vsock_sock::try_vsock_from_file_for_proc(Some(target_proc), fd_obj, fallback_cap)?
-    {
-        vsock.nonblock = true;
-        return super::vsock_sock::sys_vsock_accept_for_proc(
-            Some(target_proc),
-            &vsock,
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-            flags,
-        );
-    }
     match resolve_socket_fd_unified_inner(
         SocketFdSource::ByFile(fd_obj),
         fallback_cap,
@@ -3372,6 +3742,16 @@ pub(super) fn sys_accept4_file_nonblock_for_proc(
     )? {
         SocketFdLookup::NotFound => Err(SyscallError::EBADF),
         SocketFdLookup::NotSocket => Err(SyscallError::ENOTSOCK),
+        SocketFdLookup::Resolved(ResolvedSocketFd::Vsock(mut vsock)) => {
+            vsock.nonblock = true;
+            super::vsock_sock::sys_vsock_accept_for_proc(
+                Some(target_proc),
+                &vsock,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                flags,
+            )
+        }
         SocketFdLookup::Resolved(ResolvedSocketFd::Unix {
             cap_id,
             entry,
@@ -3537,6 +3917,11 @@ fn sys_tcp_accept_resolved_for_proc(
     const ACCEPT_LOST_RACE_YIELD_THRESHOLD: u32 = 16;
     let mut lost_races: u32 = 0;
     let (prepared, child) = loop {
+        // Snapshot `listen_waiters().wake_epoch()` BEFORE checking readiness so a
+        // concurrent incoming connection or listener close between `NotReady` and
+        // blocking cannot be lost across multiple accept() waiters (#449).
+        let listen_waiters = socket.listen_waiters();
+        let listen_epoch = listen_waiters.as_ref().map(|w| w.wake_epoch());
         let attempt = accept_after_preflight(
             socket.poll_readiness().readable,
             || prepare_accept_publication(process.clone(), &cap_authority, cloexec),
@@ -3566,9 +3951,9 @@ fn sys_tcp_accept_resolved_for_proc(
                 if listener_nonblock {
                     return Err(SyscallError::EAGAIN);
                 }
-                // Block on accept wait queue
-                if let Some(waiters) = socket.listen_waiters() {
-                    match waiters.wait_with_timeout(None) {
+                // Block on accept wait queue using the pre-check wake_epoch.
+                if let (Some(waiters), Some(epoch)) = (listen_waiters, listen_epoch) {
+                    match waiters.wait_since(epoch, None) {
                         net::WaitOutcome::Woken => continue,
                         net::WaitOutcome::Closed => return Err(SyscallError::ECONNABORTED),
                         net::WaitOutcome::NoProcess => return Err(SyscallError::ESRCH),
@@ -3696,7 +4081,9 @@ mod fd_open_transaction_tests {
     fn nofile_rejection_precedes_truncate_finalization() {
         let (prepared, length, calls) = prepare_probe(false);
         let mut process = Process::new(0x004013, 1, String::from("nofile-open-test"), 120);
-        process.rlimits[crate::process::RLIMIT_NOFILE].rlim_cur = 0;
+        let mut nofile = process.effective_rlimit(crate::process::RLIMIT_NOFILE);
+        nofile.rlim_cur = 0;
+        process.set_rlimit(crate::process::RLIMIT_NOFILE, nofile);
         let result = prepared.finish_after(|_| process.reserve_fd().ok_or(SyscallError::EMFILE));
         assert!(matches!(result, Err(SyscallError::EMFILE)));
         assert_eq!(length.load(Ordering::SeqCst), 17);
@@ -4437,6 +4824,20 @@ pub(super) enum ResolvedSocketFd {
         nonblock: bool,
         ctx: lsm::ProcessCtx,
     },
+    Vsock(super::vsock_sock::ResolvedVsockFd),
+}
+
+impl ResolvedSocketFd {
+    #[inline]
+    pub(super) fn is_nonblocking(&self) -> bool {
+        match self {
+            ResolvedSocketFd::Inet { nonblock, .. }
+            | ResolvedSocketFd::Unix { nonblock, .. }
+            | ResolvedSocketFd::Netlink { nonblock, .. }
+            | ResolvedSocketFd::Packet { nonblock, .. } => *nonblock,
+            ResolvedSocketFd::Vsock(vsock) => vsock.nonblock,
+        }
+    }
 }
 
 pub(super) enum SocketFdLookup {
@@ -5398,6 +5799,7 @@ fn resolve_socket_fd_unified_inner(
             caller_ns_id: cap::NamespaceId,
             ctx: lsm::ProcessCtx,
         },
+        Vsock(super::vsock_sock::ResolvedVsockFd),
     }
 
     let raw = {
@@ -5513,6 +5915,17 @@ fn resolve_socket_fd_unified_inner(
                 caller_ns_id,
                 ctx,
             }
+        } else if let Some(vf) = fd_obj
+            .as_any()
+            .downcast_ref::<super::vsock_sock::VsockSocketFile>()
+        {
+            RawFdKind::Vsock(
+                super::vsock_sock::resolve_vsock_from_locked_proc_with_fallback(
+                    &proc,
+                    vf,
+                    fallback_cap,
+                )?,
+            )
         } else {
             return Ok(SocketFdLookup::NotSocket);
         }
@@ -5622,6 +6035,7 @@ fn resolve_socket_fd_unified_inner(
                 ctx,
             }))
         }
+        RawFdKind::Vsock(vsock) => Ok(SocketFdLookup::Resolved(ResolvedSocketFd::Vsock(vsock))),
     }
 }
 
@@ -5635,9 +6049,6 @@ pub(super) fn sys_sendto(
     addrlen: u32,
     entry_proc: Option<&ProcessArc>,
 ) -> SyscallResult {
-    if let Some(vsock) = super::vsock_sock::try_vsock_from_fd(fd)? {
-        return super::vsock_sock::sys_vsock_sendto(&vsock, buf, len, flags as u32);
-    }
     let resolved = match resolve_socket_fd_unified(fd, entry_proc, true)? {
         SocketFdLookup::NotFound => return Err(SyscallError::EBADF),
         SocketFdLookup::NotSocket => return Err(SyscallError::ENOTSOCK),
@@ -5657,6 +6068,9 @@ pub(super) fn sys_sendto_resolved(
 ) -> SyscallResult {
     let flag_bits = flags as u32;
     let (cap_id, entry, socket, nonblock, ctx) = match resolved {
+        ResolvedSocketFd::Vsock(vsock) => {
+            return super::vsock_sock::sys_vsock_sendto(&vsock, buf, len, flag_bits);
+        }
         ResolvedSocketFd::Unix {
             cap_id,
             entry,
@@ -6194,11 +6608,16 @@ pub(super) fn send_tcp_payload(
             Ok(net::TcpSendOutcome::Direct {
                 bytes_sent,
                 segments,
+                mss,
             }) => {
                 // Ignore transmit failures — data is already committed
                 // to the TCP send buffer with snd_nxt advanced. The retransmission
                 // timer will re-send on failure.
-                let gso_mss = socket.tcp_maxseg().min(u32::from(u16::MAX)) as u16;
+                let gso_mss = if mss != 0 {
+                    mss
+                } else {
+                    socket.tcp_maxseg().min(u32::from(u16::MAX)) as u16
+                };
                 let _ = net::transmit_tcp_batch_opts(
                     local_ip,
                     remote_ip,
@@ -7012,9 +7431,6 @@ pub(super) fn sys_recvfrom(
     addrlen: *mut u32,
     entry_proc: Option<&ProcessArc>,
 ) -> SyscallResult {
-    if let Some(vsock) = super::vsock_sock::try_vsock_from_fd(fd)? {
-        return super::vsock_sock::sys_vsock_recvfrom(&vsock, buf, len, flags as u32);
-    }
     let resolved = match resolve_socket_fd_unified(fd, entry_proc, false)? {
         SocketFdLookup::NotFound => return Err(SyscallError::EBADF),
         SocketFdLookup::NotSocket => return Err(SyscallError::ENOTSOCK),
@@ -7034,13 +7450,7 @@ pub(super) fn sys_recvfrom_file_nonblock(
     flags: i32,
 ) -> SyscallResult {
     let nonblock_flags = flags | (MSG_DONTWAIT as i32);
-    if let Some(mut vsock) =
-        super::vsock_sock::try_vsock_from_file_for_proc(None, fd_obj, fallback_cap)?
-    {
-        vsock.nonblock = true;
-        return super::vsock_sock::sys_vsock_recvfrom(&vsock, buf, len, nonblock_flags as u32);
-    }
-    let resolved = match resolve_socket_fd_unified_inner(
+    let mut resolved = match resolve_socket_fd_unified_inner(
         SocketFdSource::ByFile(fd_obj),
         fallback_cap,
         None,
@@ -7050,6 +7460,9 @@ pub(super) fn sys_recvfrom_file_nonblock(
         SocketFdLookup::NotSocket => return Err(SyscallError::ENOTSOCK),
         SocketFdLookup::Resolved(r) => r,
     };
+    if let ResolvedSocketFd::Vsock(ref mut vsock) = resolved {
+        vsock.nonblock = true;
+    }
     sys_recvfrom_resolved(
         resolved,
         buf,
@@ -7079,18 +7492,6 @@ where
     let flag_bits = (flags as u32) | MSG_DONTWAIT;
     let is_trunc = (flag_bits & MSG_TRUNC) != 0;
 
-    if let Some(mut vsock) =
-        super::vsock_sock::try_vsock_from_file_for_proc(Some(target_proc), fd_obj, fallback_cap)?
-    {
-        vsock.nonblock = true;
-        return super::vsock_sock::sys_vsock_recv_with_commit(
-            &vsock,
-            len,
-            flag_bits & !MSG_TRUNC,
-            &mut write_out,
-        );
-    }
-
     let resolved = match resolve_socket_fd_unified_inner(
         SocketFdSource::ByFile(fd_obj),
         fallback_cap,
@@ -7103,6 +7504,15 @@ where
     };
 
     match resolved {
+        ResolvedSocketFd::Vsock(mut vsock) => {
+            vsock.nonblock = true;
+            super::vsock_sock::sys_vsock_recv_with_commit(
+                &vsock,
+                len,
+                flag_bits & !MSG_TRUNC,
+                &mut write_out,
+            )
+        }
         ResolvedSocketFd::Inet {
             cap_id,
             entry,
@@ -7252,6 +7662,9 @@ pub(super) fn sys_recvfrom_resolved(
 ) -> SyscallResult {
     let flag_bits = flags as u32;
     let (cap_id, entry, socket, nonblock, ctx) = match resolved {
+        ResolvedSocketFd::Vsock(vsock) => {
+            return super::vsock_sock::sys_vsock_recvfrom(&vsock, buf, len, flag_bits);
+        }
         ResolvedSocketFd::Unix {
             cap_id,
             entry,
@@ -7455,16 +7868,16 @@ pub(super) fn recv_vsock_into_iovecs(
     Ok(n)
 }
 
-pub(super) fn recv_socket_into_iovecs(
-    fd: i32,
+pub(super) fn recv_socket_into_iovecs_resolved(
+    resolved: &ResolvedSocketFd,
     iovs: &[Iovec],
     total_cap: usize,
     flag_bits: u32,
     msg_name_out: Option<(*mut u8, u32)>,
     msg_hdr_user: Option<*mut MsgHdr>,
 ) -> SyscallResult {
-    recv_socket_into_iovecs_with_control(
-        fd,
+    recv_socket_into_iovecs_with_control_resolved(
+        resolved,
         iovs,
         total_cap,
         flag_bits,
@@ -7474,9 +7887,10 @@ pub(super) fn recv_socket_into_iovecs(
     )
 }
 
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn recv_socket_into_iovecs_with_control(
-    fd: i32,
+fn recv_socket_into_iovecs_with_control_resolved(
+    resolved: &ResolvedSocketFd,
     iovs: &[Iovec],
     total_cap: usize,
     flag_bits: u32,
@@ -7484,112 +7898,136 @@ fn recv_socket_into_iovecs_with_control(
     msg_control_out: Option<(*mut u8, usize)>,
     msg_hdr_user: Option<*mut MsgHdr>,
 ) -> SyscallResult {
-    if let Some((cap_id, unix_id, nonblock)) = try_unix_handle_from_fd(fd)? {
-        return recv_unix_into_iovecs(
+    let (cap_id, entry, socket, nonblock, ctx) = match resolved {
+        ResolvedSocketFd::Unix {
             cap_id,
-            unix_id,
+            entry,
+            sock,
             nonblock,
-            iovs,
-            total_cap,
-            flag_bits,
-            msg_name_out,
-            None,
-            msg_hdr_user,
-        );
-    }
-    if let Some(vsock) = super::vsock_sock::try_vsock_from_fd(fd)? {
-        return recv_vsock_into_iovecs(
-            &vsock,
-            iovs,
-            total_cap,
-            flag_bits,
-            msg_name_out,
-            msg_hdr_user,
-        );
-    }
-    if let Some((cap_id, netlink_id, nonblock)) = try_netlink_handle_from_fd(fd)? {
-        let (entry, sock) = resolve_netlink_socket(cap_id, netlink_id)?;
-        if !entry.rights.allows(cap::CapRights::READ) {
-            return Err(SyscallError::EACCES);
+            ctx,
+            cred: _,
+        } => {
+            return recv_unix_into_iovecs_resolved(
+                *cap_id,
+                entry,
+                sock,
+                *nonblock,
+                ctx,
+                iovs,
+                total_cap,
+                flag_bits,
+                msg_name_out,
+                None,
+                msg_hdr_user,
+            );
         }
-        if total_cap > MAX_RW_SIZE {
-            return Err(SyscallError::EINVAL);
+        ResolvedSocketFd::Vsock(vsock) => {
+            return recv_vsock_into_iovecs(
+                vsock,
+                iovs,
+                total_cap,
+                flag_bits,
+                msg_name_out,
+                msg_hdr_user,
+            );
         }
-        let ctx = lsm_current_process_ctx().ok_or(SyscallError::ESRCH)?;
-        let lsm_ctx = sock.lsm_ctx(Some(cap_id));
-        lsm::hook_net_recv(&ctx, &lsm_ctx, total_cap).map_err(lsm_error_to_syscall)?;
-        let peek = (flag_bits & MSG_PEEK) != 0;
-        let trunc_ret = (flag_bits & MSG_TRUNC) != 0;
-        let dontwait = nonblock || (flag_bits & MSG_DONTWAIT) != 0;
-        return netlink_sock::netlink_recv_with_commit_blocking(
-            &sock,
-            peek,
-            dontwait,
-            |data, _| {
-                let full_len = data.len();
-                let mut copied = 0usize;
-                for iov in iovs.iter() {
-                    if copied >= full_len {
-                        break;
+        ResolvedSocketFd::Netlink {
+            cap_id,
+            entry,
+            sock,
+            nonblock,
+            ctx,
+        } => {
+            if !entry.rights.allows(cap::CapRights::READ) {
+                return Err(SyscallError::EACCES);
+            }
+            if total_cap > MAX_RW_SIZE {
+                return Err(SyscallError::EINVAL);
+            }
+            let lsm_ctx = sock.lsm_ctx(Some(*cap_id));
+            lsm::hook_net_recv(ctx, &lsm_ctx, total_cap).map_err(lsm_error_to_syscall)?;
+            let peek = (flag_bits & MSG_PEEK) != 0;
+            let trunc_ret = (flag_bits & MSG_TRUNC) != 0;
+            let dontwait = *nonblock || (flag_bits & MSG_DONTWAIT) != 0;
+            return netlink_sock::netlink_recv_with_commit_blocking(
+                sock,
+                peek,
+                dontwait,
+                |data, _| {
+                    let full_len = data.len();
+                    let mut copied = 0usize;
+                    for iov in iovs.iter() {
+                        if copied >= full_len {
+                            break;
+                        }
+                        if iov.iov_len == 0 {
+                            continue;
+                        }
+                        let n = core::cmp::min(iov.iov_len, full_len - copied);
+                        validate_user_ptr_mut(iov.iov_base as *mut u8, n)?;
+                        copy_to_user(iov.iov_base as *mut u8, &data[copied..copied + n])?;
+                        copied += n;
                     }
-                    if iov.iov_len == 0 {
-                        continue;
-                    }
-                    let n = core::cmp::min(iov.iov_len, full_len - copied);
-                    validate_user_ptr_mut(iov.iov_base as *mut u8, n)?;
-                    copy_to_user(iov.iov_base as *mut u8, &data[copied..copied + n])?;
-                    copied += n;
-                }
-                Ok(if trunc_ret { full_len } else { copied })
-            },
-        );
-    }
-    if let Some((cap_id, packet_id, nonblock)) = try_packet_handle_from_fd(fd)? {
-        let (entry, sock) = resolve_packet_socket(cap_id, packet_id)?;
-        if !entry.rights.allows(cap::CapRights::READ) {
-            return Err(SyscallError::EACCES);
+                    Ok(if trunc_ret { full_len } else { copied })
+                },
+            );
         }
-        if total_cap > MAX_RW_SIZE {
-            return Err(SyscallError::EINVAL);
+        ResolvedSocketFd::Packet {
+            cap_id,
+            entry,
+            sock,
+            nonblock,
+            ctx,
+        } => {
+            if !entry.rights.allows(cap::CapRights::READ) {
+                return Err(SyscallError::EACCES);
+            }
+            if total_cap > MAX_RW_SIZE {
+                return Err(SyscallError::EINVAL);
+            }
+            let lsm_ctx = sock.lsm_ctx(Some(*cap_id));
+            lsm::hook_net_recv(ctx, &lsm_ctx, total_cap).map_err(lsm_error_to_syscall)?;
+            let copy_cap = total_cap.min(net::packet_sock::MAX_PACKET_FRAME_BYTES);
+            let mut kbuf = if copy_cap > 0 {
+                mm::AdmittedVec::<u8>::try_zeroed(mm::HeapClass::SocketPayload, copy_cap)
+                    .map_err(|_| SyscallError::ENOMEM)?
+            } else {
+                mm::AdmittedVec::new(mm::HeapClass::SocketPayload)
+            };
+            let peek = (flag_bits & MSG_PEEK) != 0;
+            let trunc_ret = (flag_bits & MSG_TRUNC) != 0;
+            let dontwait = *nonblock || (flag_bits & MSG_DONTWAIT) != 0;
+            return packet_sock::packet_recv_with_commit_blocking(
+                sock,
+                kbuf.as_mut_slice(),
+                peek,
+                dontwait,
+                |slice, orig_len, _| {
+                    let mut off = 0usize;
+                    for iov in iovs.iter() {
+                        if off >= slice.len() {
+                            break;
+                        }
+                        if iov.iov_len == 0 {
+                            continue;
+                        }
+                        let n = core::cmp::min(iov.iov_len, slice.len() - off);
+                        validate_user_ptr_mut(iov.iov_base as *mut u8, n)?;
+                        copy_to_user(iov.iov_base as *mut u8, &slice[off..off + n])?;
+                        off += n;
+                    }
+                    Ok(if trunc_ret { orig_len } else { slice.len() })
+                },
+            );
         }
-        let ctx = lsm_current_process_ctx().ok_or(SyscallError::ESRCH)?;
-        let lsm_ctx = sock.lsm_ctx(Some(cap_id));
-        lsm::hook_net_recv(&ctx, &lsm_ctx, total_cap).map_err(lsm_error_to_syscall)?;
-        let copy_cap = total_cap.min(net::packet_sock::MAX_PACKET_FRAME_BYTES);
-        let mut kbuf = if copy_cap > 0 {
-            mm::AdmittedVec::<u8>::try_zeroed(mm::HeapClass::SocketPayload, copy_cap)
-                .map_err(|_| SyscallError::ENOMEM)?
-        } else {
-            mm::AdmittedVec::new(mm::HeapClass::SocketPayload)
-        };
-        let peek = (flag_bits & MSG_PEEK) != 0;
-        let trunc_ret = (flag_bits & MSG_TRUNC) != 0;
-        let dontwait = nonblock || (flag_bits & MSG_DONTWAIT) != 0;
-        return packet_sock::packet_recv_with_commit_blocking(
-            &sock,
-            kbuf.as_mut_slice(),
-            peek,
-            dontwait,
-            |slice, orig_len, _| {
-                let mut off = 0usize;
-                for iov in iovs.iter() {
-                    if off >= slice.len() {
-                        break;
-                    }
-                    if iov.iov_len == 0 {
-                        continue;
-                    }
-                    let n = core::cmp::min(iov.iov_len, slice.len() - off);
-                    validate_user_ptr_mut(iov.iov_base as *mut u8, n)?;
-                    copy_to_user(iov.iov_base as *mut u8, &slice[off..off + n])?;
-                    off += n;
-                }
-                Ok(if trunc_ret { orig_len } else { slice.len() })
-            },
-        );
-    }
-    let (cap_id, socket_id, nonblock) = socket_handle_from_fd(fd)?;
-    let (entry, socket) = resolve_socket(cap_id, socket_id)?;
+        ResolvedSocketFd::Inet {
+            cap_id,
+            entry,
+            socket,
+            nonblock,
+            ctx,
+        } => (*cap_id, entry, socket, *nonblock, ctx),
+    };
 
     if !entry.rights.allows(cap::CapRights::READ) {
         return Err(SyscallError::EACCES);
@@ -7611,8 +8049,7 @@ fn recv_socket_into_iovecs_with_control(
         validate_iovecs_writable(iovs, total_cap)?;
     }
 
-    let ctx = lsm_current_process_ctx().ok_or(SyscallError::ESRCH)?;
-    let (timeout, has_rcvtimeo) = resolve_recv_timeout(&socket, nonblock, flag_bits);
+    let (timeout, has_rcvtimeo) = resolve_recv_timeout(socket, nonblock, flag_bits);
     let map_recv_err = |error: net::RecvTransactionError<SyscallError>| match error {
         net::RecvTransactionError::Socket(net::SocketError::Timeout) if has_rcvtimeo => {
             SyscallError::EAGAIN
@@ -7625,8 +8062,8 @@ fn recv_socket_into_iovecs_with_control(
         let mut wrote_msghdr = false;
         let copied = net::socket_table()
             .tcp_recv_with_commit_peek_ts(
-                &socket,
-                &ctx,
+                socket,
+                ctx,
                 cap_id,
                 total_cap,
                 timeout,
@@ -7637,7 +8074,7 @@ fn recv_socket_into_iovecs_with_control(
                     }
                     if let Some(user_msg) = msg_hdr_user {
                         let (ctrl_written, ctrunc) =
-                            write_inet_recv_cmsgs(&socket, None, Some(rx_ts), msg_control_out)?;
+                            write_inet_recv_cmsgs(socket, None, Some(rx_ts), msg_control_out)?;
                         let out_flags = if ctrunc { MSG_CTRUNC as i32 } else { 0 };
                         write_msghdr_out_fields_full(user_msg, None, ctrl_written, out_flags)?;
                         wrote_msghdr = true;
@@ -7655,7 +8092,7 @@ fn recv_socket_into_iovecs_with_control(
     }
 
     net::socket_table()
-        .recv_from_udp_with_commit_peek(&socket, &ctx, cap_id, timeout, is_peek, |pkt| {
+        .recv_from_udp_with_commit_peek(socket, ctx, cap_id, timeout, is_peek, |pkt| {
             let mut out_namelen: Option<u32> = None;
             if let Some((name_ptr, name_cap)) = msg_name_out {
                 if !name_ptr.is_null() {
@@ -7700,7 +8137,7 @@ fn recv_socket_into_iovecs_with_control(
             };
             if let Some(user_msg) = msg_hdr_user {
                 let (ctrl_written, ctrunc) =
-                    write_inet_recv_cmsgs(&socket, Some(pkt), None, msg_control_out)?;
+                    write_inet_recv_cmsgs(socket, Some(pkt), None, msg_control_out)?;
                 if ctrunc {
                     out_flags |= MSG_CTRUNC as i32;
                 }
@@ -7875,55 +8312,93 @@ fn send_tcp_fastopen_to_addr(
 
 /// sys_sendmsg - Send message on a socket using scatter-gather `msghdr` (syscall 46).
 ///
-/// Supports TCP and UDP scatter-gather and parses protocol-specific ancillary data.
+/// Resolves `fd` ONCE via `resolve_socket_fd_unified` covering all socket families
+/// (`Inet`, `Unix`, `Netlink`, `Packet`, `Vsock`) in a single `Process` lock pass
+/// (`#449` kc-socket-syscalls-15).
 pub(super) fn sys_sendmsg(fd: i32, msg: *const MsgHdr, flags: i32) -> SyscallResult {
-    sys_sendmsg_inner(fd, msg, flags).map(|(sent, _)| sent)
+    let resolved = match resolve_socket_fd_unified(fd, None, true)? {
+        SocketFdLookup::NotFound => return Err(SyscallError::EBADF),
+        SocketFdLookup::NotSocket => return Err(SyscallError::ENOTSOCK),
+        SocketFdLookup::Resolved(r) => r,
+    };
+    sys_sendmsg_resolved(&resolved, msg, flags).map(|(sent, _)| sent)
 }
 
-/// Internal `sendmsg` returning `(bytes_sent, has_remaining)` so `sendmmsg`
-/// stops immediately after a partial stream send (Linux `net/socket.c`).
-fn sys_sendmsg_inner(
-    fd: i32,
+/// Internal `sendmsg` operating on a pre-resolved [`ResolvedSocketFd`], returning
+/// `(bytes_sent, has_remaining)` so `sendmmsg` resolves `fd` once for the entire
+/// batch and stops immediately after a partial stream send (Linux `net/socket.c`).
+#[inline(never)]
+fn sys_sendmsg_resolved(
+    resolved: &ResolvedSocketFd,
     msg: *const MsgHdr,
     flags: i32,
 ) -> Result<(usize, bool), SyscallError> {
     let flag_bits = flags as u32;
-    if let Some((cap_id, unix_id, nonblock)) = try_unix_handle_from_fd(fd)? {
-        return sys_unix_sendmsg_ex(cap_id, unix_id, nonblock, msg, flag_bits);
-    }
-    if let Some((cap_id, netlink_id, _nonblock)) = try_netlink_handle_from_fd(fd)? {
-        return sys_netlink_sendmsg(cap_id, netlink_id, msg, flag_bits).map(|n| (n, false));
-    }
-    if let Some((cap_id, packet_id, _nonblock)) = try_packet_handle_from_fd(fd)? {
-        return sys_packet_sendmsg(cap_id, packet_id, msg, flag_bits).map(|n| (n, false));
-    }
-    if let Some(vsock) = super::vsock_sock::try_vsock_from_fd(fd)? {
-        if flag_bits & !(MSG_DONTWAIT | MSG_NOSIGNAL) != 0 {
-            return Err(SyscallError::EINVAL);
+    let (cap_id, entry, socket, nonblock, ctx) = match resolved {
+        ResolvedSocketFd::Unix {
+            cap_id,
+            entry,
+            sock,
+            nonblock,
+            ctx,
+            cred,
+        } => {
+            return sys_unix_sendmsg_resolved(
+                *cap_id, entry, sock, *nonblock, ctx, *cred, msg, flag_bits,
+            );
         }
-        if !vsock.rights.allows(cap::CapRights::WRITE) {
-            return Err(SyscallError::EACCES);
+        ResolvedSocketFd::Netlink {
+            cap_id,
+            entry,
+            sock,
+            ctx,
+            ..
+        } => {
+            return sys_netlink_sendmsg_resolved(*cap_id, entry, sock, ctx, msg, flag_bits)
+                .map(|n| (n, false));
         }
-        let hdr = read_msghdr_from_user(msg)?;
-        if hdr.msg_controllen != 0 {
-            return Err(SyscallError::EOPNOTSUPP);
+        ResolvedSocketFd::Packet {
+            cap_id,
+            entry,
+            sock,
+            ctx,
+            ..
+        } => {
+            return sys_packet_sendmsg_resolved(*cap_id, entry, sock, ctx, msg, flag_bits)
+                .map(|n| (n, false));
         }
-        let iov_array = copy_iovec_array_from_user(hdr.msg_iov, hdr.msg_iovlen)?;
-        let data = gather_iovecs_from_user(
-            &iov_array,
-            mm::HeapClass::SocketPayload,
-            MAX_RW_SIZE,
-            SyscallError::EMSGSIZE,
-        )?;
-        let sent = super::vsock_sock::sys_vsock_send_slice(&vsock, &data, flag_bits)?;
-        return Ok((sent, sent < data.len()));
-    }
+        ResolvedSocketFd::Vsock(vsock) => {
+            if flag_bits & !(MSG_DONTWAIT | MSG_NOSIGNAL) != 0 {
+                return Err(SyscallError::EINVAL);
+            }
+            if !vsock.rights.allows(cap::CapRights::WRITE) {
+                return Err(SyscallError::EACCES);
+            }
+            let hdr = read_msghdr_from_user(msg)?;
+            if hdr.msg_controllen != 0 {
+                return Err(SyscallError::EOPNOTSUPP);
+            }
+            let iov_array = copy_iovec_array_from_user(hdr.msg_iov, hdr.msg_iovlen)?;
+            let data = gather_iovecs_from_user(
+                &iov_array,
+                mm::HeapClass::SocketPayload,
+                MAX_RW_SIZE,
+                SyscallError::EMSGSIZE,
+            )?;
+            let sent = super::vsock_sock::sys_vsock_send_slice(vsock, &data, flag_bits)?;
+            return Ok((sent, sent < data.len()));
+        }
+        ResolvedSocketFd::Inet {
+            cap_id,
+            entry,
+            socket,
+            nonblock,
+            ctx,
+        } => (*cap_id, entry, socket, *nonblock, ctx),
+    };
     if flag_bits & !(MSG_DONTWAIT | MSG_NOSIGNAL | MSG_FASTOPEN | MSG_ZEROCOPY) != 0 {
         return Err(SyscallError::EINVAL);
     }
-
-    let (cap_id, socket_id, nonblock) = socket_handle_from_fd(fd)?;
-    let (entry, socket) = resolve_socket(cap_id, socket_id)?;
 
     if !entry.rights.allows(cap::CapRights::WRITE) {
         return Err(SyscallError::EACCES);
@@ -7940,14 +8415,13 @@ fn sys_sendmsg_inner(
 
     let hdr = read_msghdr_from_user(msg)?;
     let send_cmsg = parse_inet_send_cmsgs(
-        &socket,
+        socket,
         is_udp,
         hdr.msg_control as *const u8,
         hdr.msg_controllen,
     )?;
 
     let iov_array = copy_iovec_array_from_user(hdr.msg_iov, hdr.msg_iovlen)?;
-    let ctx = lsm_current_process_ctx().ok_or(SyscallError::ESRCH)?;
 
     let zerocopy_active = (flag_bits & MSG_ZEROCOPY) != 0 && socket.zerocopy();
     if zerocopy_active && !socket.can_accept_zerocopy_completion() {
@@ -7969,8 +8443,8 @@ fn sys_sendmsg_inner(
                     SyscallError::EMSGSIZE,
                 )?;
                 return send_udp_payload_with_cmsg(
-                    &socket,
-                    &ctx,
+                    socket,
+                    ctx,
                     cap_id,
                     dst_ip,
                     rport,
@@ -7998,8 +8472,8 @@ fn sys_sendmsg_inner(
                     }
                     let mapped_cmsg = send_cmsg.translate_for_v4_mapped()?;
                     return send_udp_payload_with_cmsg(
-                        &socket,
-                        &ctx,
+                        socket,
+                        ctx,
                         cap_id,
                         v4,
                         rport,
@@ -8013,7 +8487,7 @@ fn sys_sendmsg_inner(
                 if let Some(src6) = send_cmsg.ipv6_src_override {
                     let valid_src = net::socket_table()
                         .is_valid_ipv6_src_for_send(
-                            &socket,
+                            socket,
                             dst_ip6,
                             Some(rscope),
                             true,
@@ -8027,8 +8501,8 @@ fn sys_sendmsg_inner(
                 }
                 return net::socket_table()
                     .send_udp_v6_loopback_opts(
-                        &socket,
-                        &ctx,
+                        socket,
+                        ctx,
                         cap_id,
                         dst_ip6,
                         rport,
@@ -8057,19 +8531,19 @@ fn sys_sendmsg_inner(
                 net::tcp::TCP_MAX_SEND_SIZE,
             )?;
             if data.is_empty() {
-                if is_native_v6_peer(&socket) {
+                if is_native_v6_peer(socket) {
                     return net::socket_table()
-                        .tcp_v6_send_loopback(&socket, &ctx, cap_id, &[])
+                        .tcp_v6_send_loopback(socket, ctx, cap_id, &[])
                         .map_err(socket_error_to_syscall);
                 }
                 let (bytes_sent, segments) = net::socket_table()
-                    .tcp_send(&socket, &ctx, cap_id, &[])
+                    .tcp_send(socket, ctx, cap_id, &[])
                     .map_err(socket_error_to_syscall)?;
                 debug_assert_eq!(bytes_sent, 0);
                 debug_assert!(segments.is_empty());
                 return Ok(0);
             }
-            return send_tcp_payload(&socket, &ctx, cap_id, &data, nonblock, tx_flags);
+            return send_tcp_payload(socket, ctx, cap_id, &data, nonblock, tx_flags);
         }
 
         if is_tcp && (tx_flags & MSG_FASTOPEN) != 0 {
@@ -8079,9 +8553,9 @@ fn sys_sendmsg_inner(
                 net::tcp::TCP_MAX_SEND_SIZE,
             )?;
             return send_tcp_fastopen_to_addr(
-                &entry,
-                &socket,
-                &ctx,
+                entry,
+                socket,
+                ctx,
                 cap_id,
                 hdr.msg_name as *const u8,
                 hdr.msg_namelen,
@@ -8121,8 +8595,8 @@ fn sys_sendmsg_inner(
                 }
                 let mapped_cmsg = send_cmsg.translate_for_v4_mapped()?;
                 return send_udp_payload_with_cmsg(
-                    &socket,
-                    &ctx,
+                    socket,
+                    ctx,
                     cap_id,
                     v4,
                     dst_port,
@@ -8139,7 +8613,7 @@ fn sys_sendmsg_inner(
             if let Some(src6) = send_cmsg.ipv6_src_override {
                 let valid_src = net::socket_table()
                     .is_valid_ipv6_src_for_send(
-                        &socket,
+                        socket,
                         dst_ip6,
                         Some(dest6.sin6_scope_id),
                         false,
@@ -8153,8 +8627,8 @@ fn sys_sendmsg_inner(
             }
             return net::socket_table()
                 .send_udp_v6_loopback_opts(
-                    &socket,
-                    &ctx,
+                    socket,
+                    ctx,
                     cap_id,
                     dst_ip6,
                     dst_port,
@@ -8189,8 +8663,8 @@ fn sys_sendmsg_inner(
             SyscallError::EMSGSIZE,
         )?;
         send_udp_payload_with_cmsg(
-            &socket,
-            &ctx,
+            socket,
+            ctx,
             cap_id,
             dst_ip,
             dst_port,
@@ -8218,81 +8692,121 @@ fn sys_sendmsg_inner(
 
 /// sys_recvmsg - Receive message from a socket into scatter-gather `msghdr` (syscall 47).
 ///
-/// Supports `msg_iov` scatter for both TCP and UDP (sharing iovec helpers with
-/// `sys_readv`). Ancillary data and truncation are reported in the output header.
+/// Resolves `fd` ONCE via `resolve_socket_fd_unified` covering all socket families
+/// (`Inet`, `Unix`, `Netlink`, `Packet`, `Vsock`) in a single `Process` lock pass
+/// (`#449` kc-socket-syscalls-15).
 pub(super) fn sys_recvmsg(fd: i32, msg: *mut MsgHdr, flags: i32) -> SyscallResult {
+    let resolved = match resolve_socket_fd_unified(fd, None, false)? {
+        SocketFdLookup::NotFound => return Err(SyscallError::EBADF),
+        SocketFdLookup::NotSocket => return Err(SyscallError::ENOTSOCK),
+        SocketFdLookup::Resolved(r) => r,
+    };
+    sys_recvmsg_resolved(&resolved, msg, flags)
+}
+
+#[inline(never)]
+fn sys_recvmsg_resolved(
+    resolved: &ResolvedSocketFd,
+    msg: *mut MsgHdr,
+    flags: i32,
+) -> SyscallResult {
     let flag_bits = flags as u32;
-    if let Some((cap_id, netlink_id, nonblock)) = try_netlink_handle_from_fd(fd)? {
-        return sys_netlink_recvmsg(cap_id, netlink_id, nonblock, msg, flag_bits);
-    }
-    if let Some((cap_id, packet_id, nonblock)) = try_packet_handle_from_fd(fd)? {
-        return sys_packet_recvmsg(cap_id, packet_id, nonblock, msg, flag_bits);
-    }
-    if let Some(vsock) = super::vsock_sock::try_vsock_from_fd(fd)? {
-        if flag_bits & !(MSG_DONTWAIT | MSG_PEEK) != 0 {
-            return Err(SyscallError::EINVAL);
-        }
-        let hdr = read_msghdr_from_user(msg as *const MsgHdr)?;
-        if (hdr.msg_namelen as i32) < 0 {
-            return Err(SyscallError::EINVAL);
-        }
-        let iov_array = copy_iovec_array_from_user(hdr.msg_iov, hdr.msg_iovlen)?;
-        let total_cap = iovec_total_len(&iov_array)?;
-        if total_cap > MAX_RW_SIZE {
-            return Err(SyscallError::EINVAL);
-        }
-        let name_out = if hdr.msg_name.is_null() {
-            None
-        } else {
-            Some((hdr.msg_name, hdr.msg_namelen))
-        };
-        return recv_vsock_into_iovecs(
-            &vsock,
-            &iov_array,
-            total_cap,
-            flag_bits,
-            name_out,
-            Some(msg),
-        );
-    }
-    if let Some((cap_id, unix_id, nonblock)) = try_unix_handle_from_fd(fd)? {
-        let hdr = read_msghdr_from_user(msg as *const MsgHdr)?;
-        if (hdr.msg_namelen as i32) < 0 {
-            return Err(SyscallError::EINVAL);
-        }
-        let iov_array = copy_iovec_array_from_user(hdr.msg_iov, hdr.msg_iovlen)?;
-        let total_cap = iovec_total_len(&iov_array)?;
-        if total_cap > MAX_RW_SIZE {
-            return Err(SyscallError::EINVAL);
-        }
-        let name_out = if hdr.msg_name.is_null() {
-            None
-        } else {
-            Some((hdr.msg_name, hdr.msg_namelen))
-        };
-        let control_out = if hdr.msg_control.is_null() || hdr.msg_controllen == 0 {
-            None
-        } else {
-            Some((hdr.msg_control, hdr.msg_controllen))
-        };
-        return recv_unix_into_iovecs(
+    let (entry, socket) = match resolved {
+        ResolvedSocketFd::Netlink {
             cap_id,
-            unix_id,
+            entry,
+            sock,
             nonblock,
-            &iov_array,
-            total_cap,
-            flag_bits,
-            name_out,
-            control_out,
-            Some(msg),
-        );
-    }
+            ctx,
+        } => {
+            return sys_netlink_recvmsg_resolved(
+                *cap_id, entry, sock, *nonblock, ctx, msg, flag_bits,
+            );
+        }
+        ResolvedSocketFd::Packet {
+            cap_id,
+            entry,
+            sock,
+            nonblock,
+            ctx,
+        } => {
+            return sys_packet_recvmsg_resolved(
+                *cap_id, entry, sock, *nonblock, ctx, msg, flag_bits,
+            );
+        }
+        ResolvedSocketFd::Vsock(vsock) => {
+            if flag_bits & !(MSG_DONTWAIT | MSG_PEEK) != 0 {
+                return Err(SyscallError::EINVAL);
+            }
+            let hdr = read_msghdr_from_user(msg as *const MsgHdr)?;
+            if (hdr.msg_namelen as i32) < 0 {
+                return Err(SyscallError::EINVAL);
+            }
+            let iov_array = copy_iovec_array_from_user(hdr.msg_iov, hdr.msg_iovlen)?;
+            let total_cap = iovec_total_len(&iov_array)?;
+            if total_cap > MAX_RW_SIZE {
+                return Err(SyscallError::EINVAL);
+            }
+            let name_out = if hdr.msg_name.is_null() {
+                None
+            } else {
+                Some((hdr.msg_name, hdr.msg_namelen))
+            };
+            return recv_vsock_into_iovecs(
+                vsock,
+                &iov_array,
+                total_cap,
+                flag_bits,
+                name_out,
+                Some(msg),
+            );
+        }
+        ResolvedSocketFd::Unix {
+            cap_id,
+            entry,
+            sock,
+            nonblock,
+            ctx,
+            cred: _,
+        } => {
+            let hdr = read_msghdr_from_user(msg as *const MsgHdr)?;
+            if (hdr.msg_namelen as i32) < 0 {
+                return Err(SyscallError::EINVAL);
+            }
+            let iov_array = copy_iovec_array_from_user(hdr.msg_iov, hdr.msg_iovlen)?;
+            let total_cap = iovec_total_len(&iov_array)?;
+            if total_cap > MAX_RW_SIZE {
+                return Err(SyscallError::EINVAL);
+            }
+            let name_out = if hdr.msg_name.is_null() {
+                None
+            } else {
+                Some((hdr.msg_name, hdr.msg_namelen))
+            };
+            let control_out = if hdr.msg_control.is_null() || hdr.msg_controllen == 0 {
+                None
+            } else {
+                Some((hdr.msg_control, hdr.msg_controllen))
+            };
+            return recv_unix_into_iovecs_resolved(
+                *cap_id,
+                entry,
+                sock,
+                *nonblock,
+                ctx,
+                &iov_array,
+                total_cap,
+                flag_bits,
+                name_out,
+                control_out,
+                Some(msg),
+            );
+        }
+        ResolvedSocketFd::Inet { entry, socket, .. } => (entry, socket),
+    };
     if flag_bits & !(MSG_DONTWAIT | MSG_PEEK | MSG_ERRQUEUE | MSG_TRUNC) != 0 {
         return Err(SyscallError::EINVAL);
     }
-
-    // Validate fd first so bad fds report EBADF/ENOTSOCK before msghdr checks.
-    let (cap_id, socket_id, _nonblock) = socket_handle_from_fd(fd)?;
 
     let hdr = read_msghdr_from_user(msg as *const MsgHdr)?;
     if (hdr.msg_namelen as i32) < 0 {
@@ -8302,7 +8816,6 @@ pub(super) fn sys_recvmsg(fd: i32, msg: *mut MsgHdr, flags: i32) -> SyscallResul
     // Linux `MSG_ERRQUEUE` (always non-blocking): pop pending `MSG_ZEROCOPY`
     // completion notifications and serialize `cmsghdr + sock_extended_err`.
     if (flag_bits & MSG_ERRQUEUE) != 0 {
-        let (entry, socket) = resolve_socket(cap_id, socket_id)?;
         if !entry.rights.allows(cap::CapRights::READ) {
             return Err(SyscallError::EACCES);
         }
@@ -8373,8 +8886,8 @@ pub(super) fn sys_recvmsg(fd: i32, msg: *mut MsgHdr, flags: i32) -> SyscallResul
         Some((hdr.msg_control, hdr.msg_controllen))
     };
 
-    recv_socket_into_iovecs_with_control(
-        fd,
+    recv_socket_into_iovecs_with_control_resolved(
+        resolved,
         &iov_array,
         total_cap,
         flag_bits,
@@ -8388,30 +8901,20 @@ pub(super) fn sys_recvmsg(fd: i32, msg: *mut MsgHdr, flags: i32) -> SyscallResul
 /// (matches Linux `UIO_MAXIOV`).
 const MMSG_MAX_VLEN: usize = 1024;
 
-/// Validate that `fd` refers to an open socket (either `AF_UNIX` or `AF_INET`/`AF_INET6`)
-/// and return whether `O_NONBLOCK` is set on the file description.
-fn validate_socket_fd_for_mmsg(fd: i32) -> Result<bool, SyscallError> {
-    if let Some((_cap_id, _unix_id, nonblock)) = try_unix_handle_from_fd(fd)? {
-        return Ok(nonblock);
-    }
-    if let Some(vsock) = super::vsock_sock::try_vsock_from_fd(fd)? {
-        return Ok(vsock.nonblock);
-    }
-    let (_cap_id, _socket_id, nonblock) = socket_handle_from_fd(fd)?;
-    Ok(nonblock)
-}
-
 /// `sendmmsg(sockfd, msgvec, vlen, flags)` (Linux x86_64 syscall 307).
 ///
-/// Sends up to `min(vlen, 1024)` messages via `sys_sendmsg`, storing each
-/// message's transmitted byte count into `msgvec[i].msg_len`. If an error
-/// occurs after at least one message has been sent, returns the number of
-/// messages already transmitted (Linux semantics).
+/// Resolves `fd` ONCE before the batch loop via `resolve_socket_fd_unified`
+/// (`#449` kc-socket-syscalls-15) and sends up to `min(vlen, 1024)` messages,
+/// storing each transmitted byte count into `msgvec[i].msg_len`.
 pub(super) fn sys_sendmmsg(fd: i32, msgvec: *mut MMsgHdr, vlen: u32, flags: u32) -> SyscallResult {
     if (flags & !(MSG_DONTWAIT | MSG_NOSIGNAL | MSG_ZEROCOPY)) != 0 {
         return Err(SyscallError::EINVAL);
     }
-    let _ = validate_socket_fd_for_mmsg(fd)?;
+    let resolved = match resolve_socket_fd_unified(fd, None, true)? {
+        SocketFdLookup::NotFound => return Err(SyscallError::EBADF),
+        SocketFdLookup::NotSocket => return Err(SyscallError::ENOTSOCK),
+        SocketFdLookup::Resolved(r) => r,
+    };
     let count = (vlen as usize).min(MMSG_MAX_VLEN);
     if count == 0 {
         return Ok(0);
@@ -8433,7 +8936,7 @@ pub(super) fn sys_sendmmsg(fd: i32, msgvec: *mut MMsgHdr, vlen: u32, flags: u32)
             .checked_add(core::mem::offset_of!(MMsgHdr, msg_len))
             .ok_or(SyscallError::EFAULT)? as *mut u8;
 
-        match sys_sendmsg_inner(fd, hdr_ptr, flags as i32) {
+        match sys_sendmsg_resolved(&resolved, hdr_ptr, flags as i32) {
             Ok((sent, has_remaining)) => {
                 let len_u32 = sent.min(u32::MAX as usize) as u32;
                 if crate::usercopy::copy_to_user_safe(len_ptr, &len_u32.to_ne_bytes()).is_err() {
@@ -8460,9 +8963,9 @@ pub(super) fn sys_sendmmsg(fd: i32, msgvec: *mut MMsgHdr, vlen: u32, flags: u32)
 
 /// `recvmmsg(sockfd, msgvec, vlen, flags, timeout)` (Linux x86_64 syscall 299).
 ///
-/// Receives up to `min(vlen, 1024)` messages via `sys_recvmsg`, supporting
-/// `MSG_WAITFORONE` (switches to non-blocking after the first datagram) and an
-/// optional relative `struct timespec` timeout updated with remaining time.
+/// Resolves `fd` ONCE before the batch loop via `resolve_socket_fd_unified`
+/// (`#449` kc-socket-syscalls-15) and receives up to `min(vlen, 1024)` messages,
+/// supporting `MSG_WAITFORONE` and an optional relative `struct timespec` timeout.
 pub(super) fn sys_recvmmsg(
     fd: i32,
     msgvec: *mut MMsgHdr,
@@ -8504,8 +9007,12 @@ pub(super) fn sys_recvmmsg(
         None
     };
 
-    let is_nonblock = validate_socket_fd_for_mmsg(fd)?;
-    if is_nonblock {
+    let resolved = match resolve_socket_fd_unified(fd, None, false)? {
+        SocketFdLookup::NotFound => return Err(SyscallError::EBADF),
+        SocketFdLookup::NotSocket => return Err(SyscallError::ENOTSOCK),
+        SocketFdLookup::Resolved(r) => r,
+    };
+    if resolved.is_nonblocking() {
         per_msg_flags |= MSG_DONTWAIT;
     }
     let count = (vlen as usize).min(MMSG_MAX_VLEN);
@@ -8537,7 +9044,7 @@ pub(super) fn sys_recvmmsg(
 
         let step = if let Some(deadline) = deadline_ns {
             if (per_msg_flags & MSG_DONTWAIT) != 0 {
-                match sys_recvmsg(fd, hdr_ptr, per_msg_flags as i32) {
+                match sys_recvmsg_resolved(&resolved, hdr_ptr, per_msg_flags as i32) {
                     Ok(n) => RecvMmsgStep::Got(n),
                     Err(e) => RecvMmsgStep::Err(e),
                 }
@@ -8546,7 +9053,11 @@ pub(super) fn sys_recvmmsg(
                 // via the event-driven poll hub until `deadline`.
                 let mut immediate_retries: u32 = 0;
                 loop {
-                    match sys_recvmsg(fd, hdr_ptr, (per_msg_flags | MSG_DONTWAIT) as i32) {
+                    match sys_recvmsg_resolved(
+                        &resolved,
+                        hdr_ptr,
+                        (per_msg_flags | MSG_DONTWAIT) as i32,
+                    ) {
                         Ok(n) => break RecvMmsgStep::Got(n),
                         Err(SyscallError::EAGAIN) => {
                             if super::should_interrupt_blocking_wait(pid) {
@@ -8596,7 +9107,7 @@ pub(super) fn sys_recvmmsg(
                 }
             }
         } else {
-            match sys_recvmsg(fd, hdr_ptr, per_msg_flags as i32) {
+            match sys_recvmsg_resolved(&resolved, hdr_ptr, per_msg_flags as i32) {
                 Ok(n) => RecvMmsgStep::Got(n),
                 Err(e) => RecvMmsgStep::Err(e),
             }
@@ -10087,10 +10598,7 @@ pub(super) fn sys_setsockopt(
                 return Err(SyscallError::EPERM);
             }
             if optlen == 0 {
-                socket
-                    .set_bind_device(0, b"")
-                    .map_err(|_| SyscallError::ENOPROTOOPT)?;
-                return Ok(0);
+                return apply_so_bindtodevice_bytes(&socket, b"");
             }
             if optval.is_null() {
                 return Err(SyscallError::EFAULT);
@@ -10099,24 +10607,7 @@ pub(super) fn sys_setsockopt(
             validate_user_ptr(optval, copy_len)?;
             let mut raw = [0u8; 16];
             copy_from_user(&mut raw[..copy_len], optval)?;
-            let nul_pos = raw[..copy_len]
-                .iter()
-                .position(|&b| b == 0)
-                .unwrap_or(copy_len);
-            if nul_pos == 0 {
-                socket
-                    .set_bind_device(0, b"")
-                    .map_err(|_| SyscallError::ENOPROTOOPT)?;
-                return Ok(0);
-            }
-            let name = core::str::from_utf8(&raw[..nul_pos]).map_err(|_| SyscallError::ENODEV)?;
-            let ifindex = resolve_ifname_in_ns(socket.net_ns_id.0, name)?;
-            // Do not acknowledge an interface restriction until the data
-            // paths enforce it. Preserve name lookup and capability errors.
-            socket
-                .set_bind_device(ifindex, &raw[..nul_pos])
-                .map_err(|_| SyscallError::ENOPROTOOPT)?;
-            Ok(0)
+            apply_so_bindtodevice_bytes(&socket, &raw[..copy_len])
         }
         (IPPROTO_TCP, TCP_NODELAY) => {
             if socket.ty != net::SocketType::Stream || socket.proto != net::SocketProtocol::Tcp {
@@ -11959,6 +12450,7 @@ impl ResolvedSocketFd {
                     flags,
                     true,
                 );
+                let send_deadline = crate::unix_socket::UnixWaitDeadline::from_timeout_ns(timeout);
                 if sock.ty == crate::unix_socket::UnixSockType::Stream {
                     match crate::unix_socket::send_unix_stream_direct(
                         sock,
@@ -11991,13 +12483,13 @@ impl ResolvedSocketFd {
                     mm::AdmittedVec::try_zeroed(mm::HeapClass::SocketPayload, data.len())
                         .map_err(|_| SyscallError::ENOMEM)?;
                 admitted.as_mut_slice().copy_from_slice(data);
-                let res = crate::unix_socket::send_unix_message(
+                let res = crate::unix_socket::send_unix_message_with_deadline(
                     sock,
                     None,
                     admitted,
                     mm::AdmittedVec::new(mm::HeapClass::SocketPayload),
                     *cred,
-                    timeout,
+                    send_deadline,
                 );
                 if matches!(res, Err(SyscallError::EPIPE)) {
                     if let Some(pid) = current_pid() {
@@ -12038,6 +12530,13 @@ impl ResolvedSocketFd {
                 let lsm_ctx = sock.lsm_ctx(Some(*cap_id));
                 lsm::hook_net_send(ctx, &lsm_ctx, data.len()).map_err(lsm_error_to_syscall)?;
                 packet_sock::send_packet_buffer(sock, data, core::ptr::null(), 0)
+            }
+            ResolvedSocketFd::Vsock(vsock) => {
+                if !vsock.rights.allows(cap::CapRights::WRITE) {
+                    return Err(SyscallError::EACCES);
+                }
+                let flags = if nonblock_override { MSG_DONTWAIT } else { 0 };
+                super::vsock_sock::sys_vsock_send_slice(vsock, data, flags)
             }
         }
     }
@@ -12189,6 +12688,22 @@ impl ResolvedSocketFd {
                     |slice, _, _| on_data(slice),
                 )
             }
+            ResolvedSocketFd::Vsock(vsock) => {
+                if !vsock.rights.allows(cap::CapRights::READ) {
+                    return Err(SyscallError::EACCES);
+                }
+                let flags = if nonblock_override { MSG_DONTWAIT } else { 0 };
+                super::vsock_sock::sys_vsock_recv_with_partial_commit(
+                    vsock,
+                    buf.len(),
+                    flags,
+                    &mut |chunk: &[u8]| {
+                        let n = chunk.len().min(buf.len());
+                        buf[..n].copy_from_slice(&chunk[..n]);
+                        on_data(&buf[..n])
+                    },
+                )
+            }
         }
     }
 }
@@ -12221,6 +12736,33 @@ fn resolve_ifname_in_ns(ns_id: u64, name: &str) -> Result<u32, SyscallError> {
         return Ok(v.ifindex);
     }
     Err(SyscallError::ENODEV)
+}
+
+/// Apply decoded `SO_BINDTODEVICE` option bytes (`#529`): empty or NUL-leading
+/// clears cleanly, unknown names fail with `ENODEV`, and valid interface names
+/// fail closed with `ENOPROTOOPT` until data paths enforce device binding.
+fn apply_so_bindtodevice_bytes(
+    socket: &net::SocketState,
+    opt_bytes: &[u8],
+) -> Result<usize, SyscallError> {
+    let nul_pos = opt_bytes
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(opt_bytes.len());
+    if nul_pos == 0 {
+        socket
+            .set_bind_device(0, b"")
+            .map_err(|_| SyscallError::ENOPROTOOPT)?;
+        return Ok(0);
+    }
+    let name = core::str::from_utf8(&opt_bytes[..nul_pos]).map_err(|_| SyscallError::ENODEV)?;
+    let ifindex = resolve_ifname_in_ns(socket.net_ns_id.0, name)?;
+    // Do not acknowledge an interface restriction until the data
+    // paths enforce it. Preserve name lookup and capability errors.
+    socket
+        .set_bind_device(ifindex, &opt_bytes[..nul_pos])
+        .map_err(|_| SyscallError::ENOPROTOOPT)?;
+    Ok(0)
 }
 
 /// Resolve an interface index inside `ns_id` to its primary IPv4 address (or
@@ -12766,6 +13308,100 @@ mod tests {
             let duplicate = proc.lock().remove_fd(alias);
             drop(duplicate);
         }
+    }
+
+    #[test]
+    #[cfg(all(feature = "host_harness", not(target_os = "none")))]
+    fn so_bindtodevice_syscall_preserves_eperm_enodev_clear_and_rejects_with_enoprotoopt() {
+        use crate::process::{self, Process, ProcessNameSnapshot};
+        use SyscallError::{EFAULT, ENODEV, ENOPROTOOPT, EPERM};
+
+        mm::publish_heap_budgets();
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let [pid] = process::reserve_test_pids();
+        let name = ProcessNameSnapshot::from_parts("so-binddev", "");
+        let proc = Process::try_new_pcb(pid, 0, name, 120).expect("test process");
+        struct RestorePid(ProcessId, Option<ProcessId>, ProcessArc);
+        impl Drop for RestorePid {
+            fn drop(&mut self) {
+                process::set_current_pid(self.1);
+                process::remove_process_for_test(self.0, &self.2);
+            }
+        }
+        process::insert_process_for_test(pid, proc.clone());
+        let _restore = RestorePid(pid, current_pid(), proc.clone());
+        process::set_current_pid(Some(pid));
+
+        let fd = sys_socket(AF_INET as i32, net::SocketType::SOCK_DGRAM as i32, 0).unwrap() as i32;
+        let socket = match resolve_socket_meta_fd(fd, Some(&proc), false).unwrap() {
+            ResolvedSocketMeta::Inet { socket, .. } => socket,
+            _ => unreachable!(),
+        };
+
+        // 1. Unprivileged process without CAP_NET_RAW fails with EPERM before optval inspection.
+        proc.lock()
+            .shared_credentials()
+            .hosted_mutate_credentials(|c| {
+                c.euid = 1000;
+                c.uid = 1000;
+                c.cap_effective = 0;
+                c.cap_permitted = 0;
+            });
+        assert_eq!(
+            sys_setsockopt(
+                fd,
+                SOL_SOCKET,
+                SO_BINDTODEVICE,
+                core::ptr::null(),
+                0,
+                Some(&proc)
+            ),
+            Err(EPERM)
+        );
+
+        // 2. Grant CAP_NET_RAW: optlen == 0 succeeds, NULL with optlen > 0 -> EFAULT.
+        proc.lock()
+            .shared_credentials()
+            .hosted_mutate_credentials(|c| {
+                c.cap_effective = 1u64 << process::CAP_NET_RAW;
+                c.cap_permitted = c.cap_effective;
+            });
+        assert_eq!(
+            sys_setsockopt(
+                fd,
+                SOL_SOCKET,
+                SO_BINDTODEVICE,
+                core::ptr::null(),
+                0,
+                Some(&proc)
+            ),
+            Ok(0)
+        );
+        assert_eq!(
+            sys_setsockopt(
+                fd,
+                SOL_SOCKET,
+                SO_BINDTODEVICE,
+                core::ptr::null(),
+                4,
+                Some(&proc)
+            ),
+            Err(EFAULT)
+        );
+
+        // 3. Decoded option bytes: leading NUL clears cleanly, unknown device -> ENODEV,
+        //    existing "lo" -> fail-closed ENOPROTOOPT while keeping getsockopt len 0.
+        assert_eq!(apply_so_bindtodevice_bytes(&socket, b"\0"), Ok(0));
+        assert_eq!(
+            apply_so_bindtodevice_bytes(&socket, b"no_such_dev0\0"),
+            Err(ENODEV)
+        );
+        assert_eq!(
+            apply_so_bindtodevice_bytes(&socket, b"lo\0"),
+            Err(ENOPROTOOPT)
+        );
+        assert_eq!(socket.bind_ifindex(), 0);
+        assert_eq!(socket.bind_device(), ([0u8; 16], 0));
     }
 
     #[test]
@@ -14269,6 +14905,626 @@ mod tests {
                     0
                 );
             }
+        }
+    }
+
+    #[test]
+    fn audit_449_tcp_accept_multi_waiter_epoch_never_loses_wakeup() {
+        let _wait_serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let table = net::socket_table();
+        let ctx = lsm::ProcessCtx::new(1, 1, 0, 0, 0, 0);
+        let ns = cap::NamespaceId(44_905);
+
+        struct ScopedSock(net::SocketArc);
+        impl Drop for ScopedSock {
+            fn drop(&mut self) {
+                net::socket_table().close(self.0.id);
+            }
+        }
+
+        let listener = ScopedSock(
+            table
+                .create_tcp_socket_in_domain(
+                    net::SocketDomain::Inet4,
+                    net::SocketLabel {
+                        creator: ctx,
+                        secmark: 0,
+                    },
+                    ns,
+                )
+                .expect("create tcp listener"),
+        );
+        table
+            .listen(&listener.0, &ctx, cap::CapId::INVALID, 16, false)
+            .expect("listen");
+
+        let waiters = listener.0.listen_waiters().expect("listen_waiters");
+
+        // Two concurrent acceptors T1 and T2 both snapshot `wake_epoch()` before
+        // observing `NotReady` on the empty accept queue.
+        let epoch_t1 = waiters.wake_epoch();
+        let epoch_t2 = waiters.wake_epoch();
+        assert!(!listener.0.poll_readiness().readable);
+
+        // Two clients C1 and C2 arrive before either acceptor parks, advancing
+        // `wake_epoch` by 2.
+        waiters.wake_one();
+        waiters.wake_one();
+        assert_eq!(waiters.wake_epoch(), epoch_t1 + 2);
+
+        // Under the epoch-safe `wait_since(epoch, None)` protocol used by TCP
+        // `accept()` (#449 kc-socket-syscalls-5), BOTH T1 and T2 observe the
+        // wakeups instead of T1 consuming a shared token and stranding T2.
+        assert_eq!(
+            waiters.wait_since(epoch_t1, None),
+            net::WaitOutcome::Woken,
+            "acceptor T1 must wake immediately on pre-captured epoch"
+        );
+        assert_eq!(
+            waiters.wait_since(epoch_t2, None),
+            net::WaitOutcome::Woken,
+            "acceptor T2 must NOT be stranded after T1 wakes"
+        );
+
+        // Once both re-snapshot the updated epoch with no new connections, a
+        // timed wait does not spin with a stale wakeup.
+        let fresh_epoch = waiters.wake_epoch();
+        assert_eq!(
+            waiters.wait_since(fresh_epoch, Some(1)),
+            net::WaitOutcome::TimedOut
+        );
+
+        // Closing the listener closes `listen_waiters`, causing blocked
+        // acceptors to return `Closed` (-> ECONNABORTED).
+        let before_close_epoch = waiters.wake_epoch();
+        listener.0.mark_closed();
+        assert_eq!(
+            waiters.wait_since(before_close_epoch, None),
+            net::WaitOutcome::Closed
+        );
+    }
+
+    #[test]
+    fn audit_449_sharded_socket_waiters_isolation_and_unexpired_zero_lookup() {
+        let _wait_serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        run_socket_waiter_deferred_free_self_test();
+
+        // 1. `owner_uid` sits in existing struct padding (slot stays 56 bytes).
+        assert_eq!(core::mem::size_of::<SocketWaiterSlot>(), 56);
+
+        // 2. SplitMix64 shard hash spreads aligned WaitQueue addresses widely
+        //    across the 64 independent shards.
+        let mut seen_shards = 0u64;
+        for i in 0..256usize {
+            let addr = 0xFFFF_8880_0010_0000usize + i * 64;
+            let idx = socket_waiter_shard_index(addr);
+            assert!(idx < SOCKET_WAITER_SHARDS);
+            seen_shards |= 1u64 << idx;
+        }
+        assert!(
+            seen_shards.count_ones() >= 48,
+            "expected broad shard distribution across 64 shards, got {} distinct",
+            seen_shards.count_ones()
+        );
+
+        // 3. Per-UID fairness inside a single shard: non-root UID 1000 is capped
+        //    at `SOCKET_WAITER_SHARD_NON_ROOT_CAP` (96/128), while UID 1001 and
+        //    root UID 0 still succeed in the remaining 32 reserved slots.
+        let mut shard = SocketWaiterShard::new_boxed();
+        let q_flood = 0xFFFF_8880_1000_0040usize;
+        for i in 0..SOCKET_WAITER_SHARD_NON_ROOT_CAP {
+            assert!(shard.add_or_refresh_waiter_mono(
+                q_flood,
+                10_000 + i,
+                1,
+                1000,
+                false,
+                None,
+                None,
+            ));
+        }
+        assert!(
+            !shard.add_or_refresh_waiter_mono(q_flood, 19_999, 1, 1000, false, None, None),
+            "non-root UID past per-shard cap must be refused to protect other tenants"
+        );
+        // Refreshing an existing waiter of UID 1000 still succeeds at cap.
+        assert!(shard.add_or_refresh_waiter_mono(q_flood, 10_000, 2, 1000, false, Some(500), None,));
+        // Another non-root UID and root still get slots in the exact same shard.
+        assert!(shard.add_or_refresh_waiter_mono(
+            q_flood + 0x100,
+            20_001,
+            1,
+            1001,
+            false,
+            Some(100),
+            None,
+        ));
+        assert!(shard.add_or_refresh_waiter_mono(
+            q_flood + 0x200,
+            20_002,
+            1,
+            0,
+            true,
+            Some(200),
+            Some(200_000_000),
+        ));
+        assert_eq!(shard.timed_count, 3);
+        assert_eq!(shard.min_deadline_tick, 100);
+        assert_eq!(shard.min_deadline_mono, 200_000_000);
+
+        // 4. `check_timeouts_with_lookup` MUST make ZERO `try_get_process()`
+        //    calls for untimed or unexpired slots (#449 kc-socket-syscalls-6).
+        let mut lookup_calls = 0usize;
+        let mut budget = 32usize;
+        let woke = shard.check_timeouts_with_lookup(99, 199_999_999, &mut budget, |_pid| {
+            lookup_calls += 1;
+            Some(None)
+        });
+        assert_eq!(woke, 0);
+        assert_eq!(
+            lookup_calls, 0,
+            "unexpired and untimed slots must NEVER call try_get_process()"
+        );
+        assert_eq!(shard.min_deadline_tick, 100);
+        assert_eq!(shard.min_deadline_mono, 200_000_000);
+
+        // 5. At tick=100, mono=199_999_999: ONLY pid 20_001 (tick deadline 100)
+        //    has expired; high-res slot 20_002 (mono 200ms) and tick slot 10_000
+        //    (tick 500) must NOT trigger a lookup.
+        let mut looked_up_pids = alloc::vec::Vec::new();
+        let mut budget = 32usize;
+        let woke = shard.check_timeouts_with_lookup(100, 199_999_999, &mut budget, |pid| {
+            looked_up_pids.push(pid);
+            Some(None)
+        });
+        assert_eq!(woke, 1);
+        assert_eq!(looked_up_pids.as_slice(), &[20_001]);
+        assert_eq!(shard.timed_count, 2);
+        assert_eq!(shard.min_deadline_tick, 500);
+        assert_eq!(shard.min_deadline_mono, 200_000_000);
+
+        // 6. Budget exhaustion preserves `min_deadline_*` so remaining expired
+        //    waiters are caught on the next tick.
+        let mut budget = 1usize;
+        looked_up_pids.clear();
+        let woke = shard.check_timeouts_with_lookup(600, 300_000_000, &mut budget, |pid| {
+            looked_up_pids.push(pid);
+            Some(None)
+        });
+        assert_eq!(woke, 1);
+        assert_eq!(budget, 0);
+        assert_eq!(shard.timed_count, 1);
+        assert!(
+            shard.min_deadline_tick != 0 || shard.min_deadline_mono != 0,
+            "partial budget scan must retain non-zero min_deadline hint"
+        );
+
+        // Final tick drains the last expired slot and zeroes both deadline mins.
+        let mut budget = 32usize;
+        let woke = shard.check_timeouts_with_lookup(600, 300_000_000, &mut budget, |_| Some(None));
+        assert_eq!(woke, 1);
+        assert_eq!(shard.timed_count, 0);
+        assert_eq!(shard.min_deadline_tick, 0);
+        assert_eq!(shard.min_deadline_mono, 0);
+
+        // 7. Bounded fallback helper honors expired deadline, closed queue, and
+        //    epoch wakeups directly without spurious `Woken`.
+        let wq = net::WaitQueue::new(mm::HeapClass::SocketObject);
+        let ep0 = wq.wake_epoch();
+        assert_eq!(
+            sleep_current_bounded_step(
+                999_999,
+                &wq,
+                Some(ep0),
+                Some(crate::get_ticks()),
+                None,
+                SocketWaitMode::Interruptible,
+            ),
+            net::WaitOutcome::TimedOut
+        );
+        wq.wake_one();
+        assert_eq!(
+            sleep_current_bounded_step(
+                999_999,
+                &wq,
+                Some(ep0),
+                None,
+                None,
+                SocketWaitMode::Interruptible,
+            ),
+            net::WaitOutcome::Woken
+        );
+        wq.close();
+        assert_eq!(
+            sleep_current_bounded_step(
+                999_999,
+                &wq,
+                Some(wq.wake_epoch()),
+                None,
+                None,
+                SocketWaitMode::Interruptible,
+            ),
+            net::WaitOutcome::Closed
+        );
+    }
+
+    #[test]
+    #[cfg(all(feature = "host_harness", not(target_os = "none")))]
+    fn audit_449_unified_fd_resolution_covers_all_families_and_zero_re_lock_in_msg_dispatch() {
+        use crate::process::{self, ConsoleFile, Process, ProcessNameSnapshot};
+
+        mm::publish_heap_budgets();
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let [pid] = process::reserve_test_pids();
+        let name = ProcessNameSnapshot::from_parts("audit-449-fd", "");
+        let proc = Process::try_new_pcb(pid, 0, name, 120).expect("test process");
+        struct RestorePid(ProcessId, Option<ProcessId>, ProcessArc);
+        impl Drop for RestorePid {
+            fn drop(&mut self) {
+                process::set_current_pid(self.1);
+                process::remove_process_for_test(self.0, &self.2);
+            }
+        }
+        process::insert_process_for_test(pid, proc.clone());
+        let _restore = RestorePid(pid, current_pid(), proc.clone());
+        process::set_current_pid(Some(pid));
+        proc.lock()
+            .shared_credentials()
+            .hosted_mutate_credentials(|c| {
+                c.cap_effective = 1u64 << process::CAP_NET_RAW;
+                c.cap_permitted = c.cap_effective;
+            });
+
+        // Open one socket of every supported family plus one non-socket FD.
+        let inet_fd = sys_socket(AF_INET as i32, net::SocketType::SOCK_DGRAM as i32, 0)
+            .expect("AF_INET") as i32;
+        let unix_fd = sys_socket(AF_UNIX as i32, net::SocketType::SOCK_DGRAM as i32, 0)
+            .expect("AF_UNIX") as i32;
+        let nl_fd = sys_socket(
+            AF_NETLINK as i32,
+            net::SocketType::SOCK_DGRAM as i32,
+            crate::netlink::NETLINK_ROUTE as i32,
+        )
+        .expect("AF_NETLINK") as i32;
+        let pkt_fd = sys_socket(
+            AF_PACKET as i32,
+            3, // SOCK_RAW
+            0,
+        )
+        .expect("AF_PACKET") as i32;
+        let vsock_fd = sys_socket(
+            drivers::virtio_vsock::AF_VSOCK as i32,
+            net::SocketType::SOCK_STREAM as i32,
+            0,
+        )
+        .expect("AF_VSOCK") as i32;
+        let console_desc =
+            FileDescriptor::try_new(ConsoleFile { readable: false }, mm::HeapClass::Vfs)
+                .expect("console");
+        let console_fd = proc
+            .lock()
+            .allocate_fd(console_desc)
+            .expect("alloc console fd");
+
+        // 1. Single-pass `resolve_socket_fd_unified` classifies ALL 5 families
+        //    (including `AF_VSOCK`) as well as non-socket and invalid FDs.
+        let r_inet = match resolve_socket_fd_unified(inet_fd, Some(&proc), true).expect("inet") {
+            SocketFdLookup::Resolved(r @ ResolvedSocketFd::Inet { .. }) => r,
+            _ => panic!("expected ResolvedSocketFd::Inet"),
+        };
+        let r_unix = match resolve_socket_fd_unified(unix_fd, Some(&proc), true).expect("unix") {
+            SocketFdLookup::Resolved(r @ ResolvedSocketFd::Unix { .. }) => r,
+            _ => panic!("expected ResolvedSocketFd::Unix"),
+        };
+        let r_nl = match resolve_socket_fd_unified(nl_fd, Some(&proc), true).expect("netlink") {
+            SocketFdLookup::Resolved(r @ ResolvedSocketFd::Netlink { .. }) => r,
+            _ => panic!("expected ResolvedSocketFd::Netlink"),
+        };
+        let r_pkt = match resolve_socket_fd_unified(pkt_fd, Some(&proc), true).expect("packet") {
+            SocketFdLookup::Resolved(r @ ResolvedSocketFd::Packet { .. }) => r,
+            _ => panic!("expected ResolvedSocketFd::Packet"),
+        };
+        let r_vsock = match resolve_socket_fd_unified(vsock_fd, Some(&proc), true).expect("vsock") {
+            SocketFdLookup::Resolved(r @ ResolvedSocketFd::Vsock(_)) => r,
+            _ => panic!("expected ResolvedSocketFd::Vsock"),
+        };
+        assert!(matches!(
+            resolve_socket_fd_unified(console_fd, Some(&proc), false),
+            Ok(SocketFdLookup::NotSocket)
+        ));
+        assert!(matches!(
+            resolve_socket_fd_unified(-1, Some(&proc), false),
+            Ok(SocketFdLookup::NotFound)
+        ));
+
+        // 2. Prove `sys_sendmsg_resolved`, `sys_recvmsg_resolved`, and
+        //    `recv_socket_into_iovecs_resolved` perform ZERO `Process` lock
+        //    acquisitions by holding `proc.lock()` across every family dispatch!
+        //    (Because `spin::Mutex` is non-reentrant, any hidden `try_*_from_fd`,
+        //    `resolve_*`, or `lsm_current_process_ctx` probe would deadlock.)
+        {
+            let _held_proc_lock = proc.lock();
+            for resolved in [&r_inet, &r_unix, &r_nl, &r_pkt, &r_vsock] {
+                assert_eq!(
+                    sys_sendmsg_resolved(resolved, core::ptr::null(), 0),
+                    Err(SyscallError::EFAULT)
+                );
+                assert_eq!(
+                    sys_recvmsg_resolved(resolved, core::ptr::null_mut(), 0),
+                    Err(SyscallError::EFAULT)
+                );
+            }
+            // Non-blocking `recv_socket_into_iovecs_resolved` on empty UDP/Netlink/Packet
+            // sockets returns `EAGAIN` with zero Process locks taken.
+            let empty_iovs: [Iovec; 0] = [];
+            assert_eq!(
+                recv_socket_into_iovecs_resolved(&r_inet, &empty_iovs, 0, MSG_DONTWAIT, None, None,),
+                Err(SyscallError::EAGAIN)
+            );
+            assert_eq!(
+                recv_socket_into_iovecs_resolved(&r_nl, &empty_iovs, 0, MSG_DONTWAIT, None, None,),
+                Err(SyscallError::EAGAIN)
+            );
+            assert_eq!(
+                recv_socket_into_iovecs_resolved(&r_pkt, &empty_iovs, 0, MSG_DONTWAIT, None, None,),
+                Err(SyscallError::EAGAIN)
+            );
+        }
+
+        // 3. `sys_sendmmsg` / `sys_recvmmsg` reject bad/non-socket FDs and accept
+        //    all 5 unified socket families cleanly for `vlen == 0`.
+        assert_eq!(
+            sys_sendmmsg(console_fd, core::ptr::null_mut(), 0, 0),
+            Err(SyscallError::ENOTSOCK)
+        );
+        assert_eq!(
+            sys_recvmmsg(
+                console_fd,
+                core::ptr::null_mut(),
+                0,
+                0,
+                core::ptr::null_mut()
+            ),
+            Err(SyscallError::ENOTSOCK)
+        );
+        assert_eq!(
+            sys_sendmmsg(-1, core::ptr::null_mut(), 0, 0),
+            Err(SyscallError::EBADF)
+        );
+        for fd in [inet_fd, unix_fd, nl_fd, pkt_fd, vsock_fd] {
+            assert_eq!(sys_sendmmsg(fd, core::ptr::null_mut(), 0, 0), Ok(0));
+            assert_eq!(
+                sys_recvmmsg(fd, core::ptr::null_mut(), 0, 0, core::ptr::null_mut()),
+                Ok(0)
+            );
+        }
+
+        drop(r_inet);
+        drop(r_unix);
+        drop(r_nl);
+        drop(r_pkt);
+        drop(r_vsock);
+        for fd in [inet_fd, unix_fd, nl_fd, pkt_fd, vsock_fd, console_fd] {
+            let removed = proc.lock().remove_fd(fd);
+            drop(removed);
+        }
+    }
+
+    #[test]
+    #[cfg(all(feature = "host_harness", not(target_os = "none")))]
+    fn audit_449_socket_wait_hooks_untimed_slot_cleanup_and_bounded_step_epoch() {
+        extern crate std;
+        use crate::process::{self, Process, ProcessNameSnapshot};
+        use core::sync::atomic::Ordering;
+        use net::SocketWaitHooks;
+
+        mm::publish_heap_budgets();
+        let _wait_serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        let _cpu_serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+
+        let [pid] = process::reserve_test_pids();
+        let proc_arc = Process::try_new_pcb(
+            pid,
+            0,
+            ProcessNameSnapshot::from_parts("audit-449-wq", ""),
+            120,
+        )
+        .expect("fixture pcb");
+
+        struct Cleanup {
+            pid: ProcessId,
+            prev_pid: Option<ProcessId>,
+            proc_arc: ProcessArc,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                *TEST_BOUNDED_STEP_AFTER_CONSUME_HOOK.lock() = None;
+                process::set_current_pid(self.prev_pid);
+                process::remove_process_for_test(self.pid, &self.proc_arc);
+            }
+        }
+        process::insert_process_for_test(pid, proc_arc.clone());
+        let _cleanup = Cleanup {
+            pid,
+            prev_pid: current_pid(),
+            proc_arc: proc_arc.clone(),
+        };
+        process::set_current_pid(Some(pid));
+
+        let count_queue_slots = |queue_addr: usize| -> usize {
+            let (_, cell) = socket_waiter_shard_cell(queue_addr);
+            let shard = cell.lock.lock();
+            (0..shard.high_water)
+                .filter(|&i| {
+                    shard.slots[i].is_occupied() && shard.slots[i].queue_addr == queue_addr
+                })
+                .count()
+        };
+
+        // (a.1) Contended `try_wake_*` / consumed-signal wake transitions `proc.state`
+        // out of `Blocked` while leaving the untimed waiter slot live in `SOCKET_WAITERS`.
+        // `KernelSocketWaitHooks` must unconditionally remove that slot on break.
+        {
+            let wq = net::WaitQueue::new(mm::HeapClass::SocketObject);
+            let queue_addr = &wq as *const _ as usize;
+            let (_, cell) = socket_waiter_shard_cell(queue_addr);
+            let baseline_entries = cell.lock.lock().total_entries();
+            assert_eq!(count_queue_slots(queue_addr), 0);
+
+            let waker_proc = proc_arc.clone();
+            let outcome = std::thread::scope(|s| {
+                let helper = s.spawn(move || {
+                    loop {
+                        let slot_live = count_queue_slots(queue_addr) == 1;
+                        if slot_live {
+                            let mut proc = waker_proc.lock();
+                            if proc.state == ProcessState::Blocked {
+                                // Simulate a consumed-signal / contended `try_wake_*`
+                                // wake: wake `proc.state` WITHOUT clearing the untimed
+                                // waiter slot from `SOCKET_WAITERS`.
+                                proc.enter_ready_at(crate::get_ticks());
+                                break;
+                            }
+                        }
+                        std::thread::yield_now();
+                    }
+                });
+                let res = KERNEL_SOCKET_WAIT_HOOKS.wait(&wq, None);
+                helper.join().expect("contended wake helper");
+                res
+            });
+
+            assert_eq!(outcome, net::WaitOutcome::Woken);
+            assert_eq!(
+                count_queue_slots(queue_addr),
+                0,
+                "untimed waiter slot must be removed unconditionally on non-Blocked break"
+            );
+            assert_eq!(
+                cell.lock.lock().total_entries(),
+                baseline_entries,
+                "SOCKET_WAITERS shard must have zero leaked slots"
+            );
+            assert_eq!(
+                proc_arc
+                    .lock()
+                    .active_socket_wait_gen
+                    .load(Ordering::Acquire),
+                0
+            );
+            proc_arc.lock().enter_running_at(crate::get_ticks());
+        }
+
+        // (a.2) Deliverable signal arriving while parked in untimed wait must abort
+        // with `Interrupted` and leave zero waiter slots behind.
+        {
+            let wq = net::WaitQueue::new(mm::HeapClass::SocketObject);
+            let queue_addr = &wq as *const _ as usize;
+            let (_, cell) = socket_waiter_shard_cell(queue_addr);
+            let baseline_entries = cell.lock.lock().total_entries();
+            assert_eq!(count_queue_slots(queue_addr), 0);
+
+            let sig_proc = proc_arc.clone();
+            let outcome = std::thread::scope(|s| {
+                let helper = s.spawn(move || loop {
+                    let slot_live = count_queue_slots(queue_addr) == 1;
+                    if slot_live {
+                        let mut proc = sig_proc.lock();
+                        if proc.state == ProcessState::Blocked {
+                            proc.pending_signals.set(crate::signal::Signal::SIGUSR1);
+                            break;
+                        }
+                    }
+                    std::thread::yield_now();
+                });
+                let res = KERNEL_SOCKET_WAIT_HOOKS.wait(&wq, None);
+                helper.join().expect("signal abort helper");
+                res
+            });
+
+            assert_eq!(outcome, net::WaitOutcome::Interrupted);
+            assert_eq!(
+                count_queue_slots(queue_addr),
+                0,
+                "untimed waiter slot must be removed on signal-abort break"
+            );
+            assert_eq!(cell.lock.lock().total_entries(), baseline_entries);
+            assert_eq!(
+                proc_arc
+                    .lock()
+                    .active_socket_wait_gen
+                    .load(Ordering::Acquire),
+                0
+            );
+            {
+                let mut proc = proc_arc.lock();
+                proc.pending_signals.clear_all();
+                proc.enter_running_at(crate::get_ticks());
+            }
+        }
+
+        // (b) `sleep_current_bounded_step` with `expected_epoch = None` snapshots
+        // `wake_epoch()` strictly BEFORE `try_consume_wakeup()`. A wakeup arriving
+        // right after `try_consume_wakeup()` returns `false` must be observed as
+        // `Woken` (and consumed) rather than being masked by a post-consume snapshot.
+        {
+            static HOOK_CALLS: core::sync::atomic::AtomicUsize =
+                core::sync::atomic::AtomicUsize::new(0);
+            fn wake_after_consume(q: &net::WaitQueue) {
+                // lint-fetch-add: allow (hosted test hook invocation counter)
+                HOOK_CALLS.fetch_add(1, Ordering::SeqCst);
+                q.wake_one();
+            }
+
+            let wq = net::WaitQueue::new(mm::HeapClass::SocketObject);
+            HOOK_CALLS.store(0, Ordering::SeqCst);
+            *TEST_BOUNDED_STEP_AFTER_CONSUME_HOOK.lock() = Some(wake_after_consume);
+
+            let outcome = sleep_current_bounded_step(
+                pid,
+                &wq,
+                None,
+                None,
+                None,
+                SocketWaitMode::Interruptible,
+            );
+            *TEST_BOUNDED_STEP_AFTER_CONSUME_HOOK.lock() = None;
+
+            assert_eq!(
+                HOOK_CALLS.load(Ordering::SeqCst),
+                1,
+                "test hook must fire once right after try_consume_wakeup() returns false"
+            );
+            assert_eq!(
+                outcome,
+                net::WaitOutcome::Woken,
+                "concurrent wakeup across try_consume_wakeup() must never be missed"
+            );
+            assert!(
+                !wq.try_consume_wakeup(),
+                "detected concurrent wakeup must also consume its token on Woken exit"
+            );
+
+            // An already-pending wakeup before entry returns Woken immediately
+            // without running past `try_consume_wakeup()`.
+            wq.wake_one();
+            HOOK_CALLS.store(0, Ordering::SeqCst);
+            *TEST_BOUNDED_STEP_AFTER_CONSUME_HOOK.lock() = Some(wake_after_consume);
+            assert_eq!(
+                sleep_current_bounded_step(
+                    pid,
+                    &wq,
+                    None,
+                    None,
+                    None,
+                    SocketWaitMode::Interruptible,
+                ),
+                net::WaitOutcome::Woken
+            );
+            *TEST_BOUNDED_STEP_AFTER_CONSUME_HOOK.lock() = None;
+            assert_eq!(HOOK_CALLS.load(Ordering::SeqCst), 0);
         }
     }
 }

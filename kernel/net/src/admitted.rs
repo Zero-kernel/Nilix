@@ -12,7 +12,9 @@ use alloc::vec::Vec;
 use core::borrow::Borrow;
 #[cfg(test)]
 use core::cell::Cell;
+use core::hash::{Hash, Hasher};
 use core::ops::{Deref, DerefMut, Index, IndexMut, RangeBounds};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(test)]
 extern crate std;
@@ -58,6 +60,9 @@ std::thread_local! {
 pub struct WirePacket {
     bytes: AdmittedVec<u8>,
     start: usize,
+    /// True when TCPv4 wire checksum computation was deferred until the L2/L3
+    /// offload decision (`net-tcp-stack-11`), leaving bytes `[16..18]` zeroed.
+    tcp_csum_deferred: bool,
 }
 
 impl WirePacket {
@@ -65,6 +70,7 @@ impl WirePacket {
         Self {
             bytes: AdmittedVec::new(HeapClass::SocketPayload),
             start: 0,
+            tcp_csum_deferred: false,
         }
     }
 
@@ -93,6 +99,7 @@ impl WirePacket {
         Ok(Self {
             bytes: AdmittedVec::try_zeroed(HeapClass::SocketPayload, allocation_len)?,
             start: WIRE_ENCAPSULATION_HEADROOM,
+            tcp_csum_deferred: false,
         })
     }
 
@@ -170,6 +177,16 @@ impl WirePacket {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    #[inline]
+    pub(crate) fn tcp_csum_deferred(&self) -> bool {
+        self.tcp_csum_deferred
+    }
+
+    #[inline]
+    pub(crate) fn set_tcp_csum_deferred(&mut self, deferred: bool) {
+        self.tcp_csum_deferred = deferred;
     }
 
     #[cfg(test)]
@@ -355,6 +372,10 @@ impl<T> PreparedAdmittedVecCapacity<T> {
             reservation,
             ns_lease: None,
         })
+    }
+
+    pub(crate) fn capacity(&self) -> usize {
+        self.values.capacity()
     }
 
     /// D3 NETNS-SUBBUDGET-1: attach the per-owner lease mirroring this
@@ -902,6 +923,14 @@ impl<K: Ord, V> AdmittedMap<K, V> {
     }
 
     #[inline]
+    pub(crate) fn range_mut<R>(&mut self, range: R) -> impl DoubleEndedIterator<Item = (&K, &mut V)>
+    where
+        R: RangeBounds<K>,
+    {
+        self.map.range_mut(range)
+    }
+
+    #[inline]
     pub(crate) fn remove<Q>(&mut self, key: &Q) -> Option<V>
     where
         K: Borrow<Q>,
@@ -921,6 +950,15 @@ impl<K: Ord, V> AdmittedMap<K, V> {
         F: FnMut(&K, &V) -> bool,
     {
         self.map.retain(keep);
+    }
+
+    #[inline]
+    pub(crate) fn retain_range<R, F>(&mut self, range: R, keep: F) -> usize
+    where
+        R: RangeBounds<K>,
+        F: FnMut(&K, &V) -> bool,
+    {
+        self.map.retain_range(range, keep)
     }
 
     /// Prepare/install backing for `additional` allocation-free publications.
@@ -983,6 +1021,515 @@ impl<K: Ord + core::fmt::Debug, V: core::fmt::Debug> core::fmt::Debug for Admitt
         f.debug_struct("AdmittedMap")
             .field("map", &self.map)
             .field("capacity", &self.map.capacity())
+            .field("class", &self.class)
+            .finish()
+    }
+}
+
+/// Lazily-initialized per-boot secret seed for [`AdmittedHashMap`] and sharded
+/// connection tables, preventing remote attackers from crafting hash-collision
+/// floods into a single shard or probe chain.
+static ADMITTED_HASH_SEED: AtomicU64 = AtomicU64::new(0);
+
+/// Initialize the per-boot hash seed outside any leaf spinlock (e.g. during
+/// network subsystem init or socket creation) so hot-path table lookups never
+/// invoke the CSPRNG under a shard or counter lock.
+pub(crate) fn init_admitted_hash_seed() -> u64 {
+    let seed = ADMITTED_HASH_SEED.load(Ordering::Relaxed);
+    if seed != 0 {
+        return seed;
+    }
+    let mut buf = [0u8; 8];
+    let fresh = if security::fill_random(&mut buf).is_ok() {
+        u64::from_ne_bytes(buf)
+    } else {
+        // Mix stack/code address entropy when CSPRNG is not yet seeded so we
+        // never permanently latch a fixed public constant under KASLR.
+        let addr_entropy = (&ADMITTED_HASH_SEED as *const AtomicU64 as usize as u64)
+            ^ (buf.as_ptr() as usize as u64).rotate_left(17);
+        KeyedMixHasher::mix(0x517c_c1b7_2722_0a95 ^ addr_entropy)
+    } | 1;
+    match ADMITTED_HASH_SEED.compare_exchange(0, fresh, Ordering::Relaxed, Ordering::Relaxed) {
+        Ok(_) => fresh,
+        Err(existing) => existing,
+    }
+}
+
+#[inline]
+fn admitted_hash_seed() -> u64 {
+    let seed = ADMITTED_HASH_SEED.load(Ordering::Relaxed);
+    if seed != 0 {
+        return seed;
+    }
+    init_admitted_hash_seed()
+}
+
+struct KeyedMixHasher {
+    state: u64,
+}
+
+impl KeyedMixHasher {
+    #[inline]
+    fn new(seed: u64) -> Self {
+        Self { state: seed }
+    }
+
+    #[inline]
+    fn mix(mut x: u64) -> u64 {
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 31)
+    }
+}
+
+impl Hasher for KeyedMixHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        Self::mix(self.state)
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            let word = u64::from_ne_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]);
+            self.state = Self::mix(self.state ^ word.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut tail = [0u8; 8];
+            tail[..rem.len()].copy_from_slice(rem);
+            let word = u64::from_ne_bytes(tail);
+            self.state = Self::mix(
+                self.state ^ word.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (rem.len() as u64),
+            );
+        }
+    }
+
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.state = Self::mix(self.state ^ (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.state = Self::mix(self.state ^ (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.state = Self::mix(self.state ^ i.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    }
+}
+
+/// Compute a keyed 64-bit hash suitable for both shard selection (top bits) and
+/// intra-shard open-addressed probing (low bits).
+#[inline]
+pub(crate) fn admitted_hash_u64<T: Hash + ?Sized>(value: &T) -> u64 {
+    let mut hasher = KeyedMixHasher::new(admitted_hash_seed());
+    value.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// A fallible, aggregate-admitted open-addressed hash map with backward-shift
+/// deletion (zero tombstones, O(1) average lookup/insert/remove, O(cap) zero-alloc
+/// `retain`).
+///
+/// `slots` is declared before `charge` so final destruction deallocates backing
+/// storage before releasing the `HeapClass` charge (R180-11).
+pub(crate) struct AdmittedHashMap<K, V> {
+    slots: Vec<Option<(K, V)>>,
+    len: usize,
+    charge: Option<HeapCharge>,
+    class: HeapClass,
+    #[cfg(test)]
+    fail_next_growth: bool,
+}
+
+impl<K, V> AdmittedHashMap<K, V> {
+    pub(crate) const fn new(class: HeapClass) -> Self {
+        Self {
+            slots: Vec::new(),
+            len: 0,
+            charge: None,
+            class,
+            #[cfg(test)]
+            fail_next_growth: false,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub(crate) fn capacity(&self) -> usize {
+        self.slots.len()
+    }
+
+    #[inline]
+    fn max_entries_for_cap(cap: usize) -> usize {
+        // Keep load factor <= 70% and strictly < cap so every probe chain
+        // terminates at an empty `None` slot.
+        (cap.saturating_mul(7)) / 10
+    }
+
+    fn required_table_cap(required_entries: usize) -> Result<usize, AdmittedAllocError> {
+        if required_entries == 0 {
+            return Ok(0);
+        }
+        let mut cap = 4usize;
+        while Self::max_entries_for_cap(cap) < required_entries {
+            cap = cap.checked_mul(2).ok_or(AdmittedAllocError::Arithmetic)?;
+        }
+        Ok(cap)
+    }
+
+    #[inline]
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
+        self.slots
+            .iter()
+            .filter_map(|slot| slot.as_ref().map(|(k, v)| (k, v)))
+    }
+
+    #[inline]
+    pub(crate) fn values(&self) -> impl Iterator<Item = &V> {
+        self.slots
+            .iter()
+            .filter_map(|slot| slot.as_ref().map(|(_, v)| v))
+    }
+
+    #[inline]
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &K> {
+        self.slots
+            .iter()
+            .filter_map(|slot| slot.as_ref().map(|(k, _)| k))
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.len = 0;
+        self.release_empty_backing();
+    }
+
+    /// Release retained backing storage and its `HeapClass` charge when the map
+    /// is empty (allocation-free), ensuring burst traffic cannot permanently
+    /// pin heap budget after connections drain.
+    #[inline]
+    fn release_empty_backing(&mut self) {
+        if self.len != 0 || self.slots.is_empty() {
+            return;
+        }
+        let old_slots = core::mem::take(&mut self.slots);
+        let old_charge = self.charge.take();
+        drop(old_slots);
+        drop(old_charge);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_growth_for_test(&mut self) {
+        self.fail_next_growth = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn charged_bytes_for_test(&self) -> usize {
+        self.charge.as_ref().map_or(0, HeapCharge::bytes)
+    }
+}
+
+impl<K: Eq + Hash, V> AdmittedHashMap<K, V> {
+    #[inline]
+    fn find_slot<Q>(&self, key: &Q) -> Option<usize>
+    where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+    {
+        if self.len == 0 || self.slots.is_empty() {
+            return None;
+        }
+        let mask = self.slots.len() - 1;
+        let mut idx = (admitted_hash_u64(key) as usize) & mask;
+        loop {
+            match &self.slots[idx] {
+                Some((k, _)) if k.borrow() == key => return Some(idx),
+                Some(_) => idx = (idx + 1) & mask,
+                None => return None,
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get<Q>(&self, key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+    {
+        let idx = self.find_slot(key)?;
+        self.slots[idx].as_ref().map(|(_, v)| v)
+    }
+
+    #[inline]
+    pub(crate) fn get_mut<Q>(&mut self, key: &Q) -> Option<&mut V>
+    where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+    {
+        let idx = self.find_slot(key)?;
+        self.slots[idx].as_mut().map(|(_, v)| v)
+    }
+
+    #[inline]
+    pub(crate) fn contains_key<Q>(&self, key: &Q) -> bool
+    where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+    {
+        self.find_slot(key).is_some()
+    }
+
+    /// Ensure backing storage can absorb `additional` unique insertions without
+    /// allocating during publication. Growth reserves whole-heap admission
+    /// before allocating detached storage and frees the old backing before
+    /// releasing its charge.
+    pub(crate) fn ensure_capacity_for(
+        &mut self,
+        additional: usize,
+    ) -> Result<(), AdmittedAllocError> {
+        #[cfg(test)]
+        if core::mem::take(&mut self.fail_next_growth) {
+            return Err(AdmittedAllocError::NoMemory);
+        }
+        let required = self
+            .len
+            .checked_add(additional)
+            .ok_or(AdmittedAllocError::Arithmetic)?;
+        if required <= Self::max_entries_for_cap(self.slots.len()) {
+            return Ok(());
+        }
+        let target_cap = Self::required_table_cap(required)?;
+        let mut reservation = reserve_vec::<Option<(K, V)>>(self.class, target_cap)?;
+        let mut new_slots: Vec<Option<(K, V)>> = Vec::new();
+        new_slots
+            .try_reserve_exact(target_cap)
+            .map_err(|_| AdmittedAllocError::NoMemory)?;
+        reservation.resize(vec_charge_bytes::<Option<(K, V)>>(new_slots.capacity())?)?;
+        let replacement_charge = reservation
+            .commit()
+            .map_err(|_| AdmittedAllocError::CapacityInvariant)?;
+        for _ in 0..target_cap {
+            new_slots.push(None);
+        }
+        let mask = target_cap - 1;
+        let mut old_slots = core::mem::replace(&mut self.slots, new_slots);
+        for entry in old_slots.drain(..).flatten() {
+            let mut idx = (admitted_hash_u64(&entry.0) as usize) & mask;
+            while self.slots[idx].is_some() {
+                idx = (idx + 1) & mask;
+            }
+            self.slots[idx] = Some(entry);
+        }
+        let old_charge = self.charge.replace(replacement_charge);
+        drop(old_slots);
+        drop(old_charge);
+        Ok(())
+    }
+
+    /// Allocation-free unique insertion after [`Self::ensure_capacity_for`].
+    pub(crate) fn insert_unique_reserved(&mut self, key: K, value: V) -> Result<(), (K, V)> {
+        if self.slots.is_empty() || self.len >= Self::max_entries_for_cap(self.slots.len()) {
+            return Err((key, value));
+        }
+        let mask = self.slots.len() - 1;
+        let mut idx = (admitted_hash_u64(&key) as usize) & mask;
+        loop {
+            match &self.slots[idx] {
+                Some((existing, _)) if *existing == key => return Err((key, value)),
+                Some(_) => idx = (idx + 1) & mask,
+                None => {
+                    self.slots[idx] = Some((key, value));
+                    self.len += 1;
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    /// Fallible insert/replace (returns `Ok(Some(old))` on key replacement
+    /// without allocating).
+    pub(crate) fn try_insert(
+        &mut self,
+        key: K,
+        value: V,
+    ) -> Result<Option<V>, (AdmittedAllocError, K, V)> {
+        if let Some(existing) = self.get_mut(&key) {
+            return Ok(Some(core::mem::replace(existing, value)));
+        }
+        if let Err(error) = self.ensure_capacity_for(1) {
+            return Err((error, key, value));
+        }
+        match self.insert_unique_reserved(key, value) {
+            Ok(()) => Ok(None),
+            Err((key, value)) => Err((AdmittedAllocError::Duplicate, key, value)),
+        }
+    }
+
+    /// Fallibly shrink backing storage with hysteresis when load drops to
+    /// `<= 12.5%` (cap >= 32), releasing empty tables immediately. On OOM or
+    /// admission failure, silently retains the existing backing so removal /
+    /// retention paths remain infallible.
+    fn maybe_shrink(&mut self) {
+        if self.len == 0 {
+            self.release_empty_backing();
+            return;
+        }
+        let cur_cap = self.slots.len();
+        if cur_cap < 32 || self.len > cur_cap / 8 {
+            return;
+        }
+        // Target ~25-35% post-shrink load so subsequent growth has >2x
+        // hysteresis before hitting the 70% grow threshold.
+        let Ok(target_cap) = Self::required_table_cap(self.len.saturating_mul(2)) else {
+            return;
+        };
+        if target_cap >= cur_cap {
+            return;
+        }
+        let Ok(mut reservation) = reserve_vec::<Option<(K, V)>>(self.class, target_cap) else {
+            return;
+        };
+        let mut new_slots: Vec<Option<(K, V)>> = Vec::new();
+        if new_slots.try_reserve_exact(target_cap).is_err() {
+            return;
+        }
+        let Ok(actual_bytes) = vec_charge_bytes::<Option<(K, V)>>(new_slots.capacity()) else {
+            return;
+        };
+        if reservation.resize(actual_bytes).is_err() {
+            return;
+        }
+        let Ok(replacement_charge) = reservation.commit() else {
+            return;
+        };
+        for _ in 0..target_cap {
+            new_slots.push(None);
+        }
+        let mask = target_cap - 1;
+        let mut old_slots = core::mem::replace(&mut self.slots, new_slots);
+        for entry in old_slots.drain(..).flatten() {
+            let mut idx = (admitted_hash_u64(&entry.0) as usize) & mask;
+            while self.slots[idx].is_some() {
+                idx = (idx + 1) & mask;
+            }
+            self.slots[idx] = Some(entry);
+        }
+        let old_charge = self.charge.replace(replacement_charge);
+        drop(old_slots);
+        drop(old_charge);
+    }
+
+    /// Remove and return the value for `key` in O(1) average time using
+    /// backward-shift deletion (no tombstones).
+    pub(crate) fn remove<Q>(&mut self, key: &Q) -> Option<V>
+    where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+    {
+        let mut hole = self.find_slot(key)?;
+        let (_, removed) = self.slots[hole].take()?;
+        self.len -= 1;
+
+        if self.len == 0 {
+            self.release_empty_backing();
+            return Some(removed);
+        }
+
+        let mask = self.slots.len() - 1;
+        let mut probe = (hole + 1) & mask;
+        while let Some((ref k, _)) = self.slots[probe] {
+            let natural = (admitted_hash_u64(k) as usize) & mask;
+            let dist_probe = probe.wrapping_sub(natural) & mask;
+            let dist_hole = hole.wrapping_sub(natural) & mask;
+            if dist_hole < dist_probe {
+                self.slots[hole] = self.slots[probe].take();
+                hole = probe;
+            }
+            probe = (probe + 1) & mask;
+        }
+        self.maybe_shrink();
+        Some(removed)
+    }
+
+    /// In-place `retain`: evaluates `keep` strictly once per entry, restores
+    /// canonical linear-probing invariants in O(capacity), and releases or
+    /// fallibly shrinks backing storage when occupancy falls below the
+    /// hysteresis threshold.
+    pub(crate) fn retain<F>(&mut self, mut keep: F)
+    where
+        F: FnMut(&K, &V) -> bool,
+    {
+        if self.len == 0 || self.slots.is_empty() {
+            self.release_empty_backing();
+            return;
+        }
+        let cap = self.slots.len();
+        let mask = cap - 1;
+        // Because load factor < 1, at least one empty slot exists before
+        // removal; no existing entry's probe chain crosses `start`.
+        let Some(start) = self.slots.iter().position(Option::is_none) else {
+            return;
+        };
+        let mut removed_any = false;
+        for step in 1..cap {
+            let idx = (start + step) & mask;
+            let drop_entry = match &self.slots[idx] {
+                Some((k, v)) => !keep(k, v),
+                None => false,
+            };
+            if drop_entry {
+                self.slots[idx] = None;
+                self.len -= 1;
+                removed_any = true;
+            }
+        }
+        if !removed_any {
+            return;
+        }
+        if self.len == 0 {
+            self.release_empty_backing();
+            return;
+        }
+        // Re-seat surviving entries in clockwise order from `start`. Since
+        // `start` was empty before removal, every surviving entry's natural
+        // slot lies in `(start, idx]` and re-probing terminates at or before
+        // `idx`, never colliding with unvisited slots.
+        for step in 1..cap {
+            let idx = (start + step) & mask;
+            let Some(entry) = self.slots[idx].take() else {
+                continue;
+            };
+            let mut probe = (admitted_hash_u64(&entry.0) as usize) & mask;
+            while self.slots[probe].is_some() {
+                probe = (probe + 1) & mask;
+            }
+            self.slots[probe] = Some(entry);
+        }
+        self.maybe_shrink();
+    }
+}
+
+impl<K: core::fmt::Debug, V: core::fmt::Debug> core::fmt::Debug for AdmittedHashMap<K, V> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("AdmittedHashMap")
+            .field("len", &self.len)
+            .field("capacity", &self.slots.len())
             .field("class", &self.class)
             .finish()
     }
@@ -1163,5 +1710,80 @@ mod tests {
             .try_prepend_from_slices(&[&[0xaa, 0xbb], &[0xcc]])
             .expect("reserved-headroom prepend");
         assert_eq!(packet.as_slice(), &[0xaa, 0xbb, 0xcc, 1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn admitted_hash_map_insert_remove_retain_and_oom_invariants() {
+        mm::publish_heap_budgets();
+        let mut map: AdmittedHashMap<u64, u64> = AdmittedHashMap::new(HeapClass::SocketObject);
+        assert!(map.is_empty());
+        assert_eq!(map.capacity(), 0);
+        assert_eq!(map.charged_bytes_for_test(), 0);
+
+        // Growth failure leaves map untouched and retryable.
+        map.fail_next_growth_for_test();
+        assert!(matches!(
+            map.try_insert(1, 10),
+            Err((AdmittedAllocError::NoMemory, 1, 10))
+        ));
+        assert!(map.is_empty());
+
+        // Populate across multiple doublings (0 -> 8 -> 16 -> ... -> 512).
+        for k in 0..300u64 {
+            assert_eq!(map.try_insert(k, k * 3).unwrap(), None);
+        }
+        assert_eq!(map.len(), 300);
+        assert!(map.charged_bytes_for_test() > 0);
+        for k in 0..300u64 {
+            assert_eq!(map.get(&k), Some(&(k * 3)));
+        }
+
+        // Replacement preserves length and updates value without growing.
+        let cap_before = map.capacity();
+        assert_eq!(map.try_insert(42, 9999).unwrap(), Some(126));
+        assert_eq!(map.len(), 300);
+        assert_eq!(map.capacity(), cap_before);
+        assert_eq!(map.get(&42), Some(&9999));
+
+        // Remove every 3rd key (exercises backward-shift across probe chains and wrap-around).
+        for k in (0..300u64).step_by(3) {
+            let expected = if k == 42 { 9999 } else { k * 3 };
+            assert_eq!(map.remove(&k), Some(expected));
+        }
+        assert_eq!(map.len(), 200);
+        for k in 0..300u64 {
+            if k % 3 == 0 {
+                assert_eq!(map.get(&k), None);
+            } else {
+                assert_eq!(map.get(&k), Some(&(k * 3)));
+            }
+        }
+
+        // Zero-allocation `retain`: predicate called exactly once per live entry.
+        let mut visits = 0usize;
+        map.retain(|k, _| {
+            visits += 1;
+            k % 2 == 0
+        });
+        assert_eq!(visits, 200);
+        assert_eq!(map.len(), 100);
+        for k in 0..300u64 {
+            if k % 3 != 0 && k % 2 == 0 {
+                assert_eq!(map.get(&k), Some(&(k * 3)));
+            } else {
+                assert_eq!(map.get(&k), None);
+            }
+        }
+
+        // Re-insert removed keys and remove all remaining keys cleanly.
+        for k in 0..300u64 {
+            let _ = map.try_insert(k, k + 7).unwrap();
+        }
+        assert_eq!(map.len(), 300);
+        for k in 0..300u64 {
+            assert_eq!(map.remove(&k), Some(k + 7));
+        }
+        assert!(map.is_empty());
+        assert_eq!(map.iter().count(), 0);
     }
 }

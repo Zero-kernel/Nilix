@@ -641,6 +641,58 @@ impl Inode for HugeTlbFileInode {
         Ok(data.len())
     }
 
+    fn append_write(&self, data: &[u8]) -> Result<(usize, u64), FsError> {
+        self.append_write_limited(data, u64::MAX, None, false)?
+            .ok_or(FsError::FileTooBig)
+    }
+
+    fn append_write_limited(
+        &self,
+        data: &[u8],
+        max_file_size: u64,
+        direct_align: Option<usize>,
+        _sync: bool,
+    ) -> Result<Option<(usize, u64)>, FsError> {
+        let mut st = self.inner.lock();
+        let off = st.byte_len();
+        let Some(allowed) = crate::traits::rlimit_fsize_clamp_len(
+            max_file_size,
+            off as u64,
+            data.len(),
+            direct_align,
+        ) else {
+            return Ok(None);
+        };
+        let slice = &data[..allowed];
+        let end = off.checked_add(slice.len()).ok_or(FsError::NoSpace)?;
+        if end > MAX_HUGETLB_FILE_BYTES {
+            return Err(FsError::NoSpace);
+        }
+        if end > off {
+            self.resize_file(&mut st, end)?;
+        }
+        match &mut st.storage {
+            HugeTlbStorage::Physical2M { pages, .. } => {
+                let ps = HugePageSize::Size2M.bytes();
+                let mut done = 0usize;
+                while done < slice.len() {
+                    let pos = off + done;
+                    let page_idx = pos / ps;
+                    let page_off = pos % ps;
+                    let chunk = (slice.len() - done).min(ps - page_off);
+                    pages.as_mut_slice()[page_idx]
+                        .write_at(page_off, &slice[done..done + chunk])
+                        .map_err(|_| FsError::NoMem)?;
+                    done += chunk;
+                }
+            }
+            HugeTlbStorage::Inline1G { data: buf, .. } => {
+                buf.as_mut_slice()[off..end].copy_from_slice(slice);
+            }
+        }
+        Ok(Some((slice.len(), end as u64)))
+    }
+
     fn truncate(&self, length: u64) -> Result<(), FsError> {
         let new_len = length as usize;
         if new_len > MAX_HUGETLB_FILE_BYTES {
