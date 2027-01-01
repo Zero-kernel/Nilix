@@ -2048,8 +2048,8 @@ const HIGH_MMIO_VIRT_SIZE: u64 = 256 * 1024 * 1024;
 static HIGH_MMIO_OFFSET: Mutex<u64> = Mutex::new(0);
 
 /// Standalone RAII MMIO mapping inside `HIGH_MMIO_VIRT_BASE` used by PCIe ECAM,
-/// MSI-X tables, and NVMe BAR0 windows. Unmaps and rewinds the VA bump allocator
-/// (when at the top) on drop unless committed.
+/// MSI-X tables, NVMe BAR0 and AHCI BAR5. Unmaps and rewinds the VA bump
+/// allocator (when at the top) on drop unless committed.
 pub(crate) struct MappedMmioWindow {
     reservation_start: u64,
     reservation_end: u64,
@@ -2100,23 +2100,31 @@ impl Drop for MappedMmioWindow {
     }
 }
 
-/// Reserve VA space in `HIGH_MMIO_VIRT_BASE` and map a validated page-aligned
-/// physical MMIO range `[phys, phys + len)`.
+/// Validate a whole, naturally aligned aperture. Require every byte so the
+/// MMIO validator can neither truncate the range nor round past its end.
+fn checked_mmio_aperture(phys: u64, size: u64) -> Option<mm::memory::DeviceMmioWindow> {
+    mm::memory::checked_device_mmio_window(phys, size, 0, size, size, size)
+}
+
+/// Map a naturally aligned NVMe BAR0 or AHCI BAR5 prefix. Check the entire
+/// page cover again here before reserving VA, independently of BAR probing.
 pub(crate) fn map_single_mmio_window(
     phys: u64,
     len: usize,
 ) -> Result<MappedMmioWindow, BlockError> {
-    if len == 0 || (phys & 0xFFF) != 0 {
-        return Err(BlockError::Invalid);
-    }
-    let aligned_len = (len.checked_add(4095).ok_or(BlockError::Invalid)?) & !0xFFF;
-    mm::checked_physical_range(phys, aligned_len as u64).ok_or(BlockError::Invalid)?;
-    let phys_addr = x86_64::PhysAddr::try_new(phys).map_err(|_| BlockError::Invalid)?;
-    let last_phys = phys
-        .checked_add((aligned_len - 1) as u64)
+    let aligned_len = len
+        .checked_next_multiple_of(4096)
         .ok_or(BlockError::Invalid)?;
-    x86_64::PhysAddr::try_new(last_phys).map_err(|_| BlockError::Invalid)?;
+    let window = checked_mmio_aperture(phys, aligned_len as u64).ok_or(BlockError::Invalid)?;
+    map_checked_mmio_window(window)
+}
 
+/// Map the page cover returned by `checked_device_mmio_window`. A separate
+/// MSI-X table may occupy a non-power-of-two subrange of its validated BAR.
+fn map_checked_mmio_window(
+    window: mm::memory::DeviceMmioWindow,
+) -> Result<MappedMmioWindow, BlockError> {
+    let aligned_len = window.map_len;
     let (reservation_start, reservation_end, virt_base) = {
         let mut offset = HIGH_MMIO_OFFSET.lock();
         let start = *offset;
@@ -2135,10 +2143,12 @@ pub(crate) fn map_single_mmio_window(
     };
 
     let mut frame_allocator = mm::FrameAllocator::new();
+    // SAFETY: The reservation above exclusively owns the virtual range.
+    // The device window covers only pages disjoint from usable RAM.
     let map_res = unsafe {
         mm::map_mmio(
             x86_64::VirtAddr::new(virt_base),
-            phys_addr,
+            window.page,
             aligned_len,
             &mut frame_allocator,
         )
@@ -2525,6 +2535,76 @@ mod tests {
     use core::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
     pub(crate) static BIO_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    // Serialize with other RAM fixtures and exhaust the VA pool so even a
+    // regression cannot reach privileged page-table operations on the host.
+    pub(super) fn with_mmio_test_ram(spans: &[(u64, u64)], test: impl FnOnce()) {
+        mm::memory::with_usable_ram_spans_for_test(spans, || {
+            struct RestoreOffset(u64);
+            impl Drop for RestoreOffset {
+                fn drop(&mut self) {
+                    *HIGH_MMIO_OFFSET.lock() = self.0;
+                }
+            }
+            let _restore = RestoreOffset(core::mem::replace(
+                &mut *HIGH_MMIO_OFFSET.lock(),
+                HIGH_MMIO_VIRT_SIZE,
+            ));
+            test();
+        });
+    }
+
+    #[test]
+    fn map_single_mmio_window_rejects_ram_before_va_reservation() {
+        with_mmio_test_ram(&[(0xFE00_3000, 0xFE00_5000)], || {
+            for (phys, len) in [
+                (0xFE00_3000, 0x1000), // entirely RAM
+                (0xFE00_0000, 0x4000), // last page overlaps
+                (0xFE00_4000, 0x2000), // first page overlaps
+                (0xFE00_0000, 0x8000), // contains the entire RAM span
+            ] {
+                assert!(matches!(
+                    map_single_mmio_window(phys, len),
+                    Err(BlockError::Invalid)
+                ));
+            }
+            // Adjacent MMIO passes validation and reaches the exhausted VA pool.
+            assert!(matches!(
+                map_single_mmio_window(0xFE00_5000, 0x1000),
+                Err(BlockError::NoMem)
+            ));
+        });
+        with_mmio_test_ram(&[], || {
+            assert!(matches!(
+                map_single_mmio_window(0xFE00_0000, 0x1000),
+                Err(BlockError::Invalid)
+            ));
+        });
+    }
+
+    #[test]
+    fn map_single_mmio_window_checks_the_rounded_page_cover_and_bounds() {
+        // The requested bytes end before RAM, but the last mapped page does not.
+        with_mmio_test_ram(&[(0xFE00_1800, 0xFE00_2800)], || {
+            for (phys, len) in [
+                (0xFE00_0000, 0x1800),
+                (0xFE00_0000, 0),
+                (0xFE00_0000, usize::MAX),
+                (0xFE00_0001, 1),
+                (0, 4096),
+                (1u64 << 52, 4096),
+            ] {
+                assert!(matches!(
+                    map_single_mmio_window(phys, len),
+                    Err(BlockError::Invalid)
+                ));
+            }
+            assert!(matches!(
+                map_single_mmio_window(0xFE00_0000, 1),
+                Err(BlockError::NoMem)
+            ));
+        });
+    }
 
     #[test]
     fn block_mmio_preflight_rejects_page_above_architectural_width() {
