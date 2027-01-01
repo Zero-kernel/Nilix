@@ -4858,6 +4858,38 @@ where
     }
 }
 
+/// Drive the IRQ capture decision with distinct XMM0..7 images. Keep the
+/// live owner's hardware registers and the global lazy-FPU owner untouched.
+pub fn run_irq_fpu_isolation_probe() -> Result<(), &'static str> {
+    use SigframeFpuCaptureOutcome::*;
+    let mut out = AlignedFpuBuf::zeroed();
+    for (ts, owner, available, expected, byte) in [
+        (false, 42, true, CapturedLive, 0xa5),
+        (false, 41, true, CapturedFromPcb, 0x5a),
+        (true, 42, true, CapturedFromPcb, 0x5a),
+        (true, 42, false, Contended, 0xcc),
+    ] {
+        out.0[160..288].fill(0xcc);
+        let outcome = capture_irq_sigframe_fpu_core(
+            ts,
+            owner,
+            42,
+            &mut out.0,
+            |live| live[160..288].fill(0xa5),
+            |saved| {
+                if available {
+                    saved[160..288].fill(0x5a);
+                }
+                available
+            },
+        );
+        if outcome != expected || out.0[160..288] != [byte; 128] {
+            return Err("IRQ capture used the wrong task's SIMD image or fabricated state");
+        }
+    }
+    Ok(())
+}
+
 /// Non-blocking capture of FPU/XSAVE state for a signal frame directly into `out`.
 ///
 /// Must be called with interrupts disabled (`IF == 0`). Returns `true` if the

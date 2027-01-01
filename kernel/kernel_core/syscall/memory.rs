@@ -3097,6 +3097,36 @@ fn brk_within_rlimit_data(
     (new_top.saturating_sub(mm.brk_start) as u64) <= rlim_data
 }
 
+/// Caller holds the shared mm lock across both the overlap checks and
+/// publication of the nonempty, page-aligned growth range.
+fn reserve_brk_growth(mm: &mut crate::process::MmState, old_top: usize, new_top: usize) -> bool {
+    // Check for overlap with existing mmap regions or recorded ELF /
+    // dynamic-linker PT_LOAD segments (including unfaulted demand BSS).
+    if mm.has_vma_overlap(old_top, new_top) || mm.has_elf_segment_overlap(old_top, new_top) {
+        // Overlap detected - return current brk unchanged (Linux semantics)
+        return false;
+    }
+    // The heap starts in the ELF window
+    // (4-6 MiB) and the identity map's supervisor 2 MiB leaves begin
+    // right above it. The grow loop used to skip their present pages as
+    // "already mapped", adopting kernel leaves into the heap (a later
+    // shrink unmapped them) and walking up to 4 GiB of identity pages
+    // under PT_LOCK with interrupts off. Refuse a grow that reaches any
+    // translation the VMA check above did not account for (kernel
+    // leaves, ELF pages): unchanged break, as for an overlap.
+    if mm::page_table::first_occupied_user_page(old_top as u64, (new_top - old_top) as u64)
+        .is_some()
+    {
+        return false;
+    }
+    // No overlap detected; arm the VA reservation atomically.
+    // sys_mmap's Phase-1 overlap check will reject any [base,end) intersecting
+    // this reservation, preventing double VMA ownership.
+    mm.brk_grow_resv_lo = old_top;
+    mm.brk_grow_resv_hi = new_top;
+    true
+}
+
 pub(super) fn sys_brk(addr: usize) -> SyscallResult {
     #[cfg(feature = "kcov")]
     {
@@ -3202,35 +3232,9 @@ pub(super) fn sys_brk(addr: usize) -> SyscallResult {
             {
                 return Ok(old_brk_val);
             }
-            // Check for overlap with existing mmap regions or recorded ELF /
-            // dynamic-linker PT_LOAD segments (including unfaulted demand BSS).
-            if mm.has_vma_overlap(old_top_val, new_top_val)
-                || mm.has_elf_segment_overlap(old_top_val, new_top_val)
-            {
-                // Overlap detected - return current brk unchanged (Linux semantics)
+            if !reserve_brk_growth(&mut mm, old_top_val, new_top_val) {
                 return Ok(old_brk_val);
             }
-            // The heap starts in the ELF window
-            // (4-6 MiB) and the identity map's supervisor 2 MiB leaves begin
-            // right above it. The grow loop used to skip their present pages as
-            // "already mapped", adopting kernel leaves into the heap (a later
-            // shrink unmapped them) and walking up to 4 GiB of identity pages
-            // under PT_LOCK with interrupts off. Refuse a grow that reaches any
-            // translation the VMA check above did not account for (kernel
-            // leaves, ELF pages): unchanged break, as for an overlap.
-            if mm::page_table::first_occupied_user_page(
-                old_top_val as u64,
-                (new_top_val - old_top_val) as u64,
-            )
-            .is_some()
-            {
-                return Ok(old_brk_val);
-            }
-            // No overlap detected; arm the VA reservation atomically.
-            // sys_mmap's Phase-1 overlap check will reject any [base,end) intersecting
-            // this reservation, preventing double VMA ownership.
-            mm.brk_grow_resv_lo = old_top_val;
-            mm.brk_grow_resv_hi = new_top_val;
         }
 
         mm.brk_in_progress = true;
@@ -5475,6 +5479,129 @@ pub(super) fn check_mmap_range(
         return Err(MmapRangeError::Occupied);
     }
     Ok(end)
+}
+
+/// Charge two private buddy pages and reconcile their identities with the
+/// production rollback path. No page is mapped or returned to a live mm.
+pub fn run_pt_charge_probe() -> Result<(), &'static str> {
+    use crate::cgroup::{get_memory_usage, try_charge_memory_precharge, uncharge_memory};
+    use mm::buddy_allocator::{alloc_physical_pages_no_oom, try_free_physical_pages};
+
+    const PAGE: u64 = PAGE_SIZE as u64;
+    let heap = mm::heap_class_snapshot(mm::HeapClass::CoreProcess);
+    let before = get_memory_usage(0).ok_or("root cgroup is absent")?;
+    // Precharge avoids changing memory.peak. Always undo the amount
+    // acquired, independently of what the ledger under test reports.
+    try_charge_memory_precharge(0, 2 * PAGE).map_err(|_| "PT precharge failed")?;
+    let Some(base) = alloc_physical_pages_no_oom(2) else {
+        uncharge_memory(0, 2 * PAGE);
+        return Err("no scratch frames for PT accounting");
+    };
+    let mut state = crate::process::MmState::new(0);
+    let frames = [base, base + 1];
+    state.record_pt_charge(&frames);
+    let charged = get_memory_usage(0) == before.checked_add(2 * PAGE)
+        && state.pt_charged_bytes == 2 * PAGE
+        && state.pt_inherited_bytes == 0
+        && state.pt_charged_frames.len() == 2;
+    // A duplicate in one prune batch and a stale identity in the next must
+    // never debit the same page twice. Drop the ledger before physical reuse.
+    let first = state.settle_failed_populate(&[base, base], 0);
+    let partial = state.pt_charged_bytes == PAGE && state.pt_charged_frames.len() == 1;
+    let second = state.settle_failed_populate(&frames, 0);
+    let empty = state.pt_charged_bytes == 0 && state.pt_charged_frames.is_empty();
+    drop(state);
+    let released = try_free_physical_pages(base, 2);
+    uncharge_memory(0, 2 * PAGE);
+    if !charged || !partial || !empty || first != (PAGE, 0) || second != (PAGE, 0) {
+        return Err("PT ledger did not reclaim each charged identity exactly once");
+    }
+    if released.is_err()
+        || get_memory_usage(0) != Some(before)
+        || mm::heap_class_snapshot(mm::HeapClass::CoreProcess) != heap
+    {
+        return Err("PT probe retained frames, cgroup charge or ledger storage");
+    }
+    Ok(())
+}
+
+/// Pause a brk grow exactly where a sibling can acquire the shared mm lock.
+/// Exercise both lock orders without publishing an address space or PTEs.
+pub fn run_brk_reservation_probe() -> Result<(), &'static str> {
+    use crate::process::{MmLock, MmState};
+    const START: usize = 0x0083_0000_0000;
+    const END: usize = START + 2 * PAGE_SIZE;
+    let shared =
+        Arc::try_new(MmLock::new(MmState::new(START))).map_err(|_| "no memory for brk probe")?;
+    let reservation = {
+        let mut mm = shared.lock();
+        mm.brk_start = START;
+        mm.brk = START;
+        if !reserve_brk_growth(&mut mm, START, END) {
+            return Err("free brk probe window was rejected");
+        }
+        mm.brk_in_progress = true;
+        BrkReservation {
+            mm: Arc::clone(&shared),
+            armed: true,
+        }
+    };
+    {
+        let mm = shared.lock();
+        if check_mmap_range(&mm, START, PAGE_SIZE) != Err(MmapRangeError::Occupied)
+            || check_mmap_range(&mm, END - PAGE_SIZE, 2 * PAGE_SIZE)
+                != Err(MmapRangeError::Occupied)
+            || check_mmap_range(&mm, END, PAGE_SIZE) != Ok(END + PAGE_SIZE)
+            || auto_mmap_base(&mm, PAGE_SIZE) != Ok(END)
+        {
+            return Err("fixed or automatic mmap crossed the half-open brk reservation");
+        }
+    }
+    drop(reservation);
+    let mut mm = shared.lock();
+    if mm.brk_in_progress
+        || mm.brk_grow_resv_lo != 0
+        || mm.brk_grow_resv_hi != 0
+        || check_mmap_range(&mm, START, PAGE_SIZE) != Ok(START + PAGE_SIZE)
+    {
+        return Err("aborted brk did not release the reserved window");
+    }
+    mm.mmap_regions
+        .try_insert(START + PAGE_SIZE, MmapEntry::prot_none(PAGE_SIZE))
+        .map_err(|_| "failed to reserve competing VMA")?;
+    if reserve_brk_growth(&mut mm, START, END)
+        || mm.brk_grow_resv_lo != 0
+        || mm.brk_grow_resv_hi != 0
+        || mm.brk != START
+    {
+        return Err("brk adopted an existing PROT_NONE reservation");
+    }
+    Ok(())
+}
+
+/// Probe the loader, demand-growth and mmap boundaries without inducing a
+/// fatal fault on the boot stack. Ring-3 exercises the actual SIGSEGV.
+pub fn run_stack_guard_probe() -> Result<(), &'static str> {
+    use crate::elf_loader::{stack_grow_floor_from, user_stack_layout, user_stack_window};
+    let (guard, usable, eager, pages) = user_stack_layout();
+    let (start, top) = user_stack_window();
+    let mm = crate::process::MmState::new(guard);
+    if guard != start
+        || usable != guard + PAGE_SIZE
+        || eager <= usable
+        || eager + pages * PAGE_SIZE != top
+        || stack_grow_floor_from(top, u64::MAX) != usable
+        || stack_grow_floor_from(top - PAGE_SIZE, u64::MAX) != usable
+        || stack_grow_floor_from(top, PAGE_SIZE as u64) != top - PAGE_SIZE
+    {
+        return Err("eager or lazy stack range crosses the guard or RLIMIT_STACK");
+    }
+    if check_mmap_range(&mm, guard, PAGE_SIZE) != Err(MmapRangeError::Occupied)
+        || mm::page_table::first_occupied_user_page(guard as u64, PAGE_SIZE as u64).is_some()
+    {
+        return Err("stack guard is mapped or available to fixed mmap");
+    }
+    Ok(())
 }
 
 /// (SLICE 1) self-test: pin the third-door stack-window exclusion logic used

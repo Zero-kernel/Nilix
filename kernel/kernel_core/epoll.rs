@@ -5372,6 +5372,8 @@ mod tests {
         // The fd cancels the rotated object ID in the first routing word.
         // Cross the word boundary, promote internal nodes in a permutation,
         // and reuse every vacated slot without conflating any identities.
+        // Keep synthetic IDs out of the range closed by parallel eventfd tests.
+        const BASE: u64 = 1 << 28;
         let add = |i: u64| {
             epoll_ctl_add(
                 &ep,
@@ -5383,15 +5385,15 @@ mod tests {
                 i,
             )
         };
-        for i in 0..96 {
+        for i in BASE..BASE + 96 {
             add(i).unwrap();
         }
         for j in 0..96 {
-            let i = j * 37 % 96;
+            let i = BASE + j * 37 % 96;
             epoll_ctl_del(&ep, (i * 2) as i32, WaitKey::EventFd(i), false).unwrap();
             add(i).unwrap();
         }
-        for i in 0..96 {
+        for i in BASE..BASE + 96 {
             assert_eq!(add(i), Err(SyscallError::EEXIST));
             epoll_ctl_mod(
                 &ep,
@@ -5409,7 +5411,7 @@ mod tests {
             .watches
             .iter()
             .enumerate()
-            .all(|(j, w)| w.data == (j * 37 % 96 + 1) as u64));
+            .all(|(j, w)| w.data == BASE + (j * 37 % 96 + 1) as u64));
         close_epoll_instance(ep.id);
         assert_eq!(TOTAL_EPOLL_WATCHES.load(Ordering::Acquire), active);
         assert_eq!(wait_key::active_epoll_subs_for_test(), subs);

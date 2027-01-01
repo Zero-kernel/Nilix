@@ -1,12 +1,12 @@
 //! P0 Security-Critical Regression Tests
 //!
-//! This module registers 25 checks for R172-R174 QA findings; individual cases may be deferred.
+//! This module registers 26 executable checks for P0 regression coverage.
 //! These tests validate critical kernel subsystems that can lead to privilege
 //! escalation, data corruption, or system instability if broken.
 //!
 //! # Test Categories
 //!
-//! 1. **Architecture Tests (5)**: Context switch, TLS isolation, IRQ state
+//! 1. **Architecture Tests (6)**: Context switch, TLS isolation, IRQ state
 //! 2. **Memory Management Tests (5)**: COW, TLB shootdown, PT charge tracking
 //! 3. **IPC Tests (5)**: Futex correctness, signals, pipes
 //! 4. **Scheduler Tests (5)**: Work stealing, migration, CPU affinity
@@ -23,13 +23,14 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 // ============================================================================
-// CATEGORY 1: ARCHITECTURE TESTS (5 tests)
+// CATEGORY 1: ARCHITECTURE TESTS (6 tests)
 // ============================================================================
 
-/// Verifies that RIP and RFLAGS are correctly saved and restored
-/// across context switches. Regression test for privilege escalation bug where
-/// save_context() omitted these registers, causing child processes to resume
-/// in Ring 0 at the parent's instruction pointer.
+/// Resume the boot stack through the real kernel switch path. The Ring-3
+/// clone/yield and preemption cases also run separately in ring3-mm.
+/// Category: Architecture
+/// Priority: P0
+/// Status: Implemented
 struct ContextSwitchRipRflagsTest;
 
 impl RuntimeTest for ContextSwitchRipRflagsTest {
@@ -37,28 +38,23 @@ impl RuntimeTest for ContextSwitchRipRflagsTest {
         "context_switch_rip_rflags"
     }
 
-    // (D5): Ring-3 concurrent RIP/RFLAGS/CS/SS preservation leg in ring3-mm.
-    fn scope(&self) -> TestScope {
-        TestScope::CoveredBy {
-            gate: "ring3-mm",
-            marker: "context switch RIP/RFLAGS: concurrent threads preserve Ring-3 CS/SS, callee registers and flags across yields and preemptions",
-        }
-    }
-
     fn description(&self) -> &'static str {
-        "R172-01: Verify RIP/RFLAGS/CS/SS preserved across clone+yield (prevents privilege escalation)"
+        "R172-01: Check saved RIP, RSP, RFLAGS and selectors on switch-out"
     }
 
     fn run(&self) -> TestResult {
-        TestResult::Deferred(String::from(
-            "Covered by Ring-3 context switch RIP/RFLAGS/CS/SS leg in ring3-mm",
-        ))
+        match arch::syscall::run_switch_out_probe(false) {
+            Ok(()) => TestResult::Pass,
+            Err(msg) => TestResult::Fail(String::from(msg)),
+        }
     }
 }
 
-/// Verifies that FS_BASE and GS_BASE segment registers maintain
-/// proper isolation across process context switches. Without correct save/restore,
-/// TLS data can leak between processes, causing data corruption.
+/// Alternating TLS bases must update both staged and live state without
+/// changing the address of the kernel's per-CPU GS slot.
+/// Category: Architecture
+/// Priority: P0
+/// Status: Implemented
 struct TlsIsolationTest;
 
 impl RuntimeTest for TlsIsolationTest {
@@ -66,28 +62,22 @@ impl RuntimeTest for TlsIsolationTest {
         "tls_isolation"
     }
 
-    // (D5): Ring-3 concurrent FS_BASE/GS_BASE TLS isolation leg in ring3-mm.
-    fn scope(&self) -> TestScope {
-        TestScope::CoveredBy {
-            gate: "ring3-mm",
-            marker: "TLS isolation: concurrent threads preserve distinct FS_BASE and GS_BASE across context switches",
-        }
-    }
-
     fn description(&self) -> &'static str {
-        "R172-04: Verify FS_BASE/GS_BASE TLS isolation across context switches"
+        "R172-04: Verify FS_BASE and user GS_BASE across successive switch-ins"
     }
 
     fn run(&self) -> TestResult {
-        TestResult::Deferred(String::from(
-            "Covered by Ring-3 FS_BASE/GS_BASE TLS isolation leg in ring3-mm",
-        ))
+        match arch::syscall::run_tls_isolation_probe() {
+            Ok(()) => TestResult::Pass,
+            Err(msg) => TestResult::Fail(String::from(msg)),
+        }
     }
 }
 
-/// Verifies that the per-CPU syscall_active flag is properly cleared
-/// on context switch. If leaked, subsequent syscalls on that CPU return EBUSY,
-/// effectively wedging the CPU for userspace.
+/// A suspended syscall must leave the incoming task an idle GS slot.
+/// Category: Architecture
+/// Priority: P0
+/// Status: Implemented
 struct SyscallActiveLeakTest;
 
 impl RuntimeTest for SyscallActiveLeakTest {
@@ -95,22 +85,15 @@ impl RuntimeTest for SyscallActiveLeakTest {
         "syscall_active_leak"
     }
 
-    // (D5): Ring-3 interleaved single-CPU blocking-syscall leg in ring3-mm.
-    fn scope(&self) -> TestScope {
-        TestScope::CoveredBy {
-            gate: "ring3-mm",
-            marker: "syscall_active isolation: interleaved blocking syscalls on one CPU never leak EBUSY",
-        }
-    }
-
     fn description(&self) -> &'static str {
-        "R172-05: Verify syscall_active per-CPU flag cleared on switch_out"
+        "R172-05: Clear syscall_active and the frame binding on switch-out"
     }
 
     fn run(&self) -> TestResult {
-        TestResult::Deferred(String::from(
-            "Covered by Ring-3 syscall_active isolation leg in ring3-mm",
-        ))
+        match arch::syscall::run_switch_out_probe(true) {
+            Ok(()) => TestResult::Pass,
+            Err(msg) => TestResult::Fail(String::from(msg)),
+        }
     }
 }
 
@@ -118,6 +101,9 @@ impl RuntimeTest for SyscallActiveLeakTest {
 /// the on_cpu and switch_in_progress flags before stealing a task. Without these
 /// guards, a task can be stolen and executed on CPU B before its context is fully
 /// saved on CPU A, causing register corruption or double-execution.
+/// Category: Architecture
+/// Priority: P0
+/// Status: Implemented
 struct WorkStealingOnCpuGateTest;
 
 impl RuntimeTest for WorkStealingOnCpuGateTest {
@@ -138,7 +124,7 @@ impl RuntimeTest for WorkStealingOnCpuGateTest {
         use arch::num_online_cpus;
 
         if num_online_cpus() < 2 {
-            return TestResult::Deferred(String::from(
+            return TestResult::NotApplicable(String::from(
                 "Work-stealing test requires 2+ CPUs (only 1 online)",
             ));
         }
@@ -150,9 +136,11 @@ impl RuntimeTest for WorkStealingOnCpuGateTest {
     }
 }
 
-/// Verifies that FPU state is properly saved and isolated when a timer
-/// IRQ interrupts a process. Without proper FPU context save in the IRQ path,
-/// nested IRQs or preemption can corrupt floating-point registers.
+/// Check the IRQ signal-frame capture path for live and parked FPU owners.
+/// The Ring-3 timer-preemption workload remains in ring3-mm.
+/// Category: Architecture
+/// Priority: P0
+/// Status: Implemented
 struct FpuStateIrqIsolationTest;
 
 impl RuntimeTest for FpuStateIrqIsolationTest {
@@ -160,22 +148,15 @@ impl RuntimeTest for FpuStateIrqIsolationTest {
         "fpu_state_irq_isolation"
     }
 
-    // (D5): Ring-3 concurrent SSE XMM0-XMM7 timer-IRQ preemption leg in ring3-mm.
-    fn scope(&self) -> TestScope {
-        TestScope::CoveredBy {
-            gate: "ring3-mm",
-            marker: "FPU IRQ isolation: concurrent SSE XMM0-XMM7 state stays bit-exact across timer preemptions",
-        }
-    }
-
     fn description(&self) -> &'static str {
-        "R174-A1: Verify FPU state isolation during timer IRQ nesting"
+        "R174-A1: Verify IRQ SIMD capture respects TS, ownership and contention"
     }
 
     fn run(&self) -> TestResult {
-        TestResult::Deferred(String::from(
-            "Covered by Ring-3 FPU/SSE IRQ isolation leg in ring3-mm",
-        ))
+        match arch::interrupts::run_irq_fpu_isolation_probe() {
+            Ok(()) => TestResult::Pass,
+            Err(msg) => TestResult::Fail(String::from(msg)),
+        }
     }
 }
 
@@ -277,6 +258,9 @@ fn cow_tlb_ap_worker() {
 /// page is modified. Without proper shootdown, remote CPUs cache stale TLB
 /// entries pointing to the old (shared) physical frame, allowing reads or
 /// writes to bypass copy-on-write isolation.
+/// Category: Memory
+/// Priority: P0
+/// Status: Implemented
 struct CowTlbShootdownTest;
 
 impl RuntimeTest for CowTlbShootdownTest {
@@ -309,7 +293,7 @@ impl RuntimeTest for CowTlbShootdownTest {
         use x86_64::VirtAddr;
 
         if num_online_cpus() < 2 {
-            return TestResult::Deferred(String::from(
+            return TestResult::NotApplicable(String::from(
                 "TLB shootdown test requires 2+ CPUs (only 1 online)",
             ));
         }
@@ -620,9 +604,11 @@ impl RuntimeTest for CowTlbShootdownTest {
     }
 }
 
-/// Verifies that page table charge tracking maintains symmetry between
-/// allocations and deallocations. Untracked PT frames bypass cgroup memory limits,
-/// allowing privilege escalation via unbounded kernel memory consumption.
+/// Reconcile PT charges with memory.current, including foreign and duplicate
+/// reclaim requests, without mapping any frames.
+/// Category: Memory
+/// Priority: P0
+/// Status: Implemented
 struct PtChargeTrackingTest;
 
 impl RuntimeTest for PtChargeTrackingTest {
@@ -630,44 +616,22 @@ impl RuntimeTest for PtChargeTrackingTest {
         "pt_charge_tracking"
     }
 
-    // (D5): exact memory.current and pruned PT charge symmetry verified in ring3-mm.
-    fn scope(&self) -> TestScope {
-        TestScope::CoveredBy {
-            gate: "ring3-mm",
-            marker:
-                "private rollback beside a shared-fault page table: exact ENOMEM and memory.current",
-        }
-    }
-
     fn description(&self) -> &'static str {
-        "R174-B3: Verify page table frame charge/uncharge symmetry"
+        "Verify exact PT charge and single reclaim by frame identity"
     }
 
     fn run(&self) -> TestResult {
-        use mm::buddy_allocator;
-
-        // Verify buddy allocator is initialized
-        let stats = match buddy_allocator::get_allocator_stats() {
-            Some(s) => s,
-            None => {
-                return TestResult::Fail(String::from("Buddy allocator not initialized"));
-            }
-        };
-
-        // Basic sanity check
-        if stats.total_pages == 0 {
-            return TestResult::Fail(String::from("Buddy allocator reports 0 total pages"));
+        match kernel_core::syscall::run_pt_charge_probe() {
+            Ok(()) => TestResult::Pass,
+            Err(msg) => TestResult::Fail(String::from(msg)),
         }
-
-        TestResult::Deferred(String::from(
-            "Buddy allocator operational; full PT charge test requires mmap/munmap operations",
-        ))
     }
 }
 
-/// Verifies that brk() VA reservation checks are atomic and prevent
-/// TOCTOU races where concurrent brk() calls can create overlapping regions,
-/// leading to heap corruption.
+/// Check both interleavings at the lock-drop boundary of a brk growth.
+/// Category: Memory
+/// Priority: P0
+/// Status: Implemented
 struct BrkVaReservationToctouTest;
 
 impl RuntimeTest for BrkVaReservationToctouTest {
@@ -675,28 +639,23 @@ impl RuntimeTest for BrkVaReservationToctouTest {
         "brk_va_reservation_toctou"
     }
 
-    // (D5): Ring-3 concurrent CLONE_VM brk + MAP_FIXED_NOREPLACE leg in ring3-mm.
-    fn scope(&self) -> TestScope {
-        TestScope::CoveredBy {
-            gate: "ring3-mm",
-            marker: "brk VA reservation TOCTOU: concurrent CLONE_VM brk and MAP_FIXED_NOREPLACE never overlap",
-        }
-    }
-
     fn description(&self) -> &'static str {
-        "R174-B4: Verify brk() VA reservation atomicity (prevents heap overlap)"
+        "R174-B4: Verify brk and mmap exclude each other during growth and rollback"
     }
 
     fn run(&self) -> TestResult {
-        TestResult::Deferred(String::from(
-            "Covered by Ring-3 concurrent CLONE_VM brk VA reservation TOCTOU leg in ring3-mm",
-        ))
+        match kernel_core::syscall::run_brk_reservation_probe() {
+            Ok(()) => TestResult::Pass,
+            Err(msg) => TestResult::Fail(String::from(msg)),
+        }
     }
 }
 
-/// Verifies that stack guard pages are properly installed and
-/// trigger SIGSEGV on overflow. Without guard pages, stack overflow silently
-/// corrupts adjacent memory regions.
+/// The user stack guard must stay unmapped and outside both eager and
+/// lazy stack growth even with an unlimited stack size.
+/// Category: Memory
+/// Priority: P0
+/// Status: Implemented
 struct StackGuardPageTest;
 
 impl RuntimeTest for StackGuardPageTest {
@@ -704,31 +663,24 @@ impl RuntimeTest for StackGuardPageTest {
         "m0_7_stack_guard_page"
     }
 
-    // (D5): Ring-3 guard-page SIGSEGV and lazy stack growth verified in ring3-mm.
-    // Keep the marker free of the bare substring "page fault" so
-    // nilix-syz-fuzzer's boot serial fatal classifier does not trip on it;
-    // "user stack guard page" uniquely pins the ring3-mm stack-guard leg.
-    fn scope(&self) -> TestScope {
-        TestScope::CoveredBy {
-            gate: "ring3-mm",
-            marker: "user stack guard page",
-        }
-    }
-
     fn description(&self) -> &'static str {
-        "M0-7 SLICE-1: Verify stack overflow detection via guard page"
+        "M0-7: Verify user stack guard exclusion from growth and mmap"
     }
 
     fn run(&self) -> TestResult {
-        TestResult::Deferred(String::from(
-            "Test requires process creation + recursive stack overflow - placeholder",
-        ))
+        match kernel_core::syscall::run_stack_guard_probe() {
+            Ok(()) => TestResult::Pass,
+            Err(msg) => TestResult::Fail(String::from(msg)),
+        }
     }
 }
 
 /// OOM Handling: Verifies that the kernel gracefully handles out-of-memory
 /// conditions without panicking. Proper OOM handling returns -ENOMEM to
 /// userspace rather than crashing the kernel.
+/// Category: Memory
+/// Priority: P0
+/// Status: Implemented
 struct OomGracefulHandlingTest;
 
 impl RuntimeTest for OomGracefulHandlingTest {
@@ -982,9 +934,137 @@ impl RuntimeTest for OomGracefulHandlingTest {
 // CATEGORY 3: IPC TESTS (5 tests)
 // ============================================================================
 
-/// Verifies basic futex WAIT/WAKE operations. Tests that FUTEX_WAIT
-/// blocks when the futex value matches expected, FUTEX_WAKE unblocks exactly
-/// N waiters, and no lost-wakeup race occurs.
+/// Install one boot-only PCB for wait/notification and migration probes. No
+/// scheduler admission, kernel stack, fd table entries or user mappings.
+/// Keep the synthetic current PID local to the IRQ-off section. Prepare
+/// storage up front and drop both the table and PCB after unlocking.
+pub(super) fn with_boot_task(
+    as_current: bool,
+    probe: impl FnOnce(&kernel_core::process::ProcessArc) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    use kernel_core::process::{
+        current_pid, set_current_pid, Process, ProcessNameSnapshot, PROCESS_TABLE,
+    };
+    use mm::{heap_class_snapshot, AdmittedVec, HeapClass};
+
+    const PID: usize = 2;
+    // APs may service IPIs and test callbacks, but cannot admit or dispatch
+    // tasks until the BSP publishes the process-deferred-work gate.
+    if current_pid().is_some() || kernel_core::process_deferred_work_ready() {
+        return Err("task probe requires the pre-dispatch boot phase");
+    }
+    let before = heap_class_snapshot(HeapClass::CoreProcess);
+    let scheduler = heap_class_snapshot(HeapClass::Scheduler);
+    let pcb = Process::try_new_pcb(
+        PID,
+        0,
+        ProcessNameSnapshot::from_parts("boot-probe", ""),
+        120,
+    )
+    .map_err(|_| "boot probe PCB allocation failed")?;
+    let mut slots = AdmittedVec::new(HeapClass::CoreProcess);
+    slots
+        .try_reserve_exact(PID + 1)
+        .map_err(|_| "boot probe table allocation failed")?;
+    for _ in 0..PID {
+        slots
+            .push_reserved(None)
+            .map_err(|_| "boot probe PID reservation failed")?;
+    }
+    slots
+        .push_reserved(Some(pcb.clone()))
+        .map_err(|_| "boot probe PCB slot unavailable")?;
+    let result = x86_64::instructions::interrupts::without_interrupts(|| {
+        {
+            let mut table = PROCESS_TABLE.lock();
+            if table.iter().any(Option::is_some) {
+                return Err("boot probe found a live process");
+            }
+            core::mem::swap(&mut *table, &mut slots);
+        }
+        if as_current {
+            set_current_pid(Some(PID));
+        }
+        let result = probe(&pcb);
+        if as_current {
+            set_current_pid(None);
+        }
+        pcb.lock().enter_blocked_at(kernel_core::get_ticks());
+        core::mem::swap(&mut *PROCESS_TABLE.lock(), &mut slots);
+        result
+    });
+    drop(slots);
+    drop(pcb);
+    result?;
+    if current_pid().is_some()
+        || heap_class_snapshot(HeapClass::CoreProcess) != before
+        || heap_class_snapshot(HeapClass::Scheduler) != scheduler
+    {
+        return Err("boot probe retained current PID, PCB or queue storage");
+    }
+    Ok(())
+}
+
+fn blocked_signal_probe(pcb: &kernel_core::process::ProcessArc) -> Result<(), &'static str> {
+    use ipc::sync::{WaitOutcome, WaitQueue};
+    use kernel_core::process::ProcessState;
+    use kernel_core::signal::{
+        send_signal_kernel_thread, should_abort_pending_block, SigAction, Signal,
+    };
+    use kernel_core::syscall::should_interrupt_blocking_wait;
+
+    let masked = Signal::SIGUSR1;
+    let unmasked = Signal::SIGUSR2;
+    let pid = {
+        let mut task = pcb.lock();
+        for signal in [masked, unmasked] {
+            task.sigactions.replace(
+                usize::from(signal.as_u8() - 1),
+                SigAction {
+                    handler: 0x40_0000,
+                    ..SigAction::default_action()
+                },
+            );
+        }
+        task.blocked = masked.bit();
+        task.pid
+    };
+    let wait = WaitQueue::new(mm::HeapClass::Futex);
+    wait.prepare_to_wait()
+        .map_err(|_| "could not arm interruptible wait")?;
+    let result = (|| {
+        send_signal_kernel_thread(pid, masked).map_err(|_| "masked signal enqueue failed")?;
+        let blocked = pcb.lock().state == ProcessState::Blocked;
+        if !blocked || should_interrupt_blocking_wait(pid) {
+            return Err("masked signal interrupted the blocked syscall");
+        }
+        send_signal_kernel_thread(pid, unmasked).map_err(|_| "handler signal enqueue failed")?;
+        let task = pcb.lock();
+        if task.state != ProcessState::Ready
+            || !should_abort_pending_block(&task)
+            || !task.pending_signals.is_pending(masked)
+            || !task.pending_signals.is_pending(unmasked)
+        {
+            return Err("handler signal did not wake the waiter with both signals pending");
+        }
+        Ok(())
+    })();
+    wait.cancel_wait();
+    result?;
+    if !should_interrupt_blocking_wait(pid)
+        || wait.prepare_to_wait() != Err(WaitOutcome::Interrupted)
+        || !wait.is_empty()
+    {
+        wait.cancel_wait();
+        return Err("signal lost before the blocking syscall's EINTR recheck");
+    }
+    Ok(())
+}
+
+/// Exercise a real bucket and blocked PCB through the two phases of a wait.
+/// Category: IPC
+/// Priority: P0
+/// Status: Implemented
 struct FutexWaitWakeCorrectnessTest;
 
 impl RuntimeTest for FutexWaitWakeCorrectnessTest {
@@ -992,28 +1072,24 @@ impl RuntimeTest for FutexWaitWakeCorrectnessTest {
         "futex_wait_wake_correctness"
     }
 
-    // (D5): FUTEX_WAIT/WAKE/WAKE_OP/REQUEUE/BITSET/CLONE_VM verified in ring3-mm.
-    fn scope(&self) -> TestScope {
-        TestScope::CoveredBy {
-            gate: "ring3-mm",
-            marker: "futex WAKE_OP, requeue, partial bitsets and CLONE_VM keys match Linux",
-        }
-    }
-
     fn description(&self) -> &'static str {
-        "R24-5: Verify FUTEX_WAIT blocks and FUTEX_WAKE unblocks (prevents deadlock)"
+        "R24-5: Check WAIT publication, bitset filtering and exactly-once WAKE"
     }
 
     fn run(&self) -> TestResult {
-        TestResult::Deferred(String::from(
-            "Test requires sys_futex() with fork - placeholder for future implementation",
-        ))
+        match with_boot_task(true, ipc::futex::run_wait_wake_probe) {
+            Ok(()) => TestResult::Pass,
+            Err(msg) => TestResult::Fail(String::from(msg)),
+        }
     }
 }
 
 /// Verifies PI futex priority inheritance. When a high-priority task
 /// blocks on a futex held by a low-priority task, the low-priority task's
 /// priority is boosted to prevent priority inversion.
+/// Category: IPC
+/// Priority: P0
+/// Status: Implemented
 struct FutexLockPiPriorityInheritanceTest;
 
 impl RuntimeTest for FutexLockPiPriorityInheritanceTest {
@@ -1033,9 +1109,10 @@ impl RuntimeTest for FutexLockPiPriorityInheritanceTest {
     }
 }
 
-/// Verifies that futex bucket allocation is performed under the
-/// FUTEX_TABLE lock to prevent TOCTOU races where two threads claim the
-/// same bucket concurrently, leading to waiter list corruption.
+/// A lookup racing last-user cleanup must attach to the live replacement.
+/// Category: IPC
+/// Priority: P0
+/// Status: Implemented
 struct FutexBucketToctouTest;
 
 impl RuntimeTest for FutexBucketToctouTest {
@@ -1043,28 +1120,22 @@ impl RuntimeTest for FutexBucketToctouTest {
         "futex_bucket_toctou"
     }
 
-    // (D5): Ring-3 concurrent futex bucket TOCTOU stress leg in ring3-mm.
-    fn scope(&self) -> TestScope {
-        TestScope::CoveredBy {
-            gate: "ring3-mm",
-            marker: "futex bucket TOCTOU: concurrent wait/wake/requeue across rotating words loses no wakeups",
-        }
-    }
-
     fn description(&self) -> &'static str {
-        "R172-08: Verify futex bucket claim under FUTEX_TABLE lock (no TOCTOU)"
+        "R172-08: Retry a tombstoned futex bucket at waiter publication"
     }
 
     fn run(&self) -> TestResult {
-        TestResult::Deferred(String::from(
-            "Covered by Ring-3 concurrent futex bucket TOCTOU leg in ring3-mm",
-        ))
+        match ipc::futex::run_bucket_revalidation_probe() {
+            Ok(()) => TestResult::Pass,
+            Err(msg) => TestResult::Fail(String::from(msg)),
+        }
     }
 }
 
-/// Verifies that pipe read() correctly handles EINTR when a signal
-/// arrives during blocking read. The syscall should return -EINTR and allow
-/// signal delivery, not deadlock or lose the signal.
+/// Interrupt an armed pipe read and verify that both handles remain usable.
+/// Category: IPC
+/// Priority: P0
+/// Status: Implemented
 struct PipeEintrWakeTest;
 
 impl RuntimeTest for PipeEintrWakeTest {
@@ -1072,28 +1143,23 @@ impl RuntimeTest for PipeEintrWakeTest {
         "r41_3_pipe_eintr_wake"
     }
 
-    // (D5): Ring-3 blocking pipe read + SIGUSR1 EINTR leg in ring3-mm.
-    fn scope(&self) -> TestScope {
-        TestScope::CoveredBy {
-            gate: "ring3-mm",
-            marker: "pipe read wakes with EINTR on SIGUSR1 delivery and remains usable afterward",
-        }
-    }
-
     fn description(&self) -> &'static str {
-        "R41-3: Verify pipe read() wakes with -EINTR on signal delivery"
+        "R41-3: Wake a pipe reader on SIGUSR1 and verify EINTR and retry"
     }
 
     fn run(&self) -> TestResult {
-        TestResult::Deferred(String::from(
-            "Covered by Ring-3 pipe EINTR signal wake leg in ring3-mm",
-        ))
+        match with_boot_task(true, ipc::pipe::run_pipe_eintr_probe) {
+            Ok(()) => TestResult::Pass,
+            Err(msg) => TestResult::Fail(String::from(msg)),
+        }
     }
 }
 
-/// Verifies that signals are correctly delivered to blocked syscalls.
-/// When a process is blocked in a syscall and a signal arrives, the syscall
-/// should be interrupted and the signal handler invoked.
+/// Only the unmasked handler signal should wake a blocked syscall. Check
+/// both the post-wake EINTR test and the re-arm check under the PCB lock.
+/// Category: IPC
+/// Priority: P0
+/// Status: Implemented
 struct SignalDeliveryToBlockedSyscallTest;
 
 impl RuntimeTest for SignalDeliveryToBlockedSyscallTest {
@@ -1101,22 +1167,15 @@ impl RuntimeTest for SignalDeliveryToBlockedSyscallTest {
         "m0_5_signal_delivery_blocked_syscall"
     }
 
-    // (D5): Ring-3 blocked nanosleep + futex_wait SIGUSR2 leg in ring3-mm.
-    fn scope(&self) -> TestScope {
-        TestScope::CoveredBy {
-            gate: "ring3-mm",
-            marker: "signal delivery interrupts blocked nanosleep and futex_wait with EINTR and runs handler",
-        }
-    }
-
     fn description(&self) -> &'static str {
-        "M0-5: Verify signal delivery interrupts blocked syscalls (prevents signal loss)"
+        "M0-5: Verify masked signal deferral and handler wake before reblocking"
     }
 
     fn run(&self) -> TestResult {
-        TestResult::Deferred(String::from(
-            "Covered by Ring-3 blocked-syscall signal delivery leg in ring3-mm",
-        ))
+        match with_boot_task(true, blocked_signal_probe) {
+            Ok(()) => TestResult::Pass,
+            Err(msg) => TestResult::Fail(String::from(msg)),
+        }
     }
 }
 
@@ -1124,9 +1183,11 @@ impl RuntimeTest for SignalDeliveryToBlockedSyscallTest {
 // CATEGORY 4: SCHEDULER TESTS (5 tests)
 // ============================================================================
 
-/// Comprehensive SMP work stealing safety test. Creates many
-/// short-lived processes to trigger work stealing and verifies that per-task
-/// state (TLS, registers) is never corrupted by steal-before-save races.
+/// Exercise the steal selector before and after the switch-out release,
+/// including a changed dynamic priority and rollback to the original bucket.
+/// Category: Scheduler
+/// Priority: P0
+/// Status: Implemented
 struct SmpWorkStealingSafetyTest;
 
 impl RuntimeTest for SmpWorkStealingSafetyTest {
@@ -1134,27 +1195,27 @@ impl RuntimeTest for SmpWorkStealingSafetyTest {
         "smp_work_stealing_safety"
     }
 
-    // (D5): Ring-3 SMP work-stealing multi-wave TLS safety leg in ring3-mm.
     fn scope(&self) -> TestScope {
-        TestScope::CoveredBy {
-            gate: "ring3-mm",
-            marker: "SMP work stealing safety: concurrent unpinned task waves preserve per-task TLS and identity across CPUs",
-        }
+        TestScope::NeedsCpus(2)
     }
 
     fn description(&self) -> &'static str {
-        "R172-03: Comprehensive SMP work stealing safety under load"
+        "R172-03: Verify save-before-steal and unique queue membership"
     }
 
     fn run(&self) -> TestResult {
-        TestResult::Deferred(String::from(
-            "Covered by Ring-3 SMP work stealing safety leg in ring3-mm",
-        ))
+        match sched::enhanced_scheduler::run_steal_safety_probe() {
+            Ok(()) => TestResult::Pass,
+            Err(msg) => TestResult::Fail(String::from(msg)),
+        }
     }
 }
 
 /// Verifies that get_process() uses non-blocking operations when
 /// called from IRQ context. Blocking in IRQ context leads to deadlock.
+/// Category: Scheduler
+/// Priority: P0
+/// Status: Implemented
 struct NonBlockingGetProcessInIrqTest;
 
 impl RuntimeTest for NonBlockingGetProcessInIrqTest {
@@ -1174,9 +1235,11 @@ impl RuntimeTest for NonBlockingGetProcessInIrqTest {
     }
 }
 
-/// Migration Safety: Verifies that process migration between CPUs maintains
-/// per-CPU state consistency. Stale per-CPU references after migration can
-/// cause use-after-free or state corruption.
+/// Exchange a task between private run queues on the boot CPU and an AP.
+/// The PCB is never a candidate for live dispatch.
+/// Category: Scheduler
+/// Priority: P0
+/// Status: Implemented
 struct ProcessMigrationSafetyTest;
 
 impl RuntimeTest for ProcessMigrationSafetyTest {
@@ -1184,27 +1247,28 @@ impl RuntimeTest for ProcessMigrationSafetyTest {
         "process_migration_safety"
     }
 
-    // (D5): Ring-3 forced cross-CPU migration state consistency leg in ring3-mm.
     fn scope(&self) -> TestScope {
-        TestScope::CoveredBy {
-            gate: "ring3-mm",
-            marker: "process migration safety: forced cross-CPU hops preserve per-CPU state, FS/GS TLS and PID identity",
-        }
+        TestScope::NeedsCpus(2)
     }
 
     fn description(&self) -> &'static str {
-        "Verify process migration maintains per-CPU state consistency"
+        "Check PCB identity, TLS and saved state on alternating CPUs"
     }
 
     fn run(&self) -> TestResult {
-        TestResult::Deferred(String::from(
-            "Covered by Ring-3 forced cross-CPU migration safety leg in ring3-mm",
-        ))
+        match with_boot_task(false, |task| {
+            sched::enhanced_scheduler::run_migration_probe(task, false)
+        }) {
+            Ok(()) => TestResult::Pass,
+            Err(msg) => TestResult::Fail(String::from(msg)),
+        }
     }
 }
 
-/// Load Balancing: Verifies that the scheduler distributes work fairly across
-/// CPUs. Unfair distribution can lead to CPU starvation or denial of service.
+/// Use the live topology with known queue lengths in both directions.
+/// Category: Scheduler
+/// Priority: P0
+/// Status: Implemented
 struct SchedulerLoadBalancingTest;
 
 impl RuntimeTest for SchedulerLoadBalancingTest {
@@ -1212,28 +1276,22 @@ impl RuntimeTest for SchedulerLoadBalancingTest {
         "scheduler_load_balancing"
     }
 
-    // (D5): Ring-3 multi-CPU runnable distribution leg in ring3-mm.
-    fn scope(&self) -> TestScope {
-        TestScope::CoveredBy {
-            gate: "ring3-mm",
-            marker: "scheduler load balancing: unpinned runnable workers distribute across multiple online CPUs",
-        }
-    }
-
     fn description(&self) -> &'static str {
-        "Verify scheduler distributes work fairly across CPUs"
+        "Check domain balancing for equal and skewed runnable counts"
     }
 
     fn run(&self) -> TestResult {
-        TestResult::Deferred(String::from(
-            "Covered by Ring-3 SMP scheduler load balancing leg in ring3-mm",
-        ))
+        match sched::enhanced_scheduler::run_load_balance_probe() {
+            Ok(()) => TestResult::Pass,
+            Err(msg) => TestResult::Fail(String::from(msg)),
+        }
     }
 }
 
-/// CPU Affinity: Verifies that sched_setaffinity() correctly restricts a
-/// process to run only on specified CPUs. Broken affinity can violate
-/// isolation guarantees.
+/// Reject empty and offline user masks. Pin placement to each online CPU.
+/// Category: Scheduler
+/// Priority: P0
+/// Status: Implemented
 struct CpuAffinityEnforcementTest;
 
 impl RuntimeTest for CpuAffinityEnforcementTest {
@@ -1241,22 +1299,15 @@ impl RuntimeTest for CpuAffinityEnforcementTest {
         "cpu_affinity_enforcement"
     }
 
-    // (D5): Ring-3 per-CPU sched_setaffinity enforcement leg in ring3-mm.
-    fn scope(&self) -> TestScope {
-        TestScope::CoveredBy {
-            gate: "ring3-mm",
-            marker: "CPU affinity enforcement: sched_setaffinity pins execution strictly to each online CPU and rejects invalid masks",
-        }
-    }
-
     fn description(&self) -> &'static str {
-        "Verify sched_setaffinity() restricts process to specified CPUs"
+        "Check affinity normalization and singleton-mask placement"
     }
 
     fn run(&self) -> TestResult {
-        TestResult::Deferred(String::from(
-            "Covered by Ring-3 CPU affinity enforcement leg in ring3-mm",
-        ))
+        match sched::enhanced_scheduler::run_affinity_probe() {
+            Ok(()) => TestResult::Pass,
+            Err(msg) => TestResult::Fail(String::from(msg)),
+        }
     }
 }
 
@@ -1373,6 +1424,9 @@ fn vfs_dir_atomicity_ap_worker() {
 }
 
 /// VFS Data Plane: Verifies basic RAMFS create/write/read/truncate/unlink operations.
+/// Category: VFS
+/// Priority: P0
+/// Status: Implemented
 struct RamfsBasicOperationsTest;
 
 impl RuntimeTest for RamfsBasicOperationsTest {
@@ -1527,6 +1581,9 @@ impl RuntimeTest for RamfsBasicOperationsTest {
 
 /// Verifies that rename() prevents self-rename deadlock. Renaming a
 /// directory to a child of itself would create a cycle in the directory tree.
+/// Category: VFS
+/// Priority: P0
+/// Status: Implemented
 struct RamfsRenameSelfDeadlockTest;
 
 impl RuntimeTest for RamfsRenameSelfDeadlockTest {
@@ -1645,6 +1702,9 @@ impl RuntimeTest for RamfsRenameSelfDeadlockTest {
 /// Verifies that rename() prevents ancestor TOCTOU race where
 /// concurrent operations can bypass ancestor checks, allowing directory
 /// cycles to be created.
+/// Category: VFS
+/// Priority: P0
+/// Status: Implemented
 struct RamfsRenameAncestorToctouTest;
 
 impl RuntimeTest for RamfsRenameAncestorToctouTest {
@@ -1879,6 +1939,9 @@ impl RuntimeTest for RamfsRenameAncestorToctouTest {
 
 /// Path Resolution: Verifies that VFS path resolution correctly handles
 /// symlinks, . and .. components, and absolute vs relative paths.
+/// Category: VFS
+/// Priority: P0
+/// Status: Implemented
 struct VfsPathResolutionTest;
 
 impl RuntimeTest for VfsPathResolutionTest {
@@ -2034,6 +2097,9 @@ impl RuntimeTest for VfsPathResolutionTest {
 /// Directory Operations: Verifies atomicity of directory operations like
 /// mkdir/rmdir/unlink. Non-atomic operations can lead to directory corruption
 /// or orphaned inodes.
+/// Category: VFS
+/// Priority: P0
+/// Status: Implemented
 struct VfsDirectoryAtomicityTest;
 
 impl RuntimeTest for VfsDirectoryAtomicityTest {
@@ -2395,6 +2461,9 @@ impl RuntimeTest for VfsDirectoryAtomicityTest {
 /// `kprobe_selftest_target` patches `.text` through `mm::with_text_poke_page`,
 /// executes the displaced instruction out-of-line (XOL), and keeps the
 /// `PML4[273]` direct-map alias strictly `RO+NX` throughout (`#441`).
+/// Category: Architecture
+/// Priority: P0
+/// Status: Implemented
 struct KprobeTextPokeXolTest;
 
 impl RuntimeTest for KprobeTextPokeXolTest {

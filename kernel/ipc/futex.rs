@@ -7501,6 +7501,141 @@ fn drop_pi_boost(pid: ProcessId, key: FutexKey) {
     }
 }
 
+/// The boot root cannot fault in a user futex. Supply the word under the
+/// bucket lock and exercise the production publish, queue and wake paths.
+struct ProbeWord(u32);
+
+impl LockedWord for ProbeWord {
+    fn read(&self) -> Result<u32, FutexError> {
+        Ok(self.0)
+    }
+
+    fn cas(&self, _: u32, _: u32) -> Result<bool, FutexError> {
+        Err(FutexError::InvalidOperation)
+    }
+}
+
+pub fn run_wait_wake_probe(pcb: &process::ProcessArc) -> Result<(), &'static str> {
+    const KEY: FutexKey = (0x1900_8940, 0x4000);
+    let pid = process::current_pid().ok_or("no futex probe task")?;
+    let before = mm::heap_class_snapshot(HeapClass::Futex);
+    let count = active_futex_count();
+    if lookup_bucket(KEY).is_some() || wake_mark_is_set(pid) {
+        return Err("futex probe key or wake mark already in use");
+    }
+    let record = FutexWaiterRecord::plain(KEY, pid as u32, 1);
+    let publish = |value| {
+        publish_plain_waiter_with(KEY, None, record, 7, &ProbeWord(value), || {
+            Err(FutexError::Fault)
+        })
+    };
+    match publish(8) {
+        Err(FutexError::WouldBlock) => (),
+        Ok((bucket, queue)) => {
+            finish_plain_wait(KEY, &bucket, &queue, pid);
+            return Err("WAIT published a mismatched word");
+        }
+        Err(_) => return Err("mismatched WAIT did not return EAGAIN"),
+    }
+    let (bucket, queue) = publish(7).map_err(|_| "matching WAIT failed")?;
+    let result = (|| {
+        queue
+            .prepare_to_wait()
+            .map_err(|_| "could not arm futex queue")?;
+        let blocked = pcb.lock().state == process::ProcessState::Blocked;
+        if !blocked
+            || futex_wake_bitset(KEY.0, KEY.1, 1, 2) != Ok(0)
+            || futex_wake(KEY.0, KEY.1, 0) != 0
+            || wake_mark_is_set(pid)
+        {
+            return Err("masked or zero-length WAKE consumed the waiter");
+        }
+        if futex_wake(KEY.0, KEY.1, 1) != 1
+            || !wake_mark_is_set(pid)
+            || pcb.lock().state != process::ProcessState::Ready
+            || !queue.is_empty()
+            || futex_wake(KEY.0, KEY.1, 1) != 0
+        {
+            return Err("WAKE did not ready exactly one waiter once");
+        }
+        Ok(())
+    })();
+    let woken = finish_plain_wait(KEY, &bucket, &queue, pid);
+    clear_wake_mark(pid);
+    drop((queue, bucket));
+    result?;
+    if !woken
+        || active_futex_count() != count
+        || mm::heap_class_snapshot(HeapClass::Futex) != before
+    {
+        return Err("futex wait epilogue lost wake or retained a charge");
+    }
+    Ok(())
+}
+
+/// Deterministically interleave lookup, last-user unlink and a competing
+/// publish. Retry the stale Arc at the production claim-under-lock point.
+pub fn run_bucket_revalidation_probe() -> Result<(), &'static str> {
+    const KEY: FutexKey = (0x1900_8941, 0x4000);
+    const PID: usize = process::PID_MAX;
+    if process::current_pid().is_some()
+        || process::PROCESS_TABLE.read().iter().any(Option::is_some)
+        || lookup_bucket(KEY).is_some()
+        || wake_mark_is_set(PID)
+    {
+        return Err("bucket probe requires an unused boot key and PID");
+    }
+    let before = mm::heap_class_snapshot(HeapClass::Futex);
+    let count = active_futex_count();
+    {
+        let stale = get_or_create_live_bucket_fast(KEY, None).map_err(|_| "first claim failed")?;
+        cleanup_empty_bucket(KEY, &stale);
+        if !stale.lock().unlinked || lookup_bucket(KEY).is_some() {
+            return Err("empty futex bucket was not tombstoned");
+        }
+        let live = get_or_create_plain_waiter_bucket_after_miss(KEY, None)
+            .map_err(|_| "replacement claim failed")?;
+        let mut attempts = 0;
+        let published = publish_plain_waiter_with_acquire(
+            KEY,
+            FutexWaiterRecord::plain(KEY, PID as u32, 1),
+            7,
+            &ProbeWord(7),
+            || Err(FutexError::Fault),
+            || {
+                attempts += 1;
+                if attempts == 1 {
+                    Ok(stale.clone())
+                } else {
+                    lookup_bucket(KEY).ok_or(FutexError::TooManyBuckets)
+                }
+            },
+        );
+        cleanup_empty_bucket(KEY, &stale);
+        let valid = if let Ok((bucket, queue)) = published {
+            let correct = attempts == 2
+                && Arc::ptr_eq(&bucket, &live)
+                && lookup_bucket(KEY).is_some_and(|b| Arc::ptr_eq(&b, &live))
+                && stale.lock().waiter_count == 0
+                && live.lock().waiter_count == 1;
+            let woke = futex_wake(KEY.0, KEY.1, 1) == 1;
+            let consumed = finish_plain_wait(KEY, &bucket, &queue, PID);
+            clear_wake_mark(PID);
+            correct && woke && consumed
+        } else {
+            false
+        };
+        cleanup_empty_bucket(KEY, &live);
+        if !valid {
+            return Err("stale futex claim revived or displaced the replacement bucket");
+        }
+    }
+    if active_futex_count() != count || mm::heap_class_snapshot(HeapClass::Futex) != before {
+        return Err("futex bucket probe retained a bucket or charge");
+    }
+    Ok(())
+}
+
 /// Executable priority-inheritance verification probe.
 ///
 /// Exercises the live futex PI priority-inheritance engine (`select_top_pi_waiter`,

@@ -5931,6 +5931,9 @@ mod tests {
 
     #[test]
     fn audit_449_scm_rights_cycle_check_o_v_plus_e_fast_skip_and_wrap() {
+        // The 64-socket graph and the large epoll fixtures share the bounded
+        // SocketObject heap. Keep the wait-key -> rights test lock order.
+        let _wait_serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
         let _serial = RIGHTS_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let before_inflight = global_inflight_fd_count();
@@ -5980,6 +5983,7 @@ mod tests {
         }
         close_unix_socket(s_empty.id);
         close_unix_socket(s_target.id);
+        drop((s_empty, s_target));
 
         // 2. O(V+E) diamond DAG traversal: every node in a multi-path diamond
         //    chain is visited at most once via `rights_dfs_gen`, and a cycle to
@@ -6007,8 +6011,12 @@ mod tests {
             let d_id = nodes[(l + 1) * 2 + 1].id;
             for src in [a, b] {
                 let mut rights = AdmittedVec::new(HeapClass::SocketPayload);
-                assert!(rights.try_push(make_inflight(c_id)).is_ok());
-                assert!(rights.try_push(make_inflight(d_id)).is_ok());
+                // Each vertex needs just one message with two edges. The
+                // default eight slots per queue would exhaust the shared
+                // 1x socket heap when other fixtures are running.
+                rights.try_reserve_exact(2).expect("two outgoing edges");
+                assert!(rights.push_reserved(make_inflight(c_id)).is_ok());
+                assert!(rights.push_reserved(make_inflight(d_id)).is_ok());
                 let msg = UnixMessage {
                     data: payload(b"e"),
                     offset: 0,
@@ -6016,7 +6024,9 @@ mod tests {
                     sender_cred: cred,
                     rights,
                 };
-                assert!(src.inner.lock().rx_queue.try_push_back(msg).is_ok());
+                let mut src = src.inner.lock();
+                src.rx_queue.try_reserve_exact(1).expect("one message");
+                assert!(src.rx_queue.push_back_reserved(msg).is_ok());
             }
         }
         let head_id = nodes[0].id;

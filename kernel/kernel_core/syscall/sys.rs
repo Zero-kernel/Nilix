@@ -435,7 +435,7 @@ pub(super) fn usable_cpu_mask() -> u64 {
 /// - Ok(mask) - Normalized mask with only valid CPU bits set
 /// - Err(EINVAL) - If the normalized mask is empty (no valid CPUs)
 #[inline]
-pub(super) fn normalize_affinity_mask(mask: u64) -> Result<u64, SyscallError> {
+pub fn normalize_affinity_mask(mask: u64) -> Result<u64, SyscallError> {
     let normalized = mask & usable_cpu_mask();
     if normalized == 0 {
         return Err(SyscallError::EINVAL);

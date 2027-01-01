@@ -1,11 +1,5 @@
-// Heavy Contention & Extended Runtime Stress Tests (STRICT-Q S3 + S8).
-//
-// Per STRICT-Q Decision D4:
-// - `heavy_tlb_contention`, `rapid_signal_migration`, and
-//   `namespace_teardown_storm` are implemented as bounded SMP runtime
-//   probes (`TestScope::NeedsCpus(2)`).
-// - `extended_runtime_1hour` is covered by the external STRESS-7 gate
-//   (`TestScope::CoveredBy { gate: "stress", marker: "STRESS-TEST STABLE:" }`).
+// Bounded kernel stress probes. The independent ring3-mm and STRESS-7
+// gates exercise user-mode handlers, real processes and long-duration load.
 
 use crate::runtime_tests::{RuntimeTest, TestResult, TestScope};
 use alloc::string::String;
@@ -171,6 +165,9 @@ fn heavy_tlb_ap_worker() {
 /// mapping. Asserts that after every shootdown the remote AP immediately
 /// observes the exact new sentinel (zero stale reads, monotonic shootdown IPIs)
 /// and frees all scratch frames only after the AP restores `BOOT_CR3`.
+/// Category: SMP
+/// Priority: P1
+/// Status: Implemented
 struct HeavyTlbShootdownContentionTest;
 
 impl RuntimeTest for HeavyTlbShootdownContentionTest {
@@ -201,7 +198,7 @@ impl RuntimeTest for HeavyTlbShootdownContentionTest {
         use x86_64::VirtAddr;
 
         if num_online_cpus() <= 1 {
-            return TestResult::Deferred(String::from(
+            return TestResult::NotApplicable(String::from(
                 "Single-core; heavy TLB contention requires 2+ CPUs",
             ));
         }
@@ -587,15 +584,14 @@ impl RuntimeTest for HeavyTlbShootdownContentionTest {
 }
 
 // ============================================================================
-// 2. Rapid Signal Delivery During Task Migration (R175 D0-CROSS-1, Ring-3)
+// 2. Rapid Signal Delivery During Task Migration (R175 D0-CROSS-1)
 // ============================================================================
 
-/// Rapid Signal Delivery During Task Migration Test (R175 D0-CROSS-1).
-///
-/// Covered by the Ring-3 `test_rapid_signal_migration` leg in `ring3-mm`, which
-/// delivers real `SIGUSR1` handlers on an mmap'd stack while migrating the
-/// target thread across online CPUs via `sched_setaffinity` and verifying
-/// register canary preservation.
+/// Enqueue SIGUSR1 while a task is between queues on the way to the AP,
+/// and before dequeue on the return hop. Check masking and delivery each time.
+/// Category: SMP
+/// Priority: P1
+/// Status: Implemented
 struct RapidSignalMigrationContentionTest;
 
 impl RuntimeTest for RapidSignalMigrationContentionTest {
@@ -603,35 +599,33 @@ impl RuntimeTest for RapidSignalMigrationContentionTest {
         "rapid_signal_migration"
     }
 
-    // (D5): real Ring-3 signal + cross-CPU migration leg verified by ring3-mm.
     fn scope(&self) -> TestScope {
-        TestScope::CoveredBy {
-            gate: "ring3-mm",
-            marker: "rapid signal delivery during cross-CPU task migration preserves registers and handler state",
-        }
+        TestScope::NeedsCpus(2)
     }
 
     fn description(&self) -> &'static str {
-        "R175 D0-CROSS-1: Concurrent signals + task migration (Ring-3 leg)"
+        "R175 D0-CROSS-1: Preserve pending signals across 64 CPU handoffs"
     }
 
     fn run(&self) -> TestResult {
-        TestResult::Deferred(String::from(
-            "Covered by Ring-3 concurrent signal + CPU migration leg in ring3-mm",
-        ))
+        match super::regression_tests::with_boot_task(false, |task| {
+            sched::enhanced_scheduler::run_migration_probe(task, true)
+        }) {
+            Ok(()) => TestResult::Pass,
+            Err(msg) => TestResult::Fail(String::from(msg)),
+        }
     }
 }
 
 // ============================================================================
-// 3. Namespace Teardown Storm (R175 D0-CROSS-3, Ring-3)
+// 3. Namespace Teardown Storm (R175 D0-CROSS-3)
 // ============================================================================
 
-/// Namespace Teardown Storm Test (R175 D0-CROSS-3).
-///
-/// Covered by the Ring-3 `test_namespace_teardown_storm` leg in `ring3-mm`,
-/// which repeatedly runs `unshare(CLONE_NEWPID)`, forks a namespace-init with
-/// stopped (`SIGSTOP`) and running descendants, and sends `SIGKILL` to the
-/// namespace-init to verify cascade teardown and clean scheduler reaping.
+/// Cascade through nested mappings while deleting victims between batches.
+/// Each wave must release all namespace slots and charges.
+/// Category: Namespaces
+/// Priority: P1
+/// Status: Implemented
 struct NamespaceTeardownStormTest;
 
 impl RuntimeTest for NamespaceTeardownStormTest {
@@ -639,30 +633,27 @@ impl RuntimeTest for NamespaceTeardownStormTest {
         "namespace_teardown_storm"
     }
 
-    // (D5): real Ring-3 CLONE_NEWPID init SIGKILL cascade storm verified by ring3-mm.
-    fn scope(&self) -> TestScope {
-        TestScope::CoveredBy {
-            gate: "ring3-mm",
-            marker: "namespace teardown storm: unshare CLONE_NEWPID init SIGKILL cascades to stopped and running members across waves",
-        }
-    }
-
     fn description(&self) -> &'static str {
-        "R175 D0-CROSS-3: Concurrent namespace teardown storm (Ring-3 leg)"
+        "R175 D0-CROSS-3: Check descendant shutdown and reaping in 16 waves"
     }
 
     fn run(&self) -> TestResult {
-        TestResult::Deferred(String::from(
-            "Covered by Ring-3 CLONE_NEWPID SIGKILL cascade storm leg in ring3-mm",
-        ))
+        match kernel_core::pid_namespace::run_teardown_storm_probe(16) {
+            Ok(()) => TestResult::Pass,
+            Err(msg) => TestResult::Fail(String::from(msg)),
+        }
     }
 }
 
 // ============================================================================
-// 4. Combined Extended Runtime Stress Test (COVERED-BY STRESS-7, Decision D4)
+// 4. Combined Extended Runtime Stress Test
 // ============================================================================
 
-/// Combined Multi-Hour Stress Test — covered by the external STRESS-7 gate.
+/// Bounded boot soak under the historical registry name. The full duration
+/// workload stays in the independent STRESS-7 gate.
+/// Category: Regression
+/// Priority: P1
+/// Status: Implemented
 struct ExtendedRuntimeStressTest;
 
 impl RuntimeTest for ExtendedRuntimeStressTest {
@@ -670,32 +661,21 @@ impl RuntimeTest for ExtendedRuntimeStressTest {
         "extended_runtime_1hour"
     }
 
-    // (D4 + D5): sustained multi-profile stress covered by full STRESS-7.
-    fn scope(&self) -> TestScope {
-        TestScope::CoveredBy {
-            gate: "stress",
-            marker: "STRESS-7 FULL-SUITE STABLE: 7/7 profiles duration>=900s cpus>=4",
-        }
-    }
-
     fn description(&self) -> &'static str {
-        "R175 Combined: All D0 fixes under 1-hour sustained load"
+        "R175: Repeat memory, futex and namespace churn with per-cycle accounting"
     }
 
     fn run(&self) -> TestResult {
-        use arch::num_online_cpus;
-
-        let cpus = num_online_cpus();
-        if cpus < 4 {
-            return TestResult::Deferred(String::from(
-                "Extended runtime stress test requires 4+ CPUs",
-            ));
+        for _ in 0..32 {
+            let cycle = kernel_core::syscall::run_pt_charge_probe()
+                .and_then(|()| kernel_core::syscall::run_brk_reservation_probe())
+                .and_then(|()| ipc::futex::run_bucket_revalidation_probe())
+                .and_then(|()| kernel_core::pid_namespace::run_teardown_storm_probe(1));
+            if let Err(msg) = cycle {
+                return TestResult::Fail(String::from(msg));
+            }
         }
-
-        // Covered by STRESS-7 (`scripts/gates/stress/stress_test.sh`).
-        TestResult::Deferred(String::from(
-            "Covered by external STRESS-7 sustained multi-profile stress gate",
-        ))
+        TestResult::Pass
     }
 }
 

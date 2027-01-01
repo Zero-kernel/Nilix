@@ -1,5 +1,4 @@
-#![no_std]
-#![no_main]
+#![cfg_attr(not(feature = "host_harness"), no_std, no_main)]
 #![feature(alloc_error_handler)]
 #![allow(unused_imports)]
 #![allow(unused_variables)]
@@ -491,6 +490,14 @@ fn iommu_fault_drain_deferred() {
     }
 }
 
+// Cargo builds the package binary even for a hosted integration test.
+// Use the host runtime's entry point and panic/allocation handlers there.
+#[cfg(feature = "host_harness")]
+fn main() {
+    eprintln!("Use make build to build the bootable Nilix kernel");
+}
+
+#[cfg(not(feature = "host_harness"))]
 #[no_mangle]
 pub extern "C" fn _start(boot_info_ptr: u64) -> ! {
     // 禁用中断 - 必须首先做！
@@ -2756,7 +2763,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     shell::init_and_run(debug_shell_opt_in);
 }
 
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "host_harness")))]
 #[alloc_error_handler]
 fn alloc_error_handler(layout: alloc::alloc::Layout) -> ! {
     if COUNTERS_READY.load(core::sync::atomic::Ordering::Relaxed) {
@@ -2793,7 +2800,7 @@ fn alloc_error_handler(layout: alloc::alloc::Layout) -> ! {
     }
     panic!("Allocation error: {:?}", layout);
 }
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "host_harness")))]
 #[cold]
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
@@ -2948,6 +2955,7 @@ fn compute_stack_canary() -> (u64, bool) {
 }
 
 /// Called by compiler-inserted stack canary checks when corruption is detected.
+#[cfg(not(feature = "host_harness"))]
 #[no_mangle]
 pub extern "C" fn __stack_chk_fail() -> ! {
     panic!("stack smashing detected: stack canary corrupted");

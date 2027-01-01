@@ -9999,6 +9999,367 @@ pub fn run_steal_hint_self_test() {
     }
 }
 
+/// Bounded, detached boot fixtures. A synthetic task has no kernel stack and
+/// must never become visible to dispatch, even if a check fails on an AP.
+mod runtime_migration {
+    use super::*;
+    use kernel_core::signal::{
+        send_signal_kernel_thread, should_abort_pending_block, SigAction, Signal,
+    };
+
+    const BUCKET: Priority = 120;
+    const SPINS: usize = 10_000_000;
+
+    fn empty_queue() -> Result<ReadyQueues, &'static str> {
+        let mut queue = ReadyQueues::new();
+        let backing = PreparedAdmittedMapCapacity::try_new(HeapClass::Scheduler, 1)
+            .map_err(|_| "private queue reservation failed")?;
+        let retired = queue
+            .bucket_mut(BUCKET)
+            .install_prepared_deferred(backing)
+            .map_err(|_| "private queue install failed")?;
+        drop(retired);
+        Ok(queue)
+    }
+
+    fn queue_task(task: &ProcessArc) -> Result<ReadyQueues, &'static str> {
+        let mut queue = empty_queue()?;
+        let pid = task.lock().pid;
+        queue
+            .bucket_mut(BUCKET)
+            .insert_unique_reserved(pid, Arc::clone(task))
+            .map_err(|_| "private queue insert failed")?;
+        Ok(queue)
+    }
+
+    fn steal(queue: &mut ReadyQueues, cpu: usize) -> StealHold {
+        Scheduler::steal_hold_locked(queue, None, &mut SelectionCursorState::new(), cpu, None)
+    }
+
+    /// Exercise the actual selector on an outgoing task, including drift
+    /// between its membership bucket and its current scheduling priority.
+    pub fn run_steal_safety_probe() -> Result<(), &'static str> {
+        let core = mm::heap_class_snapshot(HeapClass::CoreProcess);
+        let scheduler = mm::heap_class_snapshot(HeapClass::Scheduler);
+        let owner = current_cpu_id();
+        let thief = Scheduler::online_cpu_ids()
+            .find(|&id| id != owner)
+            .ok_or("no remote thief")?;
+        let pid = steal_hint::PROBE_PID;
+        let task =
+            Process::try_new_pcb(pid, 1, ProcessNameSnapshot::from_parts("steal", ""), BUCKET)
+                .map_err(|_| "could not allocate steal task")?;
+        let mut queue = queue_task(&task)?;
+        for n in 1..=32 {
+            {
+                let mut p = task.lock();
+                p.enter_ready_at(kernel_core::get_ticks());
+                p.allowed_cpus = 1 << owner;
+                p.dynamic_priority = BUCKET - 1;
+                p.fs_base = n << 12;
+                p.context.r12 = !n;
+            }
+            if steal(&mut queue, thief).stolen.is_some() {
+                return Err("stole a task pinned to its owner");
+            }
+            {
+                let mut p = task.lock();
+                p.allowed_cpus = 1 << thief;
+                p.on_cpu.store(true, Ordering::Release);
+            }
+            if steal(&mut queue, thief).stolen.is_some() || queue.len() != 1 {
+                return Err("stole a task before switch-out completed");
+            }
+            task.lock().on_cpu.store(false, Ordering::Release);
+            let (taken, pcb, priority, bucket) = steal(&mut queue, thief)
+                .stolen
+                .ok_or("saved task was not stealable")?;
+            if taken != pid
+                || priority != BUCKET - 1
+                || bucket != BUCKET
+                || !Arc::ptr_eq(&task, &pcb)
+                || !queue.is_empty()
+                || queue.rollback_slots != 1
+                || steal(&mut queue, thief).stolen.is_some()
+            {
+                return Err("steal lost identity or left a second runnable copy");
+            }
+            {
+                let p = pcb.lock();
+                if p.fs_base != n << 12 || p.context.r12 != !n {
+                    return Err("steal corrupted saved state");
+                }
+            }
+            queue
+                .restore_migration(bucket, pid, pcb)
+                .map_err(|_| "steal rollback failed")?;
+            if queue.len() != 1 || queue.rollback_slots != 0 {
+                return Err("steal rollback leaked a reservation");
+            }
+        }
+        drop((queue, task));
+        if mm::heap_class_snapshot(HeapClass::CoreProcess) != core
+            || mm::heap_class_snapshot(HeapClass::Scheduler) != scheduler
+        {
+            return Err("steal retained queue or PCB storage");
+        }
+        Ok(())
+    }
+
+    // Both queues and the PCB are owned, never borrowed across CPUs. Prepare
+    // the destination on the BSP and retire the source backing there too.
+    struct Handoff {
+        source: ReadyQueues,
+        destination: ReadyQueues,
+        retired: Option<RetiredReadyBacking<ProcessControlBlock>>,
+        cpu: usize,
+        generation: u64,
+        cookie: u64,
+        signal: bool,
+        result: Result<(), &'static str>,
+    }
+
+    impl Handoff {
+        fn take_task(&mut self, on_ap: bool) -> Result<(), &'static str> {
+            let cpu = current_cpu_id();
+            if cpu != self.cpu {
+                return Err("migration ran on the wrong CPU");
+            }
+            let (pid, pcb, _, bucket) =
+                interrupts::without_interrupts(|| steal(&mut self.source, cpu))
+                    .stolen
+                    .ok_or("migration failed to select task")?;
+            // The AP owns a removed task, with no PCB or live queue lock.
+            // Let the BSP enqueue a signal in this exact window. Only the
+            // private handoff is locked and the sender never accesses it.
+            if self.signal && on_ap {
+                IN_TRANSIT.store(true, Ordering::Release);
+                for _ in 0..SPINS {
+                    if !IN_TRANSIT.load(Ordering::Acquire) {
+                        break;
+                    }
+                    core::hint::spin_loop();
+                }
+                if IN_TRANSIT.swap(false, Ordering::AcqRel) {
+                    return Err("timed out waiting for signal during migration");
+                }
+            }
+            {
+                let mut p = pcb.try_lock().ok_or("migrating PCB contended")?;
+                if p.pid != pid
+                    || p.generation != self.generation
+                    || p.last_cpu as usize == cpu
+                    || p.fs_base != self.cookie << 12
+                    || p.gs_base != (self.cookie + 1) << 12
+                    || p.context.r12 != !self.cookie
+                    || p.on_cpu.load(Ordering::Acquire)
+                {
+                    return Err("migration lost identity, TLS, or register state");
+                }
+                if self.signal
+                    && (!p.pending_signals.is_pending(Signal::SIGUSR1)
+                        || should_abort_pending_block(&p))
+                {
+                    return Err("masked signal lost or delivered on destination");
+                }
+                p.last_cpu = cpu as u8;
+                p.context.r12 = self.cookie;
+            }
+            self.destination
+                .bucket_mut(bucket)
+                .insert_unique_reserved(pid, pcb)
+                .map_err(|_| "migration destination insert failed")?;
+            self.retired = self.source.commit_migration_removal(bucket);
+            if !self.source.is_empty()
+                || self.source.rollback_slots != 0
+                || self.destination.len() != 1
+            {
+                return Err("migration left duplicate membership or a reserved slot");
+            }
+            Ok(())
+        }
+    }
+
+    static TRANSFER: Mutex<Option<Handoff>> = Mutex::new(None);
+    static DONE: AtomicBool = AtomicBool::new(true);
+    static IN_TRANSIT: AtomicBool = AtomicBool::new(false);
+
+    fn ap_receive() {
+        if let Some(transfer) = TRANSFER.lock().as_mut() {
+            transfer.result = transfer.take_task(true);
+        }
+        DONE.store(true, Ordering::Release);
+    }
+
+    pub fn run_migration_probe(task: &ProcessArc, signals: bool) -> Result<(), &'static str> {
+        if kernel_core::process_deferred_work_ready() || process::current_pid().is_some() {
+            return Err("migration probe requires an idle boot system");
+        }
+        let local = current_cpu_id();
+        let remote = Scheduler::online_cpu_ids()
+            .find(|&id| id != local)
+            .ok_or("no migration target")?;
+        let (pid, generation) = {
+            let mut p = task.lock();
+            p.enter_ready_at(kernel_core::get_ticks());
+            p.last_cpu = local as u8;
+            if signals {
+                p.sigactions.replace(
+                    usize::from(Signal::SIGUSR1.as_u8() - 1),
+                    SigAction {
+                        handler: 0x40_0000,
+                        ..SigAction::default_action()
+                    },
+                );
+                p.blocked = Signal::SIGUSR1.bit();
+            }
+            (p.pid, p.generation)
+        };
+        let mut queue = queue_task(task)?;
+        for cookie in 1..=if signals { 64 } else { 16 } {
+            let cpu = if cookie % 2 == 1 { remote } else { local };
+            {
+                let mut p = task.lock();
+                p.allowed_cpus = 1 << cpu;
+                p.fs_base = cookie << 12;
+                p.gs_base = (cookie + 1) << 12;
+                p.context.r12 = !cookie;
+            }
+            // Exercise both orderings: before dequeue on the way back,
+            // after dequeue and before publication on the outbound hop.
+            let send = || {
+                send_signal_kernel_thread(pid, Signal::SIGUSR1)
+                    .map(|_| ())
+                    .map_err(|_| "migration signal enqueue failed")
+            };
+            let mut transfer = Handoff {
+                source: queue,
+                destination: empty_queue()?,
+                retired: None,
+                cpu,
+                generation,
+                cookie,
+                signal: signals,
+                result: Err("AP did not take the task"),
+            };
+            if cpu == local {
+                if signals {
+                    send()?;
+                }
+                transfer.take_task(false)?;
+            } else {
+                if !DONE.swap(false, Ordering::AcqRel) {
+                    return Err("previous migration callback still active");
+                }
+                *TRANSFER.lock() = Some(transfer);
+                arch::set_ap_test_probe(remote, Some(ap_receive));
+                send_ipi(remote, IpiType::Reschedule);
+                let mut sent = Ok(());
+                for _ in 0..SPINS {
+                    if IN_TRANSIT.load(Ordering::Acquire) {
+                        sent = send();
+                        IN_TRANSIT.store(false, Ordering::Release);
+                    }
+                    if DONE.load(Ordering::Acquire) {
+                        break;
+                    }
+                    core::hint::spin_loop();
+                }
+                let cancelled = arch::set_ap_test_probe(remote, None);
+                if cancelled {
+                    DONE.store(true, Ordering::Release);
+                }
+                // Take back both queues even if the AP timed out. A callback
+                // that has claimed the slot but not entered will find None,
+                // and DONE excludes a new run until that callback exits.
+                transfer = TRANSFER.lock().take().ok_or("missing migration handoff")?;
+                sent?;
+                transfer.result?;
+            }
+            queue = transfer.destination;
+            if !queue
+                .bucket(BUCKET)
+                .get(&pid)
+                .is_some_and(|p| Arc::ptr_eq(p, task))
+            {
+                return Err("migration published the wrong PCB");
+            }
+            let mut p = task.lock();
+            if p.last_cpu as usize != cpu || p.context.r12 != cookie {
+                return Err("destination did not acknowledge migration");
+            }
+            if signals {
+                p.blocked = 0;
+                if !should_abort_pending_block(&p) {
+                    return Err("pending signal not deliverable after migration");
+                }
+                p.pending_signals.clear(Signal::SIGUSR1);
+                if should_abort_pending_block(&p) {
+                    return Err("stale signal after delivery");
+                }
+                p.blocked = Signal::SIGUSR1.bit();
+            }
+        }
+        Ok(())
+    }
+}
+
+pub use runtime_migration::{run_migration_probe, run_steal_safety_probe};
+
+/// Use the production domain picker and live topology with controlled loads.
+pub fn run_load_balance_probe() -> Result<(), &'static str> {
+    use kernel_core::sched_domain::pick_domain_balance_pair;
+    let online = Scheduler::ready_online_cpu_mask();
+    let local = current_cpu_id();
+    if online & (1 << local) == 0 || online != process::sched_online_cpu_mask() {
+        return Err("scheduler queue coverage differs from online CPUs");
+    }
+    if pick_domain_balance_pair(online, LOAD_IMBALANCE_THRESHOLD, |_| 3).is_some() {
+        return Err("balanced queues triggered migration");
+    }
+    for cpu in Scheduler::online_cpu_ids().filter(|&id| id != local) {
+        let pair = (1 << cpu) | (1 << local);
+        for (src, dst) in [(local, cpu), (cpu, local)] {
+            let heavy = LOAD_IMBALANCE_THRESHOLD * 2 + 1;
+            if pick_domain_balance_pair(pair, LOAD_IMBALANCE_THRESHOLD, |id| {
+                if id == src {
+                    heavy
+                } else {
+                    0
+                }
+            }) != Some((src, dst))
+            {
+                return Err("domain balancing did not move load from busy to idle CPU");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Cross-check the syscall mask against the actual scheduler placement path.
+pub fn run_affinity_probe() -> Result<(), &'static str> {
+    use kernel_core::syscall::normalize_affinity_mask;
+    let online = Scheduler::ready_online_cpu_mask();
+    if online == 0 || normalize_affinity_mask(0).is_ok() || normalize_affinity_mask(!online).is_ok()
+    {
+        return Err("empty or offline affinity was accepted");
+    }
+    for cpu in Scheduler::online_cpu_ids() {
+        let mask = 1u64 << cpu;
+        if normalize_affinity_mask(mask | !online) != Ok(mask) {
+            return Err("offline CPU bits survived affinity normalization");
+        }
+        for preferred in Scheduler::online_cpu_ids() {
+            if Scheduler::target_cpu_for_new_work(preferred, mask, 0, 1024) != Some(cpu)
+                || Scheduler::cpu_allowed(preferred, mask) != (cpu == preferred)
+            {
+                return Err("scheduler escaped a singleton CPU mask");
+            }
+        }
+    }
+    Ok(())
+}
+
 /// C3 (#90) runtime probe: the hint on the kernel's own queues.
 ///
 /// A task that only this CPU may run sits blocked in another CPU's queue.

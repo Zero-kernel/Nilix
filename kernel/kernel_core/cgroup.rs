@@ -36872,6 +36872,10 @@ mod cgroup_limit_tests {
             })
             .expect("set parent quota");
 
+        // Debt flush clamps its timestamp to the shared hosted clock. Start
+        // beyond the 350 + 100 ms jumps made by the parallel timerfd fixture
+        // so both charges land in this same 100 ms quota window.
+        let now_ns = (crate::get_ticks() + 1_000) * 1_000_000;
         let root_before = root_cgroup().get_stats().cpu_time_ns;
         // Hold parent's quota lock to force ContentionDeferred: ZERO cpuacct or quota mutation.
         // (`limits` is no longer acquired on the hot path since `has_finite_limit`
@@ -36879,7 +36883,7 @@ mod cgroup_limit_tests {
         {
             let _held = parent.cpu_quota.inner.lock();
             assert!(matches!(
-                charge_cgroup_exec(child.id(), 700_000, 10_000_000),
+                charge_cgroup_exec(child.id(), 700_000, now_ns),
                 CpuQuotaStatus::ContentionDeferred(_)
             ));
         }
@@ -36889,12 +36893,10 @@ mod cgroup_limit_tests {
 
         // Retry lands both cpuacct (including unlimited child + limited parent + root) and quota once.
         let status =
-            retry_hosted_contention(
-                || match charge_cgroup_exec(child.id(), 700_000, 10_000_000) {
-                    CpuQuotaStatus::ContentionDeferred(_) => None,
-                    other => Some(other),
-                },
-            );
+            retry_hosted_contention(|| match charge_cgroup_exec(child.id(), 700_000, now_ns) {
+                CpuQuotaStatus::ContentionDeferred(_) => None,
+                other => Some(other),
+            });
         assert_eq!(status, CpuQuotaStatus::Allowed);
         assert_eq!(child.get_stats().cpu_time_ns, 700_000);
         assert_eq!(parent.get_stats().cpu_time_ns, 700_000);
@@ -36902,7 +36904,7 @@ mod cgroup_limit_tests {
         assert_eq!(parent.cpu_quota.inner.lock().period_usage_ns, 700_000);
 
         // Blocking debt flush (used on migration/exit) also lands both cpuacct and quota.
-        flush_cpu_quota_debt(child.id(), 300_000, 11_000_000);
+        flush_cpu_quota_debt(child.id(), 300_000, now_ns + 1_000_000);
         assert_eq!(child.get_stats().cpu_time_ns, 1_000_000);
         assert_eq!(parent.get_stats().cpu_time_ns, 1_000_000);
         assert_eq!(parent.cpu_quota.inner.lock().period_usage_ns, 1_000_000);

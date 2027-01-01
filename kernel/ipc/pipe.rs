@@ -4073,6 +4073,60 @@ impl FileOps for PipeHandle {
     }
 }
 
+/// Boot task only. Arm the actual pipe read queue, deliver a caught signal
+/// between prepare and park, then retry with data available. Never park the
+/// boot CPU, even if the signal wake or the EINTR check regresses.
+pub fn run_pipe_eintr_probe(pcb: &kernel_core::process::ProcessArc) -> Result<(), &'static str> {
+    use kernel_core::signal::{send_signal_kernel_thread, SigAction, Signal};
+    let signal = Signal::SIGUSR1;
+    let pid = current_pid().ok_or("pipe probe needs a current task")?;
+    {
+        let task = pcb.lock();
+        if task.pid != pid {
+            return Err("wrong pipe reader");
+        }
+        task.sigactions.replace(
+            usize::from(signal.as_u8() - 1),
+            SigAction {
+                handler: 0x40_0000,
+                ..SigAction::default_action()
+            },
+        );
+    }
+    let before = mm::heap_class_snapshot(HeapClass::Pipe);
+    {
+        let (reader, writer) = create_pipe_with_capacity(PIPE_BUF, PipeFlags::default())
+            .map_err(|_| "could not allocate probe pipe")?;
+        let mut byte = [0u8];
+        if reader.read_with_nonblock(&mut byte, true) != Err(PipeError::WouldBlock) {
+            return Err("empty pipe did not require a wait");
+        }
+        let wait = &reader.pipe.read_wait;
+        wait.prepare_to_wait()
+            .map_err(|_| "could not arm pipe read wait")?;
+        let sent = send_signal_kernel_thread(pid, signal);
+        let ready = pcb.lock().state == kernel_core::process::ProcessState::Ready;
+        wait.cancel_wait();
+        if sent.is_err() || !ready || !wait.is_empty() {
+            return Err("SIGUSR1 failed to wake a blocked pipe reader");
+        }
+        if reader.read_with_nonblock(&mut byte, true) != Err(PipeError::Interrupted) {
+            return Err("pipe read did not report EINTR");
+        }
+        pcb.lock().pending_signals.clear(signal);
+        if writer.write(&[0xa5]) != Ok(1)
+            || reader.read_with_nonblock(&mut byte, true) != Ok(1)
+            || byte[0] != 0xa5
+        {
+            return Err("pipe unusable after EINTR");
+        }
+    }
+    if mm::heap_class_snapshot(HeapClass::Pipe) != before {
+        return Err("pipe probe retained a heap charge");
+    }
+    Ok(())
+}
+
 /// 下一个管道ID
 static NEXT_PIPE_ID: AtomicUsize = AtomicUsize::new(1);
 
