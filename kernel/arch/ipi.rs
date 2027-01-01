@@ -8,6 +8,7 @@
 //!
 //! | Vector | Type | Purpose |
 //! |--------|------|---------|
+//! | 0xF8 | MEMBARRIER | Cross-CPU barrier-only IPI (no TLB flush) |
 //! | 0xFA | PROFILE | Profiling interrupt for sampling |
 //! | 0xFB | RESCHEDULE | Request CPU to run scheduler |
 //! | 0xFC | HALT | Stop CPU (for shutdown/panic) |
@@ -58,6 +59,9 @@ pub const IPI_VECTOR_RESCHEDULE: u8 = 0xFB;
 /// power state. The target CPU should enter a halt loop.
 pub const IPI_VECTOR_HALT: u8 = 0xFC;
 
+/// IPI vector for membarrier(2) barrier-only IPI (no TLB flush, no CR3 reload).
+pub const IPI_VECTOR_MEMBARRIER: u8 = 0xF8;
+
 /// IPI vector for profiling
 ///
 /// Used by the profiler to sample CPU state. The target CPU should
@@ -98,6 +102,8 @@ pub enum IpiType {
     Halt = IPI_VECTOR_HALT,
     /// Profiling sample request
     Profile = IPI_VECTOR_PROFILE,
+    /// Barrier-only memory/core-serializing IPI for `membarrier(2)`
+    Membarrier = IPI_VECTOR_MEMBARRIER,
     /// TLB shootdown request
     TlbShootdown = IPI_VECTOR_TLB_SHOOTDOWN,
     /// Panic notification
@@ -117,6 +123,7 @@ impl IpiType {
             IPI_VECTOR_RESCHEDULE => Some(IpiType::Reschedule),
             IPI_VECTOR_HALT => Some(IpiType::Halt),
             IPI_VECTOR_PROFILE => Some(IpiType::Profile),
+            IPI_VECTOR_MEMBARRIER => Some(IpiType::Membarrier),
             IPI_VECTOR_TLB_SHOOTDOWN => Some(IpiType::TlbShootdown),
             IPI_VECTOR_PANIC => Some(IpiType::Panic),
             _ => None,
@@ -129,6 +136,7 @@ impl IpiType {
             IpiType::Reschedule => "RESCHEDULE",
             IpiType::Halt => "HALT",
             IpiType::Profile => "PROFILE",
+            IpiType::Membarrier => "MEMBARRIER",
             IpiType::TlbShootdown => "TLB_SHOOTDOWN",
             IpiType::Panic => "PANIC",
         }
@@ -152,6 +160,8 @@ pub struct IpiStats {
     pub profile_sent: u64,
     /// Number of panic IPIs sent
     pub panic_sent: u64,
+    /// Number of barrier-only membarrier IPIs sent
+    pub membarrier_sent: u64,
 }
 
 // Atomic counters for SMP-safe statistics
@@ -160,6 +170,7 @@ static STATS_TLB_SHOOTDOWN: AtomicU64 = AtomicU64::new(0);
 static STATS_HALT: AtomicU64 = AtomicU64::new(0);
 static STATS_PROFILE: AtomicU64 = AtomicU64::new(0);
 static STATS_PANIC: AtomicU64 = AtomicU64::new(0);
+static STATS_MEMBARRIER: AtomicU64 = AtomicU64::new(0);
 
 /// Get current IPI statistics
 pub fn get_stats() -> IpiStats {
@@ -169,6 +180,7 @@ pub fn get_stats() -> IpiStats {
         halt_sent: STATS_HALT.load(Ordering::Relaxed),
         profile_sent: STATS_PROFILE.load(Ordering::Relaxed),
         panic_sent: STATS_PANIC.load(Ordering::Relaxed),
+        membarrier_sent: STATS_MEMBARRIER.load(Ordering::Relaxed),
     }
 }
 
@@ -198,6 +210,7 @@ fn bump_stat(ipi_type: IpiType, count: u64) {
         IpiType::Halt => STATS_HALT.fetch_add(count, Ordering::Relaxed),
         IpiType::Profile => STATS_PROFILE.fetch_add(count, Ordering::Relaxed),
         IpiType::Panic => STATS_PANIC.fetch_add(count, Ordering::Relaxed),
+        IpiType::Membarrier => STATS_MEMBARRIER.fetch_add(count, Ordering::Relaxed),
     };
 }
 
@@ -240,7 +253,10 @@ pub fn send_ipi(target_cpu: usize, ipi_type: IpiType) {
         }
         bump_stat(ipi_type, 1);
         // C3 E1 (#90): per-target counts for /proc/schedstat.
-        if matches!(ipi_type, IpiType::Reschedule | IpiType::TlbShootdown) {
+        if matches!(
+            ipi_type,
+            IpiType::Reschedule | IpiType::TlbShootdown | IpiType::Membarrier
+        ) {
             kernel_core::process::note_ipi_sent(target_cpu);
         }
     }
@@ -380,9 +396,10 @@ pub mod lapic_regs {
 /// Registers the TLB shootdown IPI sender with the mm layer.
 /// Must be called after LAPIC is initialized but before SMP bring-up.
 pub fn init() {
-    // Register the TLB shootdown IPI sender to break circular dependency
-    // between arch (ipi) and mm (tlb_shootdown) crates
+    // Register the TLB shootdown and membarrier IPI senders to break circular
+    // dependency between arch (ipi) and mm (tlb_shootdown) crates.
     mm::tlb_shootdown::register_ipi_sender(send_tlb_shootdown_ipi);
+    mm::tlb_shootdown::register_membarrier_ipi_sender(send_membarrier_ipi);
 }
 
 /// Send a TLB shootdown IPI to a specific CPU
@@ -390,4 +407,9 @@ pub fn init() {
 /// This is the callback registered with tlb_shootdown module.
 fn send_tlb_shootdown_ipi(target_cpu: usize) {
     send_ipi(target_cpu, IpiType::TlbShootdown);
+}
+
+/// Send a barrier-only membarrier IPI to a specific CPU (no TLB flush).
+fn send_membarrier_ipi(target_cpu: usize) {
+    send_ipi(target_cpu, IpiType::Membarrier);
 }

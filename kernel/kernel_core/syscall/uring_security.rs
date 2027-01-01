@@ -1534,7 +1534,7 @@ impl IoUringOwnerCtx {
         if !self.matches_proc(&proc) {
             return Err(SyscallError::ESRCH);
         }
-        Ok(proc.rlimits[crate::process::RLIMIT_FSIZE].rlim_cur)
+        Ok(proc.effective_rlimit(crate::process::RLIMIT_FSIZE).rlim_cur)
     }
 
     /// Re-snapshot the owning process's live `user_ns` and host-mapped
@@ -22368,7 +22368,7 @@ pub(super) fn try_secretmem_ftruncate_for_process(
         (
             Arc::clone(&sm.state),
             proc.pid,
-            proc.rlimits[crate::process::RLIMIT_FSIZE].rlim_cur,
+            proc.effective_rlimit(crate::process::RLIMIT_FSIZE).rlim_cur,
         )
     };
     Some(state.ftruncate_with_rlimit(length, rlim_fsize, pid))
@@ -64510,7 +64510,9 @@ mod uring_wave4_tests {
 
         {
             let mut proc = proc_arc.lock();
-            proc.rlimits[RLIMIT_FSIZE].rlim_cur = 4096;
+            let mut fsize = proc.effective_rlimit(RLIMIT_FSIZE);
+            fsize.rlim_cur = 4096;
+            proc.set_rlimit(RLIMIT_FSIZE, fsize);
             proc.blocked |= Signal::SIGXFSZ.bit();
             proc.pending_signals.clear(Signal::SIGXFSZ);
         }
@@ -64547,7 +64549,12 @@ mod uring_wave4_tests {
         assert!(proc_arc.lock().pending_signals.is_pending(Signal::SIGXFSZ));
         assert_eq!(sm_state.size(), 2048);
 
-        proc_arc.lock().rlimits[RLIMIT_FSIZE].rlim_cur = RLIM_INFINITY;
+        {
+            let proc = proc_arc.lock();
+            let mut fsize = proc.effective_rlimit(RLIMIT_FSIZE);
+            fsize.rlim_cur = RLIM_INFINITY;
+            proc.set_rlimit(RLIMIT_FSIZE, fsize);
+        }
         let _ = proc_arc.lock().remove_fd(fd);
     }
 

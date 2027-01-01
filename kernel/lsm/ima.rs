@@ -194,6 +194,10 @@ impl LsmPolicy for StackedLsmPolicy {
         self.eval_all(|p| p.task_setresuid(task, ruid, euid, suid))
     }
 
+    fn task_setresgid(&self, task: &ProcessCtx, rgid: u32, egid: u32, sgid: u32) -> LsmResult {
+        self.eval_all(|p| p.task_setresgid(task, rgid, egid, sgid))
+    }
+
     fn task_setgroups(&self, task: &ProcessCtx, groups: &[u32]) -> LsmResult {
         self.eval_all(|p| p.task_setgroups(task, groups))
     }
@@ -212,6 +216,16 @@ impl LsmPolicy for StackedLsmPolicy {
 
     fn task_cap_modify(&self, task: &ProcessCtx, cap_id: CapId, op: u32) -> LsmResult {
         self.eval_all(|p| p.task_cap_modify(task, cap_id, op))
+    }
+
+    fn task_capset(
+        &self,
+        task: &ProcessCtx,
+        effective: u64,
+        permitted: u64,
+        inheritable: u64,
+    ) -> LsmResult {
+        self.eval_all(|p| p.task_capset(task, effective, permitted, inheritable))
     }
 
     fn task_set_self_attr(

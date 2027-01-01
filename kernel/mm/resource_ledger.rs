@@ -241,6 +241,8 @@ pub enum ResourceClass {
     SignalPending,
     RlimitNproc,
     PerfSampler,
+    PosixTimer,
+    RealItimer,
     Ext2DirtyPages,
     Ext2MappingBytes,
     Custom(&'static str),

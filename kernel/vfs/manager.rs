@@ -3438,7 +3438,8 @@ fn vfs_truncate_with_context(
             Ok((
                 file.clone(),
                 proc.pid,
-                proc.rlimits[kernel_core::process::RLIMIT_FSIZE].rlim_cur,
+                proc.effective_rlimit(kernel_core::process::RLIMIT_FSIZE)
+                    .rlim_cur,
             ))
         })
         .ok_or(SyscallError::ESRCH)??;
@@ -4340,7 +4341,8 @@ fn vfs_fallocate_callback(fd: i32, mode: i32, offset: u64, len: u64) -> Result<(
             Ok((
                 file.clone(),
                 proc.pid,
-                proc.rlimits[kernel_core::process::RLIMIT_FSIZE].rlim_cur,
+                proc.effective_rlimit(kernel_core::process::RLIMIT_FSIZE)
+                    .rlim_cur,
             ))
         })
         .ok_or(SyscallError::ESRCH)??;
@@ -4998,7 +5000,13 @@ mod manager_tests {
         let has_sig = || proc_arc.lock().pending_signals.is_pending(Signal::SIGXFSZ);
 
         // Set RLIMIT_FSIZE = 4096.
-        proc_arc.lock().rlimits[RLIMIT_FSIZE].rlim_cur = 4096;
+        let set_fsize = |limit: u64| {
+            let proc = proc_arc.lock();
+            let mut rlim = proc.effective_rlimit(RLIMIT_FSIZE);
+            rlim.rlim_cur = limit;
+            proc.set_rlimit(RLIMIT_FSIZE, rlim);
+        };
+        set_fsize(4096);
 
         // 1. Direct write straddling limit returns 4096; next write raises SIGXFSZ + EFBIG.
         clear_sig();
@@ -5048,7 +5056,7 @@ mod manager_tests {
 
         // 5. Lowering limit below current size still allows shrinking via ftruncate,
         //    while path-based `truncate("/f", ...)` growing past limit returns FileTooBig + SIGXFSZ.
-        proc_arc.lock().rlimits[RLIMIT_FSIZE].rlim_cur = 1024;
+        set_fsize(1024);
         clear_sig();
         assert_eq!(vfs_truncate_callback(fd, 1500), Ok(()));
         assert!(!has_sig());
@@ -5064,7 +5072,7 @@ mod manager_tests {
         assert!(!has_sig());
         assert_eq!(inode.stat().unwrap().size, 512);
 
-        proc_arc.lock().rlimits[RLIMIT_FSIZE].rlim_cur = RLIM_INFINITY;
+        set_fsize(RLIM_INFINITY);
         let _ = proc_arc.lock().remove_fd(fd);
     }
 
@@ -5141,7 +5149,13 @@ mod manager_tests {
         let append_direct = append_fd_obj.direct_rw_arm().unwrap();
 
         proc_arc.lock().blocked |= Signal::SIGXFSZ.bit();
-        proc_arc.lock().rlimits[RLIMIT_FSIZE].rlim_cur = 4096;
+        let set_fsize = |limit: u64| {
+            let proc = proc_arc.lock();
+            let mut rlim = proc.effective_rlimit(RLIMIT_FSIZE);
+            rlim.rlim_cur = limit;
+            proc.set_rlimit(RLIMIT_FSIZE, rlim);
+        };
+        set_fsize(4096);
         let clear_sig = || {
             proc_arc.lock().pending_signals.clear(Signal::SIGXFSZ);
         };
@@ -5224,6 +5238,6 @@ mod manager_tests {
         );
         assert!(has_sig());
 
-        proc_arc.lock().rlimits[RLIMIT_FSIZE].rlim_cur = RLIM_INFINITY;
+        set_fsize(RLIM_INFINITY);
     }
 }

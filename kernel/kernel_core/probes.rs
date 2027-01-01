@@ -2816,7 +2816,7 @@ fn map_uprobe_xol(
                 .vm_charged_bytes
                 .saturating_add(mm.elf_charged_bytes)
                 .saturating_add(4096)
-                > proc.rlimits[process::RLIMIT_AS].rlim_cur
+                > proc.effective_rlimit(process::RLIMIT_AS).rlim_cur
         {
             return Err(SyscallError::ENOMEM);
         }

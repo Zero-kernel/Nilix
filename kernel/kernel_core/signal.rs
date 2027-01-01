@@ -4494,10 +4494,13 @@ fn rt_signal_send_rlimit_policy_standard_coalescing_kill_fallback_and_sig_ign_di
             c.suid = uid;
             c.fsuid = uid;
         });
-        proc.rlimits[process::RLIMIT_SIGPENDING] = process::RLimit {
-            rlim_cur: 2,
-            rlim_max: 2,
-        };
+        proc.set_rlimit(
+            process::RLIMIT_SIGPENDING,
+            process::RLimit {
+                rlim_cur: 2,
+                rlim_max: 2,
+            },
+        );
         proc.blocked = sig34.bit() | sig35.bit() | sig36.bit() | sigusr1.bit();
     }
 
@@ -4767,10 +4770,13 @@ fn signalfd_si_timer_si_mesg_wire_layout_and_batch_efault_fifo_charge_rollback()
             c.uid = uid;
             c.euid = uid;
         });
-        proc.rlimits[process::RLIMIT_SIGPENDING] = process::RLimit {
-            rlim_cur: 8,
-            rlim_max: 8,
-        };
+        proc.set_rlimit(
+            process::RLIMIT_SIGPENDING,
+            process::RLimit {
+                rlim_cur: 8,
+                rlim_max: 8,
+            },
+        );
         proc.blocked = sig35.bit();
         for v in [1u64, 2, 3, 4] {
             let si = SigInfo {

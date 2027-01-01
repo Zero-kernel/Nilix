@@ -15831,7 +15831,13 @@ mod vfs_abi_tests {
         // 1. Classic regression test from issue #444:
         //    RLIMIT_FSIZE = 4096 -> write(8192) returns 4096 (no SIGXFSZ),
         //    next write returns EFBIG with SIGXFSZ pending.
-        proc_arc.lock().rlimits[RLIMIT_FSIZE].rlim_cur = 4096;
+        let set_fsize = |limit: u64| {
+            let proc = proc_arc.lock();
+            let mut rlim = proc.effective_rlimit(RLIMIT_FSIZE);
+            rlim.rlim_cur = limit;
+            proc.set_rlimit(RLIMIT_FSIZE, rlim);
+        };
+        set_fsize(4096);
         clear_sigxfsz();
         let (w_st, w_file) = make_reg(601, Vec::new(), true);
         let w_fd = proc_arc.lock().allocate_fd(w_file).unwrap();
@@ -15871,7 +15877,7 @@ mod vfs_abi_tests {
 
         // 2. Multi-chunk boundary case: RLIMIT_FSIZE == 32768 (exact WRITE_CHUNK_BYTES),
         //    write(96 KiB) and pwrite(0, 96 KiB) must return 32768 WITHOUT spurious SIGXFSZ.
-        proc_arc.lock().rlimits[RLIMIT_FSIZE].rlim_cur = 32 * 1024;
+        set_fsize(32 * 1024);
         clear_sigxfsz();
         let (w32_st, w32_file) = make_reg(602, Vec::new(), true);
         let w32_fd = proc_arc.lock().allocate_fd(w32_file).unwrap();
@@ -15914,7 +15920,7 @@ mod vfs_abi_tests {
         let _ = proc_arc.lock().remove_fd(w32_fd);
 
         // 3. writev, pwrite64, pwritev2 enforce RLIMIT_FSIZE
-        proc_arc.lock().rlimits[RLIMIT_FSIZE].rlim_cur = 4096;
+        set_fsize(4096);
         clear_sigxfsz();
         let (wv_st, wv_file) = make_reg(603, Vec::new(), true);
         let wv_fd = proc_arc.lock().allocate_fd(wv_file).unwrap();
@@ -16173,7 +16179,7 @@ mod vfs_abi_tests {
         // 10. Pseudo-filesystem regular files (`enforces_rlimit_fsize() == false`)
         //     remain writable even when `RLIMIT_FSIZE == 0` (e.g. `/proc/<pid>/mem`).
         clear_sigxfsz();
-        proc_arc.lock().rlimits[RLIMIT_FSIZE].rlim_cur = 0;
+        set_fsize(0);
         struct PseudoRegDirect(Arc<spin::Mutex<MemRwState>>);
         impl crate::poll::DirectRwInline for PseudoRegDirect {
             fn read_with_commit(
@@ -16236,7 +16242,7 @@ mod vfs_abi_tests {
         // 11. Multi-chunk continuation write hitting RLIMIT_FSIZE after partial
         //     progress returns `Ok(partial)` WITHOUT delivering `SIGXFSZ`.
         clear_sigxfsz();
-        proc_arc.lock().rlimits[RLIMIT_FSIZE].rlim_cur = 96 * 1024;
+        set_fsize(96 * 1024);
         struct ChunkLimitDirect(Arc<spin::Mutex<MemRwState>>);
         impl crate::poll::DirectRwInline for ChunkLimitDirect {
             fn read_with_commit(
@@ -16317,6 +16323,6 @@ mod vfs_abi_tests {
         );
 
         // Restore RLIMIT_FSIZE to RLIM_INFINITY cleanly.
-        proc_arc.lock().rlimits[RLIMIT_FSIZE].rlim_cur = crate::process::RLIM_INFINITY;
+        set_fsize(crate::process::RLIM_INFINITY);
     }
 }

@@ -7348,18 +7348,25 @@ const _: () = assert!(core::mem::size_of::<RLimit>() == 16);
 
 /// "No limit" sentinel (RLIM64_INFINITY).
 pub const RLIM_INFINITY: u64 = u64::MAX;
+/// Per-address-space `membarrier(2)` bit indicating `MEMBARRIER_CMD_REGISTER_GLOBAL_EXPEDITED`
+/// has been completed on this `MmState`.
+pub const MEMBARRIER_STATE_GLOBAL_EXPEDITED_READY: u8 = 1 << 2;
+
 /// Number of resource-limit slots (Linux RLIMIT_NLIMITS = 16).
 pub const RLIMIT_NLIMITS: usize = 16;
 
 // Linux x86-64 resource indices (the ones referenced by name; the array spans 0..16).
+pub const RLIMIT_CPU: usize = 0;
 pub const RLIMIT_FSIZE: usize = 1;
 pub const RLIMIT_DATA: usize = 2;
 pub const RLIMIT_STACK: usize = 3;
 pub const RLIMIT_CORE: usize = 4;
+pub const RLIMIT_RSS: usize = 5;
 pub const RLIMIT_NPROC: usize = 6;
 pub const RLIMIT_NOFILE: usize = 7;
 pub const RLIMIT_MEMLOCK: usize = 8;
 pub const RLIMIT_AS: usize = 9;
+pub const RLIMIT_LOCKS: usize = 10;
 pub const RLIMIT_SIGPENDING: usize = 11;
 pub const RLIMIT_MSGQUEUE: usize = 12;
 pub const RLIMIT_NICE: usize = 13;
@@ -9515,6 +9522,55 @@ static ACCT_GROUP_SLOTS: [AcctGroupAtomics; PROCESS_ARC_CHARGE_SLOTS] =
 static NPROC_GROUP_SLOTS: [Mutex<GroupNprocState>; PROCESS_ARC_CHARGE_SLOTS] =
     [const { Mutex::new(GroupNprocState::const_empty()) }; PROCESS_ARC_CHARGE_SLOTS];
 
+/// Per-thread-group POSIX resource limits (`[RLimit; RLIMIT_NLIMITS]`) stored
+/// out-of-line in `.bss` indexed by `JobSlot(u16)` so `ThreadGroup` (`<= 168 B`)
+/// and `Process` (`<= 3776 B`) remain within boot budgets while every POSIX
+/// resource limit is shared across `CLONE_THREAD` siblings (`kc-syscall-core-9`).
+///
+/// Pure leaf spinlock (never acquires another lock or allocates/drops `Arc`s).
+/// `RLIMIT_NPROC` remains authoritative in `NPROC_GROUP_SLOTS` (for atomic
+/// `limit_epoch` + `PF_NPROC_EXCEEDED` coordination) and is mirrored here on
+/// write / substituted on read.
+#[derive(Clone, Copy)]
+struct GroupRlimits {
+    limits: [RLimit; RLIMIT_NLIMITS],
+}
+
+impl GroupRlimits {
+    /// All-zero representation ensures `.bss` placement (0 bytes in `.data`).
+    const EMPTY: Self = Self {
+        limits: [RLimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        }; RLIMIT_NLIMITS],
+    };
+
+    #[inline]
+    fn reset_defaults(&mut self) {
+        // SAFETY: `&mut self.limits` is valid, aligned, writable storage.
+        unsafe {
+            init_default_rlimits_in_place(&mut self.limits as *mut _);
+        }
+    }
+}
+
+static RLIMIT_GROUP_SLOTS: [Mutex<GroupRlimits>; PROCESS_ARC_CHARGE_SLOTS] =
+    [const { Mutex::new(GroupRlimits::EMPTY) }; PROCESS_ARC_CHARGE_SLOTS];
+
+/// Zero-allocation snapshot of a thread group's tracked member PIDs (backed by
+/// `TG_MEMBER_INDEX`).
+pub(crate) enum MemberPidSnapshot {
+    /// Complete sorted list of up to 16 member PIDs (no heap allocation).
+    Inline { pids: [ProcessId; 16], len: usize },
+    /// Complete list exists but exceeds inline capacity; caller should reserve
+    /// a heap buffer of at least `usize` outside locks and call
+    /// [`ThreadGroup::copy_member_pids_into`].
+    NeedHeap(usize),
+    /// Tracked list is incomplete (legacy/test `join_locked()` or out-of-range
+    /// PID); caller should fall back to scanning `PROCESS_TABLE.read()`.
+    Incomplete,
+}
+
 /// Per-PCB extended exact-execution accounting state (`#460`) stored out-of-line
 /// in `.bss` indexed by each live PCB's uniquely owned `ExecAcctSlot(u16)` so
 /// `size_of::<Process>()` stays strictly within the 3,776-byte `CoreProcess` PCB
@@ -10466,6 +10522,49 @@ impl TgMemberIndex {
             (p as usize) < TG_MEMBER_PID_SLOTS && self.nodes[p as usize].slot_plus1 == encoded
         })
     }
+
+    /// Snapshot up to 16 member PIDs of `slot` without allocating. Callers sort
+    /// the returned inline slice outside the IRQ-safe leaf lock.
+    fn snapshot_inline(&self, slot: u16) -> MemberPidSnapshot {
+        let head = self.heads[slot as usize];
+        let len = head.len as usize;
+        if head.incomplete || len == 0 {
+            return MemberPidSnapshot::Incomplete;
+        }
+        if len > 16 {
+            return MemberPidSnapshot::NeedHeap(len);
+        }
+        let mut pids = [0usize; 16];
+        let mut written = 0usize;
+        let mut cur = head.head;
+        while cur != TG_MEMBER_NONE && written < len {
+            pids[written] = cur as ProcessId;
+            written += 1;
+            cur = self.nodes[cur as usize].next;
+        }
+        if cur != TG_MEMBER_NONE || written != len {
+            return MemberPidSnapshot::Incomplete;
+        }
+        MemberPidSnapshot::Inline { pids, len }
+    }
+
+    /// Copy all member PIDs of `slot` into a pre-reserved `out` buffer without
+    /// allocating under the leaf lock. Callers sort `out` outside the lock.
+    fn copy_all_into(&self, slot: u16, out: &mut Vec<ProcessId>) -> bool {
+        out.clear();
+        let head = self.heads[slot as usize];
+        let len = head.len as usize;
+        if head.incomplete || len == 0 || len > out.capacity() {
+            return false;
+        }
+        let mut cur = head.head;
+        while cur != TG_MEMBER_NONE && out.len() < len {
+            // lint-fallible: PREALLOCATED(checked len <= out.capacity() above)
+            out.push(cur as ProcessId);
+            cur = self.nodes[cur as usize].next;
+        }
+        cur == TG_MEMBER_NONE && out.len() == len
+    }
 }
 
 /// Independent leaf lock (never acquire `PROCESS_TABLE`, `Process`,
@@ -10679,6 +10778,7 @@ impl JobSlot {
             if let Some(slot) = slot {
                 slot.acct().reset(time::current_timestamp_ms());
                 slot.clear_namespace_ids();
+                slot.reset_rlimits_defaults();
                 with_irq_safe_lock(&TG_MEMBER_INDEX, |idx| idx.reset_slot(slot.0));
                 with_irq_safe_lock(&PGRP_INDEX, |pgrp| pgrp.clear_slot(slot.0));
                 let fresh = GroupNprocState::default_new();
@@ -10700,6 +10800,16 @@ impl JobSlot {
     #[inline]
     fn nproc(&self) -> &Mutex<GroupNprocState> {
         &NPROC_GROUP_SLOTS[self.0 as usize]
+    }
+
+    #[inline]
+    fn rlimits(&self) -> &Mutex<GroupRlimits> {
+        &RLIMIT_GROUP_SLOTS[self.0 as usize]
+    }
+
+    #[inline]
+    fn reset_rlimits_defaults(&self) {
+        self.rlimits().lock().reset_defaults();
     }
 
     #[inline]
@@ -10726,6 +10836,7 @@ impl Drop for JobSlot {
         let index = self.0 as usize;
         ACCT_GROUP_SLOTS[index].reset(0);
         self.clear_namespace_ids();
+        *RLIMIT_GROUP_SLOTS[index].lock() = GroupRlimits::EMPTY;
         with_irq_safe_lock(&TG_MEMBER_INDEX, |idx| idx.reset_slot(self.0));
         with_irq_safe_lock(&PGRP_INDEX, |pgrp| pgrp.clear_slot(self.0));
         let old = with_nproc_irq_disabled(|| {
@@ -11116,6 +11227,7 @@ impl ThreadGroup {
         self.children_maxrss_kb.store(0, Ordering::Release);
         self.exit_maxrss_kb.store(0, Ordering::Release);
         self.job.acct().reset(time::current_timestamp_ms());
+        self.job.reset_rlimits_defaults();
         self.disarm_cpu_itimers();
         self.reset_nproc_for_recycle();
     }
@@ -12556,6 +12668,28 @@ impl ThreadGroup {
         (previous - 1) as usize
     }
 
+    /// Zero-allocation sorted snapshot of this thread group's tracked member
+    /// PIDs backed by `TG_MEMBER_INDEX` (`kc-syscall-core-7`). Safe to call
+    /// while holding `PROCESS_TABLE.read()`.
+    pub(crate) fn try_snapshot_member_pids_inline(&self) -> MemberPidSnapshot {
+        let mut snap = with_irq_safe_lock(&TG_MEMBER_INDEX, |idx| idx.snapshot_inline(self.job.0));
+        if let MemberPidSnapshot::Inline { ref mut pids, len } = snap {
+            pids[..len].sort_unstable();
+        }
+        snap
+    }
+
+    /// Copy all tracked member PIDs into a pre-reserved `out` buffer in
+    /// ascending PID order without allocating under `TG_MEMBER_INDEX`. Returns
+    /// `false` if the tracked list is incomplete or grew past `out.capacity()`.
+    pub(crate) fn copy_member_pids_into(&self, out: &mut Vec<ProcessId>) -> bool {
+        let ok = with_irq_safe_lock(&TG_MEMBER_INDEX, |idx| idx.copy_all_into(self.job.0, out));
+        if ok {
+            out.sort_unstable();
+        }
+        ok
+    }
+
     /// Visit members of this thread group in `table` in O(|group|) time using
     /// `TG_MEMBER_INDEX`, falling back to a full `table` scan if the list was
     /// marked incomplete (out-of-range/PID-less call) or if the observed member
@@ -12637,7 +12771,6 @@ impl ThreadGroup {
             }
         }
     }
-
     /// Claim the single report of this group's exit and bind it to `target_ppid`.
     /// Caller holds `PROCESS_TABLE`.
     fn claim_parent_notification(&self, target_ppid: ProcessId) -> bool {
@@ -13329,14 +13462,6 @@ pub struct Process {
 
     /// This task's owner share of `files` was already released by teardown.
     files_released: bool,
-
-    /// POSIX resource limits (getrlimit/setrlimit/prlimit64).
-    ///
-    /// PER-TASK storage (a documented M0 DIVERGENCE from Linux, which shares one
-    /// rlimit set per thread group). Inherited by COPY on both fork and clone.
-    /// `RLIMIT_NPROC` is enforced on fork/clone/execve via `ThreadGroup::nproc`
-    /// and `task_nproc`; other limits remain subsystem-specific or advisory.
-    pub rlimits: [RLimit; RLIMIT_NLIMITS],
 
     /// Per-task `RLIMIT_NPROC` charge ownership and lazy `PF_NPROC_EXCEEDED`
     /// state (`#450`), split across two compact scalar fields so rustc packs
@@ -14749,7 +14874,6 @@ impl Process {
                 mm: _,
                 files: _,
                 files_released: _,
-                rlimits: _,
                 nproc_data: _,
                 nproc_flags: _,
                 cap_table: _,
@@ -14971,7 +15095,6 @@ impl Process {
         addr_of_mut!((*dst).mm).write(mm);
         addr_of_mut!((*dst).files).write(files);
         addr_of_mut!((*dst).files_released).write(false);
-        init_default_rlimits_in_place(addr_of_mut!((*dst).rlimits)); // POSIX resource limits
         addr_of_mut!((*dst).nproc_data).write(0);
         addr_of_mut!((*dst).nproc_flags).write(NPROC_KIND_UNCHARGED | PROC_FLAG_MM_USER_COUNTED);
 
@@ -15861,7 +15984,9 @@ impl Process {
     /// Exclusive numeric bound for new descriptors. Existing/inherited entries
     /// above a lowered soft limit remain usable; reserved commit is infallible.
     pub fn effective_fd_limit(&self) -> i32 {
-        self.rlimits[RLIMIT_NOFILE].rlim_cur.min(MAX_FD as u64) as i32
+        self.effective_rlimit(RLIMIT_NOFILE)
+            .rlim_cur
+            .min(MAX_FD as u64) as i32
     }
 
     fn next_available_fd_from(&self, min_fd: i32) -> Option<i32> {
@@ -17040,6 +17165,23 @@ impl Process {
         exec_loading_space_for_pid(self.pid)
     }
 
+    /// Sample `(global_expedited_registered, reg_epoch)` lock-free for
+    /// `execute_switch` to publish per-CPU `GLOBAL_EXPEDITED` targeting state
+    /// after `track_cr3_switch` without blocking under `IF=0`.
+    ///
+    /// Fails closed to `true` if `self.mm` is momentarily contended.
+    #[inline]
+    pub fn membarrier_global_registered_hint(&self) -> (bool, u64) {
+        let epoch = mm::tlb_shootdown::membarrier_global_reg_epoch();
+        let in_flight = mm::tlb_shootdown::membarrier_global_reg_in_flight();
+        let registered = in_flight
+            || match self.mm.try_lock() {
+                Some(mm) => (mm.membarrier_state & MEMBARRIER_STATE_GLOBAL_EXPEDITED_READY) != 0,
+                None => true,
+            };
+        (registered, epoch)
+    }
+
     /// Effective `(kernel_cr3, user_cr3, single_mm)` for scheduler context
     /// switches. While `exec_from_bytes` is populating `exec_loading_space`
     /// prior to commit/rollback, rescheduling must save and restore that
@@ -17500,7 +17642,7 @@ impl Process {
     /// Current soft `RLIMIT_SIGPENDING` ceiling for this task.
     #[inline]
     pub(crate) fn sigpending_rlim_cur(&self) -> u64 {
-        self.rlimits[RLIMIT_SIGPENDING].rlim_cur
+        self.effective_rlimit(RLIMIT_SIGPENDING).rlim_cur
     }
 
     /// G7: make sure this task holds `signal` in its own set before acting
@@ -19319,10 +19461,10 @@ fn try_recycle_reaped_pcb(
             } else {
                 proc.thread_group.reset_for_recycle();
                 proc.name.clear();
-                // Scrub CPU/FPU register state and rlimits off the fork critical path.
+                // Scrub CPU/FPU register state off the fork critical path.
+                // Shared thread-group rlimits were reset in `reset_for_recycle()`.
                 unsafe {
                     Context::init_in_place(&mut proc.context as *mut Context);
-                    init_default_rlimits_in_place(&mut proc.rlimits as *mut _);
                 }
                 proc.fpu_used = false;
                 // Detach non-root namespaces so container namespaces are never pinned,
@@ -19610,7 +19752,6 @@ fn try_pop_recycled_pcb_for_fork(
                 mm: _,
                 files: _,
                 files_released: _,
-                rlimits: _,
                 nproc_data: _,
                 nproc_flags: _,
                 cap_table: _,
@@ -23410,8 +23551,14 @@ pub fn take_exec_handoff(process: &ProcessArc) -> Option<TakenExecHandoff> {
         }
         let old_rt_sigqueue = core::mem::replace(&mut proc.rt_sigqueue, thread.rt_sigqueue);
         proc.debug_regs = None;
-        proc.rlimits = thread.rlimits;
-        proc.rlimits[RLIMIT_NPROC] = proc.thread_group.rlimit_nproc();
+        // Read `RLIMIT_NPROC` strictly BEFORE locking `RLIMIT_GROUP_SLOTS` so
+        // `RLIMIT_GROUP_SLOTS` remains a pure leaf lock (never nested over `NPROC_GROUP_SLOTS`).
+        let live_nproc = proc.thread_group.rlimit_nproc();
+        {
+            let mut tg_rlimits = proc.thread_group.job.rlimits().lock();
+            tg_rlimits.limits = thread.rlimits;
+            tg_rlimits.limits[RLIMIT_NPROC] = live_nproc;
+        }
         proc.set_nproc_handoff_state_locked(thread.nproc_observed_epoch, thread.nproc_exceeded);
         let kick = proc.allowed_cpus != thread.allowed_cpus;
         proc.allowed_cpus = thread.allowed_cpus;
@@ -23854,7 +24001,7 @@ pub struct SyscallEntryFastCache {
     pub is_root_user_ns: bool,
     /// True iff `credentials.supplementary_groups.is_empty()`.
     pub groups_empty: bool,
-    /// True iff `!user_ns.is_setgroups_denied()`.
+    /// True iff `user_ns.is_setgroups_allowed()`.
     pub setgroups_allowed: bool,
     /// True iff `credentials.fsuid == credentials.euid`.
     pub fsuid_eq_euid: bool,
@@ -25265,7 +25412,8 @@ pub fn current_rlimit_fsize() -> u64 {
     let Some(pid) = current_pid() else {
         return RLIM_INFINITY;
     };
-    with_process_ref(pid, |p| p.lock().rlimits[RLIMIT_FSIZE].rlim_cur).unwrap_or(RLIM_INFINITY)
+    with_process_ref(pid, |p| p.lock().effective_rlimit(RLIMIT_FSIZE).rlim_cur)
+        .unwrap_or(RLIM_INFINITY)
 }
 
 /// Deliver synchronous thread-directed `SIGXFSZ` to `pid`.
@@ -25790,7 +25938,7 @@ pub fn syscall_entry_prepare(
                     c.cap_permitted,
                     c.cap_inheritable,
                     c.supplementary_groups.is_empty(),
-                    !proc.user_ns.is_setgroups_denied(),
+                    proc.user_ns.is_setgroups_allowed(),
                     fsuid == euid && c.dac_origins.uid().fs_matches_effective(),
                     fsgid == egid && c.dac_origins.gid().fs_matches_effective(),
                 )),
@@ -25872,7 +26020,7 @@ pub fn syscall_entry_prepare(
             ) if ntgid != 0 && ntid != 0 => {
                 let own_ppid = proc.ppid;
                 let owning_ns = crate::pid_namespace::owning_namespace(&proc.pid_ns_chain);
-                let rl_nofile = proc.rlimits[RLIMIT_NOFILE];
+                let rl_nofile = proc.effective_rlimit(RLIMIT_NOFILE);
                 let (rlim_nofile_cur, rlim_nofile_max) = if rl_nofile.rlim_cur < u32::MAX as u64
                     && rl_nofile.rlim_max < u32::MAX as u64
                 {
@@ -25914,7 +26062,7 @@ pub fn syscall_entry_prepare(
                             | (((proc.numa_mempolicy & 0xff) as u64) << 32)
                             | (encoded_ipc << 40)
                     },
-                    rlim_fsize_cur: proc.rlimits[RLIMIT_FSIZE].rlim_cur,
+                    rlim_fsize_cur: proc.effective_rlimit(RLIMIT_FSIZE).rlim_cur,
                 };
                 let is_root_user_ns = proc.user_ns.is_root();
                 let has_chown = (cap_effective & (1u64 << CAP_CHOWN)) != 0;
@@ -29529,6 +29677,83 @@ impl ThreadGroup {
                 state.limit_epoch = state.limit_epoch.wrapping_add(1);
             }
         });
+        self.job.rlimits().lock().limits[RLIMIT_NPROC] = new_rlimit;
+    }
+
+    /// Read the authoritative thread-group-shared POSIX resource limit for
+    /// `resource` (`kc-syscall-core-9`).
+    #[inline]
+    pub fn rlimit(&self, resource: usize) -> RLimit {
+        if resource == RLIMIT_NPROC {
+            self.rlimit_nproc()
+        } else {
+            self.job.rlimits().lock().limits[resource]
+        }
+    }
+
+    /// Non-blocking try-read of `resource` safe to call from `#PF` (`IF=0`),
+    /// returning `None` on lock contention so callers can retry outside `#PF`.
+    #[inline]
+    pub fn try_rlimit(&self, resource: usize) -> Option<RLimit> {
+        if resource == RLIMIT_NPROC {
+            with_nproc_irq_disabled(|| self.nproc().try_lock().map(|s| s.rlimit_nproc))
+        } else {
+            self.job.rlimits().try_lock().map(|s| s.limits[resource])
+        }
+    }
+
+    /// Snapshot all thread-group-shared POSIX resource limits with the
+    /// authoritative `RLIMIT_NPROC` pair installed in slot `RLIMIT_NPROC`.
+    #[inline]
+    pub fn rlimits(&self) -> [RLimit; RLIMIT_NLIMITS] {
+        let mut limits = self.job.rlimits().lock().limits;
+        limits[RLIMIT_NPROC] = self.rlimit_nproc();
+        limits
+    }
+
+    /// Unconditionally install a single thread-group-shared POSIX resource
+    /// limit (`kc-syscall-core-9`).
+    #[inline]
+    pub fn set_rlimit(&self, resource: usize, new_rlimit: RLimit) {
+        if resource == RLIMIT_NPROC {
+            self.set_rlimit_nproc(new_rlimit);
+        } else {
+            self.job.rlimits().lock().limits[resource] = new_rlimit;
+        }
+        self.bump_slow_event_seq();
+    }
+
+    /// Copy an entire POSIX resource-limit array into this thread group (used
+    /// on fork/non-`CLONE_THREAD` clone inheritance).
+    #[inline]
+    pub fn set_rlimits(&self, limits: [RLimit; RLIMIT_NLIMITS]) {
+        self.job.rlimits().lock().limits = limits;
+        self.set_rlimit_nproc(limits[RLIMIT_NPROC]);
+    }
+
+    /// Atomically validate and install a non-`RLIMIT_NPROC` shared POSIX
+    /// resource limit under the thread group's `RLIMIT_GROUP_SLOTS` leaf lock.
+    /// Returns `Ok((old, changed))`.
+    pub(crate) fn try_update_rlimit(
+        &self,
+        resource: usize,
+        new_rlimit: RLimit,
+        can_raise_max: bool,
+    ) -> Result<(RLimit, bool), crate::syscall::SyscallError> {
+        debug_assert!(resource < RLIMIT_NLIMITS && resource != RLIMIT_NPROC);
+        let mut state = self.job.rlimits().lock();
+        let old = state.limits[resource];
+        if new_rlimit.rlim_cur > new_rlimit.rlim_max {
+            return Err(crate::syscall::SyscallError::EINVAL);
+        }
+        if new_rlimit.rlim_max > old.rlim_max && !can_raise_max {
+            return Err(crate::syscall::SyscallError::EPERM);
+        }
+        let changed = new_rlimit.rlim_cur != old.rlim_cur || new_rlimit.rlim_max != old.rlim_max;
+        if changed {
+            state.limits[resource] = new_rlimit;
+        }
+        Ok((old, changed))
     }
 
     #[inline]
@@ -29678,26 +29903,32 @@ impl Process {
         }
     }
 
-    /// Read the authoritative POSIX resource limit for `resource`, routing
-    /// `RLIMIT_NPROC` through the shared `ThreadGroup::nproc` state so every
-    /// reader (`getrlimit`, `prlimit64`, `/proc/<pid>/limits`) sees the same
-    /// thread-group-wide limit pair immediately after any sibling update.
+    /// Read the authoritative POSIX resource limit for `resource` from this
+    /// task's shared `ThreadGroup` so every reader (`getrlimit`, `prlimit64`,
+    /// `/proc/<pid>/limits`, `RLIMIT_NOFILE`, `RLIMIT_AS`, `RLIMIT_FSIZE`,
+    /// `RLIMIT_NPROC`, etc.) immediately observes sibling updates.
     #[inline]
     pub fn effective_rlimit(&self, resource: usize) -> RLimit {
-        if resource == RLIMIT_NPROC {
-            self.thread_group.rlimit_nproc()
-        } else {
-            self.rlimits[resource]
-        }
+        self.thread_group.rlimit(resource)
     }
 
-    /// Snapshot all POSIX resource limits with the authoritative shared
-    /// `RLIMIT_NPROC` substituted in slot `RLIMIT_NPROC`.
+    /// Non-blocking try-read of the thread-group-shared resource limit for `#PF`.
+    #[inline]
+    pub fn try_effective_rlimit(&self, resource: usize) -> Option<RLimit> {
+        self.thread_group.try_rlimit(resource)
+    }
+
+    /// Snapshot all thread-group-shared POSIX resource limits.
     #[inline]
     pub fn effective_rlimits(&self) -> [RLimit; RLIMIT_NLIMITS] {
-        let mut limits = self.rlimits;
-        limits[RLIMIT_NPROC] = self.thread_group.rlimit_nproc();
-        limits
+        self.thread_group.rlimits()
+    }
+
+    /// Update a single thread-group-shared POSIX resource limit and invalidate
+    /// sibling syscall fast caches.
+    #[inline]
+    pub fn set_rlimit(&self, resource: usize, new_rlimit: RLimit) {
+        self.thread_group.set_rlimit(resource, new_rlimit);
     }
 
     /// Revalidate an attached `CLONE_THREAD` child PCB (`NPROC_KIND_PENDING_GROUP`)
@@ -29789,9 +30020,8 @@ impl Process {
 
     /// Atomically read, validate, materialize lazy `PF_NPROC_EXCEEDED`, and
     /// install the thread-group-shared `RLIMIT_NPROC` limit pair under ONE
-    /// `self.thread_group.nproc` critical section (mirroring it in
-    /// `self.rlimits[RLIMIT_NPROC]`) without cloning or dropping any `Arc` inside
-    /// IRQ exclusion.
+    /// `self.thread_group.nproc` critical section without cloning or dropping
+    /// any `Arc` inside IRQ exclusion.
     ///
     /// Returns `Ok((old_limit, changed))` so concurrent sibling `prlimit64` /
     /// `setrlimit` updates are strictly serialized and never validate against a
@@ -29802,10 +30032,9 @@ impl Process {
         can_raise_max: bool,
     ) -> Result<(RLimit, bool), crate::syscall::SyscallError> {
         let nproc_lock = self.thread_group.nproc();
-        let rlimits = &mut self.rlimits;
         let nproc_flags = &mut self.nproc_flags;
         let nproc_data = &mut self.nproc_data;
-        with_nproc_irq_disabled(|| {
+        let res = with_nproc_irq_disabled(|| {
             let mut state = nproc_lock.lock();
             let old = state.rlimit_nproc;
             if new_rlimit.rlim_cur > new_rlimit.rlim_max {
@@ -29831,9 +30060,12 @@ impl Process {
                 state.rlimit_nproc = new_rlimit;
                 state.limit_epoch = state.limit_epoch.wrapping_add(1);
             }
-            rlimits[RLIMIT_NPROC] = state.rlimit_nproc;
             Ok((old, changed))
-        })
+        });
+        if let Ok((_, true)) = res {
+            self.thread_group.job.rlimits().lock().limits[RLIMIT_NPROC] = new_rlimit;
+        }
+        res
     }
 
     /// Test-only unconditional helper to install `RLIMIT_NPROC` and materialize
@@ -31003,7 +31235,9 @@ mod standard_fd_tests {
     fn nofile_bounds_numbers_and_preserves_existing_entries() {
         let mut process = fixture();
         process.initialize_standard_fds().unwrap();
-        process.rlimits[RLIMIT_NOFILE].rlim_cur = 2;
+        let mut rl = process.effective_rlimit(RLIMIT_NOFILE);
+        rl.rlim_cur = 2;
+        process.set_rlimit(RLIMIT_NOFILE, rl);
         assert_eq!(process.effective_fd_limit(), 2);
         assert!(process.reserve_fd().is_none());
         assert_eq!(process.get_fd(2).unwrap().status_flags(), Ok(1));
@@ -31013,9 +31247,11 @@ mod standard_fd_tests {
         assert!(process.reserve_fd().is_none());
         assert!(process.cancel_fd_reservation(reserved));
         assert!(process.reserve_fd_from_with_cloexec(2, false).is_none());
-        process.rlimits[RLIMIT_NOFILE].rlim_cur = 0;
+        rl.rlim_cur = 0;
+        process.set_rlimit(RLIMIT_NOFILE, rl);
         assert!(process.reserve_fd().is_none());
-        process.rlimits[RLIMIT_NOFILE].rlim_cur = u64::MAX;
+        rl.rlim_cur = u64::MAX;
+        process.set_rlimit(RLIMIT_NOFILE, rl);
         assert_eq!(process.effective_fd_limit(), MAX_FD);
         for fd in [1, 2] {
             drop(process.remove_fd(fd).unwrap());
@@ -31031,7 +31267,9 @@ mod standard_fd_tests {
         let descriptor =
             FileDescriptor::try_new(ConsoleFile { readable: true }, HeapClass::CoreProcess)
                 .unwrap();
-        process.rlimits[RLIMIT_NOFILE].rlim_cur = 1;
+        let mut rl = process.effective_rlimit(RLIMIT_NOFILE);
+        rl.rlim_cur = 1;
+        process.set_rlimit(RLIMIT_NOFILE, rl);
         process.commit_reserved_fd(fd, descriptor);
         assert_eq!(process.get_fd(fd).unwrap().status_flags(), Ok(0));
         assert!(process.files.lock().cloexec_fds.contains(&fd));
@@ -32624,7 +32862,7 @@ pub fn set_current_supplementary_groups(groups: &[u32]) -> Result<(), Credential
         (Arc::clone(&proc.credentials), Arc::clone(&proc.user_ns))
     };
     let old = credentials.mutate(|creds| {
-        if user_ns.is_setgroups_denied() || !creds.has_cap(CAP_SETGID) {
+        if !user_ns.is_setgroups_allowed() || !creds.has_cap(CAP_SETGID) {
             return Err(CredentialsError::PermissionDenied);
         }
 
@@ -32669,7 +32907,7 @@ pub fn add_supplementary_group(gid: u32) -> Result<(), CredentialsError> {
         (Arc::clone(&proc.credentials), Arc::clone(&proc.user_ns))
     };
     credentials.mutate(|creds| {
-        if user_ns.is_setgroups_denied() || !creds.has_cap(CAP_SETGID) {
+        if !user_ns.is_setgroups_allowed() || !creds.has_cap(CAP_SETGID) {
             return Err(CredentialsError::PermissionDenied);
         }
 
@@ -32714,7 +32952,7 @@ pub fn remove_supplementary_group(gid: u32) -> Result<(), CredentialsError> {
         (proc.shared_credentials(), Arc::clone(&proc.user_ns))
     };
     credentials.mutate(|creds| {
-        if user_ns.is_setgroups_denied() || !creds.has_cap(CAP_SETGID) {
+        if !user_ns.is_setgroups_allowed() || !creds.has_cap(CAP_SETGID) {
             return Err(CredentialsError::PermissionDenied);
         }
         let gid = creds.group_for_edit(&user_ns, gid)?;
@@ -33126,6 +33364,18 @@ pub fn activate_memory_space_exclusive(
     user_memory_space: Option<usize>,
     single_mm: bool,
 ) {
+    activate_memory_space_with_membarrier(memory_space, user_memory_space, single_mm, None);
+}
+
+/// Activate `memory_space` / `user_memory_space`, publish `single_mm`, and
+/// atomically restore this CPU's `GLOBAL_EXPEDITED` membarrier registration
+/// flag inside the same `IF=0` section when `membarrier_hint` is supplied.
+pub fn activate_memory_space_with_membarrier(
+    memory_space: usize,
+    user_memory_space: Option<usize>,
+    single_mm: bool,
+    membarrier_hint: Option<(bool, u64)>,
+) {
     let single_mm = single_mm && memory_space != 0;
     let (boot_frame, boot_flags) = *BOOT_CR3;
     let kpti_pcid = mm::tlb_shootdown::kpti_pcid_active();
@@ -33250,10 +33500,30 @@ pub fn activate_memory_space_exclusive(
                     notify_kpti_cr3_update(user_cr3_val, target_cr3_phys);
                 }
             }
+            if let Some((mb_global, mb_epoch)) = membarrier_hint {
+                if memory_space != 0
+                    && mm::tlb_shootdown::should_restore_membarrier_global_registered(
+                        mb_global, mb_epoch,
+                    )
+                {
+                    mm::tlb_shootdown::set_current_cpu_membarrier_global_registered(true);
+                }
+            }
             mm::tlb_shootdown::set_current_cpu_single_mm(single_mm);
         });
     } else {
-        mm::tlb_shootdown::set_current_cpu_single_mm(single_mm);
+        x86_64::instructions::interrupts::without_interrupts(|| {
+            if let Some((mb_global, mb_epoch)) = membarrier_hint {
+                if memory_space != 0
+                    && mm::tlb_shootdown::should_restore_membarrier_global_registered(
+                        mb_global, mb_epoch,
+                    )
+                {
+                    mm::tlb_shootdown::set_current_cpu_membarrier_global_registered(true);
+                }
+            }
+            mm::tlb_shootdown::set_current_cpu_single_mm(single_mm);
+        });
     }
 }
 
@@ -33304,6 +33574,7 @@ pub fn enter_lazy_kernel_cr3() -> bool {
         notify_kpti_cr3_update(boot_cr3_phys, boot_cr3_phys);
 
         mm::tlb_shootdown::handle_shootdown_ipi();
+        mm::tlb_shootdown::handle_membarrier_ipi();
         true
     })
 }
@@ -33332,7 +33603,7 @@ pub fn leave_lazy_kernel_cr3(pid: ProcessId) {
     let Some(proc_arc) = get_process(pid) else {
         return;
     };
-    let (memory_space, user_memory_space, single_mm) = {
+    let (memory_space, user_memory_space, single_mm, mb_hint) = {
         let proc = proc_arc.lock();
         if proc.state == ProcessState::Zombie || proc.memory_space == 0 {
             return;
@@ -33341,12 +33612,19 @@ pub fn leave_lazy_kernel_cr3(pid: ProcessId) {
             proc.memory_space,
             proc.user_memory_space,
             proc.mm.mm_users() <= 1,
+            proc.membarrier_global_registered_hint(),
         )
     };
     // Re-entering a user address space publishes `memory_space` to
     // `CPU_ACTIVE_CR3` (`SeqCst`) BEFORE writing CR3, serializing against any
-    // concurrent remote shootdown and restoring dual KPTI metadata under IF=0.
-    activate_memory_space_exclusive(memory_space, Some(user_memory_space), single_mm);
+    // concurrent remote shootdown, restoring dual KPTI metadata, and restoring
+    // `GLOBAL_EXPEDITED` membarrier targeting atomically under IF=0.
+    activate_memory_space_with_membarrier(
+        memory_space,
+        Some(user_memory_space),
+        single_mm,
+        Some(mb_hint),
+    );
 }
 
 #[cfg(not(target_os = "none"))]
@@ -34775,10 +35053,10 @@ mod thread_group_tests {
             assert!(proc.context.fx.data[2..24].iter().all(|&b| b == 0));
             assert!(proc.context.fx.data[26..].iter().all(|&b| b == 0));
             // Verify in-place rlimits initialization (Linux INR_OPEN_CUR=1024, INR_OPEN_MAX=4096)
-            assert_eq!(proc.rlimits[RLIMIT_NOFILE].rlim_cur, 1024);
-            assert_eq!(proc.rlimits[RLIMIT_NOFILE].rlim_max, MAX_FD as u64);
-            assert_eq!(proc.rlimits[RLIMIT_STACK].rlim_max, RLIM_INFINITY);
-            assert_eq!(proc.rlimits[0].rlim_cur, RLIM_INFINITY);
+            assert_eq!(proc.effective_rlimit(RLIMIT_NOFILE).rlim_cur, 1024);
+            assert_eq!(proc.effective_rlimit(RLIMIT_NOFILE).rlim_max, MAX_FD as u64);
+            assert_eq!(proc.effective_rlimit(RLIMIT_STACK).rlim_max, RLIM_INFINITY);
+            assert_eq!(proc.effective_rlimit(0).rlim_cur, RLIM_INFINITY);
             // Verify unprivileged nobody default credentials
             let creds = proc.credentials.try_read().expect("uncontended creds");
             assert_eq!(creds.uid, 65534);
@@ -35001,7 +35279,9 @@ mod thread_group_tests {
             let mut t = thread.lock();
             t.blocked = usr2.bit();
             t.pending_signals.set(usr1);
-            t.rlimits[0].rlim_cur = 77;
+            let mut rl0 = t.effective_rlimit(0);
+            rl0.rlim_cur = 77;
+            t.set_rlimit(0, rl0);
             t.seccomp_generation = 5;
             t.set_nproc_live_group(9);
             t.set_nproc_exceeded_bit(false);
@@ -35011,7 +35291,7 @@ mod thread_group_tests {
                 blocked: t.blocked,
                 pending: t.pending_signals.bits(),
                 rt_sigqueue: core::mem::take(&mut t.rt_sigqueue),
-                rlimits: t.rlimits,
+                rlimits: t.effective_rlimits(),
                 nproc_observed_epoch: t.nproc_observed_epoch(),
                 nproc_exceeded: t.nproc_exceeded(),
                 allowed_cpus: t.allowed_cpus,
@@ -35118,7 +35398,7 @@ mod thread_group_tests {
             assert!(!wait_abort_locked(&l));
             assert_eq!(l.blocked, usr2.bit());
             assert_eq!(l.pending_signals.bits(), usr1.bit());
-            assert_eq!(l.rlimits[0].rlim_cur, 77);
+            assert_eq!(l.effective_rlimit(0).rlim_cur, 77);
             assert_eq!(l.nproc_observed_epoch(), 9);
             assert!(!l.nproc_exceeded());
             // Bumped past both tasks' generations, never back (review F9).
@@ -35147,7 +35427,7 @@ mod thread_group_tests {
                 blocked: 0,
                 pending: 0,
                 rt_sigqueue: crate::signal::RtSigQueue::new(),
-                rlimits: l.rlimits,
+                rlimits: l.effective_rlimits(),
                 nproc_observed_epoch: l.nproc_observed_epoch(),
                 nproc_exceeded: l.nproc_exceeded(),
                 allowed_cpus: l.allowed_cpus,
@@ -48293,7 +48573,9 @@ mod cap_clone_reconcile_tests {
         // even when `RLIMIT_CORE > 0` and `mm.dumpable == true`.
         let mut ptrace_sibling = Process::new(104, 1, alloc::string::String::from("ptraced"), 10);
         ptrace_sibling.memory_space = 0x1000;
-        ptrace_sibling.rlimits[crate::process::RLIMIT_CORE].rlim_cur = 64 * 1024 * 1024;
+        let mut core_rl = ptrace_sibling.effective_rlimit(crate::process::RLIMIT_CORE);
+        core_rl.rlim_cur = 64 * 1024 * 1024;
+        ptrace_sibling.set_rlimit(crate::process::RLIMIT_CORE, core_rl);
         ptrace_sibling.mm.lock().dumpable = true;
         ptrace_sibling
             .thread_group
@@ -48372,7 +48654,9 @@ mod cap_clone_reconcile_tests {
                     p.pid = pid;
                     p.tgid = pid;
                     p.memory_space = 0x1000;
-                    p.rlimits[crate::process::RLIMIT_CORE].rlim_cur = 64 * 1024 * 1024;
+                    let mut core_rl = p.effective_rlimit(crate::process::RLIMIT_CORE);
+                    core_rl.rlim_cur = 64 * 1024 * 1024;
+                    p.set_rlimit(crate::process::RLIMIT_CORE, core_rl);
                     p.mm.lock().dumpable = true;
                 }
                 arc

@@ -229,28 +229,7 @@ pub(super) fn sys_prlimit64(
     let old = if idx == crate::process::RLIMIT_NPROC {
         prlimit64_update_nproc_authorized(self_proc, nv)?
     } else {
-        let mut proc = self_proc.lock();
-        let old = proc.rlimits[idx];
-        // Raising the hard limit requires root-ns CAP_SYS_RESOURCE (Linux
-        // `do_prlimit`); check inline under PCB lock only when needed.
-        let can_raise_max = if nv.rlim_max > old.rlim_max {
-            proc.user_ns.is_root()
-                && proc
-                    .try_credentials_read()
-                    .map(|c| c.has_cap(crate::process::CAP_SYS_RESOURCE))
-                    .unwrap_or(false)
-        } else {
-            false
-        };
-        let stored = validate_rlimit_change(old, nv, can_raise_max)?;
-        if can_raise_max {
-            proc.thread_group.mark_acct_su();
-        }
-        if stored.rlim_cur != old.rlim_cur || stored.rlim_max != old.rlim_max {
-            proc.rlimits[idx] = stored;
-            proc.bump_task_slow_event_seq();
-        }
-        old
+        prlimit64_update_shared_rlimit_authorized(self_proc, idx, nv)?
     };
 
     if !old_ptr.is_null() {
@@ -288,12 +267,57 @@ pub(crate) fn prlimit64_update_nproc_authorized(
             proc.user_ns.is_root() && cred_auth.read().has_cap(crate::process::CAP_SYS_RESOURCE);
         let res = proc.try_update_rlimit_nproc_locked(nv, can_raise_max);
         let changed = matches!(res, Ok((_, true)));
+        if let Ok((old, _)) = res {
+            if can_raise_max && nv.rlim_max > old.rlim_max {
+                proc.thread_group.mark_acct_su();
+            }
+        }
         drop(proc);
         drop(cred_auth);
         let (old, _) = res?;
         if changed {
             crate::process::bump_syscall_slow_event_seq();
         }
+        return Ok(old);
+    }
+    Err(SyscallError::EAGAIN)
+}
+
+/// Authorized thread-group-shared POSIX rlimit update for all non-`RLIMIT_NPROC`
+/// resources (`kc-syscall-core-9`).
+///
+/// Acquires `CredentialAuthorization` BEFORE locking `self_proc`, validates and
+/// installs atomically in `ThreadGroup` (`RLIMIT_GROUP_SLOTS`), and invalidates
+/// sibling fast-path caches via `thread_group.bump_slow_event_seq()`.
+fn prlimit64_update_shared_rlimit_authorized(
+    self_proc: &ProcessArc,
+    idx: usize,
+    nv: crate::process::RLimit,
+) -> Result<crate::process::RLimit, SyscallError> {
+    const MAX_CRED_SWAP_RETRIES: usize = 4;
+    for _ in 0..MAX_CRED_SWAP_RETRIES {
+        let creds_arc = self_proc.lock().shared_credentials();
+        let cred_auth = creds_arc.begin_authorization();
+        let proc = self_proc.lock();
+        if !Arc::ptr_eq(&creds_arc, &proc.shared_credentials()) {
+            drop(proc);
+            drop(cred_auth);
+            continue;
+        }
+        let can_raise_max =
+            proc.user_ns.is_root() && cred_auth.read().has_cap(crate::process::CAP_SYS_RESOURCE);
+        let res = proc.thread_group.try_update_rlimit(idx, nv, can_raise_max);
+        if let Ok((old, changed)) = res {
+            if can_raise_max && nv.rlim_max > old.rlim_max {
+                proc.thread_group.mark_acct_su();
+            }
+            if changed {
+                proc.thread_group.bump_slow_event_seq();
+            }
+        }
+        drop(proc);
+        drop(cred_auth);
+        let (old, _) = res?;
         return Ok(old);
     }
     Err(SyscallError::EAGAIN)
@@ -1386,23 +1410,80 @@ pub(super) fn check_setpriority_permission(
 }
 
 /// Sum `(user_ticks, sys_ticks)` across all live tasks belonging to `tgid` PLUS
-/// already-reaped sibling ticks in `group`, under a single `PROCESS_TABLE.lock()`
-/// hold so an exiting worker reaped by `cleanup_zombie_inner` is counted once.
+/// already-reaped sibling ticks in `group`, under a shared `PROCESS_TABLE.read()`
+/// hold (`kc-syscall-core-7`) walking ONLY the group's tracked members in O(M)
+/// so unrelated processes are neither scanned nor locked while keeping exact
+/// mutual exclusion against `cleanup_zombie_inner` (`PROCESS_TABLE.lock()`).
 pub(super) fn thread_group_user_sys_ticks_total(
     tgid: ProcessId,
     group: &crate::process::ThreadGroup,
 ) -> (u64, u64) {
-    let table = crate::process::PROCESS_TABLE.lock();
+    let mut heap_pids: Vec<ProcessId> = Vec::new();
+    if let crate::process::MemberPidSnapshot::NeedHeap(n) = group.try_snapshot_member_pids_inline()
+    {
+        let _ = heap_pids.try_reserve_exact(n.saturating_add(4));
+    }
+
+    let table = crate::process::PROCESS_TABLE.read();
+    let expected_members = group.members();
+    if expected_members == 0 {
+        return group.exited_member_ticks();
+    }
+
     let mut user_total = 0u64;
     let mut sys_total = 0u64;
-    for slot in table.iter() {
-        if let Some(proc_arc) = slot {
-            let p = proc_arc.lock();
-            if p.tgid == tgid {
-                let s = p.sys_ticks_u64();
-                let u = p.user_ticks();
-                user_total = user_total.saturating_add(u);
-                sys_total = sys_total.saturating_add(s);
+    let mut matched = 0usize;
+
+    let fast_complete = match group.try_snapshot_member_pids_inline() {
+        crate::process::MemberPidSnapshot::Inline { pids, len } => {
+            for &mpid in &pids[..len] {
+                if let Some(Some(proc_arc)) = table.get(mpid) {
+                    let p = proc_arc.lock();
+                    if p.tgid == tgid && core::ptr::eq(p.thread_group.as_ref(), group) {
+                        let s = p.sys_ticks_u64();
+                        let u = p.user_ticks();
+                        user_total = user_total.saturating_add(u);
+                        sys_total = sys_total.saturating_add(s);
+                        matched += 1;
+                    }
+                }
+            }
+            matched == expected_members
+        }
+        crate::process::MemberPidSnapshot::NeedHeap(_)
+            if group.copy_member_pids_into(&mut heap_pids) =>
+        {
+            for &mpid in &heap_pids {
+                if let Some(Some(proc_arc)) = table.get(mpid) {
+                    let p = proc_arc.lock();
+                    if p.tgid == tgid && core::ptr::eq(p.thread_group.as_ref(), group) {
+                        let s = p.sys_ticks_u64();
+                        let u = p.user_ticks();
+                        user_total = user_total.saturating_add(u);
+                        sys_total = sys_total.saturating_add(s);
+                        matched += 1;
+                    }
+                }
+            }
+            matched == expected_members
+        }
+        _ => false,
+    };
+
+    if !fast_complete {
+        #[cfg(all(test, feature = "host_harness", not(target_os = "none")))]
+        sysinfo_rusage_priority_tests::TICKS_FALLBACK_SCANS.with(|n| n.set(n.get() + 1));
+        user_total = 0;
+        sys_total = 0;
+        for slot in table.iter() {
+            if let Some(proc_arc) = slot {
+                let p = proc_arc.lock();
+                if p.tgid == tgid {
+                    let s = p.sys_ticks_u64();
+                    let u = p.user_ticks();
+                    user_total = user_total.saturating_add(u);
+                    sys_total = sys_total.saturating_add(s);
+                }
             }
         }
     }
@@ -1755,13 +1836,14 @@ struct PriorityCallerContext {
 fn capture_priority_caller_context() -> Result<PriorityCallerContext, SyscallError> {
     let caller_pid = current_pid().ok_or(SyscallError::ESRCH)?;
     let caller_arc = get_process(caller_pid).ok_or(SyscallError::ESRCH)?;
-    let (caller_pgid, caller_pid_ns, caller_user_ns, creds_arc) = {
+    let (caller_pgid, caller_pid_ns, caller_user_ns, creds_arc, has_admin_cap_right) = {
         let p = caller_arc.lock();
         (
             p.thread_group.pgid(),
             crate::pid_namespace::owning_namespace(&p.pid_ns_chain),
             p.user_ns.clone(),
             p.shared_credentials(),
+            p.has_cap_rights(cap::CapRights::ADMIN),
         )
     };
     let (ns_euid, cap_effective) = {
@@ -1774,8 +1856,7 @@ fn capture_priority_caller_context() -> Result<PriorityCallerContext, SyscallErr
     // P-6: Lowering nice / reprioritizing foreign tasks requires root-ns
     // CAP_SYS_NICE or root-ns CapRights::ADMIN (never bare euid == 0).
     let privileged = caller_user_ns.is_root()
-        && ((cap_effective & POSIX_CAP_SYS_NICE_BIT) != 0
-            || current_has_cap_rights(cap::CapRights::ADMIN));
+        && ((cap_effective & POSIX_CAP_SYS_NICE_BIT) != 0 || has_admin_cap_right);
 
     Ok(PriorityCallerContext {
         caller_pid,
@@ -1902,7 +1983,19 @@ pub(super) fn sys_getpriority(
     let ctx = capture_priority_caller_context()?;
     let target = resolve_priority_target(&ctx, which, who)?;
 
-    let table = crate::process::PROCESS_TABLE.lock();
+    // O(1) direct lookup for `PRIO_PROCESS` (`kc-syscall-core-7`): never scan
+    // `PROCESS_TABLE` or take the exclusive writer lock for a single-PID query.
+    if let PriorityTarget::Process(global_pid) = target {
+        let nice = crate::process::with_process_ref(global_pid, |proc_arc| {
+            let p = proc_arc.lock();
+            process_matches_priority_target(&p, &ctx, &target).then(|| clamp_nice(p.nice))
+        })
+        .flatten()
+        .ok_or(SyscallError::ESRCH)?;
+        return Ok(nice_to_getpriority(nice));
+    }
+
+    let table = crate::process::PROCESS_TABLE.read();
     let mut best_nice: Option<i32> = None;
     for slot in table.iter() {
         let Some(proc_arc) = slot else {
@@ -1988,7 +2081,83 @@ pub(super) fn sys_setpriority(which: i32, who: u32, prio: i32) -> SyscallResult 
     let ctx = capture_priority_caller_context()?;
     let target = resolve_priority_target(&ctx, which, who)?;
 
-    let table = crate::process::PROCESS_TABLE.lock();
+    // O(1) direct lookup for `PRIO_PROCESS` (`kc-syscall-core-7`): never scan
+    // `PROCESS_TABLE` or take the exclusive writer lock for a single-PID update.
+    if let PriorityTarget::Process(global_pid) = target {
+        let (changed, kick_mask) = crate::process::with_process_ref(
+            global_pid,
+            |proc_arc| -> Result<(bool, u64), SyscallError> {
+                let mut p = proc_arc.lock();
+                if !process_matches_priority_target(&p, &ctx, &target) {
+                    return Err(SyscallError::ESRCH);
+                }
+                let (t_uid, t_euid) = {
+                    let creds = p.shared_credentials();
+                    let c = creds.try_read().ok_or(SyscallError::EAGAIN)?;
+                    (
+                        p.user_ns.map_uid_from_ns(c.uid),
+                        p.user_ns.map_uid_from_ns(c.euid),
+                    )
+                };
+                check_setpriority_permission(
+                    ctx.caller_host_euid,
+                    ctx.privileged,
+                    t_uid,
+                    t_euid,
+                    p.nice,
+                    new_nice,
+                )?;
+                let mut changed = false;
+                let mut kick_mask = 0u64;
+                if p.nice != new_nice {
+                    let now_mono_ns = crate::time::monotonic_ns();
+                    let now_budget_ns = crate::time::get_ticks().saturating_mul(1_000_000);
+                    if let Some(outcome) =
+                        crate::process::settle_exec_for_sched_param_locked_at_with_outcome(
+                            &mut p,
+                            now_mono_ns,
+                            now_budget_ns,
+                        )
+                    {
+                        if outcome.need_kick && outcome.owner_cpu < 64 {
+                            kick_mask |= 1u64 << outcome.owner_cpu;
+                        }
+                    }
+                    p.nice = new_nice;
+                    let sched_prio = sched_compute_effective_priority(
+                        p.sched_policy,
+                        p.sched_rt_priority,
+                        new_nice,
+                    );
+                    p.priority = sched_prio;
+                    p.base_dynamic_priority = sched_prio;
+                    p.recompute_effective_priority();
+                    p.refresh_eevdf_weight();
+                    if matches!(
+                        crate::sched_policy::classify_task(p.sched_policy, false),
+                        crate::sched_policy::SchedClass::Fair
+                            | crate::sched_policy::SchedClass::Idle
+                    ) && !p.eevdf.needs_vruntime_place
+                    {
+                        p.eevdf.recompute_vdeadline_for_remaining();
+                    }
+                    p.bump_task_slow_event_seq();
+                    changed = true;
+                }
+                Ok((changed, kick_mask))
+            },
+        )
+        .ok_or(SyscallError::ESRCH)??;
+        if kick_mask != 0 {
+            crate::process::notify_cpuset_kick_cpus(kick_mask);
+        }
+        if changed {
+            crate::scheduler_hook::notify_sched_param_changed(global_pid);
+        }
+        return Ok(0);
+    }
+
+    let table = crate::process::PROCESS_TABLE.read();
 
     // Pass 1: validate existence and permissions across all matching targets
     // before mutating any task (canonical PROCESS_TABLE -> PCB order, zero alloc).
@@ -2045,6 +2214,38 @@ pub(super) fn sys_setpriority(which: i32, who: u32, prio: i32) -> SyscallResult 
             if !process_matches_priority_target(&p, &ctx, &target) {
                 continue;
             }
+            // Re-validate credentials and nice-lowering authorization under the
+            // target's PCB lock because `PROCESS_TABLE.read()` allows concurrent
+            // setuid/exec/setpriority transitions between Pass 1 and Pass 2.
+            let (t_uid, t_euid) = {
+                let creds = p.shared_credentials();
+                let ids = match creds.try_read() {
+                    Some(c) => (
+                        p.user_ns.map_uid_from_ns(c.uid),
+                        p.user_ns.map_uid_from_ns(c.euid),
+                    ),
+                    None => {
+                        if any_changed {
+                            continue;
+                        }
+                        return Err(SyscallError::EAGAIN);
+                    }
+                };
+                ids
+            };
+            if let Err(e) = check_setpriority_permission(
+                ctx.caller_host_euid,
+                ctx.privileged,
+                t_uid,
+                t_euid,
+                p.nice,
+                new_nice,
+            ) {
+                if any_changed {
+                    continue;
+                }
+                return Err(e);
+            }
             if p.nice != new_nice {
                 // Sample both clocks INSIDE each changed task's PCB guard
                 // immediately before settlement so earlier tasks in the batch
@@ -2094,7 +2295,7 @@ pub(super) fn sys_setpriority(which: i32, who: u32, prio: i32) -> SyscallResult 
             crate::scheduler_hook::notify_sched_param_changed(pid);
         }
         if hit_batch_limit {
-            table_opt = Some(crate::process::PROCESS_TABLE.lock());
+            table_opt = Some(crate::process::PROCESS_TABLE.read());
         }
     }
     if any_changed {
@@ -2357,7 +2558,9 @@ fn sched_check_set_permission(
         return Err(SyscallError::EPERM);
     }
     if sched_policy_is_rt(new_policy) {
-        let rlim_rtprio = target.rlimits[crate::process::RLIMIT_RTPRIO].rlim_cur;
+        let rlim_rtprio = target
+            .effective_rlimit(crate::process::RLIMIT_RTPRIO)
+            .rlim_cur;
         let allowed_by_rlimit = rlim_rtprio > 0 && (new_rt_prio as u64) <= rlim_rtprio;
         if !allowed_by_rlimit
             && (target.sched_policy != new_policy || new_rt_prio > target.sched_rt_priority)
@@ -5036,5 +5239,792 @@ mod sysinfo_rusage_priority_tests {
                 ),
             }
         }
+    }
+
+    #[cfg(all(feature = "host_harness", not(target_os = "none")))]
+    extern crate std;
+
+    #[cfg(all(feature = "host_harness", not(target_os = "none")))]
+    std::thread_local! {
+        pub(super) static TICKS_FALLBACK_SCANS: std::cell::Cell<usize> =
+            const { std::cell::Cell::new(0) };
+    }
+
+    /// Regression test for `kc-syscall-core-9`: all POSIX resource limits live
+    /// in shared `ThreadGroup` state so lowering `RLIMIT_NOFILE`, `RLIMIT_AS`,
+    /// and `RLIMIT_FSIZE` in thread A via `setrlimit`/`prlimit64` immediately
+    /// applies to and binds sibling thread B, while a forked child gets an
+    /// independent copy.
+    #[cfg(all(feature = "host_harness", not(target_os = "none")))]
+    #[test]
+    fn kc_syscall_core_9_shared_thread_group_rlimits_and_fork_copy() {
+        use crate::process::{
+            Process, ProcessNameSnapshot, RLimit, RLIMIT_AS, RLIMIT_FSIZE, RLIMIT_NOFILE,
+        };
+
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        struct UsercopyCr3Guard {
+            prev_boot: u64,
+        }
+        impl Drop for UsercopyCr3Guard {
+            fn drop(&mut self) {
+                mm::tlb_shootdown::track_cr3_switch(0);
+                let _ = crate::process::swap_boot_cr3_phys_for_test(self.prev_boot);
+                crate::process::set_current_pid(None);
+            }
+        }
+        let prev_boot = crate::process::swap_boot_cr3_phys_for_test(0x1000_0000);
+        mm::tlb_shootdown::track_cr3_switch(0x2000_0000);
+        let _cr3_guard = UsercopyCr3Guard { prev_boot };
+
+        let pid_a = 760usize;
+        let pid_b = 761usize;
+        let pid_child = 762usize;
+
+        struct TableCleanup([usize; 3]);
+        impl Drop for TableCleanup {
+            fn drop(&mut self) {
+                let mut taken = alloc::vec::Vec::new();
+                {
+                    let mut table = crate::process::PROCESS_TABLE.lock();
+                    for pid in self.0 {
+                        if let Some(slot) = table.get_mut(pid) {
+                            if let Some(arc) = slot.take() {
+                                taken.push(arc);
+                            }
+                        }
+                    }
+                }
+                drop(taken);
+            }
+        }
+        let _cleanup = TableCleanup([pid_a, pid_b, pid_child]);
+
+        let thread_a =
+            Process::try_new_pcb(pid_a, 1, ProcessNameSnapshot::from_parts("rlim-a", ""), 10)
+                .expect("thread A pcb");
+        let thread_b =
+            Process::try_new_pcb(pid_b, 1, ProcessNameSnapshot::from_parts("rlim-b", ""), 10)
+                .expect("thread B pcb");
+        let child = Process::try_new_pcb(
+            pid_child,
+            pid_a,
+            ProcessNameSnapshot::from_parts("rlim-child", ""),
+            10,
+        )
+        .expect("child pcb");
+
+        let (group, shared_files, shared_creds) = {
+            let mut a = thread_a.lock();
+            a.tgid = pid_a;
+            let g = Arc::clone(&a.thread_group);
+            let f = Arc::clone(&a.files);
+            let c = a.shared_credentials();
+            c.hosted_mutate_credentials(|creds| {
+                creds.uid = 1000;
+                creds.euid = 1000;
+                creds.suid = 1000;
+                creds.fsuid = 1000;
+                creds.cap_effective = 0;
+                creds.cap_permitted = 0;
+            });
+            (g, f, c)
+        };
+        {
+            let mut b = thread_b.lock();
+            b.tgid = pid_a;
+            b.is_thread = true;
+            let displaced_tg = core::mem::replace(&mut b.thread_group, Arc::clone(&group));
+            let displaced_files = core::mem::replace(&mut b.files, Arc::clone(&shared_files));
+            let _ = b.replace_credentials_arc(Arc::clone(&shared_creds));
+            drop(b);
+            drop(displaced_tg);
+            drop(displaced_files);
+        }
+        {
+            let mut table = crate::process::PROCESS_TABLE.lock();
+            let need = pid_child + 1;
+            if table.len() < need {
+                let missing = need - table.len();
+                table.try_reserve_exact(missing).unwrap();
+                while table.len() < need {
+                    table.push_reserved(None).unwrap();
+                }
+            }
+            table[pid_a] = Some(Arc::clone(&thread_a));
+            table[pid_b] = Some(Arc::clone(&thread_b));
+            table[pid_child] = Some(Arc::clone(&child));
+            group.join_member_locked(pid_b);
+        }
+
+        let encode_rlim = |cur: u64, max: u64| -> [u8; 16] {
+            let mut b = [0u8; 16];
+            b[0..8].copy_from_slice(&cur.to_le_bytes());
+            b[8..16].copy_from_slice(&max.to_le_bytes());
+            b
+        };
+        let decode_rlim = |b: &[u8; 16]| -> RLimit {
+            RLimit {
+                rlim_cur: u64::from_le_bytes(b[0..8].try_into().unwrap()),
+                rlim_max: u64::from_le_bytes(b[8..16].try_into().unwrap()),
+            }
+        };
+
+        // Thread A lowers RLIMIT_NOFILE, RLIMIT_AS, and RLIMIT_FSIZE via
+        // `setrlimit` / `prlimit64`.
+        crate::process::set_current_pid(Some(pid_a));
+        let new_nofile = encode_rlim(4, 8);
+        assert_eq!(
+            sys_setrlimit(RLIMIT_NOFILE as u32, new_nofile.as_ptr(), Some(&thread_a)),
+            Ok(0)
+        );
+        let new_as = encode_rlim(64 * 1024 * 1024, 128 * 1024 * 1024);
+        assert_eq!(
+            sys_prlimit64(
+                0,
+                RLIMIT_AS as u32,
+                new_as.as_ptr(),
+                core::ptr::null_mut(),
+                Some(&thread_a),
+                None,
+            ),
+            Ok(0)
+        );
+        let new_fsize = encode_rlim(4096, 8192);
+        assert_eq!(
+            sys_prlimit64(
+                0,
+                RLIMIT_FSIZE as u32,
+                new_fsize.as_ptr(),
+                core::ptr::null_mut(),
+                Some(&thread_a),
+                None,
+            ),
+            Ok(0)
+        );
+
+        // Thread B immediately observes ALL THREE lowered limits via `getrlimit`
+        // and is actively bound by them (FD limit, hard-limit ceiling, RLIMIT_AS/FSIZE).
+        crate::process::set_current_pid(Some(pid_b));
+        let mut out = [0u8; 16];
+        assert_eq!(
+            sys_getrlimit(
+                RLIMIT_NOFILE as u32,
+                out.as_mut_ptr(),
+                Some(&thread_b),
+                None
+            ),
+            Ok(0)
+        );
+        assert_eq!(
+            decode_rlim(&out),
+            RLimit {
+                rlim_cur: 4,
+                rlim_max: 8,
+            }
+        );
+        assert_eq!(
+            sys_getrlimit(RLIMIT_AS as u32, out.as_mut_ptr(), Some(&thread_b), None),
+            Ok(0)
+        );
+        assert_eq!(
+            decode_rlim(&out),
+            RLimit {
+                rlim_cur: 64 * 1024 * 1024,
+                rlim_max: 128 * 1024 * 1024,
+            }
+        );
+        assert_eq!(
+            sys_getrlimit(RLIMIT_FSIZE as u32, out.as_mut_ptr(), Some(&thread_b), None),
+            Ok(0)
+        );
+        assert_eq!(
+            decode_rlim(&out),
+            RLimit {
+                rlim_cur: 4096,
+                rlim_max: 8192,
+            }
+        );
+        {
+            let mut b = thread_b.lock();
+            assert_eq!(b.effective_fd_limit(), 4);
+            assert!(
+                b.reserve_fd_from_with_cloexec(4, false).is_none(),
+                "sibling thread B must be bound by lowered RLIMIT_NOFILE"
+            );
+        }
+        // Unprivileged sibling B cannot raise the hard limit lowered by A.
+        let raise_nofile = encode_rlim(4, 16);
+        assert_eq!(
+            sys_prlimit64(
+                0,
+                RLIMIT_NOFILE as u32,
+                raise_nofile.as_ptr(),
+                core::ptr::null_mut(),
+                Some(&thread_b),
+                None,
+            ),
+            Err(SyscallError::EPERM)
+        );
+
+        // Forked child inherits a snapshot copy into its own independent ThreadGroup.
+        let parent_snapshot = thread_b.lock().effective_rlimits();
+        child.lock().thread_group.set_rlimits(parent_snapshot);
+        assert_eq!(
+            child.lock().effective_rlimit(RLIMIT_NOFILE),
+            RLimit {
+                rlim_cur: 4,
+                rlim_max: 8,
+            }
+        );
+        assert_eq!(
+            child.lock().effective_rlimit(RLIMIT_FSIZE),
+            RLimit {
+                rlim_cur: 4096,
+                rlim_max: 8192,
+            }
+        );
+
+        // Child mutating its own limits must NOT affect parent thread group.
+        crate::process::set_current_pid(Some(pid_child));
+        let child_nofile = encode_rlim(2, 2);
+        assert_eq!(
+            sys_setrlimit(RLIMIT_NOFILE as u32, child_nofile.as_ptr(), Some(&child)),
+            Ok(0)
+        );
+        assert_eq!(child.lock().effective_fd_limit(), 2);
+        assert_eq!(thread_a.lock().effective_fd_limit(), 4);
+        assert_eq!(thread_b.lock().effective_fd_limit(), 4);
+
+        // Parent thread A mutating RLIMIT_AS updates sibling B immediately but
+        // leaves the forked child's independent copy untouched.
+        crate::process::set_current_pid(Some(pid_a));
+        let tighter_as = encode_rlim(32 * 1024 * 1024, 64 * 1024 * 1024);
+        assert_eq!(
+            sys_setrlimit(RLIMIT_AS as u32, tighter_as.as_ptr(), Some(&thread_a)),
+            Ok(0)
+        );
+        assert_eq!(
+            thread_b.lock().effective_rlimit(RLIMIT_AS),
+            RLimit {
+                rlim_cur: 32 * 1024 * 1024,
+                rlim_max: 64 * 1024 * 1024,
+            }
+        );
+        assert_eq!(
+            child.lock().effective_rlimit(RLIMIT_AS),
+            RLimit {
+                rlim_cur: 64 * 1024 * 1024,
+                rlim_max: 128 * 1024 * 1024,
+            }
+        );
+    }
+
+    /// Regression test for `kc-syscall-core-7`: `getrusage`, `times`,
+    /// `CLOCK_PROCESS_CPUTIME_ID`, multi-threaded `wait4(..., NULL)` /
+    /// `wait4(..., &rusage)`, and `getpriority(PRIO_PROCESS, ...)` all run
+    /// under `PROCESS_TABLE.read()` (never taking `PROCESS_TABLE.lock()`) and
+    /// walk only tracked thread-group members / direct children without
+    /// scanning unrelated processes; `wait4(..., NULL)` skips
+    /// `refresh_live_group` completely.
+    #[cfg(all(feature = "host_harness", not(target_os = "none")))]
+    #[test]
+    fn kc_syscall_core_7_rusage_times_cputime_wait4_and_priority_avoid_global_scans_and_write_lock()
+    {
+        use crate::process::{Process, ProcessNameSnapshot, ProcessState};
+
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        struct UsercopyCr3Guard {
+            prev_boot: u64,
+        }
+        impl Drop for UsercopyCr3Guard {
+            fn drop(&mut self) {
+                mm::tlb_shootdown::track_cr3_switch(0);
+                let _ = crate::process::swap_boot_cr3_phys_for_test(self.prev_boot);
+                crate::process::set_current_pid(None);
+            }
+        }
+        let prev_boot = crate::process::swap_boot_cr3_phys_for_test(0x1000_0000);
+        mm::tlb_shootdown::track_cr3_switch(0x2000_0000);
+        let _cr3_guard = UsercopyCr3Guard { prev_boot };
+
+        // Reserve a clean range of PIDs:
+        // - 6-thread parent group (exercises multi-thread TG_MEMBER_INDEX traversal)
+        // - 2-thread stopped child group
+        // - 1 target process for PRIO_PROCESS getpriority/setpriority
+        // - 64 unrelated bystander processes
+        let base = 800usize;
+        let leader_pid = base;
+        let worker_pids: [usize; 5] = [base + 1, base + 2, base + 3, base + 4, base + 5];
+        let child_leader_pid = base + 6;
+        let child_worker_pid = base + 7;
+        let prio_target_pid = base + 8;
+        let bystander_start = base + 9;
+        let bystander_count = 20usize;
+        let total_slots = 9 + bystander_count;
+
+        struct RangeCleanup {
+            base: usize,
+            count: usize,
+        }
+        impl Drop for RangeCleanup {
+            fn drop(&mut self) {
+                let mut taken = alloc::vec::Vec::new();
+                {
+                    let mut table = crate::process::PROCESS_TABLE.lock();
+                    for offset in 0..self.count {
+                        if let Some(slot) = table.get_mut(self.base + offset) {
+                            if let Some(arc) = slot.take() {
+                                taken.push(arc);
+                            }
+                        }
+                    }
+                }
+                drop(taken);
+            }
+        }
+        let _cleanup = RangeCleanup {
+            base,
+            count: total_slots,
+        };
+
+        let leader = Process::try_new_pcb(
+            leader_pid,
+            1,
+            ProcessNameSnapshot::from_parts("kc7-l", ""),
+            10,
+        )
+        .expect("leader");
+        let parent_group = {
+            let mut l = leader.lock();
+            l.tgid = leader_pid;
+            l.cpu_time = 120;
+            l.sys_ticks = 20; // user=100, sys=20
+            l.thread_group.record_exited_member_ticks(50, 10);
+            l.shared_credentials().hosted_mutate_credentials(|c| {
+                c.uid = 1000;
+                c.euid = 1000;
+            });
+            l.children.try_reserve(1).unwrap();
+            l.children.push_reserved(child_leader_pid).unwrap();
+            Arc::clone(&l.thread_group)
+        };
+
+        let mut workers = alloc::vec::Vec::new();
+        for (i, &wpid) in worker_pids.iter().enumerate() {
+            let w = Process::try_new_pcb(wpid, 1, ProcessNameSnapshot::from_parts("kc7-w", ""), 10)
+                .expect("worker");
+            {
+                let mut wg = w.lock();
+                wg.tgid = leader_pid;
+                wg.is_thread = true;
+                // Each worker: user = 30 + 10*i, sys = 10 -> total workers user = 250, sys = 50
+                let user_i = 30 + 10 * (i as u64);
+                let sys_i = 10u64;
+                wg.cpu_time = user_i + sys_i;
+                wg.sys_ticks = sys_i as u32;
+                let displaced = core::mem::replace(&mut wg.thread_group, Arc::clone(&parent_group));
+                drop(wg);
+                drop(displaced);
+            }
+            workers.push(w);
+        }
+
+        // 2-thread stopped child of leader
+        let child_leader = Process::try_new_pcb(
+            child_leader_pid,
+            leader_pid,
+            ProcessNameSnapshot::from_parts("kc7-cl", ""),
+            10,
+        )
+        .expect("child leader");
+        let child_group = {
+            let mut cl = child_leader.lock();
+            cl.tgid = child_leader_pid;
+            cl.state = ProcessState::Stopped;
+            cl.pid_ns_chain.try_reserve(1).unwrap();
+            cl.pid_ns_chain
+                .push_reserved(crate::pid_namespace::PidNamespaceMembership {
+                    ns: crate::pid_namespace::ROOT_PID_NAMESPACE.clone(),
+                    pid: child_leader_pid,
+                })
+                .unwrap();
+            cl.cpu_time = 90;
+            cl.sys_ticks = 15; // user=75, sys=15
+            cl.thread_group
+                .record_stop_event(crate::signal::Signal::SIGSTOP.as_u8());
+            Arc::clone(&cl.thread_group)
+        };
+        let child_worker = Process::try_new_pcb(
+            child_worker_pid,
+            leader_pid,
+            ProcessNameSnapshot::from_parts("kc7-cw", ""),
+            10,
+        )
+        .expect("child worker");
+        {
+            let mut cw = child_worker.lock();
+            cw.tgid = child_leader_pid;
+            cw.is_thread = true;
+            cw.state = ProcessState::Stopped;
+            cw.cpu_time = 45;
+            cw.sys_ticks = 5; // user=40, sys=5
+            let displaced = core::mem::replace(&mut cw.thread_group, Arc::clone(&child_group));
+            drop(cw);
+            drop(displaced);
+        }
+
+        let prio_target = Process::try_new_pcb(
+            prio_target_pid,
+            1,
+            ProcessNameSnapshot::from_parts("kc7-p", ""),
+            10,
+        )
+        .expect("prio target");
+        {
+            let mut pt = prio_target.lock();
+            pt.tgid = prio_target_pid;
+            pt.nice = 4;
+            pt.shared_credentials().hosted_mutate_credentials(|c| {
+                c.uid = 1000;
+                c.euid = 1000;
+            });
+        }
+
+        let mut bystanders = alloc::vec::Vec::new();
+        for i in 0..bystander_count {
+            let bpid = bystander_start + i;
+            let b = Process::try_new_pcb(bpid, 1, ProcessNameSnapshot::from_parts("kc7-b", ""), 10)
+                .expect("bystander");
+            {
+                let mut bg = b.lock();
+                bg.tgid = bpid;
+                bg.cpu_time = 9999;
+                bg.sys_ticks = 999;
+            }
+            bystanders.push(b);
+        }
+
+        {
+            let mut table = crate::process::PROCESS_TABLE.lock();
+            let need = base + total_slots;
+            if table.len() < need {
+                let missing = need - table.len();
+                table.try_reserve_exact(missing).unwrap();
+                while table.len() < need {
+                    table.push_reserved(None).unwrap();
+                }
+            }
+            table[leader_pid] = Some(Arc::clone(&leader));
+            for (&wpid, w) in worker_pids.iter().zip(workers.iter()) {
+                table[wpid] = Some(Arc::clone(w));
+                parent_group.join_member_locked(wpid);
+            }
+            table[child_leader_pid] = Some(Arc::clone(&child_leader));
+            table[child_worker_pid] = Some(Arc::clone(&child_worker));
+            child_group.join_member_locked(child_worker_pid);
+            table[prio_target_pid] = Some(Arc::clone(&prio_target));
+            for (i, b) in bystanders.iter().enumerate() {
+                table[bystander_start + i] = Some(Arc::clone(b));
+            }
+        }
+
+        crate::process::set_current_pid(Some(leader_pid));
+        TICKS_FALLBACK_SCANS.with(|n| n.set(0));
+        super::proc::selective_wait_tests::reset_kc7_wait_telemetry();
+        crate::owner_lock::reset_rwlock_write_lock_count_for_test();
+
+        // Expected parent group totals:
+        // leader(u=100,s=20) + 5 workers(u=250,s=50) + exited(u=50,s=10) = (u=400, s=80)
+        // Verify NONE of the 7 operations below acquire exclusive
+        // `PROCESS_TABLE.lock()` (write-lock counter stays 0) or perform a
+        // full-table fallback scan across the 24 unrelated bystander PCBs.
+
+        // 1. `sys_getrusage(RUSAGE_SELF)`
+        let mut ru_buf = [0u8; core::mem::size_of::<Rusage>()];
+        assert_eq!(
+            sys_getrusage(RUSAGE_SELF, ru_buf.as_mut_ptr(), Some(&leader)),
+            Ok(0)
+        );
+        assert_eq!(
+            crate::owner_lock::rwlock_write_lock_count_for_test(),
+            0,
+            "sys_getrusage must not take PROCESS_TABLE.lock()"
+        );
+        let u_sec = i64::from_le_bytes(ru_buf[0..8].try_into().unwrap());
+        let u_usec = i64::from_le_bytes(ru_buf[8..16].try_into().unwrap());
+        let s_sec = i64::from_le_bytes(ru_buf[16..24].try_into().unwrap());
+        let s_usec = i64::from_le_bytes(ru_buf[24..32].try_into().unwrap());
+        assert_eq!((u_sec, u_usec), (0, 400_000));
+        assert_eq!((s_sec, s_usec), (0, 80_000));
+
+        // 2. `sys_times`
+        let mut tms_buf = [0u8; core::mem::size_of::<Tms>()];
+        assert!(sys_times(tms_buf.as_mut_ptr()).is_ok());
+        assert_eq!(
+            crate::owner_lock::rwlock_write_lock_count_for_test(),
+            0,
+            "sys_times must not take PROCESS_TABLE.lock()"
+        );
+        let tms_utime = i64::from_le_bytes(tms_buf[0..8].try_into().unwrap());
+        let tms_stime = i64::from_le_bytes(tms_buf[8..16].try_into().unwrap());
+        assert_eq!((tms_utime, tms_stime), (40, 8));
+
+        // 3. `CLOCK_PROCESS_CPUTIME_ID`
+        assert_eq!(
+            super::time::read_clock_ns(super::time::CLOCK_PROCESS_CPUTIME_ID),
+            Ok(480_000_000)
+        );
+        assert_eq!(
+            crate::owner_lock::rwlock_write_lock_count_for_test(),
+            0,
+            "CLOCK_PROCESS_CPUTIME_ID must not take PROCESS_TABLE.lock()"
+        );
+
+        // 4. `sys_getpriority(PRIO_PROCESS, prio_target_pid)`
+        assert_eq!(
+            sys_getpriority(PRIO_PROCESS, prio_target_pid as u32, None, None),
+            Ok(nice_to_getpriority(4))
+        );
+        assert_eq!(
+            crate::owner_lock::rwlock_write_lock_count_for_test(),
+            0,
+            "sys_getpriority(PRIO_PROCESS, ...) must not take PROCESS_TABLE.lock()"
+        );
+
+        // 5. Multi-threaded `wait4(..., NULL)` on stopped child skips
+        // `refresh_live_group` and avoids full table scans.
+        let mut wstatus: i32 = 0;
+        let got = super::proc::sys_wait4(
+            -1,
+            &mut wstatus as *mut i32,
+            super::proc::WNOHANG | super::proc::WUNTRACED,
+            core::ptr::null_mut(),
+            Some(Arc::clone(&leader)),
+        );
+        assert_eq!(got, Ok(child_leader_pid));
+        assert_eq!(
+            wstatus,
+            ((crate::signal::Signal::SIGSTOP.as_i32()) << 8) | 0x7f
+        );
+        assert_eq!(
+            super::proc::selective_wait_tests::kc7_wait_telemetry(),
+            (0, 0),
+            "wait4(..., NULL) must skip refresh_live_group and avoid global table scans"
+        );
+        assert_eq!(
+            crate::owner_lock::rwlock_write_lock_count_for_test(),
+            0,
+            "wait4(..., NULL) must not take PROCESS_TABLE.lock()"
+        );
+
+        // 6. Re-arm stop event and call `wait4(..., &mut rusage)`:
+        // `refresh_live_group` runs exactly once, sums BOTH child threads
+        // (u=75+40=115, s=15+5=20), and STILL performs 0 global table scans.
+        child_group.record_stop_event(crate::signal::Signal::SIGSTOP.as_u8());
+        let mut child_ru = [0u8; core::mem::size_of::<Rusage>()];
+        let got2 = super::proc::sys_wait4(
+            -1,
+            &mut wstatus as *mut i32,
+            super::proc::WNOHANG | super::proc::WUNTRACED,
+            child_ru.as_mut_ptr(),
+            Some(Arc::clone(&leader)),
+        );
+        assert_eq!(got2, Ok(child_leader_pid));
+        let cu_usec = i64::from_le_bytes(child_ru[8..16].try_into().unwrap());
+        let cs_usec = i64::from_le_bytes(child_ru[24..32].try_into().unwrap());
+        assert_eq!((cu_usec, cs_usec), (115_000, 20_000));
+        assert_eq!(
+            super::proc::selective_wait_tests::kc7_wait_telemetry(),
+            (1, 0),
+            "wait4(..., &rusage) must refresh child group in O(M) without global table scan"
+        );
+        assert_eq!(
+            crate::owner_lock::rwlock_write_lock_count_for_test(),
+            0,
+            "wait4(..., &rusage) must not take PROCESS_TABLE.lock()"
+        );
+
+        // 7. `sys_setpriority(PRIO_PROCESS, prio_target_pid, 9)` updates directly in O(1).
+        assert_eq!(
+            sys_setpriority(PRIO_PROCESS, prio_target_pid as u32, 9),
+            Ok(0)
+        );
+        assert_eq!(prio_target.lock().nice, 9);
+
+        assert_eq!(
+            TICKS_FALLBACK_SCANS.with(|n| n.get()),
+            0,
+            "getrusage/times/CLOCK_PROCESS_CPUTIME_ID must not scan PROCESS_TABLE"
+        );
+        assert_eq!(
+            crate::owner_lock::rwlock_write_lock_count_for_test(),
+            0,
+            "none of getrusage/times/CLOCK_PROCESS_CPUTIME_ID/wait4/getpriority/setpriority may take PROCESS_TABLE.lock()"
+        );
+    }
+
+    /// Regression test for `kc-syscall-core-7`: `PRIO_PGRP` and `PRIO_USER`
+    /// paths of both `sys_getpriority` and `sys_setpriority` scan under
+    /// `PROCESS_TABLE.read()` and never take exclusive `PROCESS_TABLE.lock()`.
+    #[cfg(all(feature = "host_harness", not(target_os = "none")))]
+    #[test]
+    fn kc_syscall_core_7_prio_pgrp_and_prio_user_use_read_lock_only() {
+        use crate::process::{
+            current_pid, insert_process_for_test, remove_process_for_test, reserve_test_pids,
+            set_current_pid, Process, ProcessArc, ProcessId, ProcessNameSnapshot,
+        };
+
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let [caller_pid, pgrp_a_pid, pgrp_b_pid, user_only_pid, other_pid] =
+            reserve_test_pids::<5>();
+        let target_pgid = caller_pid;
+        let other_pgid = user_only_pid;
+        const TARGET_UID: u32 = 450_071;
+        const OTHER_UID: u32 = 450_072;
+
+        let make_proc = |pid: ProcessId, pgid: ProcessId, uid: u32, nice: i32| -> ProcessArc {
+            let arc =
+                Process::try_new_pcb(pid, 1, ProcessNameSnapshot::from_parts("kc7-pr", ""), 10)
+                    .expect("test PCB");
+            {
+                let mut p = arc.lock();
+                p.tgid = pid;
+                p.nice = nice;
+                p.thread_group.set_pgid(pgid);
+                p.shared_credentials().hosted_mutate_credentials(|c| {
+                    c.uid = uid;
+                    c.euid = uid;
+                });
+            }
+            arc
+        };
+
+        let caller = make_proc(caller_pid, target_pgid, TARGET_UID, 5);
+        let pgrp_a = make_proc(pgrp_a_pid, target_pgid, TARGET_UID, 2);
+        let pgrp_b = make_proc(pgrp_b_pid, target_pgid, TARGET_UID, 7);
+        let user_only = make_proc(user_only_pid, other_pgid, TARGET_UID, 1);
+        let other = make_proc(other_pid, other_pgid, OTHER_UID, -5);
+
+        struct Cleanup {
+            prev_pid: Option<ProcessId>,
+            entries: [(ProcessId, ProcessArc); 5],
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                set_current_pid(self.prev_pid);
+                for (pid, arc) in &self.entries {
+                    remove_process_for_test(*pid, arc);
+                }
+            }
+        }
+
+        insert_process_for_test(caller_pid, Arc::clone(&caller));
+        insert_process_for_test(pgrp_a_pid, Arc::clone(&pgrp_a));
+        insert_process_for_test(pgrp_b_pid, Arc::clone(&pgrp_b));
+        insert_process_for_test(user_only_pid, Arc::clone(&user_only));
+        insert_process_for_test(other_pid, Arc::clone(&other));
+
+        let _cleanup = Cleanup {
+            prev_pid: current_pid(),
+            entries: [
+                (caller_pid, Arc::clone(&caller)),
+                (pgrp_a_pid, Arc::clone(&pgrp_a)),
+                (pgrp_b_pid, Arc::clone(&pgrp_b)),
+                (user_only_pid, Arc::clone(&user_only)),
+                (other_pid, Arc::clone(&other)),
+            ],
+        };
+        set_current_pid(Some(caller_pid));
+        crate::owner_lock::reset_rwlock_write_lock_count_for_test();
+
+        // 1. `sys_getpriority(PRIO_PGRP, 0)` and explicit `target_pgid` return
+        //    the lowest nice in `target_pgid` (2), ignoring `user_only` (1) and
+        //    `other` (-5), without taking `PROCESS_TABLE.lock()`.
+        assert_eq!(
+            sys_getpriority(PRIO_PGRP, 0, None, None),
+            Ok(nice_to_getpriority(2))
+        );
+        assert_eq!(
+            crate::owner_lock::rwlock_write_lock_count_for_test(),
+            0,
+            "sys_getpriority(PRIO_PGRP, 0) must not take PROCESS_TABLE.lock()"
+        );
+        assert_eq!(
+            sys_getpriority(PRIO_PGRP, target_pgid as u32, None, None),
+            Ok(nice_to_getpriority(2))
+        );
+        assert_eq!(
+            crate::owner_lock::rwlock_write_lock_count_for_test(),
+            0,
+            "sys_getpriority(PRIO_PGRP, pgid) must not take PROCESS_TABLE.lock()"
+        );
+
+        // 2. `sys_setpriority(PRIO_PGRP, target_pgid, 8)` updates only members
+        //    of `target_pgid` while taking only `PROCESS_TABLE.read()`.
+        assert_eq!(sys_setpriority(PRIO_PGRP, target_pgid as u32, 8), Ok(0));
+        assert_eq!(
+            crate::owner_lock::rwlock_write_lock_count_for_test(),
+            0,
+            "sys_setpriority(PRIO_PGRP, ...) must not take PROCESS_TABLE.lock()"
+        );
+        assert_eq!(caller.lock().nice, 8);
+        assert_eq!(pgrp_a.lock().nice, 8);
+        assert_eq!(pgrp_b.lock().nice, 8);
+        assert_eq!(user_only.lock().nice, 1);
+        assert_eq!(other.lock().nice, -5);
+
+        // 3. `sys_getpriority(PRIO_USER, 0)` and explicit `TARGET_UID` return
+        //    the lowest nice owned by `TARGET_UID` (`user_only`, nice=1),
+        //    ignoring `other` (-5), without taking `PROCESS_TABLE.lock()`.
+        assert_eq!(
+            sys_getpriority(PRIO_USER, 0, None, None),
+            Ok(nice_to_getpriority(1))
+        );
+        assert_eq!(
+            crate::owner_lock::rwlock_write_lock_count_for_test(),
+            0,
+            "sys_getpriority(PRIO_USER, 0) must not take PROCESS_TABLE.lock()"
+        );
+        assert_eq!(
+            sys_getpriority(PRIO_USER, TARGET_UID, None, None),
+            Ok(nice_to_getpriority(1))
+        );
+        assert_eq!(
+            crate::owner_lock::rwlock_write_lock_count_for_test(),
+            0,
+            "sys_getpriority(PRIO_USER, uid) must not take PROCESS_TABLE.lock()"
+        );
+
+        // 4. `sys_setpriority(PRIO_USER, TARGET_UID, 11)` updates all tasks
+        //    owned by `TARGET_UID` (including `user_only` in `other_pgid`),
+        //    leaves `other` untouched, and never takes `PROCESS_TABLE.lock()`.
+        assert_eq!(sys_setpriority(PRIO_USER, TARGET_UID, 11), Ok(0));
+        assert_eq!(
+            crate::owner_lock::rwlock_write_lock_count_for_test(),
+            0,
+            "sys_setpriority(PRIO_USER, ...) must not take PROCESS_TABLE.lock()"
+        );
+        assert_eq!(caller.lock().nice, 11);
+        assert_eq!(pgrp_a.lock().nice, 11);
+        assert_eq!(pgrp_b.lock().nice, 11);
+        assert_eq!(user_only.lock().nice, 11);
+        assert_eq!(other.lock().nice, -5);
+
+        assert_eq!(
+            sys_getpriority(PRIO_USER, TARGET_UID, None, None),
+            Ok(nice_to_getpriority(11))
+        );
+        assert_eq!(
+            crate::owner_lock::rwlock_write_lock_count_for_test(),
+            0,
+            "final sys_getpriority(PRIO_USER, ...) must not take PROCESS_TABLE.lock()"
+        );
     }
 }
