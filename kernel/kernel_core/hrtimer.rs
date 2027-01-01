@@ -234,6 +234,81 @@ impl HrTimerSlot {
     }
 }
 
+/// Overflow wakeups have no callback data or cancellation handle. One
+/// reschedule suffices for all sleepers sharing a hard deadline. Keep the
+/// nearest distinct deadlines exact and bound the cost of every IRQ.
+const OVERFLOW_DEADLINES: usize = 16;
+const OVERFLOW_TICK_NS: u64 = 1_000_000;
+
+struct OverflowWakeups {
+    deadlines: [u64; OVERFLOW_DEADLINES],
+    len: usize,
+    /// If even the sorted array fills, preserve the first and last spilled
+    /// deadlines. Between them, keep a 1 ms tick instead of going tickless.
+    spill_next_raw: u64,
+    spill_until_ns: u64,
+}
+
+impl OverflowWakeups {
+    const fn new() -> Self {
+        Self {
+            deadlines: [0; OVERFLOW_DEADLINES],
+            len: 0,
+            spill_next_raw: 0,
+            spill_until_ns: 0,
+        }
+    }
+
+    fn next_ns(&self) -> u64 {
+        let spill = decode_expiry_raw(self.spill_next_raw);
+        if self.len == 0 {
+            spill
+        } else {
+            self.deadlines[0].min(spill)
+        }
+    }
+
+    fn arm(&mut self, ns: u64) {
+        let Err(pos) = self.deadlines[..self.len].binary_search(&ns) else {
+            return;
+        };
+        if self.len == OVERFLOW_DEADLINES {
+            let spill = ns.max(self.deadlines[self.len - 1]);
+            self.spill_next_raw =
+                encode_expiry_raw(decode_expiry_raw(self.spill_next_raw).min(spill));
+            self.spill_until_ns = self.spill_until_ns.max(spill);
+            if pos == self.len {
+                return;
+            }
+            self.len -= 1;
+        }
+        self.deadlines.copy_within(pos..self.len, pos + 1);
+        self.deadlines[pos] = ns;
+        self.len += 1;
+    }
+
+    fn expire_due(&mut self, now_ns: u64) -> bool {
+        let due = self.deadlines[..self.len].partition_point(|&ns| ns <= now_ns);
+        if due != 0 {
+            self.deadlines.copy_within(due..self.len, 0);
+            self.len -= due;
+        }
+        if self.spill_next_raw == 0 || decode_expiry_raw(self.spill_next_raw) > now_ns {
+            return due != 0;
+        }
+        if now_ns >= self.spill_until_ns {
+            self.spill_next_raw = 0;
+            self.spill_until_ns = 0;
+        } else {
+            let next = now_ns
+                .saturating_add(OVERFLOW_TICK_NS)
+                .min(self.spill_until_ns);
+            self.spill_next_raw = encode_expiry_raw(next);
+        }
+        true
+    }
+}
+
 struct HrTimerQueue {
     slots: [HrTimerSlot; HRTIMERS_PER_CPU],
     /// Binary min-heap of slot indices ordered by `(soft_expires_ns, slot_index)`.
@@ -243,10 +318,7 @@ struct HrTimerQueue {
     running_id: u64,
     /// Set by `hrtimer_try_to_cancel` if a cancel arrived while `running_id` was executing.
     running_cancel_requested: bool,
-    /// N-25: Earliest hard-expiry deadline for reschedule wakeup timers that
-    /// overflowed `HRTIMERS_PER_CPU` slots, encoded via `encode_expiry_raw`
-    /// (`0` = `u64::MAX` / none pending, keeping `HRTIMER_BASES` in `.bss`).
-    overflow_earliest_raw: u64,
+    overflow: OverflowWakeups,
     started: u64,
     expired: u64,
     cancelled: u64,
@@ -264,7 +336,7 @@ impl HrTimerQueue {
             heap_len: 0,
             running_id: 0,
             running_cancel_requested: false,
-            overflow_earliest_raw: encode_expiry_raw(u64::MAX),
+            overflow: OverflowWakeups::new(),
             started: 0,
             expired: 0,
             cancelled: 0,
@@ -273,16 +345,6 @@ impl HrTimerQueue {
             reprogram_calls: 0,
             remote_kicks: 0,
         }
-    }
-
-    #[inline]
-    fn overflow_earliest_ns(&self) -> u64 {
-        decode_expiry_raw(self.overflow_earliest_raw)
-    }
-
-    #[inline]
-    fn set_overflow_earliest_ns(&mut self, ns: u64) {
-        self.overflow_earliest_raw = encode_expiry_raw(ns);
     }
 
     #[inline]
@@ -375,13 +437,13 @@ impl HrTimerQueue {
     }
 
     /// Compute the earliest hard expiry (`min(hard_expires_ns)`) across all
-    /// heap-resident timers (`u64::MAX` when empty).
+    /// heap-resident timers and overflow wakeups (`u64::MAX` when empty).
     ///
     /// Using `min(hard_expires_ns)` for hardware programming enables range
     /// coalescing: when the interrupt fires at `min(hard_expires_ns)`, every
     /// timer whose `soft_expires_ns <= now_ns` expires in the same IRQ.
     fn compute_next_hard_expiry_ns(&self) -> u64 {
-        let mut earliest = self.overflow_earliest_ns();
+        let mut earliest = self.overflow.next_ns();
         for &slot_u16 in &self.heap[..self.heap_len] {
             let h = self.slots[slot_u16 as usize].hard_expires_ns;
             if h < earliest {
@@ -808,8 +870,7 @@ pub fn hrtimer_interrupt(cpu: usize, now_mono_ns: u64) -> Option<u64> {
     // N-25: Fire coalesced overflow reschedule wakeup if its deadline elapsed.
     let overflow_fired = with_irq_disabled(|| {
         let mut q = base.queue.lock();
-        if q.overflow_earliest_ns() <= now_mono_ns {
-            q.set_overflow_earliest_ns(u64::MAX);
+        if q.overflow.expire_due(now_mono_ns) {
             let next_hard = q.compute_next_hard_expiry_ns();
             base.store_next_expiry_ns(next_hard, Ordering::Release);
             true
@@ -836,9 +897,8 @@ pub fn hrtimer_interrupt(cpu: usize, now_mono_ns: u64) -> Option<u64> {
     }
 }
 
-/// Arm a reschedule wakeup timer on `target_cpu`, falling back to the per-CPU
-/// `overflow_earliest_ns` coalesced deadline if all `HRTIMERS_PER_CPU` slab slots
-/// are occupied so a wakeup timer is never silently dropped (N-25).
+/// Arm a reschedule wakeup timer on `target_cpu`. If its slab is full, record
+/// the hard deadline in the per-CPU overflow queue and return `Ok(None)`.
 pub fn hrtimer_arm_wakeup_on_cpu(
     target_cpu: usize,
     soft_expires_ns: u64,
@@ -863,9 +923,7 @@ pub fn hrtimer_arm_wakeup_on_cpu(
                 let base = &HRTIMER_BASES[target_cpu];
                 let mut q = base.queue.lock();
                 let prev_next = base.load_next_expiry_ns(Ordering::Relaxed);
-                if hard_expires_ns < q.overflow_earliest_ns() {
-                    q.set_overflow_earliest_ns(hard_expires_ns);
-                }
+                q.overflow.arm(hard_expires_ns);
                 let new_next = q.compute_next_hard_expiry_ns();
                 base.store_next_expiry_ns(new_next, Ordering::Release);
                 let moved_earlier = new_next < prev_next;
@@ -1258,11 +1316,17 @@ mod tests {
 
     #[test]
     fn hrtimer_wakeup_overflow_coalesces_earliest_deadline_when_slab_full() {
+        use crate::scheduler_hook::{
+            irq_resched_pending_for_test, set_irq_resched_pending_for_test,
+        };
+
+        let _cpu = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         let _guard = TEST_LOCK.lock();
+        let previous_resched = irq_resched_pending_for_test();
         let cpu = 6;
         reset_cpu_base(cpu);
 
-        // Fill all 64 slots on this CPU with far-future timers (10s+).
+        // Fill the slab on this CPU with far-future timers (10s+).
         let mut ids = [HrTimerId(0); HRTIMERS_PER_CPU];
         for (i, slot) in ids.iter_mut().enumerate() {
             *slot = hrtimer_start_on_cpu(
@@ -1280,8 +1344,7 @@ mod tests {
             hrtimer_start_on_cpu(cpu, 500_000, 0, record_cb, 999, 0),
             Err(HrTimerError::NoSpace)
         );
-        // N-25: Wakeup arming when slab is full must coalesce into overflow_earliest_ns
-        // and reprogram next_expiry_ns so the sleeping task wakes on time.
+        // N-25: A wakeup must reprogram next_expiry_ns even when the slab is full.
         let armed = hrtimer_arm_wakeup_on_cpu(cpu, 500_000, 100_000, 0);
         assert_eq!(armed, Ok(None));
         assert_eq!(next_expiry_ns(cpu), 600_000);
@@ -1290,22 +1353,33 @@ mod tests {
         assert_eq!(armed2, Ok(None));
         assert_eq!(next_expiry_ns(cpu), 350_000);
 
-        // Firing at 350_000 fires the coalesced overflow wakeup and returns the next
-        // regular slot's expiry (10_000_000_000).
-        let next = hrtimer_interrupt(cpu, 350_000);
-        assert_eq!(next, Some(10_000_000_000));
+        // Duplicate arms coalesce, but the later sleeper still needs its own IRQ.
+        assert_eq!(hrtimer_arm_wakeup_on_cpu(cpu, 350_000, 0, 0), Ok(None));
+        set_irq_resched_pending_for_test(false);
+        assert_eq!(hrtimer_interrupt(cpu, 350_000), Some(600_000));
+        assert!(irq_resched_pending_for_test());
+        assert_eq!(next_expiry_ns(cpu), 600_000);
+        set_irq_resched_pending_for_test(false);
+        assert_eq!(hrtimer_interrupt(cpu, 599_999), Some(600_000));
+        assert!(!irq_resched_pending_for_test());
+        assert_eq!(hrtimer_interrupt(cpu, 600_000), Some(10_000_000_000));
+        assert!(irq_resched_pending_for_test());
         assert_eq!(next_expiry_ns(cpu), 10_000_000_000);
 
         // Regression test (P0-1): an early IRQ when heap is empty MUST preserve
         // a pending future overflow deadline rather than clobbering it to u64::MAX.
-        assert_eq!(hrtimer_arm_wakeup_on_cpu(cpu, 800_000, 0, 0), Ok(None));
+        assert_eq!(
+            hrtimer_arm_wakeup_on_cpu(cpu, 800_000, 0, 600_000),
+            Ok(None)
+        );
         for &id in &ids {
             assert!(hrtimer_cancel(id));
         }
         assert_eq!(next_expiry_ns(cpu), 800_000);
-        assert_eq!(hrtimer_interrupt(cpu, 400_000), Some(800_000));
+        assert_eq!(hrtimer_interrupt(cpu, 700_000), Some(800_000));
         assert_eq!(next_expiry_ns(cpu), 800_000);
         assert_eq!(hrtimer_interrupt(cpu, 800_000), None);
+        set_irq_resched_pending_for_test(previous_resched);
         assert_eq!(next_expiry_ns(cpu), u64::MAX);
 
         // Regression test (P2-13): u64::MAX deadline saturates to u64::MAX - 1
@@ -1314,6 +1388,30 @@ mod tests {
         assert_eq!(next_expiry_ns(cpu), u64::MAX - 1);
         assert!(hrtimer_cancel(far_id));
         assert_eq!(next_expiry_ns(cpu), u64::MAX);
+    }
+
+    #[test]
+    fn hrtimer_overflow_spill_bounds_idle_until_last_deadline() {
+        let mut wakeups = OverflowWakeups::new();
+        for ns in (1..=OVERFLOW_DEADLINES as u64).rev() {
+            wakeups.arm(ns);
+            wakeups.arm(ns);
+        }
+        // An earlier insertion into a full array spills its latest entry.
+        wakeups.arm(0);
+        let first_spill = OVERFLOW_DEADLINES as u64;
+        let last_spill = first_spill + 2 * OVERFLOW_TICK_NS + 1;
+        wakeups.arm(last_spill);
+        assert_eq!(wakeups.next_ns(), 0);
+        assert!(wakeups.expire_due(first_spill - 1));
+        assert_eq!(wakeups.next_ns(), first_spill);
+        assert!(wakeups.expire_due(first_spill));
+        assert_eq!(wakeups.next_ns(), first_spill + OVERFLOW_TICK_NS);
+        assert!(wakeups.expire_due(last_spill - 1));
+        assert_eq!(wakeups.next_ns(), last_spill);
+        assert!(wakeups.expire_due(last_spill));
+        assert_eq!(wakeups.next_ns(), u64::MAX);
+        assert!(!wakeups.expire_due(u64::MAX));
     }
 
     #[test]
@@ -1337,7 +1435,10 @@ mod tests {
         let empty = HrTimerCpuBase::new();
         assert_eq!(empty.next_expiry_raw.load(Ordering::Relaxed), 0);
         let q = empty.queue.lock();
-        assert_eq!(q.overflow_earliest_raw, 0);
+        assert_eq!(q.overflow.deadlines, [0; OVERFLOW_DEADLINES]);
+        assert_eq!(q.overflow.len, 0);
+        assert_eq!(q.overflow.spill_next_raw, 0);
+        assert_eq!(q.overflow.spill_until_ns, 0);
         assert_eq!(q.heap_len, 0);
         assert_eq!(q.slots[0].heap_pos_plus1, 0);
         assert!(!q.slots[0].active);

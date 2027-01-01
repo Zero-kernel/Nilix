@@ -29,6 +29,9 @@
 //!   waking/spawning/stopping kthreads, or waiting in `flush()` / `cancel_work_sync()`.
 //! - `DELAYED_WQ_REGISTRY` and `WORKER_PASS_TABLE` are **strict leaf spinlocks**.
 
+#[cfg(feature = "host_harness")]
+extern crate std;
+
 use alloc::sync::{Arc, Weak};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use mm::{arc_charge_bytes, try_reserve_heap, AdmittedDeque, AdmittedVec, HeapCharge, HeapClass};
@@ -204,12 +207,37 @@ struct DelayedWork {
     arg: usize,
 }
 
+/// A task keeps its PID across migration. Before the scheduler starts, inline
+/// dispatch has no PID and cannot migrate. Hosted threads all share simulated
+/// CPU 0 (and its PID), so only the host thread identifies a callback there.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WorkRunner {
+    Pid(ProcessId),
+    BootCpu(usize),
+    #[cfg(feature = "host_harness")]
+    Hosted(std::thread::ThreadId),
+}
+
+impl WorkRunner {
+    fn current() -> Self {
+        #[cfg(feature = "host_harness")]
+        {
+            Self::Hosted(std::thread::current().id())
+        }
+        #[cfg(not(feature = "host_harness"))]
+        {
+            let cpu = cpu_local::current_cpu_id();
+            crate::process::current_pid_on_cpu(cpu).map_or(Self::BootCpu(cpu), Self::Pid)
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct RunningWork {
     id: WorkId,
     seq: u64,
     eligible_at_ms: u64,
-    runner_pid: Option<ProcessId>,
+    runner: WorkRunner,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -359,7 +387,7 @@ impl BarrierNode {
 ///
 /// Nodes are stack-pinned in `flush_inner` and unlinked deterministically either
 /// by `FlushBarrierGuard::drop` on normal/unwind return OR by
-/// [`retire_kthread_work_state`] inside `kthread_exit()` BEFORE the kthread
+/// [`on_task_terminate_proc`] before the exiting task
 /// abandons its stack, preserving every distinct barrier under arbitrary
 /// concurrency and total heap OOM with zero heap allocation.
 struct ActiveBarrierList {
@@ -560,7 +588,7 @@ impl TaskWqFrame {
 /// Per-task doubly-linked stack of active workqueue teardown registrations.
 ///
 /// Zero heap allocation; drained on common task termination (`terminate_process`
-/// on self-exit and `cleanup_zombie_inner` Phase 2 before stack reclamation) so
+/// for self-exit and off-CPU kthreads, otherwise before stack reclamation) so
 /// neither `kthread_exit`, fatal self-signals (`terminate_group_self_and_halt`),
 /// nor `Arc::try_unwrap` on custom workqueues can ever strand a stack pointer,
 /// running slot, teardown lock, or backing worker.
@@ -722,14 +750,6 @@ pub(crate) fn on_task_terminate_proc(proc_arc: &ProcessArc) {
         unsafe {
             retire_task_wq_frame(frame);
         }
-    }
-}
-
-/// Common task-termination hook invoked from `terminate_process()` when the
-/// current task exits via `kthread_exit`, `sys_exit`, or fatal self-signals.
-pub(crate) fn on_task_terminate(pid: ProcessId) {
-    if let Some(proc_arc) = get_process(pid) {
-        on_task_terminate_proc(&proc_arc);
     }
 }
 
@@ -995,6 +1015,12 @@ impl WorkqueueInner {
                 .delayed
                 .iter()
                 .any(|d| d.seq <= barrier_seq && d.deadline_ms <= cutoff_ms)
+    }
+
+    /// Check every slot, including outer callbacks nested by inline dispatch.
+    fn is_current_runner(&self) -> bool {
+        let caller = WorkRunner::current();
+        self.running.iter().flatten().any(|w| w.runner == caller)
     }
 
     fn is_running(&self, id: WorkId) -> bool {
@@ -2219,7 +2245,7 @@ impl WorkqueueCore {
                             id: work.id,
                             seq: work.seq,
                             eligible_at_ms: work.eligible_at_ms,
-                            runner_pid: current_pid(),
+                            runner: WorkRunner::current(),
                         });
                         debug_assert!(ok, "inline running table must have free slot");
                         Some(work)
@@ -2288,42 +2314,22 @@ impl WorkqueueCore {
         false
     }
 
-    /// Cancel a pending or delayed work item, or wait if it is already executing.
+    /// Cancel queued work immediately. A callback must never wait for itself
+    /// or a peer on this queue (two callbacks could wait for each other).
     pub fn cancel_work_sync(&self, id: WorkId) -> bool {
-        let mut was_running = false;
-        {
-            let mut inner = self.inner.lock();
-            if let Some(pos) = inner.pending.iter().position(|w| w.id == id) {
-                let _ = inner.pending.remove_retaining_capacity(pos);
-                inner.canceled = inner.canceled.saturating_add(1);
-                drop(inner);
-                self.maybe_rearm_backpressured_delayed();
-                self.notify_waiters();
-                return true;
-            }
-            if let Some(pos) = inner.delayed.iter().position(|w| w.id == id) {
-                let _ = inner.delayed.remove_at(pos);
-                inner.canceled = inner.canceled.saturating_add(1);
-                drop(inner);
-                self.notify_waiters();
-                return true;
-            }
-            if inner.is_running(id) {
-                was_running = true;
-            }
+        if self.cancel_work_async(id) {
+            return true;
         }
-
-        if was_running {
-            while self.inner.lock().is_running(id) {
-                let epoch = self.wait_q.wake_epoch();
-                if !self.inner.lock().is_running(id) {
-                    break;
+        loop {
+            let epoch = self.wait_q.wake_epoch();
+            {
+                let inner = self.inner.lock();
+                if !inner.is_running(id) || inner.is_current_runner() {
+                    return false;
                 }
-                wait_queue_uninterruptible_step(&self.wait_q, epoch, 5_000_000);
             }
+            wait_queue_uninterruptible_step(&self.wait_q, epoch, 5_000_000);
         }
-
-        false
     }
 
     /// Core flush implementation. When `cutoff_override` is `None` (`flush()`),
@@ -2336,11 +2342,11 @@ impl WorkqueueCore {
     /// - Zero heap allocation under arbitrary concurrency and total heap OOM.
     /// - Preserves every distinct barrier verbatim.
     /// - Unlinked deterministically on normal return (`FlushBarrierGuard::drop`)
-    ///   OR by [`retire_kthread_work_state`] inside `kthread_exit()` before the
+    ///   OR by [`on_task_terminate_proc`] during termination before the
     ///   flushing kthread can abandon its stack.
-    fn flush_inner(&self, cutoff_override: Option<u64>) {
+    fn flush_inner(&self, cutoff_override: Option<u64>) -> bool {
         if self.destroyed.load(Ordering::Acquire) {
-            return;
+            return true;
         }
         let mut barrier_node = BarrierNode::new(
             FlushBarrier {
@@ -2365,14 +2371,19 @@ impl WorkqueueCore {
 
         let (barrier_seq, cutoff_ms) = {
             let mut inner = self.inner.lock();
+            // Reject before linking a barrier. Even when the cutoff excludes
+            // this callback it may occupy the queue's only dispatch slot.
+            if inner.is_current_runner() {
+                return false;
+            }
             let seq = inner.next_seq;
             if seq == 0 {
-                return;
+                return true;
             }
             let cutoff_ms = cutoff_override.unwrap_or_else(time::current_timestamp_ms);
             // SAFETY: `barrier_node` outlives `_barrier_guard` in this stack frame
             // and is unlinked by `FlushBarrierGuard::drop` (or by
-            // `retire_kthread_work_state(pid)` inside `kthread_exit()`) before the
+            // `on_task_terminate_proc` during task termination) before the
             // stack can ever be reclaimed.
             unsafe {
                 (*node_ptr).barrier = FlushBarrier { seq, cutoff_ms };
@@ -2384,7 +2395,7 @@ impl WorkqueueCore {
 
         loop {
             if self.inner.lock().barrier_satisfied(barrier_seq, cutoff_ms) {
-                return;
+                return true;
             }
             // Capture wake epoch BEFORE attempting inline dispatch so a concurrent
             // older flusher completing during our deferral wakes us immediately.
@@ -2393,7 +2404,7 @@ impl WorkqueueCore {
                 let promoted = self.poll_delayed_work(cutoff_ms);
                 let ran = self.run_pending_inline_up_to(16, Some((barrier_seq, cutoff_ms)));
                 if self.inner.lock().barrier_satisfied(barrier_seq, cutoff_ms) {
-                    return;
+                    return true;
                 }
                 if promoted > 0 || ran > 0 {
                     continue;
@@ -2401,11 +2412,11 @@ impl WorkqueueCore {
             } else {
                 let _ = self.poll_delayed_work(cutoff_ms);
                 if self.inner.lock().barrier_satisfied(barrier_seq, cutoff_ms) {
-                    return;
+                    return true;
                 }
             }
             if self.inner.lock().barrier_satisfied(barrier_seq, cutoff_ms) {
-                return;
+                return true;
             }
             wait_queue_uninterruptible_step(&self.wait_q, epoch, 5_000_000);
         }
@@ -2413,13 +2424,15 @@ impl WorkqueueCore {
 
     /// Wait until all immediate items queued before this call AND all pre-barrier
     /// delayed items already due at `cutoff_ms` have completed.
-    pub fn flush_at(&self, cutoff_ms: u64) {
-        self.flush_inner(Some(cutoff_ms));
+    /// Returns `false` without waiting or changing the queue from its own callback.
+    pub fn flush_at(&self, cutoff_ms: u64) -> bool {
+        self.flush_inner(Some(cutoff_ms))
     }
 
     /// Wait until all immediate and already-due work queued prior to this call finishes.
-    pub fn flush(&self) {
-        self.flush_inner(None);
+    /// Returns `false` without waiting or changing the queue from its own callback.
+    pub fn flush(&self) -> bool {
+        self.flush_inner(None)
     }
 
     /// Reject new submissions, wait for any concurrent `start_workers()` to finish,
@@ -2430,10 +2443,16 @@ impl WorkqueueCore {
     /// If the teardown owner exits abnormally (e.g. a workerless callback calls
     /// `kthread_exit` or delivers a fatal self-signal), `on_task_terminate*`
     /// releases teardown ownership so a waiting or subsequent caller finishes.
-    pub fn drain_and_destroy(&self) {
+    /// Returns `false` without waiting or changing the queue from its own callback.
+    pub fn drain_and_destroy(&self) -> bool {
+        // Check before claiming teardown or waiting for an owner that may
+        // itself be flushing this callback. Leave the queue fully usable.
+        if self.inner.lock().is_current_runner() {
+            return false;
+        }
         loop {
             if self.destroyed.load(Ordering::Acquire) {
-                return;
+                return true;
             }
             if self
                 .destroying
@@ -2512,6 +2531,7 @@ impl WorkqueueCore {
         self.destroyed.store(true, Ordering::Release);
         drop(_destroy_guard);
         self.notify_waiters();
+        true
     }
 
     /// Capture point-in-time queue statistics.
@@ -2697,25 +2717,30 @@ impl Workqueue {
         self.core.cancel_work_async(id)
     }
 
-    /// Cancel a pending or delayed work item, or wait if it is already executing.
+    /// Returns `true` if pending or delayed work was cancelled. If already
+    /// running, waits for completion and returns `false`. A callback on this
+    /// queue returns `false` immediately for running work, including itself.
     pub fn cancel_work_sync(&self, id: WorkId) -> bool {
         self.core.cancel_work_sync(id)
     }
 
     /// Wait until all immediate items queued before this call AND all pre-barrier
     /// delayed items already due at `cutoff_ms` have completed.
-    pub fn flush_at(&self, cutoff_ms: u64) {
+    /// Returns `false` without waiting or changing the queue from its own callback.
+    pub fn flush_at(&self, cutoff_ms: u64) -> bool {
         self.core.flush_at(cutoff_ms)
     }
 
     /// Wait until all immediate and already-due work queued prior to this call finishes.
-    pub fn flush(&self) {
+    /// Returns `false` without waiting or changing the queue from its own callback.
+    pub fn flush(&self) -> bool {
         self.core.flush()
     }
 
     /// Reject new submissions, wait for any concurrent `start_workers()` to finish,
     /// flush all queued work, and stop all backing kthreads.
-    pub fn drain_and_destroy(&self) {
+    /// Returns `false` without waiting or changing the queue from its own callback.
+    pub fn drain_and_destroy(&self) -> bool {
         self.core.drain_and_destroy()
     }
 
@@ -2878,10 +2903,9 @@ pub fn schedule_delayed_work(
 }
 
 /// Flush all immediate and already-due work currently queued on [`system_wq`].
-pub fn flush_scheduled_work() {
-    if let Some(wq) = system_wq() {
-        wq.flush();
-    }
+/// Returns `false` when called from a callback on that queue.
+pub fn flush_scheduled_work() -> bool {
+    system_wq().is_none_or(|wq| wq.flush())
 }
 
 /// Lock-free timer IRQ callback: checks the earliest armed delayed-work deadline
@@ -3106,6 +3130,48 @@ mod tests {
             Workqueue::try_new(bad_ordered).err(),
             Some(WorkqueueError::InvalidConfig)
         );
+    }
+
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn workqueue_callback_refuses_own_waits_without_starting_teardown() {
+        let _cpu = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        std::thread_local! {
+            static QUEUE: Arc<Workqueue> =
+                Workqueue::try_new(WorkqueueConfig::ordered("self-wait")).unwrap();
+        }
+
+        fn callback(_: usize) {
+            QUEUE.with(|wq| {
+                let id = wq.core.inner.lock().running[0].unwrap().id;
+                assert!(!wq.flush());
+                assert!(!wq.flush_at(u64::MAX));
+                assert!(!wq.cancel_work_sync(id));
+                assert!(!wq.drain_and_destroy());
+                assert!(!wq.stats().draining);
+                assert!(!wq.core.destroying.load(Ordering::Acquire));
+                assert_eq!(wq.core.inner.lock().active_barriers.count, 0);
+
+                // The cutoff excludes this delayed callback. A different host
+                // thread with the same simulated CPU/PID can still flush.
+                assert!(!wq.flush_at(0));
+                std::thread::scope(|s| assert!(s.spawn(|| wq.flush_at(0)).join().unwrap()));
+                let pending = wq.queue_work(noop_work, 0).unwrap();
+                assert!(wq.cancel_work_sync(pending));
+            });
+        }
+
+        QUEUE.with(|wq| {
+            wq.queue_delayed_work_at(callback, 0, 0, 10).unwrap();
+            assert_eq!(wq.run_pending_inline_at(1, None, 10), 1);
+            assert!(wq.flush());
+            // An outer destroy may itself be dispatching the callback inline.
+            wq.queue_work(|_| QUEUE.with(|q| assert!(!q.drain_and_destroy())), 0)
+                .unwrap();
+            assert!(wq.drain_and_destroy());
+            assert_eq!(wq.stats().completed, 2);
+            assert_eq!(wq.stats().running, 0);
+        });
     }
 
     #[test]
@@ -3652,6 +3718,10 @@ mod tests {
 
     #[test]
     fn workqueue_task_frame_teardown_retires_running_barrier_destroy_and_worker() {
+        let _wait = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        let _cpu = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let (pcb, ctrl, handle) = crate::kthread::tests::register_test_kthread();
+        let worker_pid = handle.pid();
         let orig =
             Workqueue::try_new(WorkqueueConfig::ordered("test_task_teardown")).expect("create");
         let unwrapped = Arc::try_unwrap(orig).ok().expect("sole owner unwrap");
@@ -3663,14 +3733,13 @@ mod tests {
         let acc_ptr = &acc as *const TestAccum as usize;
         let _ = wq.queue_work(add_10_to_ptr, acc_ptr).expect("queue");
 
-        let mut list = TaskWqFrameList::new();
         let mut worker_wq_slot = Some(Arc::clone(&wq.core));
         let mut b_node = BarrierNode::new(
             FlushBarrier {
                 seq: 1,
                 cutoff_ms: 0,
             },
-            Some(7777),
+            Some(worker_pid),
         );
 
         let core_ptr = Arc::as_ptr(&wq.core);
@@ -3678,7 +3747,7 @@ mod tests {
             core_ptr,
             TaskWqFrameKind::BackingWorker {
                 wq_slot: &mut worker_wq_slot as *mut Option<Arc<WorkqueueCore>>,
-                worker_pid: 7777,
+                worker_pid,
             },
         );
         let mut f_destroy = TaskWqFrame::new(core_ptr, TaskWqFrameKind::DestroyOwner);
@@ -3691,6 +3760,7 @@ mod tests {
 
         {
             let mut inner = wq.core.inner.lock();
+            assert!(inner.workers.try_push(handle).is_ok());
             inner.live_workers = 1;
             wq.core.workers_started.store(true, Ordering::Release);
             wq.core.destroying.store(true, Ordering::Release);
@@ -3698,7 +3768,7 @@ mod tests {
                 id: WorkId(999_999),
                 seq: 1,
                 eligible_at_ms: 0,
-                runner_pid: Some(7777),
+                runner: WorkRunner::current(),
             }));
             unsafe {
                 inner
@@ -3707,16 +3777,20 @@ mod tests {
             }
         }
 
-        // Push in nesting order: BackingWorker -> DestroyOwner -> FlushBarrier -> RunningWork.
+        // SAFETY: The PCB is never scheduled. All frames and their targets
+        // stay on this stack until direct termination drains them in LIFO order.
         unsafe {
-            list.push(&mut f_worker);
-            list.push(&mut f_destroy);
-            list.push(&mut f_barrier);
-            list.push(&mut f_running);
-            while let Some(frame) = list.pop_head() {
-                retire_task_wq_frame(frame);
-            }
+            let mut proc = pcb.lock();
+            proc.wq_frames.push(&mut f_worker);
+            proc.wq_frames.push(&mut f_destroy);
+            proc.wq_frames.push(&mut f_barrier);
+            proc.wq_frames.push(&mut f_running);
         }
+        crate::process::terminate_process(worker_pid, -1);
+        assert!(ctrl.is_exited());
+        assert!(wq.core.inner.lock().workers.is_empty());
+        crate::kthread::drain_detached_kthread_zombies();
+        assert!(get_process(worker_pid).is_none());
 
         assert!(
             worker_wq_slot.is_none(),
@@ -3744,6 +3818,102 @@ mod tests {
         // Subsequent caller can now complete `drain_and_destroy` and execute queued work.
         wq.drain_and_destroy();
         assert_eq!(acc.total.load(Ordering::SeqCst), 10);
+        assert!(wq.core.destroyed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn remote_kthread_terminate_while_on_cpu_defers_wq_retire_until_off_cpu() {
+        let _wait = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        let _cpu = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let (pcb, ctrl, handle) = crate::kthread::tests::register_test_kthread();
+        let worker_pid = handle.pid();
+        let orig = Workqueue::try_new(WorkqueueConfig::ordered("test_remote_on_cpu_teardown"))
+            .expect("create");
+        let unwrapped = Arc::try_unwrap(orig).ok().expect("sole owner unwrap");
+        let wq = unwrapped;
+
+        let mut worker_wq_slot = Some(Arc::clone(&wq.core));
+        let core_ptr = Arc::as_ptr(&wq.core);
+        let mut f_worker = TaskWqFrame::new(
+            core_ptr,
+            TaskWqFrameKind::BackingWorker {
+                wq_slot: &mut worker_wq_slot as *mut Option<Arc<WorkqueueCore>>,
+                worker_pid,
+            },
+        );
+        let mut f_running =
+            TaskWqFrame::new(core_ptr, TaskWqFrameKind::RunningWork(WorkId(999_998)));
+
+        {
+            let mut inner = wq.core.inner.lock();
+            assert!(inner.workers.try_push(handle).is_ok());
+            inner.live_workers = 1;
+            wq.core.workers_started.store(true, Ordering::Release);
+            assert!(inner.insert_running(RunningWork {
+                id: WorkId(999_998),
+                seq: 1,
+                eligible_at_ms: 0,
+                runner: WorkRunner::current(),
+            }));
+        }
+
+        // Simulate a kthread currently executing on a remote CPU (`on_cpu == true`).
+        unsafe {
+            let mut proc = pcb.lock();
+            proc.on_cpu.store(true, Ordering::Release);
+            proc.wq_frames.push(&mut f_worker);
+            proc.wq_frames.push(&mut f_running);
+        }
+
+        crate::process::terminate_process(worker_pid, -1);
+        assert!(ctrl.is_exited());
+        assert_eq!(pcb.lock().state, crate::process::ProcessState::Zombie);
+        // While `on_cpu == true`, stack-pinned `TaskWqFrame`s MUST NOT be retired.
+        assert!(
+            worker_wq_slot.is_some(),
+            "remote kthread frames must not be retired while on_cpu == true"
+        );
+        assert!(
+            !wq.core.inner.lock().workers.is_empty(),
+            "workqueue handle must stay attached until worker is off CPU"
+        );
+        assert!(crate::process::has_deferred_kthread_wq_retires());
+        // Draining while still `on_cpu == true` must not touch frames or reap PCB.
+        crate::kthread::drain_detached_kthread_zombies();
+        assert!(worker_wq_slot.is_some());
+        assert!(get_process(worker_pid).is_some());
+
+        // Once `finish_task_switch` clears `on_cpu -> false`, a direct zombie
+        // reap MUST STILL be refused while `wq_retire_pending == true` so the
+        // kernel stack cannot be freed before `on_task_terminate_proc` completes.
+        let worker_gen = pcb.lock().generation;
+        pcb.lock().on_cpu.store(false, Ordering::SeqCst);
+        assert!(crate::process::is_kthread_wq_retire_pending(
+            worker_pid, worker_gen
+        ));
+        crate::process::cleanup_zombie_with_generation(worker_pid, worker_gen);
+        assert!(
+            get_process(worker_pid).is_some(),
+            "cleanup_zombie must refuse reaping while wq_retire_pending is set"
+        );
+        assert!(worker_wq_slot.is_some());
+
+        crate::process::wake_deferred_kthread_wq_retires();
+        crate::kthread::drain_detached_kthread_zombies();
+
+        assert!(
+            worker_wq_slot.is_none(),
+            "deferred retirement must clear BackingWorker frame once off CPU"
+        );
+        assert!(!crate::process::is_kthread_wq_retire_pending(
+            worker_pid, worker_gen
+        ));
+        assert!(wq.core.inner.lock().workers.is_empty());
+        assert_eq!(wq.core.inner.lock().running_count, 0);
+        assert!(get_process(worker_pid).is_none());
+        assert!(!crate::process::has_deferred_kthread_wq_retires());
+
+        wq.drain_and_destroy();
         assert!(wq.core.destroyed.load(Ordering::Acquire));
     }
 
