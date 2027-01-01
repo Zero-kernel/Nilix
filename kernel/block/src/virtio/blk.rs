@@ -20,7 +20,7 @@ use core::sync::atomic::{
 use spin::Mutex;
 
 use iommu::PciDeviceId;
-use mm::dma::{alloc_dma_buffer, DmaBuffer};
+use mm::dma::{alloc_dma_buffer_for_domain, DmaBuffer, DmaDirection, DomainId};
 use mm::{arc_charge_bytes, try_reserve_heap, vec_charge_bytes, HeapCharge, HeapClass};
 
 use super::{
@@ -603,6 +603,7 @@ trait PoolDmaBuf: Sized {
     fn virt_ptr(&self) -> *mut u8;
     fn size(&self) -> usize;
     fn is_iommu_mapped(&self) -> bool;
+    fn domain_id(&self) -> DomainId;
     fn scrub_all(&self);
 }
 
@@ -651,6 +652,11 @@ impl PoolDmaBuf for DmaBuffer {
     }
 
     #[inline]
+    fn domain_id(&self) -> DomainId {
+        DmaBuffer::domain_id(self)
+    }
+
+    #[inline]
     fn scrub_all(&self) {
         // SAFETY: `self` exclusively owns `self.size()` mapped bytes at `virt_ptr()`.
         unsafe { scrub_volatile_zero(self.virt_ptr(), self.size()) };
@@ -675,26 +681,61 @@ fn current_dma_pool_mode() -> DmaPoolMode {
     }
 }
 
+/// Directional DMA buffer class for [`DmaBufferPool`].
+///
+/// Segregating read (`FromDevice`) and write (`ToDevice`) bounce buffers keeps
+/// outbound write buffers mapped read-only in the VT-d second-level page table
+/// while ensuring read completions never land on a read-only `ToDevice` page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VirtioBufKind {
+    /// Request header + status page: device reads header and writes status -> `Bidirectional`.
+    Header,
+    /// Read bounce buffer: device DMA-writes sector data -> `FromDevice` (RW in IOMMU).
+    ReadData,
+    /// Write bounce buffer: device only DMA-reads sector data -> `ToDevice` (RO in IOMMU).
+    WriteData,
+}
+
+impl VirtioBufKind {
+    #[inline]
+    const fn dma_direction(self) -> DmaDirection {
+        match self {
+            Self::Header => DmaDirection::Bidirectional,
+            Self::ReadData => DmaDirection::FromDevice,
+            Self::WriteData => DmaDirection::ToDevice,
+        }
+    }
+}
+
 /// Bounded persistent DMA bounce-buffer pool active in BOTH Legacy and
-/// IOMMU-enabled modes. Every buffer returned to the pool is scrubbed to zero
-/// before insertion, and freshly allocated buffers are already zeroed by
-/// `mm::dma::alloc_dma_buffer`, so callers never need redundant pre-read zeroing.
+/// IOMMU-enabled modes. Buffers are segregated by transfer direction
+/// (`Header` `Bidirectional`, `ReadData` `FromDevice`, `WriteData` `ToDevice`)
+/// and verified against this device's isolated `dma_domain`. Every buffer
+/// returned to the pool is scrubbed to zero before insertion, and freshly
+/// allocated buffers are already zeroed by `mm::dma::alloc_dma_buffer_for_domain`,
+/// so callers never need redundant pre-read zeroing.
 struct DmaBufferPool<B> {
+    dma_domain: DomainId,
     mode_iommu: bool,
     quarantined: bool,
     headers: [Option<B>; DMA_POOL_HEADER_SLOTS],
-    data_4k: [Option<B>; DMA_POOL_DATA_4K_SLOTS],
-    data_64k: [Option<B>; DMA_POOL_DATA_64K_SLOTS],
+    read_data_4k: [Option<B>; DMA_POOL_DATA_4K_SLOTS],
+    read_data_64k: [Option<B>; DMA_POOL_DATA_64K_SLOTS],
+    write_data_4k: [Option<B>; DMA_POOL_DATA_4K_SLOTS],
+    write_data_64k: [Option<B>; DMA_POOL_DATA_64K_SLOTS],
 }
 
 impl<B: PoolDmaBuf> DmaBufferPool<B> {
-    const fn new() -> Self {
+    const fn new(dma_domain: DomainId) -> Self {
         Self {
+            dma_domain,
             mode_iommu: false,
             quarantined: false,
             headers: [const { None }; DMA_POOL_HEADER_SLOTS],
-            data_4k: [const { None }; DMA_POOL_DATA_4K_SLOTS],
-            data_64k: [const { None }; DMA_POOL_DATA_64K_SLOTS],
+            read_data_4k: [const { None }; DMA_POOL_DATA_4K_SLOTS],
+            read_data_64k: [const { None }; DMA_POOL_DATA_64K_SLOTS],
+            write_data_4k: [const { None }; DMA_POOL_DATA_4K_SLOTS],
+            write_data_64k: [const { None }; DMA_POOL_DATA_64K_SLOTS],
         }
     }
 
@@ -706,10 +747,16 @@ impl<B: PoolDmaBuf> DmaBufferPool<B> {
         for slot in &mut self.headers {
             *slot = None;
         }
-        for slot in &mut self.data_4k {
+        for slot in &mut self.read_data_4k {
             *slot = None;
         }
-        for slot in &mut self.data_64k {
+        for slot in &mut self.read_data_64k {
+            *slot = None;
+        }
+        for slot in &mut self.write_data_4k {
+            *slot = None;
+        }
+        for slot in &mut self.write_data_64k {
             *slot = None;
         }
     }
@@ -721,19 +768,29 @@ impl<B: PoolDmaBuf> DmaBufferPool<B> {
                 core::mem::forget(buf);
             }
         }
-        for slot in &mut self.data_4k {
+        for slot in &mut self.read_data_4k {
             if let Some(buf) = slot.take() {
                 core::mem::forget(buf);
             }
         }
-        for slot in &mut self.data_64k {
+        for slot in &mut self.read_data_64k {
+            if let Some(buf) = slot.take() {
+                core::mem::forget(buf);
+            }
+        }
+        for slot in &mut self.write_data_4k {
+            if let Some(buf) = slot.take() {
+                core::mem::forget(buf);
+            }
+        }
+        for slot in &mut self.write_data_64k {
             if let Some(buf) = slot.take() {
                 core::mem::forget(buf);
             }
         }
     }
 
-    fn try_pop(&mut self, mode: DmaPoolMode, size: usize, is_header: bool) -> Option<B> {
+    fn try_pop(&mut self, mode: DmaPoolMode, size: usize, kind: VirtioBufKind) -> Option<B> {
         if self.quarantined {
             return None;
         }
@@ -749,18 +806,18 @@ impl<B: PoolDmaBuf> DmaBufferPool<B> {
             self.clear();
             self.mode_iommu = want_iommu;
         }
-        let tier: &mut [Option<B>] = if is_header && size <= 4096 {
-            &mut self.headers
-        } else if !is_header && size <= 4096 {
-            &mut self.data_4k
-        } else if !is_header && size <= DMA_POOL_LARGE_BYTES {
-            &mut self.data_64k
-        } else {
-            return None;
+        let tier: &mut [Option<B>] = match kind {
+            VirtioBufKind::Header if size <= 4096 => &mut self.headers,
+            VirtioBufKind::ReadData if size <= 4096 => &mut self.read_data_4k,
+            VirtioBufKind::ReadData if size <= DMA_POOL_LARGE_BYTES => &mut self.read_data_64k,
+            VirtioBufKind::WriteData if size <= 4096 => &mut self.write_data_4k,
+            VirtioBufKind::WriteData if size <= DMA_POOL_LARGE_BYTES => &mut self.write_data_64k,
+            _ => return None,
         };
         for slot in tier.iter_mut() {
             if let Some(buf) = slot.take() {
-                if buf.is_iommu_mapped() == want_iommu && buf.size() >= size {
+                let domain_ok = !want_iommu || buf.domain_id() == self.dma_domain;
+                if buf.is_iommu_mapped() == want_iommu && domain_ok && buf.size() >= size {
                     return Some(buf);
                 }
                 drop(buf);
@@ -774,7 +831,8 @@ impl<B: PoolDmaBuf> DmaBufferPool<B> {
         mode: DmaPoolMode,
         buf_size: usize,
         buf_iommu: bool,
-        is_header: bool,
+        buf_domain: DomainId,
+        kind: VirtioBufKind,
     ) -> bool {
         if self.quarantined {
             return false;
@@ -784,21 +842,28 @@ impl<B: PoolDmaBuf> DmaBufferPool<B> {
             DmaPoolMode::IommuActive => true,
             DmaPoolMode::Bypass => return false,
         };
-        if buf_iommu != want_iommu {
+        if buf_iommu != want_iommu || (want_iommu && buf_domain != self.dma_domain) {
             return false;
         }
-        if is_header && buf_size == 4096 {
-            self.headers.iter().any(Option::is_none)
-        } else if !is_header && buf_size == 4096 {
-            self.data_4k.iter().any(Option::is_none)
-        } else if !is_header && buf_size == DMA_POOL_LARGE_BYTES {
-            self.data_64k.iter().any(Option::is_none)
-        } else {
-            false
+        match kind {
+            VirtioBufKind::Header if buf_size == 4096 => self.headers.iter().any(Option::is_none),
+            VirtioBufKind::ReadData if buf_size == 4096 => {
+                self.read_data_4k.iter().any(Option::is_none)
+            }
+            VirtioBufKind::ReadData if buf_size == DMA_POOL_LARGE_BYTES => {
+                self.read_data_64k.iter().any(Option::is_none)
+            }
+            VirtioBufKind::WriteData if buf_size == 4096 => {
+                self.write_data_4k.iter().any(Option::is_none)
+            }
+            VirtioBufKind::WriteData if buf_size == DMA_POOL_LARGE_BYTES => {
+                self.write_data_64k.iter().any(Option::is_none)
+            }
+            _ => false,
         }
     }
 
-    fn push_scrubbed(&mut self, mode: DmaPoolMode, buf: B, is_header: bool) {
+    fn push_scrubbed(&mut self, mode: DmaPoolMode, buf: B, kind: VirtioBufKind) {
         if self.quarantined {
             core::mem::forget(buf);
             return;
@@ -811,7 +876,8 @@ impl<B: PoolDmaBuf> DmaBufferPool<B> {
                 return;
             }
         };
-        if buf.is_iommu_mapped() != want_iommu {
+        if buf.is_iommu_mapped() != want_iommu || (want_iommu && buf.domain_id() != self.dma_domain)
+        {
             drop(buf);
             return;
         }
@@ -819,14 +885,17 @@ impl<B: PoolDmaBuf> DmaBufferPool<B> {
             self.clear();
             self.mode_iommu = want_iommu;
         }
-        let tier: Option<&mut [Option<B>]> = if is_header && buf.size() == 4096 {
-            Some(&mut self.headers)
-        } else if !is_header && buf.size() == 4096 {
-            Some(&mut self.data_4k)
-        } else if !is_header && buf.size() == DMA_POOL_LARGE_BYTES {
-            Some(&mut self.data_64k)
-        } else {
-            None
+        let tier: Option<&mut [Option<B>]> = match kind {
+            VirtioBufKind::Header if buf.size() == 4096 => Some(&mut self.headers),
+            VirtioBufKind::ReadData if buf.size() == 4096 => Some(&mut self.read_data_4k),
+            VirtioBufKind::ReadData if buf.size() == DMA_POOL_LARGE_BYTES => {
+                Some(&mut self.read_data_64k)
+            }
+            VirtioBufKind::WriteData if buf.size() == 4096 => Some(&mut self.write_data_4k),
+            VirtioBufKind::WriteData if buf.size() == DMA_POOL_LARGE_BYTES => {
+                Some(&mut self.write_data_64k)
+            }
+            _ => None,
         };
         if let Some(slots) = tier {
             for slot in slots.iter_mut() {
@@ -926,6 +995,8 @@ pub struct VirtioBlkDevice {
     /// Whether this PCI device was attached to the IOMMU during discovery so
     /// unacknowledged reset / stuck-BME containment can retire its context entry.
     iommu_attached: bool,
+    /// Per-device isolated IOMMU DMA domain ID (`0` in Legacy / MMIO mode).
+    dma_domain: DomainId,
     /// Optional PCI MSI-X allocation (declared BEFORE `virtqueue_dma` and `core`
     /// so normal `Drop` disables interrupts before freeing DMA buffers).
     msi: Mutex<Option<MsiAllocation>>,
@@ -1035,6 +1106,7 @@ impl<B: PoolDmaBuf> VirtioBlkCore<B> {
         queue: VirtQueue,
         req_buffers: Vec<RequestSlot<RequestMeta<B>, RequestCompletion<B>>>,
         wait_channel: u64,
+        dma_domain: DomainId,
     ) -> Self {
         Self {
             queue,
@@ -1045,7 +1117,7 @@ impl<B: PoolDmaBuf> VirtioBlkCore<B> {
             sleeping_waiters: AtomicUsize::new(0),
             slot_states: [const { AtomicU8::new(SLOT_FREE) }; MAX_PENDING],
             req_buffers: Mutex::new(req_buffers),
-            dma_pool: Mutex::new(DmaBufferPool::new()),
+            dma_pool: Mutex::new(DmaBufferPool::new(dma_domain)),
             wait_channel,
             has_msix: AtomicBool::new(false),
         }
@@ -1061,18 +1133,19 @@ impl<B: PoolDmaBuf> VirtioBlkCore<B> {
     }
 
     /// Acquire a zeroed DMA bounce buffer from the persistent pool (both Legacy
-    /// and IOMMU-active modes) or allocate a fresh zeroed buffer on miss.
+    /// and IOMMU-active modes) or allocate a fresh zeroed buffer on miss with
+    /// the exact directional permission required by `kind`.
     fn acquire_dma_buffer<E>(
         &self,
         mode: DmaPoolMode,
         size: usize,
-        is_header: bool,
-        alloc_fn: impl FnOnce(usize) -> Result<B, E>,
+        kind: VirtioBufKind,
+        alloc_fn: impl FnOnce(usize, DmaDirection) -> Result<B, E>,
     ) -> Result<B, E> {
-        if let Some(buf) = self.dma_pool.lock().try_pop(mode, size, is_header) {
+        if let Some(buf) = self.dma_pool.lock().try_pop(mode, size, kind) {
             return Ok(buf);
         }
-        let alloc_size = if !is_header
+        let alloc_size = if !matches!(kind, VirtioBufKind::Header)
             && mode != DmaPoolMode::Bypass
             && size > 4096
             && size <= DMA_POOL_LARGE_BYTES
@@ -1081,12 +1154,12 @@ impl<B: PoolDmaBuf> VirtioBlkCore<B> {
         } else {
             size
         };
-        alloc_fn(alloc_size)
+        alloc_fn(alloc_size, kind.dma_direction())
     }
 
     /// Scrub and return a cleanly retired DMA buffer to the persistent pool
     /// (both Legacy and IOMMU-active modes), or quarantine/drop it if unsafe.
-    fn recycle_dma_buffer(&self, mode: DmaPoolMode, buf: B, is_header: bool) {
+    fn recycle_dma_buffer(&self, mode: DmaPoolMode, buf: B, kind: VirtioBufKind) {
         if self.dma_quarantined.load(Ordering::Acquire) {
             core::mem::forget(buf);
             return;
@@ -1095,10 +1168,13 @@ impl<B: PoolDmaBuf> VirtioBlkCore<B> {
             drop(buf);
             return;
         }
-        let can_pool =
-            self.dma_pool
-                .lock()
-                .can_accept(mode, buf.size(), buf.is_iommu_mapped(), is_header);
+        let can_pool = self.dma_pool.lock().can_accept(
+            mode,
+            buf.size(),
+            buf.is_iommu_mapped(),
+            buf.domain_id(),
+            kind,
+        );
         if can_pool {
             // Scrub OUTSIDE both `self.lock` and `self.dma_pool` so every buffer
             // sitting in the pool is guaranteed 100% zeroed for the next request
@@ -1108,7 +1184,7 @@ impl<B: PoolDmaBuf> VirtioBlkCore<B> {
                 core::mem::forget(buf);
                 return;
             }
-            self.dma_pool.lock().push_scrubbed(mode, buf, is_header);
+            self.dma_pool.lock().push_scrubbed(mode, buf, kind);
         } else {
             drop(buf);
         }
@@ -1120,11 +1196,11 @@ impl<B: PoolDmaBuf> VirtioBlkCore<B> {
     fn drain_used_batch_locked(
         &self,
         _lock_proof: &spin::MutexGuard<'_, ()>,
-    ) -> (usize, usize, [Option<(B, bool)>; 8]) {
+    ) -> (usize, usize, [Option<(B, VirtioBufKind)>; 8]) {
         const MAX_BATCH: usize = 4;
         let mut reaped = 0usize;
         let mut completed_live = 0usize;
-        let mut to_recycle: [Option<(B, bool)>; 8] = [const { None }; 8];
+        let mut to_recycle: [Option<(B, VirtioBufKind)>; 8] = [const { None }; 8];
         let mut recycle_len = 0usize;
 
         while reaped < MAX_BATCH {
@@ -1186,7 +1262,7 @@ impl<B: PoolDmaBuf> VirtioBlkCore<B> {
 
             let comp = finish_request_with_recycle(kind, status, abandoned, |data_dma| {
                 if recycle_len < to_recycle.len() {
-                    to_recycle[recycle_len] = Some((data_dma, false));
+                    to_recycle[recycle_len] = Some((data_dma, VirtioBufKind::WriteData));
                     recycle_len += 1;
                 } else {
                     drop(data_dma);
@@ -1199,7 +1275,7 @@ impl<B: PoolDmaBuf> VirtioBlkCore<B> {
             }
 
             if !abandoned && status == 0 && !protocol_violation && recycle_len < to_recycle.len() {
-                to_recycle[recycle_len] = Some((header_status_dma, true));
+                to_recycle[recycle_len] = Some((header_status_dma, VirtioBufKind::Header));
                 recycle_len += 1;
             } else {
                 drop(header_status_dma);
@@ -1232,10 +1308,10 @@ impl<B: PoolDmaBuf> VirtioBlkCore<B> {
         (reaped, completed_live, to_recycle)
     }
 
-    fn finish_recycled_batch(&self, mode: DmaPoolMode, mut batch: [Option<(B, bool)>; 8]) {
+    fn finish_recycled_batch(&self, mode: DmaPoolMode, mut batch: [Option<(B, VirtioBufKind)>; 8]) {
         for item in &mut batch {
-            if let Some((buf, is_header)) = item.take() {
-                self.recycle_dma_buffer(mode, buf, is_header);
+            if let Some((buf, kind)) = item.take() {
+                self.recycle_dma_buffer(mode, buf, kind);
             }
         }
     }
@@ -1481,7 +1557,7 @@ impl<B: PoolDmaBuf> VirtioBlkCore<B> {
     ) -> Result<usize, BlockError>
     where
         FMode: Fn() -> DmaPoolMode,
-        FAlloc: FnMut(usize) -> Result<B, E>,
+        FAlloc: FnMut(usize, DmaDirection) -> Result<B, E>,
         FNotify: FnOnce(),
         FReset: Fn(&spin::MutexGuard<'_, ()>) -> Result<(), BlockError>,
     {
@@ -1494,15 +1570,25 @@ impl<B: PoolDmaBuf> VirtioBlkCore<B> {
         let is_write = data.is_write();
         let buf_len = data.len();
         let pool_mode = pool_mode_fn();
+        let data_kind = if is_write {
+            VirtioBufKind::WriteData
+        } else {
+            VirtioBufKind::ReadData
+        };
 
         // Allocate DMA bounce buffers and stage write data OUTSIDE `self.lock`.
-        // Both fresh allocations (`alloc_dma_buffer`) and recycled pool buffers
-        // are already 100% zeroed, so reads require ZERO pre-DMA memset and
-        // writes require ZERO tail zeroing!
+        // Both fresh allocations (`alloc_dma_buffer_for_domain`) and recycled pool
+        // buffers are already 100% zeroed, so reads require ZERO pre-DMA memset
+        // and writes require ZERO tail zeroing!
         let header_size = core::mem::size_of::<VirtioBlkReqHeader>();
         let header_status_dma_size = (header_size + 1).max(32);
         let header_status_dma = self
-            .acquire_dma_buffer(pool_mode, header_status_dma_size, true, &mut alloc_fn)
+            .acquire_dma_buffer(
+                pool_mode,
+                header_status_dma_size,
+                VirtioBufKind::Header,
+                &mut alloc_fn,
+            )
             .map_err(|_| {
                 log_request_failure(
                     request_op_name(is_write),
@@ -1511,10 +1597,10 @@ impl<B: PoolDmaBuf> VirtioBlkCore<B> {
                     BlockError::NoMem,
                 )
             })?;
-        let data_dma = match self.acquire_dma_buffer(pool_mode, buf_len, false, &mut alloc_fn) {
+        let data_dma = match self.acquire_dma_buffer(pool_mode, buf_len, data_kind, &mut alloc_fn) {
             Ok(dma) => dma,
             Err(_) => {
-                self.recycle_dma_buffer(pool_mode, header_status_dma, true);
+                self.recycle_dma_buffer(pool_mode, header_status_dma, VirtioBufKind::Header);
                 return Err(log_request_failure(
                     request_op_name(is_write),
                     sector,
@@ -1580,7 +1666,7 @@ impl<B: PoolDmaBuf> VirtioBlkCore<B> {
             }
 
             let mut wake_needed = false;
-            let mut recycled: [Option<(B, bool)>; 8] = [const { None }; 8];
+            let mut recycled: [Option<(B, VirtioBufKind)>; 8] = [const { None }; 8];
             let step = {
                 let lock = self.lock.lock();
                 if self.device_failed.load(Ordering::Acquire) {
@@ -1907,7 +1993,7 @@ impl<B: PoolDmaBuf> VirtioBlkCore<B> {
                         );
                     });
                     if copied.is_ok() {
-                        self.recycle_dma_buffer(pool_mode_fn(), data_dma, false);
+                        self.recycle_dma_buffer(pool_mode_fn(), data_dma, VirtioBufKind::ReadData);
                     } else if self.dma_quarantined.load(Ordering::Acquire) {
                         core::mem::forget(data_dma);
                     }
@@ -1928,10 +2014,13 @@ impl<B: PoolDmaBuf> VirtioBlkCore<B> {
     }
 
     fn recycle_unsubmitted_io(&self, mode: DmaPoolMode, header_dma: B, kind: RequestKind<B>) {
-        self.recycle_dma_buffer(mode, header_dma, true);
+        self.recycle_dma_buffer(mode, header_dma, VirtioBufKind::Header);
         match kind {
-            RequestKind::Read { data_dma, .. } | RequestKind::Write { data_dma, .. } => {
-                self.recycle_dma_buffer(mode, data_dma, false);
+            RequestKind::Read { data_dma, .. } => {
+                self.recycle_dma_buffer(mode, data_dma, VirtioBufKind::ReadData);
+            }
+            RequestKind::Write { data_dma, .. } => {
+                self.recycle_dma_buffer(mode, data_dma, VirtioBufKind::WriteData);
             }
             RequestKind::Flush => {}
         }
@@ -1952,7 +2041,7 @@ impl<B: PoolDmaBuf> VirtioBlkCore<B> {
     ) -> Result<(), BlockError>
     where
         FMode: Fn() -> DmaPoolMode,
-        FAlloc: FnMut(usize) -> Result<B, E>,
+        FAlloc: FnMut(usize, DmaDirection) -> Result<B, E>,
         FNotify: FnOnce(),
         FReset: Fn(&spin::MutexGuard<'_, ()>) -> Result<(), BlockError>,
     {
@@ -1974,35 +2063,39 @@ impl<B: PoolDmaBuf> VirtioBlkCore<B> {
             let hdr = match self.acquire_dma_buffer(
                 pool_mode,
                 header_status_dma_size,
-                true,
+                VirtioBufKind::Header,
                 &mut alloc_fn,
             ) {
                 Ok(b) => b,
                 Err(_) => {
                     for h in hdr_dmas.into_iter().flatten() {
-                        self.recycle_dma_buffer(pool_mode, h, true);
+                        self.recycle_dma_buffer(pool_mode, h, VirtioBufKind::Header);
                     }
                     for d in data_dmas.into_iter().flatten() {
-                        self.recycle_dma_buffer(pool_mode, d, false);
+                        self.recycle_dma_buffer(pool_mode, d, VirtioBufKind::WriteData);
                     }
                     return Err(BlockError::NoMem);
                 }
             };
             let data_buf = reqs[i].1;
-            let data =
-                match self.acquire_dma_buffer(pool_mode, data_buf.len(), false, &mut alloc_fn) {
-                    Ok(b) => b,
-                    Err(_) => {
-                        self.recycle_dma_buffer(pool_mode, hdr, true);
-                        for h in hdr_dmas.into_iter().flatten() {
-                            self.recycle_dma_buffer(pool_mode, h, true);
-                        }
-                        for d in data_dmas.into_iter().flatten() {
-                            self.recycle_dma_buffer(pool_mode, d, false);
-                        }
-                        return Err(BlockError::NoMem);
+            let data = match self.acquire_dma_buffer(
+                pool_mode,
+                data_buf.len(),
+                VirtioBufKind::WriteData,
+                &mut alloc_fn,
+            ) {
+                Ok(b) => b,
+                Err(_) => {
+                    self.recycle_dma_buffer(pool_mode, hdr, VirtioBufKind::Header);
+                    for h in hdr_dmas.into_iter().flatten() {
+                        self.recycle_dma_buffer(pool_mode, h, VirtioBufKind::Header);
                     }
-                };
+                    for d in data_dmas.into_iter().flatten() {
+                        self.recycle_dma_buffer(pool_mode, d, VirtioBufKind::WriteData);
+                    }
+                    return Err(BlockError::NoMem);
+                }
+            };
             headers[i] = VirtioBlkReqHeader {
                 req_type: blk_types::VIRTIO_BLK_T_OUT,
                 reserved: 0,
@@ -2034,7 +2127,7 @@ impl<B: PoolDmaBuf> VirtioBlkCore<B> {
             }
 
             let mut wake_needed = false;
-            let mut recycled: [Option<(B, bool)>; 8] = [const { None }; 8];
+            let mut recycled: [Option<(B, VirtioBufKind)>; 8] = [const { None }; 8];
             let step = {
                 let lock = self.lock.lock();
                 if self.device_failed.load(Ordering::Acquire) {
@@ -2200,10 +2293,10 @@ impl<B: PoolDmaBuf> VirtioBlkCore<B> {
                 PairStep::Fail(err) => {
                     let recycle_mode = pool_mode_fn();
                     for h in hdr_dmas.into_iter().flatten() {
-                        self.recycle_dma_buffer(recycle_mode, h, true);
+                        self.recycle_dma_buffer(recycle_mode, h, VirtioBufKind::Header);
                     }
                     for d in data_dmas.into_iter().flatten() {
-                        self.recycle_dma_buffer(recycle_mode, d, false);
+                        self.recycle_dma_buffer(recycle_mode, d, VirtioBufKind::WriteData);
                     }
                     return Err(err);
                 }
@@ -2211,10 +2304,10 @@ impl<B: PoolDmaBuf> VirtioBlkCore<B> {
                     if !submit_wait.spend() {
                         let recycle_mode = pool_mode_fn();
                         for h in hdr_dmas.into_iter().flatten() {
-                            self.recycle_dma_buffer(recycle_mode, h, true);
+                            self.recycle_dma_buffer(recycle_mode, h, VirtioBufKind::Header);
                         }
                         for d in data_dmas.into_iter().flatten() {
-                            self.recycle_dma_buffer(recycle_mode, d, false);
+                            self.recycle_dma_buffer(recycle_mode, d, VirtioBufKind::WriteData);
                         }
                         return Err(BlockError::Busy);
                     }
@@ -2245,10 +2338,10 @@ impl<B: PoolDmaBuf> VirtioBlkCore<B> {
                         if !submit_wait.check_clock_now() {
                             let recycle_mode = pool_mode_fn();
                             for h in hdr_dmas.into_iter().flatten() {
-                                self.recycle_dma_buffer(recycle_mode, h, true);
+                                self.recycle_dma_buffer(recycle_mode, h, VirtioBufKind::Header);
                             }
                             for d in data_dmas.into_iter().flatten() {
-                                self.recycle_dma_buffer(recycle_mode, d, false);
+                                self.recycle_dma_buffer(recycle_mode, d, VirtioBufKind::WriteData);
                             }
                             return Err(BlockError::Busy);
                         }
@@ -2380,7 +2473,7 @@ impl<B: PoolDmaBuf> VirtioBlkCore<B> {
     ) -> Result<(), BlockError>
     where
         FMode: Fn() -> DmaPoolMode,
-        FAlloc: FnMut(usize) -> Result<B, E>,
+        FAlloc: FnMut(usize, DmaDirection) -> Result<B, E>,
         FNotify: FnOnce(),
         FReset: Fn(&spin::MutexGuard<'_, ()>) -> Result<(), BlockError>,
     {
@@ -2394,7 +2487,12 @@ impl<B: PoolDmaBuf> VirtioBlkCore<B> {
         let header_size = core::mem::size_of::<VirtioBlkReqHeader>();
         let header_status_dma_size = (header_size + 1).max(32);
         let header_status_dma = self
-            .acquire_dma_buffer(pool_mode, header_status_dma_size, true, &mut alloc_fn)
+            .acquire_dma_buffer(
+                pool_mode,
+                header_status_dma_size,
+                VirtioBufKind::Header,
+                &mut alloc_fn,
+            )
             .map_err(|_| log_request_failure("flush", 0, 0, BlockError::NoMem))?;
 
         let header = VirtioBlkReqHeader {
@@ -2431,7 +2529,7 @@ impl<B: PoolDmaBuf> VirtioBlkCore<B> {
             }
 
             let mut wake_needed = false;
-            let mut recycled: [Option<(B, bool)>; 8] = [const { None }; 8];
+            let mut recycled: [Option<(B, VirtioBufKind)>; 8] = [const { None }; 8];
             let step = {
                 let lock = self.lock.lock();
                 if self.device_failed.load(Ordering::Acquire) {
@@ -2554,14 +2652,14 @@ impl<B: PoolDmaBuf> VirtioBlkCore<B> {
                 } => break (slot_idx, req_gen, desc0),
                 FlushStep::Fail(err) => {
                     if let Some(h) = header_status_dma.take() {
-                        self.recycle_dma_buffer(pool_mode_fn(), h, true);
+                        self.recycle_dma_buffer(pool_mode_fn(), h, VirtioBufKind::Header);
                     }
                     return Err(err);
                 }
                 FlushStep::Retry { reaped, fatal } => {
                     if !submit_wait.spend() {
                         if let Some(h) = header_status_dma.take() {
-                            self.recycle_dma_buffer(pool_mode_fn(), h, true);
+                            self.recycle_dma_buffer(pool_mode_fn(), h, VirtioBufKind::Header);
                         }
                         return Err(BlockError::Busy);
                     }
@@ -2584,7 +2682,7 @@ impl<B: PoolDmaBuf> VirtioBlkCore<B> {
                         }
                         if !submit_wait.check_clock_now() {
                             if let Some(h) = header_status_dma.take() {
-                                self.recycle_dma_buffer(pool_mode_fn(), h, true);
+                                self.recycle_dma_buffer(pool_mode_fn(), h, VirtioBufKind::Header);
                             }
                             return Err(BlockError::Busy);
                         }
@@ -2737,6 +2835,7 @@ impl VirtioBlkDevice {
             VirtioTransport::Mmio(transport),
             None,
             false,
+            0,
             virt_offset,
             name,
             None,
@@ -2757,11 +2856,20 @@ impl VirtioBlkDevice {
     pub unsafe fn probe_pci(
         pci_id: PciDeviceId,
         iommu_attached: bool,
+        dma_domain: DomainId,
         pci_addrs: VirtioPciAddrs,
         virt_offset: u64,
         name: &str,
     ) -> Result<Arc<Self>, BlockError> {
-        Self::probe_pci_with_msix(pci_id, iommu_attached, pci_addrs, virt_offset, name, None)
+        Self::probe_pci_with_msix(
+            pci_id,
+            iommu_attached,
+            dma_domain,
+            pci_addrs,
+            virt_offset,
+            name,
+            None,
+        )
     }
 
     /// Probe for a virtio-blk device using virtio-pci modern transport with an
@@ -2772,6 +2880,7 @@ impl VirtioBlkDevice {
     pub unsafe fn probe_pci_with_msix(
         pci_id: PciDeviceId,
         iommu_attached: bool,
+        dma_domain: DomainId,
         pci_addrs: VirtioPciAddrs,
         virt_offset: u64,
         name: &str,
@@ -2783,6 +2892,7 @@ impl VirtioBlkDevice {
             VirtioTransport::Pci(transport),
             Some(pci_id),
             iommu_attached,
+            dma_domain,
             virt_offset,
             name,
             preprobed_msix,
@@ -2794,6 +2904,7 @@ impl VirtioBlkDevice {
         transport: VirtioTransport,
         pci_id: Option<PciDeviceId>,
         iommu_attached: bool,
+        dma_domain: DomainId,
         virt_offset: u64,
         name: &str,
         preprobed_msix: Option<PreprobedMsixBar>,
@@ -2814,6 +2925,7 @@ impl VirtioBlkDevice {
             transport,
             pci_id,
             iommu_attached,
+            dma_domain,
             virt_offset,
             name,
             preprobed_msix,
@@ -2825,6 +2937,7 @@ impl VirtioBlkDevice {
         transport: VirtioTransport,
         pci_id: Option<PciDeviceId>,
         iommu_attached: bool,
+        dma_domain: DomainId,
         virt_offset: u64,
         name: &str,
         preprobed_msix: Option<PreprobedMsixBar>,
@@ -3002,18 +3115,19 @@ impl VirtioBlkDevice {
         // In a real implementation, this would use a proper DMA allocator
         let queue_mem_size = VirtQueue::calc_size(queue_size);
         // Keep DmaBuffer ownership instead of extracting phys + forget.
-        let virtqueue_dma = match Self::alloc_dma_memory(queue_mem_size) {
-            Ok(dma) => dma,
-            Err(error) => {
-                Self::reset_probe_transport(
-                    transport,
-                    pci_id,
-                    iommu_attached,
-                    "queue DMA allocation failure",
-                )?;
-                return Err(error);
-            }
-        };
+        let virtqueue_dma =
+            match Self::alloc_dma_memory(dma_domain, queue_mem_size, DmaDirection::Bidirectional) {
+                Ok(dma) => dma,
+                Err(error) => {
+                    Self::reset_probe_transport(
+                        transport,
+                        pci_id,
+                        iommu_attached,
+                        "queue DMA allocation failure",
+                    )?;
+                    return Err(error);
+                }
+            };
         // Program DMA/IOMMU bus address (IOVA) for virtqueue rings.
         let queue_phys = virtqueue_dma.iova();
 
@@ -3096,7 +3210,7 @@ impl VirtioBlkDevice {
         // retain a reset handle for the allocation-failure path after the value
         // itself has moved into `Self`.
         let reset_transport = transport;
-        let core = VirtioBlkCore::new(queue, req_buffers, VIRTIO_BLK_WAIT_CHANNEL);
+        let core = VirtioBlkCore::new(queue, req_buffers, VIRTIO_BLK_WAIT_CHANNEL, dma_domain);
         // Suppress virtqueue interrupts until a sleepable waiter parks.
         core.queue.set_interrupts_enabled(false);
         let device = match Arc::try_new(Self {
@@ -3104,6 +3218,7 @@ impl VirtioBlkDevice {
             transport,
             pci_id,
             iommu_attached,
+            dma_domain,
             msi: Mutex::new(None),
             virtqueue_dma: Mutex::new(Some(virtqueue_dma)),
             geometry,
@@ -3279,8 +3394,12 @@ impl VirtioBlkDevice {
     /// Returns the `DmaBuffer` directly so ownership can be retained
     /// by the caller, avoiding `core::mem::forget` and ensuring the IOMMU mapping
     /// is automatically cleaned up when the device is dropped.
-    fn alloc_dma_memory(size: usize) -> Result<DmaBuffer, BlockError> {
-        alloc_dma_buffer(size).map_err(|_| BlockError::NoMem)
+    fn alloc_dma_memory(
+        dma_domain: DomainId,
+        size: usize,
+        direction: DmaDirection,
+    ) -> Result<DmaBuffer, BlockError> {
+        alloc_dma_buffer_for_domain(dma_domain, size, direction).map_err(|_| BlockError::NoMem)
     }
 
     /// Notify the device of new available descriptors.
@@ -3568,7 +3687,7 @@ impl VirtioBlkDevice {
             data,
             wait_mode,
             current_dma_pool_mode,
-            alloc_dma_buffer,
+            |size, dir| alloc_dma_buffer_for_domain(self.dma_domain, size, dir),
             || self.notify(),
             |lock| self.reset_device(lock),
         )
@@ -3600,7 +3719,7 @@ impl VirtioBlkDevice {
             reqs,
             wait_mode,
             current_dma_pool_mode,
-            alloc_dma_buffer,
+            |size, dir| alloc_dma_buffer_for_domain(self.dma_domain, size, dir),
             || self.notify(),
             |lock| self.reset_device(lock),
         )
@@ -3617,7 +3736,7 @@ impl VirtioBlkDevice {
         self.core.flush_with(
             wait_mode,
             current_dma_pool_mode,
-            alloc_dma_buffer,
+            |size, dir| alloc_dma_buffer_for_domain(self.dma_domain, size, dir),
             || self.notify(),
             |lock| self.reset_device(lock),
         )
@@ -4512,6 +4631,8 @@ mod tests {
     struct FakeDmaBuf {
         storage: alloc::boxed::Box<[u8]>,
         iommu_mapped: bool,
+        domain_id: DomainId,
+        direction: DmaDirection,
         scrubs: Arc<AtomicUsize>,
         drops: Arc<AtomicUsize>,
     }
@@ -4524,11 +4645,33 @@ mod tests {
             scrubs: Arc<AtomicUsize>,
             drops: Arc<AtomicUsize>,
         ) -> Self {
+            Self::new_in_domain(
+                size,
+                iommu_mapped,
+                0,
+                DmaDirection::Bidirectional,
+                fill_byte,
+                scrubs,
+                drops,
+            )
+        }
+
+        fn new_in_domain(
+            size: usize,
+            iommu_mapped: bool,
+            domain_id: DomainId,
+            direction: DmaDirection,
+            fill_byte: u8,
+            scrubs: Arc<AtomicUsize>,
+            drops: Arc<AtomicUsize>,
+        ) -> Self {
             let rounded = size.max(4096).next_multiple_of(4096);
             let storage = vec![fill_byte; rounded].into_boxed_slice();
             Self {
                 storage,
                 iommu_mapped,
+                domain_id,
+                direction,
                 scrubs,
                 drops,
             }
@@ -4550,6 +4693,10 @@ mod tests {
 
         fn is_iommu_mapped(&self) -> bool {
             self.iommu_mapped
+        }
+
+        fn domain_id(&self) -> DomainId {
+            self.domain_id
         }
 
         fn scrub_all(&self) {
@@ -4629,7 +4776,7 @@ mod tests {
                 completion: None,
             });
         }
-        let core = Arc::new(VirtioBlkCore::new(queue, slots, VIRTIO_BLK_WAIT_CHANNEL));
+        let core = Arc::new(VirtioBlkCore::new(queue, slots, VIRTIO_BLK_WAIT_CHANNEL, 0));
         core.queue.set_interrupts_enabled(false);
         (
             core,
@@ -4648,24 +4795,39 @@ mod tests {
         let scrubs = Arc::new(AtomicUsize::new(0));
         let drops = Arc::new(AtomicUsize::new(0));
 
-        let make_buf = |sz: usize| -> Result<FakeDmaBuf, ()> {
+        let make_buf = |sz: usize, dir: DmaDirection| -> Result<FakeDmaBuf, ()> {
             allocs.fetch_add(1, Ordering::SeqCst);
-            Ok(FakeDmaBuf::new(
+            Ok(FakeDmaBuf::new_in_domain(
                 sz,
                 true,
+                0,
+                dir,
                 0,
                 Arc::clone(&scrubs),
                 Arc::clone(&drops),
             ))
         };
 
-        // First acquire in IOMMU-active mode allocates 1 header + 1 4KiB data buffer.
+        // First acquire in IOMMU-active mode allocates 1 header (Bidirectional)
+        // + 1 4KiB read data buffer (FromDevice).
         let hdr = core
-            .acquire_dma_buffer(DmaPoolMode::IommuActive, 32, true, make_buf)
+            .acquire_dma_buffer(
+                DmaPoolMode::IommuActive,
+                32,
+                VirtioBufKind::Header,
+                make_buf,
+            )
             .unwrap();
+        assert_eq!(hdr.direction, DmaDirection::Bidirectional);
         let data = core
-            .acquire_dma_buffer(DmaPoolMode::IommuActive, 4096, false, make_buf)
+            .acquire_dma_buffer(
+                DmaPoolMode::IommuActive,
+                4096,
+                VirtioBufKind::ReadData,
+                make_buf,
+            )
             .unwrap();
+        assert_eq!(data.direction, DmaDirection::FromDevice);
         assert_eq!(allocs.load(Ordering::SeqCst), 2);
 
         // Dirty both buffers with secret bytes, then recycle into IOMMU pool.
@@ -4673,8 +4835,8 @@ mod tests {
             core::ptr::write_bytes(hdr.virt_ptr(), 0xA5, hdr.size());
             core::ptr::write_bytes(data.virt_ptr(), 0x5A, data.size());
         }
-        core.recycle_dma_buffer(DmaPoolMode::IommuActive, hdr, true);
-        core.recycle_dma_buffer(DmaPoolMode::IommuActive, data, false);
+        core.recycle_dma_buffer(DmaPoolMode::IommuActive, hdr, VirtioBufKind::Header);
+        core.recycle_dma_buffer(DmaPoolMode::IommuActive, data, VirtioBufKind::ReadData);
         assert_eq!(
             drops.load(Ordering::SeqCst),
             0,
@@ -4686,36 +4848,92 @@ mod tests {
             "recycled IOMMU buffers must be scrubbed before re-entering the pool"
         );
 
-        // Re-acquiring must hit the pool (zero new allocations) and yield all-zero buffers.
+        // Directional segregation: WriteData (`ToDevice`) must NOT pop the
+        // recycled ReadData (`FromDevice`) buffer; it allocates a dedicated
+        // ToDevice buffer instead.
+        let write_data = core
+            .acquire_dma_buffer(
+                DmaPoolMode::IommuActive,
+                4096,
+                VirtioBufKind::WriteData,
+                make_buf,
+            )
+            .unwrap();
+        assert_eq!(write_data.direction, DmaDirection::ToDevice);
+        assert_eq!(allocs.load(Ordering::SeqCst), 3);
+        core.recycle_dma_buffer(
+            DmaPoolMode::IommuActive,
+            write_data,
+            VirtioBufKind::WriteData,
+        );
+
+        // Per-device domain guard: a buffer from a foreign domain must be dropped
+        // instead of entering this device's IOMMU pool.
+        let foreign = FakeDmaBuf::new_in_domain(
+            4096,
+            true,
+            99,
+            DmaDirection::ToDevice,
+            0,
+            Arc::clone(&scrubs),
+            Arc::clone(&drops),
+        );
+        core.recycle_dma_buffer(DmaPoolMode::IommuActive, foreign, VirtioBufKind::WriteData);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+        // Re-acquiring must hit the pool (zero new allocations) and yield all-zero buffers
+        // with matching directional permissions.
         let hdr2 = core
-            .acquire_dma_buffer(DmaPoolMode::IommuActive, 32, true, make_buf)
+            .acquire_dma_buffer(
+                DmaPoolMode::IommuActive,
+                32,
+                VirtioBufKind::Header,
+                make_buf,
+            )
             .unwrap();
         let data2 = core
-            .acquire_dma_buffer(DmaPoolMode::IommuActive, 4096, false, make_buf)
+            .acquire_dma_buffer(
+                DmaPoolMode::IommuActive,
+                4096,
+                VirtioBufKind::ReadData,
+                make_buf,
+            )
             .unwrap();
-        assert_eq!(allocs.load(Ordering::SeqCst), 2);
+        let write2 = core
+            .acquire_dma_buffer(
+                DmaPoolMode::IommuActive,
+                4096,
+                VirtioBufKind::WriteData,
+                make_buf,
+            )
+            .unwrap();
+        assert_eq!(hdr2.direction, DmaDirection::Bidirectional);
+        assert_eq!(data2.direction, DmaDirection::FromDevice);
+        assert_eq!(write2.direction, DmaDirection::ToDevice);
+        assert_eq!(allocs.load(Ordering::SeqCst), 3);
         let hdr_slice = unsafe { core::slice::from_raw_parts(hdr2.virt_ptr(), hdr2.size()) };
         let data_slice = unsafe { core::slice::from_raw_parts(data2.virt_ptr(), data2.size()) };
         assert!(hdr_slice.iter().all(|&b| b == 0));
         assert!(data_slice.iter().all(|&b| b == 0));
 
         // Return to pool and quarantine: buffers must be forgotten (never dropped/freed).
-        core.recycle_dma_buffer(DmaPoolMode::IommuActive, hdr2, true);
-        core.recycle_dma_buffer(DmaPoolMode::IommuActive, data2, false);
-        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        core.recycle_dma_buffer(DmaPoolMode::IommuActive, hdr2, VirtioBufKind::Header);
+        core.recycle_dma_buffer(DmaPoolMode::IommuActive, data2, VirtioBufKind::ReadData);
+        core.recycle_dma_buffer(DmaPoolMode::IommuActive, write2, VirtioBufKind::WriteData);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
         {
             let lock = core.lock.lock();
             core.quarantine_on_unacked_reset_locked(&lock);
         }
         assert_eq!(
             drops.load(Ordering::SeqCst),
-            0,
+            1,
             "quarantined IOMMU pool buffers must never drop back to allocator"
         );
         // Any late recycle after quarantine must also forget instead of dropping.
         let late = FakeDmaBuf::new(4096, true, 0, Arc::clone(&scrubs), Arc::clone(&drops));
-        core.recycle_dma_buffer(DmaPoolMode::IommuActive, late, false);
-        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        core.recycle_dma_buffer(DmaPoolMode::IommuActive, late, VirtioBufKind::ReadData);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -4858,11 +5076,13 @@ mod tests {
                     SyncRequestData::Read(&mut buf),
                     IoWaitMode::PollOnly,
                     || DmaPoolMode::IommuActive,
-                    |sz| -> Result<FakeDmaBuf, ()> {
+                    |sz, dir| -> Result<FakeDmaBuf, ()> {
                         allocs_t.fetch_add(1, Ordering::SeqCst);
-                        Ok(FakeDmaBuf::new(
+                        Ok(FakeDmaBuf::new_in_domain(
                             sz,
                             true,
+                            0,
+                            dir,
                             0x5E,
                             Arc::clone(&scrubs_t),
                             Arc::clone(&drops_t),
@@ -4911,11 +5131,13 @@ mod tests {
                     SyncRequestData::Read(&mut buf),
                     IoWaitMode::PollOnly,
                     || DmaPoolMode::IommuActive,
-                    |sz| -> Result<FakeDmaBuf, ()> {
+                    |sz, dir| -> Result<FakeDmaBuf, ()> {
                         allocs_t.fetch_add(1, Ordering::SeqCst);
-                        Ok(FakeDmaBuf::new(
+                        Ok(FakeDmaBuf::new_in_domain(
                             sz,
                             true,
+                            0,
+                            dir,
                             0x5E,
                             Arc::clone(&scrubs_t),
                             Arc::clone(&drops_t),
@@ -5040,10 +5262,13 @@ mod tests {
         core.flush_with(
             IoWaitMode::PollOnly,
             || DmaPoolMode::IommuActive,
-            move |sz| -> Result<FakeDmaBuf, ()> {
-                Ok(FakeDmaBuf::new(
+            move |sz, dir| -> Result<FakeDmaBuf, ()> {
+                assert_eq!(dir, DmaDirection::Bidirectional);
+                Ok(FakeDmaBuf::new_in_domain(
                     sz,
                     true,
+                    0,
+                    dir,
                     0,
                     Arc::clone(&s1),
                     Arc::clone(&d1),
@@ -5102,10 +5327,13 @@ mod tests {
         core.flush_with(
             IoWaitMode::SleepIfPreemptible,
             || DmaPoolMode::IommuActive,
-            move |sz| -> Result<FakeDmaBuf, ()> {
-                Ok(FakeDmaBuf::new(
+            move |sz, dir| -> Result<FakeDmaBuf, ()> {
+                assert_eq!(dir, DmaDirection::Bidirectional);
+                Ok(FakeDmaBuf::new_in_domain(
                     sz,
                     true,
+                    0,
+                    dir,
                     0,
                     Arc::clone(&s2),
                     Arc::clone(&d2),
@@ -5215,8 +5443,16 @@ mod tests {
                     SyncRequestData::Read(&mut buf),
                     IoWaitMode::PollOnly,
                     || DmaPoolMode::IommuActive,
-                    |sz| -> Result<FakeDmaBuf, ()> {
-                        Ok(FakeDmaBuf::new(sz, true, 0, Arc::clone(&s), Arc::clone(&d)))
+                    |sz, dir| -> Result<FakeDmaBuf, ()> {
+                        Ok(FakeDmaBuf::new_in_domain(
+                            sz,
+                            true,
+                            0,
+                            dir,
+                            0,
+                            Arc::clone(&s),
+                            Arc::clone(&d),
+                        ))
                     },
                     || {},
                     |_| Err(BlockError::Offline),
@@ -5261,10 +5497,12 @@ mod tests {
             SyncRequestData::Read(&mut dst),
             IoWaitMode::PollOnly,
             || DmaPoolMode::IommuActive,
-            |sz| -> Result<FakeDmaBuf, ()> {
-                Ok(FakeDmaBuf::new(
+            |sz, dir| -> Result<FakeDmaBuf, ()> {
+                Ok(FakeDmaBuf::new_in_domain(
                     sz,
                     true,
+                    0,
+                    dir,
                     0,
                     Arc::clone(&scrubs2),
                     Arc::clone(&drops2),
@@ -5310,10 +5548,12 @@ mod tests {
             SyncRequestData::Read(&mut dst),
             IoWaitMode::SleepIfPreemptible,
             || DmaPoolMode::IommuActive,
-            |sz| -> Result<FakeDmaBuf, ()> {
-                Ok(FakeDmaBuf::new(
+            |sz, dir| -> Result<FakeDmaBuf, ()> {
+                Ok(FakeDmaBuf::new_in_domain(
                     sz,
                     true,
+                    0,
+                    dir,
                     0,
                     Arc::clone(&scrubs2),
                     Arc::clone(&drops2),
@@ -5459,10 +5699,12 @@ mod tests {
             SyncRequestData::Read(&mut out),
             IoWaitMode::SleepIfPreemptible,
             || DmaPoolMode::IommuActive,
-            |sz| -> Result<FakeDmaBuf, ()> {
-                Ok(FakeDmaBuf::new(
+            |sz, dir| -> Result<FakeDmaBuf, ()> {
+                Ok(FakeDmaBuf::new_in_domain(
                     sz,
                     true,
+                    0,
+                    dir,
                     0,
                     Arc::clone(&scrubs),
                     Arc::clone(&drops),
@@ -5518,10 +5760,12 @@ mod tests {
             SyncRequestData::Read(&mut hang_out),
             IoWaitMode::PollOnly,
             || DmaPoolMode::IommuActive,
-            |sz| -> Result<FakeDmaBuf, ()> {
-                Ok(FakeDmaBuf::new(
+            |sz, dir| -> Result<FakeDmaBuf, ()> {
+                Ok(FakeDmaBuf::new_in_domain(
                     sz,
                     true,
+                    0,
+                    dir,
                     0,
                     Arc::clone(&hang_scrubs),
                     Arc::clone(&hang_drops),

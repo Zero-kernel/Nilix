@@ -8,7 +8,7 @@
 use core::arch::asm;
 
 use crate::virtio::{VirtioPciAddrs, VirtioPciBarWindow};
-use iommu::{attach_device, PciDeviceId};
+use iommu::{attach_device_isolated, PciDeviceId};
 
 const PCI_CONFIG_ADDRESS: u16 = 0xCF8;
 const PCI_CONFIG_DATA: u16 = 0xCFC;
@@ -608,27 +608,35 @@ fn read_virtio_pci_caps(bus: u8, dev: u8, func: u8) -> Option<VirtioPciAddrs> {
 /// windows, then enables memory access and bus mastering.
 ///
 /// # Returns
-/// * `Some((pci_id, pci_addrs, device_name))` - Found device with modern virtio-pci capabilities
+/// * `Some((pci_id, pci_addrs, device_name, iommu_attached, dma_domain))` - Found device with modern virtio-pci capabilities
 /// * `None` - No compatible virtio-blk device found
 pub fn probe_virtio_blk(
-    iommu_required: bool,
-) -> Option<(PciDeviceId, VirtioPciAddrs, &'static str, bool)> {
-    probe_virtio_blk_with_msix(iommu_required)
-        .map(|(id, addrs, name, iommu, _)| (id, addrs, name, iommu))
-}
-
-/// Probe PCI buses for the first virtio-blk device, also capturing any
-/// pre-probed MSI-X table BAR while MSE/BME are still disabled so the driver
-/// can arm MSI-X without sizing BARs on a live device.
-pub fn probe_virtio_blk_with_msix(
     iommu_required: bool,
 ) -> Option<(
     PciDeviceId,
     VirtioPciAddrs,
     &'static str,
     bool,
-    Option<crate::pcie::PreprobedMsixBar>,
+    mm::dma::DomainId,
 )> {
+    probe_virtio_blk_with_msix(iommu_required)
+        .map(|(id, addrs, name, iommu, dma_domain, _)| (id, addrs, name, iommu, dma_domain))
+}
+
+/// Tuple returned by [`probe_virtio_blk_with_msix`].
+pub type ProbedVirtioBlkWithMsix = (
+    PciDeviceId,
+    VirtioPciAddrs,
+    &'static str,
+    bool,
+    mm::dma::DomainId,
+    Option<crate::pcie::PreprobedMsixBar>,
+);
+
+/// Probe PCI buses for the first virtio-blk device, also capturing any
+/// pre-probed MSI-X table BAR while MSE/BME are still disabled so the driver
+/// can arm MSI-X without sizing BARs on a live device.
+pub fn probe_virtio_blk_with_msix(iommu_required: bool) -> Option<ProbedVirtioBlkWithMsix> {
     // Acquire shared PCI config lock to prevent concurrent
     // access with IOMMU's PCI operations on SMP.
     let mut pci_lock = iommu::PCI_CONFIG_LOCK.lock();
@@ -702,15 +710,18 @@ pub fn probe_virtio_blk_with_msix(
                     }
                 }
 
-                // Attach device to IOMMU before enabling bus mastering (fail-closed)
-                // Handle NotAvailable explicitly - proceed with warning
-                // for legacy systems without IOMMU, but fail on other errors.
+                // Attach device to an isolated per-device IOMMU domain before
+                // enabling bus mastering (fail-closed). Drop `PCI_CONFIG_LOCK`
+                // across `attach_device_isolated` so secondary-bus alias-group
+                // checks never deadlock on `PCI_CONFIG_LOCK`.
                 let pci_id = PciDeviceId::from_bdf(bus, dev, func);
                 klog_always!("[BLOCK-PROBE] pci device found; IOMMU attach begin");
-                let attachment = attach_device(pci_id);
+                drop(pci_lock);
+                let attachment = attach_device_isolated(pci_id);
+                pci_lock = iommu::PCI_CONFIG_LOCK.lock();
                 klog_always!("[BLOCK-PROBE] pci IOMMU attach returned");
-                let iommu_attached = match attachment {
-                    Ok(()) => true,
+                let (iommu_attached, dma_domain) = match attachment {
+                    Ok(domain_id) => (true, domain_id),
                     Err(iommu::IommuError::NotAvailable) => {
                         // Secure profile refuses bus-master for a
                         // device that cannot be IOMMU-isolated (fail closed).
@@ -732,7 +743,7 @@ pub fn probe_virtio_blk_with_msix(
                             dev,
                             func
                         );
-                        false
+                        (false, 0)
                     }
                     Err(err) => {
                         // Other IOMMU errors - fail closed (skip device)
@@ -807,7 +818,14 @@ pub fn probe_virtio_blk_with_msix(
                         caps.common_cfg.phys()
                     );
                     let _ = pci_lock;
-                    return Some((pci_id, caps, "vda", iommu_attached, preprobed_msix));
+                    return Some((
+                        pci_id,
+                        caps,
+                        "vda",
+                        iommu_attached,
+                        dma_domain,
+                        preprobed_msix,
+                    ));
                 } else {
                     // Keep both decoders disabled when capability validation
                     // fails; verify the fail-closed state before continuing.

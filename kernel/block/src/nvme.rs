@@ -14,7 +14,7 @@ use core::mem::size_of;
 use core::ptr::{self, read_volatile, write_volatile};
 use core::sync::atomic::{fence, AtomicBool, AtomicU64, AtomicU8, Ordering};
 use iommu::IommuError;
-use mm::dma::{alloc_dma_buffer, DmaBuffer};
+use mm::dma::{alloc_dma_buffer_for_domain, DmaBuffer, DmaDirection, DomainId};
 use mm::{arc_charge_bytes, try_reserve_heap, vec_charge_bytes, HeapCharge, HeapClass};
 use spin::Mutex;
 
@@ -476,7 +476,7 @@ struct NvmeQueuePair {
 }
 
 impl NvmeQueuePair {
-    fn try_new(qid: u16, depth: u16) -> Result<Self, BlockError> {
+    fn try_new(qid: u16, depth: u16, dma_domain: DomainId) -> Result<Self, BlockError> {
         let sq_bytes = (depth as usize)
             .checked_mul(size_of::<NvmeSubmissionEntry>())
             .ok_or(BlockError::Invalid)?;
@@ -486,8 +486,14 @@ impl NvmeQueuePair {
         if depth < 2 || sq_bytes > NVME_PAGE_SIZE || cq_bytes > NVME_PAGE_SIZE {
             return Err(BlockError::Invalid);
         }
-        let sq_dma = alloc_dma_buffer(NVME_PAGE_SIZE).map_err(|_| BlockError::NoMem)?;
-        let cq_dma = alloc_dma_buffer(NVME_PAGE_SIZE).map_err(|_| BlockError::NoMem)?;
+        // SQ: host writes commands, controller only reads -> ToDevice (RO in IOMMU).
+        // CQ: controller writes completion entries -> FromDevice.
+        let sq_dma =
+            alloc_dma_buffer_for_domain(dma_domain, NVME_PAGE_SIZE, DmaDirection::ToDevice)
+                .map_err(|_| BlockError::NoMem)?;
+        let cq_dma =
+            alloc_dma_buffer_for_domain(dma_domain, NVME_PAGE_SIZE, DmaDirection::FromDevice)
+                .map_err(|_| BlockError::NoMem)?;
         Ok(Self {
             qid,
             depth,
@@ -742,6 +748,7 @@ trait NvmePoolDmaBuf: Send {
     fn virt_ptr(&self) -> *mut u8;
     fn size(&self) -> usize;
     fn is_iommu_mapped(&self) -> bool;
+    fn domain_id(&self) -> DomainId;
     fn scrub_all(&self);
 }
 
@@ -764,6 +771,11 @@ impl NvmePoolDmaBuf for DmaBuffer {
     #[inline]
     fn is_iommu_mapped(&self) -> bool {
         DmaBuffer::is_iommu_mapped(self)
+    }
+
+    #[inline]
+    fn domain_id(&self) -> DomainId {
+        DmaBuffer::domain_id(self)
     }
 
     #[inline]
@@ -793,29 +805,54 @@ fn current_nvme_dma_pool_mode() -> NvmeDmaPoolMode {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NvmeBufKind {
-    Data,
+    /// Read bounce buffer: controller DMA-writes sector data -> `FromDevice` (RW in IOMMU).
+    ReadData,
+    /// Write bounce buffer: controller only DMA-reads sector data -> `ToDevice` (RO in IOMMU).
+    WriteData,
+    /// PRP list page: controller only DMA-reads PRP entries -> `ToDevice` (RO in IOMMU).
     PrpList,
 }
 
+impl NvmeBufKind {
+    #[inline]
+    const fn dma_direction(self) -> DmaDirection {
+        match self {
+            Self::ReadData => DmaDirection::FromDevice,
+            Self::WriteData | Self::PrpList => DmaDirection::ToDevice,
+        }
+    }
+}
+
 /// Bounded persistent DMA bounce/PRP buffer pool active in BOTH Legacy and
-/// IOMMU-active modes. Buffers are scrubbed outside locks before returning to
-/// the pool, so read commands need no redundant pre-DMA zeroing and concurrent
-/// in-flight commands each own independent DMA staging pages.
+/// IOMMU-active modes. Buffers are segregated by transfer direction (`ReadData`
+/// `FromDevice` vs `WriteData`/`PrpList` `ToDevice`) and verified against this
+/// controller's isolated `dma_domain`, so a read-only `ToDevice` write page can
+/// never be handed to a read DMA (causing a VT-d write fault) and a writable
+/// `FromDevice` page can never weaken outbound write isolation. Buffers are
+/// scrubbed outside locks before returning to the pool, so read commands need
+/// no redundant pre-DMA zeroing and concurrent in-flight commands each own
+/// independent DMA staging pages.
 struct NvmeDmaPool<B> {
+    dma_domain: DomainId,
     mode_iommu: bool,
     quarantined: bool,
-    data_4k: [Option<B>; NVME_POOL_DATA_4K_SLOTS],
-    data_64k: [Option<B>; NVME_POOL_DATA_64K_SLOTS],
+    read_4k: [Option<B>; NVME_POOL_DATA_4K_SLOTS],
+    read_64k: [Option<B>; NVME_POOL_DATA_64K_SLOTS],
+    write_4k: [Option<B>; NVME_POOL_DATA_4K_SLOTS],
+    write_64k: [Option<B>; NVME_POOL_DATA_64K_SLOTS],
     prp_4k: [Option<B>; NVME_POOL_PRP_4K_SLOTS],
 }
 
 impl<B: NvmePoolDmaBuf> NvmeDmaPool<B> {
-    const fn new() -> Self {
+    const fn new(dma_domain: DomainId) -> Self {
         Self {
+            dma_domain,
             mode_iommu: false,
             quarantined: false,
-            data_4k: [const { None }; NVME_POOL_DATA_4K_SLOTS],
-            data_64k: [const { None }; NVME_POOL_DATA_64K_SLOTS],
+            read_4k: [const { None }; NVME_POOL_DATA_4K_SLOTS],
+            read_64k: [const { None }; NVME_POOL_DATA_64K_SLOTS],
+            write_4k: [const { None }; NVME_POOL_DATA_4K_SLOTS],
+            write_64k: [const { None }; NVME_POOL_DATA_64K_SLOTS],
             prp_4k: [const { None }; NVME_POOL_PRP_4K_SLOTS],
         }
     }
@@ -825,10 +862,16 @@ impl<B: NvmePoolDmaBuf> NvmeDmaPool<B> {
             self.quarantine();
             return;
         }
-        for slot in &mut self.data_4k {
+        for slot in &mut self.read_4k {
             *slot = None;
         }
-        for slot in &mut self.data_64k {
+        for slot in &mut self.read_64k {
+            *slot = None;
+        }
+        for slot in &mut self.write_4k {
+            *slot = None;
+        }
+        for slot in &mut self.write_64k {
             *slot = None;
         }
         for slot in &mut self.prp_4k {
@@ -838,12 +881,22 @@ impl<B: NvmePoolDmaBuf> NvmeDmaPool<B> {
 
     fn quarantine(&mut self) {
         self.quarantined = true;
-        for slot in &mut self.data_4k {
+        for slot in &mut self.read_4k {
             if let Some(buf) = slot.take() {
                 core::mem::forget(buf);
             }
         }
-        for slot in &mut self.data_64k {
+        for slot in &mut self.read_64k {
+            if let Some(buf) = slot.take() {
+                core::mem::forget(buf);
+            }
+        }
+        for slot in &mut self.write_4k {
+            if let Some(buf) = slot.take() {
+                core::mem::forget(buf);
+            }
+        }
+        for slot in &mut self.write_64k {
             if let Some(buf) = slot.take() {
                 core::mem::forget(buf);
             }
@@ -873,13 +926,16 @@ impl<B: NvmePoolDmaBuf> NvmeDmaPool<B> {
         }
         let tier: &mut [Option<B>] = match kind {
             NvmeBufKind::PrpList if size <= NVME_PAGE_SIZE => &mut self.prp_4k,
-            NvmeBufKind::Data if size <= NVME_PAGE_SIZE => &mut self.data_4k,
-            NvmeBufKind::Data if size <= NVME_IO_BOUNCE_BYTES => &mut self.data_64k,
+            NvmeBufKind::ReadData if size <= NVME_PAGE_SIZE => &mut self.read_4k,
+            NvmeBufKind::ReadData if size <= NVME_IO_BOUNCE_BYTES => &mut self.read_64k,
+            NvmeBufKind::WriteData if size <= NVME_PAGE_SIZE => &mut self.write_4k,
+            NvmeBufKind::WriteData if size <= NVME_IO_BOUNCE_BYTES => &mut self.write_64k,
             _ => return None,
         };
         for slot in tier.iter_mut() {
             if let Some(buf) = slot.take() {
-                if buf.is_iommu_mapped() == want_iommu && buf.size() >= size {
+                let domain_ok = !want_iommu || buf.domain_id() == self.dma_domain;
+                if buf.is_iommu_mapped() == want_iommu && domain_ok && buf.size() >= size {
                     return Some(buf);
                 }
                 drop(buf);
@@ -893,6 +949,7 @@ impl<B: NvmePoolDmaBuf> NvmeDmaPool<B> {
         mode: NvmeDmaPoolMode,
         buf_size: usize,
         buf_iommu: bool,
+        buf_domain: DomainId,
         kind: NvmeBufKind,
     ) -> bool {
         if self.quarantined {
@@ -903,18 +960,24 @@ impl<B: NvmePoolDmaBuf> NvmeDmaPool<B> {
             NvmeDmaPoolMode::IommuActive => true,
             NvmeDmaPoolMode::Bypass => return false,
         };
-        if buf_iommu != want_iommu {
+        if buf_iommu != want_iommu || (want_iommu && buf_domain != self.dma_domain) {
             return false;
         }
         match kind {
             NvmeBufKind::PrpList if buf_size == NVME_PAGE_SIZE => {
                 self.prp_4k.iter().any(Option::is_none)
             }
-            NvmeBufKind::Data if buf_size == NVME_PAGE_SIZE => {
-                self.data_4k.iter().any(Option::is_none)
+            NvmeBufKind::ReadData if buf_size == NVME_PAGE_SIZE => {
+                self.read_4k.iter().any(Option::is_none)
             }
-            NvmeBufKind::Data if buf_size == NVME_IO_BOUNCE_BYTES => {
-                self.data_64k.iter().any(Option::is_none)
+            NvmeBufKind::ReadData if buf_size == NVME_IO_BOUNCE_BYTES => {
+                self.read_64k.iter().any(Option::is_none)
+            }
+            NvmeBufKind::WriteData if buf_size == NVME_PAGE_SIZE => {
+                self.write_4k.iter().any(Option::is_none)
+            }
+            NvmeBufKind::WriteData if buf_size == NVME_IO_BOUNCE_BYTES => {
+                self.write_64k.iter().any(Option::is_none)
             }
             _ => false,
         }
@@ -933,7 +996,8 @@ impl<B: NvmePoolDmaBuf> NvmeDmaPool<B> {
                 return;
             }
         };
-        if buf.is_iommu_mapped() != want_iommu {
+        if buf.is_iommu_mapped() != want_iommu || (want_iommu && buf.domain_id() != self.dma_domain)
+        {
             drop(buf);
             return;
         }
@@ -943,8 +1007,12 @@ impl<B: NvmePoolDmaBuf> NvmeDmaPool<B> {
         }
         let tier: Option<&mut [Option<B>]> = match kind {
             NvmeBufKind::PrpList if buf.size() == NVME_PAGE_SIZE => Some(&mut self.prp_4k),
-            NvmeBufKind::Data if buf.size() == NVME_PAGE_SIZE => Some(&mut self.data_4k),
-            NvmeBufKind::Data if buf.size() == NVME_IO_BOUNCE_BYTES => Some(&mut self.data_64k),
+            NvmeBufKind::ReadData if buf.size() == NVME_PAGE_SIZE => Some(&mut self.read_4k),
+            NvmeBufKind::ReadData if buf.size() == NVME_IO_BOUNCE_BYTES => Some(&mut self.read_64k),
+            NvmeBufKind::WriteData if buf.size() == NVME_PAGE_SIZE => Some(&mut self.write_4k),
+            NvmeBufKind::WriteData if buf.size() == NVME_IO_BOUNCE_BYTES => {
+                Some(&mut self.write_64k)
+            }
             _ => None,
         };
         if let Some(slots) = tier {
@@ -1039,6 +1107,7 @@ impl NvmeIoQueue {
     fn try_new(
         qid: u16,
         depth: u16,
+        dma_domain: DomainId,
         bar0_virt: u64,
         doorbell_stride: usize,
         wait_channel: u64,
@@ -1065,8 +1134,14 @@ impl NvmeIoQueue {
             .checked_add(NVME_REG_DOORBELL_BASE as u64)
             .and_then(|base| base.checked_add(((2 * qid as usize + 1) * doorbell_stride) as u64))
             .ok_or(BlockError::Invalid)? as *mut u32;
-        let sq_dma = alloc_dma_buffer(NVME_PAGE_SIZE).map_err(|_| BlockError::NoMem)?;
-        let cq_dma = alloc_dma_buffer(NVME_PAGE_SIZE).map_err(|_| BlockError::NoMem)?;
+        // SQ: host writes commands, controller only reads -> ToDevice (RO in IOMMU).
+        // CQ: controller writes completion entries -> FromDevice.
+        let sq_dma =
+            alloc_dma_buffer_for_domain(dma_domain, NVME_PAGE_SIZE, DmaDirection::ToDevice)
+                .map_err(|_| BlockError::NoMem)?;
+        let cq_dma =
+            alloc_dma_buffer_for_domain(dma_domain, NVME_PAGE_SIZE, DmaDirection::FromDevice)
+                .map_err(|_| BlockError::NoMem)?;
         let sq_base = sq_dma.virt_ptr() as *mut NvmeSubmissionEntry;
         let cq_base = cq_dma.virt_ptr() as *const NvmeCompletionEntry;
         Ok(Self {
@@ -1180,6 +1255,30 @@ impl NvmeIoQueue {
         inner.cq_phase = true;
         inner.in_flight = 0;
         inner.fatal = false;
+        for (idx, slot) in inner.slots.iter_mut().enumerate() {
+            slot.in_use = false;
+            slot.completed = false;
+            slot.expected_cid = 0;
+            self.slot_states[idx].store(NVME_SLOT_FREE, Ordering::Release);
+        }
+        self.bump_epoch();
+    }
+
+    /// Drop SQ/CQ DMA ring buffers after full hardware quiescence
+    /// (`CSTS.RDY == 0` and PCI MSE/BME disabled) is proven so the isolated
+    /// IOMMU domain reaches `mapping_count() == 0` before `detach_device`.
+    fn release_disabled(&self) {
+        let mut inner = self.inner.lock();
+        inner.sq_base = ptr::null_mut();
+        inner.cq_base = ptr::null();
+        drop(inner.sq_dma.take());
+        drop(inner.cq_dma.take());
+        inner.sq_tail = 0;
+        inner.sq_head = 0;
+        inner.cq_head = 0;
+        inner.cq_phase = true;
+        inner.in_flight = 0;
+        inner.fatal = true;
         for (idx, slot) in inner.slots.iter_mut().enumerate() {
             slot.in_use = false;
             slot.completed = false;
@@ -1668,6 +1767,8 @@ fn dispose_dma_buf_with_quarantine<B: NvmePoolDmaBuf>(
 pub struct NvmeNamespaceDevice {
     name: &'static str,
     bdf: PciBdf,
+    /// Per-device isolated IOMMU DMA domain ID (`0` in Legacy mode).
+    dma_domain: DomainId,
     bar0_virt: u64,
     doorbell_stride: usize,
     max_chunk_bytes: usize,
@@ -1775,7 +1876,8 @@ impl NvmeNamespaceDevice {
     }
 
     /// Acquire a zeroed DMA staging or PRP-list buffer from the persistent pool
-    /// (both Legacy and IOMMU-active modes), allocating on miss.
+    /// (both Legacy and IOMMU-active modes), allocating on miss in this
+    /// controller's isolated IOMMU domain with least-privilege direction.
     fn acquire_dma_buffer(&self, size: usize, kind: NvmeBufKind) -> Result<DmaBuffer, BlockError> {
         let mode = current_nvme_dma_pool_mode();
         if let Some(buf) = self.dma_pool.lock().try_pop(mode, size, kind) {
@@ -1783,17 +1885,20 @@ impl NvmeNamespaceDevice {
         }
         let alloc_size = match kind {
             NvmeBufKind::PrpList => NVME_PAGE_SIZE,
-            NvmeBufKind::Data if mode != NvmeDmaPoolMode::Bypass && size <= NVME_PAGE_SIZE => {
+            NvmeBufKind::ReadData | NvmeBufKind::WriteData
+                if mode != NvmeDmaPoolMode::Bypass && size <= NVME_PAGE_SIZE =>
+            {
                 NVME_PAGE_SIZE
             }
-            NvmeBufKind::Data
+            NvmeBufKind::ReadData | NvmeBufKind::WriteData
                 if mode != NvmeDmaPoolMode::Bypass && size <= NVME_IO_BOUNCE_BYTES =>
             {
                 NVME_IO_BOUNCE_BYTES
             }
-            NvmeBufKind::Data => size,
+            NvmeBufKind::ReadData | NvmeBufKind::WriteData => size,
         };
-        alloc_dma_buffer(alloc_size).map_err(|_| BlockError::NoMem)
+        alloc_dma_buffer_for_domain(self.dma_domain, alloc_size, kind.dma_direction())
+            .map_err(|_| BlockError::NoMem)
     }
 
     /// Scrub outside locks and return a cleanly retired DMA buffer to the pool,
@@ -1808,10 +1913,13 @@ impl NvmeNamespaceDevice {
             drop(buf);
             return;
         }
-        let can_pool =
-            self.dma_pool
-                .lock()
-                .can_accept(mode, buf.size(), buf.is_iommu_mapped(), kind);
+        let can_pool = self.dma_pool.lock().can_accept(
+            mode,
+            buf.size(),
+            buf.is_iommu_mapped(),
+            buf.domain_id(),
+            kind,
+        );
         if can_pool {
             buf.scrub_all();
             if self.dma_quarantined.load(Ordering::Acquire) {
@@ -1849,13 +1957,18 @@ impl NvmeNamespaceDevice {
             if let Some(msi) = state.msi.take() {
                 msi.disable();
             }
+            // Drop all domain-scoped DMA buffers before detaching so the
+            // isolated IOMMU domain reaches `mapping_count() == 0` and can be
+            // reclaimed immediately on detach.
+            drop(state.admin_q.take());
+            drop(state.admin_scratch_dma.take());
+            self.dma_pool.lock().clear();
+            for q in &self.io_queues {
+                q.release_disabled();
+            }
             if state.iommu_attached {
                 state.iommu_attached = false;
                 let _ = iommu::detach_device(self.bdf.to_iommu_id());
-            }
-            self.dma_pool.lock().clear();
-            for q in &self.io_queues {
-                q.reset_disabled();
             }
             self.resetting.store(false, Ordering::Release);
             Ok(())
@@ -1944,6 +2057,8 @@ impl NvmeNamespaceDevice {
         let bar = self.bar0_virt;
         let mode = state.msi.as_ref().map(MsiAllocation::mode);
         let admin = state.admin_q.as_mut().ok_or(BlockError::Offline)?;
+        // `admin_scratch_dma` is mapped `FromDevice` in this controller's
+        // isolated IOMMU domain so Identify DMA writes succeed under VT-d.
         let scratch = state
             .admin_scratch_dma
             .as_mut()
@@ -1970,8 +2085,13 @@ impl NvmeNamespaceDevice {
         admin.program_admin(bar);
         Self::enable_controller(bar, mode)?;
 
+        // Scrub `admin_scratch_dma` strictly after confirmed completion so we
+        // never overlap outstanding DMA on timeout (failed recovery quiesces/quarantines).
         let (identity, geometry, max_bytes) =
             admin.identify_device(bar, self.doorbell_stride, scratch)?;
+        unsafe {
+            core::ptr::write_bytes(scratch.virt_ptr(), 0, NVME_PAGE_SIZE);
+        }
         if !self.identity.matches_for_recovery(&identity)
             || geometry != self.geometry
             || max_bytes < self.max_chunk_bytes
@@ -2028,12 +2148,17 @@ impl NvmeNamespaceDevice {
 
         let io_q = self.select_io_queue().ok_or(BlockError::Offline)?;
         let alloc_chunk = total_bytes.min(self.max_chunk_bytes);
-        let bounce = self.acquire_dma_buffer(alloc_chunk, NvmeBufKind::Data)?;
+        let data_kind = if is_write {
+            NvmeBufKind::WriteData
+        } else {
+            NvmeBufKind::ReadData
+        };
+        let bounce = self.acquire_dma_buffer(alloc_chunk, data_kind)?;
         let prp_buf = if alloc_chunk > 2 * NVME_PAGE_SIZE {
             match self.acquire_dma_buffer(NVME_PAGE_SIZE, NvmeBufKind::PrpList) {
                 Ok(p) => Some(p),
                 Err(e) => {
-                    self.recycle_dma_buffer(bounce, NvmeBufKind::Data);
+                    self.recycle_dma_buffer(bounce, data_kind);
                     return Err(e);
                 }
             }
@@ -2103,7 +2228,7 @@ impl NvmeNamespaceDevice {
             remaining -= chunk_bytes;
         }
 
-        self.recycle_dma_buffer(bounce, NvmeBufKind::Data);
+        self.recycle_dma_buffer(bounce, data_kind);
         if let Some(p) = prp_buf {
             self.recycle_dma_buffer(p, NvmeBufKind::PrpList);
         }
@@ -2503,11 +2628,17 @@ impl Drop for NvmeInitGuard {
             if let Some(msi) = self.msi.take() {
                 msi.disable();
             }
+            // Drop all domain-scoped DMA buffers before detaching so
+            // `detach_device` sees `mapping_count() == 0` and reclaims the
+            // isolated domain & SLPT.
+            drop(self.admin_q.take());
+            self.io_queues.clear();
+            drop(self.admin_scratch_dma.take());
             if self.iommu_attached {
                 self.iommu_attached = false;
                 let _ = iommu::detach_device(self.bdf.to_iommu_id());
             }
-            // DMA buffers and `bar0_mapping` now drop safely after quiescence is proven.
+            // `bar0_mapping` now drops safely after quiescence is proven.
         } else {
             // Quarantine live DMA buffers and MMIO mappings so hardware can never corrupt freed RAM.
             if let Some(msi) = self.msi.take() {
@@ -2540,12 +2671,12 @@ fn init_nvme_controller(
         return Err(BlockError::PermissionDenied);
     }
 
-    // 2. Unconditionally attach to IOMMU; continue ONLY on `Ok(())` or
-    // (`Err(NotAvailable)` when `!iommu_required`), failing closed on all
-    // IOMMU failures (including `NotInitialized` when DMAR init failed).
-    let iommu_attached = match iommu::attach_device(bdf.to_iommu_id()) {
-        Ok(()) => true,
-        Err(IommuError::NotAvailable) if !iommu_required => false,
+    // 2. Unconditionally attach to an isolated per-device IOMMU domain; continue
+    // ONLY on `Ok(domain_id)` or (`Err(NotAvailable)` when `!iommu_required`),
+    // failing closed on all IOMMU failures (including `NotInitialized` when DMAR init failed).
+    let (iommu_attached, dma_domain) = match iommu::attach_device_isolated(bdf.to_iommu_id()) {
+        Ok(domain_id) => (true, domain_id),
+        Err(IommuError::NotAvailable) if !iommu_required => (false, 0),
         Err(err) => {
             klog!(
                 Error,
@@ -2624,10 +2755,13 @@ fn init_nvme_controller(
     // 5. Reset controller (`CC.EN = 0`, wait `CSTS.RDY == 0`).
     NvmeNamespaceDevice::disable_controller(bar0_virt)?;
 
-    // 6. Allocate Admin queue pair and persistent 4 KiB Admin Identify scratch page.
-    guard.admin_q = Some(NvmeQueuePair::try_new(0, qdepth as u16)?);
-    guard.admin_scratch_dma =
-        Some(alloc_dma_buffer(NVME_PAGE_SIZE).map_err(|_| BlockError::NoMem)?);
+    // 6. Allocate Admin queue pair and persistent 4 KiB Admin Identify scratch
+    //    page in this controller's isolated IOMMU domain.
+    guard.admin_q = Some(NvmeQueuePair::try_new(0, qdepth as u16, dma_domain)?);
+    guard.admin_scratch_dma = Some(
+        alloc_dma_buffer_for_domain(dma_domain, NVME_PAGE_SIZE, DmaDirection::FromDevice)
+            .map_err(|_| BlockError::NoMem)?,
+    );
 
     // 7. Program Admin Queue attributes & base addresses, then enable Bus Master
     // and controller (`CC.EN = 1`) only after `CSTS.RDY == 0` and fresh ASQ/ACQ
@@ -2684,7 +2818,14 @@ fn init_nvme_controller(
     for idx in 0..num_io_queues {
         let qid = (idx + 1) as u16;
         let wait_ch = NVME_WAIT_CHANNEL_BASE + idx as u64;
-        let io_q = NvmeIoQueue::try_new(qid, qdepth as u16, bar0_virt, doorbell_stride, wait_ch)?;
+        let io_q = NvmeIoQueue::try_new(
+            qid,
+            qdepth as u16,
+            dma_domain,
+            bar0_virt,
+            doorbell_stride,
+            wait_ch,
+        )?;
         // Transfer queue ownership into `guard` BEFORE issuing CREATE_IO_CQ/SQ
         // so any partial failure or ambiguous timeout disables/quarantines the
         // controller before `io_q`'s ring DMA buffers can ever drop.
@@ -2738,6 +2879,7 @@ fn init_nvme_controller(
     let device = Arc::try_new(NvmeNamespaceDevice {
         name: dev_name,
         bdf,
+        dma_domain,
         bar0_virt,
         doorbell_stride,
         max_chunk_bytes,
@@ -2756,7 +2898,7 @@ fn init_nvme_controller(
             iommu_attached: false,
         }),
         io_queues: device_io_queues,
-        dma_pool: Mutex::new(NvmeDmaPool::new()),
+        dma_pool: Mutex::new(NvmeDmaPool::new(dma_domain)),
         _heap_charge: heap_charge,
     })
     .map_err(|_| BlockError::NoMem)?;
@@ -3411,6 +3553,7 @@ mod tests {
         struct FakeNvmeBuf {
             mem: alloc::boxed::Box<[u8]>,
             iommu: bool,
+            domain_id: DomainId,
             scrubs: Arc<AtomicUsize>,
             drops: Arc<AtomicUsize>,
         }
@@ -3427,6 +3570,9 @@ mod tests {
             fn is_iommu_mapped(&self) -> bool {
                 self.iommu
             }
+            fn domain_id(&self) -> DomainId {
+                self.domain_id
+            }
             fn scrub_all(&self) {
                 self.scrubs.fetch_add(1, Ordering::SeqCst);
                 unsafe { scrub_volatile_zero(self.virt_ptr(), self.size()) };
@@ -3438,13 +3584,15 @@ mod tests {
             }
         }
 
+        const TEST_DOMAIN: DomainId = 5;
         let scrubs = Arc::new(AtomicUsize::new(0));
         let drops = Arc::new(AtomicUsize::new(0));
-        let mut pool = NvmeDmaPool::<FakeNvmeBuf>::new();
+        let mut pool = NvmeDmaPool::<FakeNvmeBuf>::new(TEST_DOMAIN);
 
         let b1 = FakeNvmeBuf {
             mem: alloc::vec![0xCCu8; NVME_PAGE_SIZE].into_boxed_slice(),
             iommu: true,
+            domain_id: TEST_DOMAIN,
             scrubs: Arc::clone(&scrubs),
             drops: Arc::clone(&drops),
         };
@@ -3452,23 +3600,55 @@ mod tests {
             NvmeDmaPoolMode::IommuActive,
             b1.size(),
             true,
-            NvmeBufKind::Data
+            b1.domain_id,
+            NvmeBufKind::ReadData
         ));
         b1.scrub_all();
-        pool.push_scrubbed(NvmeDmaPoolMode::IommuActive, b1, NvmeBufKind::Data);
+        pool.push_scrubbed(NvmeDmaPoolMode::IommuActive, b1, NvmeBufKind::ReadData);
         assert_eq!(drops.load(Ordering::SeqCst), 0);
 
+        // Directional segregation: a ReadData (`FromDevice`) buffer must NEVER
+        // satisfy a WriteData (`ToDevice`) or PrpList pop.
+        assert!(pool
+            .try_pop(NvmeDmaPoolMode::IommuActive, 4096, NvmeBufKind::WriteData)
+            .is_none());
+        assert!(pool
+            .try_pop(NvmeDmaPoolMode::IommuActive, 4096, NvmeBufKind::PrpList)
+            .is_none());
+
+        // Per-device domain guard: a buffer from a foreign domain is rejected.
+        let foreign = FakeNvmeBuf {
+            mem: alloc::vec![0u8; NVME_PAGE_SIZE].into_boxed_slice(),
+            iommu: true,
+            domain_id: TEST_DOMAIN + 1,
+            scrubs: Arc::clone(&scrubs),
+            drops: Arc::clone(&drops),
+        };
+        assert!(!pool.can_accept(
+            NvmeDmaPoolMode::IommuActive,
+            foreign.size(),
+            true,
+            foreign.domain_id,
+            NvmeBufKind::WriteData
+        ));
+        pool.push_scrubbed(
+            NvmeDmaPoolMode::IommuActive,
+            foreign,
+            NvmeBufKind::WriteData,
+        );
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+
         let reused = pool
-            .try_pop(NvmeDmaPoolMode::IommuActive, 4096, NvmeBufKind::Data)
+            .try_pop(NvmeDmaPoolMode::IommuActive, 4096, NvmeBufKind::ReadData)
             .expect("IOMMU 4KiB NVMe buffer must be reused from persistent pool");
         assert!(reused.mem.iter().all(|&x| x == 0));
 
         // Return and quarantine: must never drop back to allocator.
-        pool.push_scrubbed(NvmeDmaPoolMode::IommuActive, reused, NvmeBufKind::Data);
+        pool.push_scrubbed(NvmeDmaPoolMode::IommuActive, reused, NvmeBufKind::ReadData);
         pool.quarantine();
-        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
         assert!(pool
-            .try_pop(NvmeDmaPoolMode::IommuActive, 4096, NvmeBufKind::Data)
+            .try_pop(NvmeDmaPoolMode::IommuActive, 4096, NvmeBufKind::ReadData)
             .is_none());
     }
 
@@ -3823,6 +4003,9 @@ mod tests {
             fn is_iommu_mapped(&self) -> bool {
                 true
             }
+            fn domain_id(&self) -> DomainId {
+                0
+            }
             fn scrub_all(&self) {
                 self.scrubs.fetch_add(1, Ordering::SeqCst);
                 unsafe { scrub_volatile_zero(self.virt_ptr(), self.size()) };
@@ -3862,7 +4045,7 @@ mod tests {
         let resetting = Arc::new(AtomicBool::new(false));
         let dma_quarantined = Arc::new(AtomicBool::new(false));
         let recovery_gen = Arc::new(AtomicU64::new(10));
-        let dma_pool = Arc::new(Mutex::new(NvmeDmaPool::<TrackedNvmeBuf>::new()));
+        let dma_pool = Arc::new(Mutex::new(NvmeDmaPool::<TrackedNvmeBuf>::new(0)));
 
         let scrubs = Arc::new(AtomicUsize::new(0));
         let drops = Arc::new(AtomicUsize::new(0));
@@ -3929,9 +4112,11 @@ mod tests {
             scrubs: Arc::clone(&scrubs),
             drops: Arc::clone(&drops),
         };
-        dma_pool
-            .lock()
-            .push_scrubbed(NvmeDmaPoolMode::IommuActive, late_buf, NvmeBufKind::Data);
+        dma_pool.lock().push_scrubbed(
+            NvmeDmaPoolMode::IommuActive,
+            late_buf,
+            NvmeBufKind::ReadData,
+        );
         assert_eq!(
             drops.load(Ordering::SeqCst),
             0,
@@ -3947,7 +4132,7 @@ mod tests {
             .try_pop(
                 NvmeDmaPoolMode::IommuActive,
                 NVME_PAGE_SIZE,
-                NvmeBufKind::Data
+                NvmeBufKind::ReadData
             )
             .is_none());
 

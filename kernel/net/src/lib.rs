@@ -1002,12 +1002,13 @@ impl NetDeviceRegistry {
                 .and_then(crate::socket::netns_device_ownership);
             let mut device = handle.lock();
             if let Some((owner_ns_id, owner_gen)) = owner_snap {
+                let dma_domain = device.dma_domain_id();
                 let _ = crate::stack::flush_rx_boundary_under_device_lock(
                     &mut **device,
                     device_idx,
                     owner_ns_id,
                     owner_gen,
-                    crate::stack::rx_ingress_pool_if_ready(),
+                    crate::stack::rx_ingress_pool_if_ready_for_device(device_idx, dma_domain),
                 );
             }
         }
@@ -1728,7 +1729,7 @@ pub fn init(iommu_required: bool) -> usize {
 
             let virt_offset = mapping.virt_offset;
             let device = match unsafe {
-                VirtioNetDevice::probe_pci(pci_dev.addrs, virt_offset, &name)
+                VirtioNetDevice::probe_pci(pci_dev.addrs, virt_offset, pci_dev.dma_domain, &name)
             } {
                 Ok(device) => device,
                 Err(e) => {
@@ -1908,7 +1909,13 @@ pub fn init(iommu_required: bool) -> usize {
         }
         let mmio_virt = mapping.virt_anchor;
         let device = match unsafe {
-            E1000Device::probe_pci(mmio_virt, pci_dev.mmio_len, pci_dev.device_id, &name)
+            E1000Device::probe_pci(
+                mmio_virt,
+                pci_dev.mmio_len,
+                pci_dev.device_id,
+                pci_dev.dma_domain,
+                &name,
+            )
         } {
             Ok(device) => device,
             Err(e) => {
