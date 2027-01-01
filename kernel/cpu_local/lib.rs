@@ -1333,11 +1333,9 @@ struct CacheAligned<T>(T);
 /// Interrupt users must force initialization before enabling interrupts and use
 /// T's normal synchronization for shared mutable state.
 ///
-/// Slots are initialized one at a time in a heap allocation to avoid
-/// placing `[T; MAX_CPUS]` on the stack during `call_once`.
-/// For large per-CPU types like `SampleRing` (~41KB), the previous stack-based
-/// approach would allocate ~2.6MB on the stack (64 * 41KB), causing a
-/// deterministic stack overflow on first access.
+/// First access allocates all `MAX_CPUS` slots infallibly. Each initializer
+/// still returns one `T` by value, which must fit on the caller's stack.
+/// Prefer a const-initialized static array for large, fixed-size IRQ buffers.
 pub struct CpuLocal<T> {
     /// Initialization function for each CPU's slot
     init: fn() -> T,
@@ -1358,8 +1356,7 @@ impl<T> CpuLocal<T> {
 
     /// Get or initialize the slots array.
     ///
-    /// Allocates on the heap instead of the stack to prevent
-    /// stack overflow for large per-CPU types (e.g., SampleRing ~41KB * 64 CPUs).
+    /// Initialize one slot at a time to avoid a stack temporary of `[T; MAX_CPUS]`.
     fn get_slots(&self) -> &[CacheAligned<T>] {
         self.slots.call_once(|| {
             // Vec owns every initialized T, including during a panic.
