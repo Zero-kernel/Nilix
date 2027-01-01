@@ -29,8 +29,8 @@ fn mock_unit(regs: &mut [u64; 512]) -> VtdUnit {
         slot,
         phys_base: 0,
         virt_base: reg_base,
-        mapped_bytes: 0,
-        reserved_bytes: 0,
+        mapped_bytes: 4096,
+        reserved_bytes: 4096,
     };
     VtdUnit {
         _register_mapping: register_mapping,
@@ -68,6 +68,88 @@ fn mock_unit(regs: &mut [u64; 512]) -> VtdUnit {
         ecam_segment_quiesceable: AtomicBool::new(false),
         _arc_heap_charge: None,
     }
+}
+
+/// Observe every class of hardware owner without using the bare-metal buddy.
+fn assert_unit_drop(mut unit: VtdUnit, quarantined: bool) {
+    let qi_owner = Arc::new(());
+    *unit.qi_queue.get_mut() = Some(QueuedInvalidationQueue {
+        phys: 0,
+        virt: ptr::null_mut(),
+        tail: 0,
+        status: ptr::null_mut(),
+        marker: 0,
+        _drop_probe: Some(Arc::clone(&qi_owner)),
+    });
+    let ir = Arc::new(InterruptRemappingTable::empty_for_test());
+    *unit.ir_table.get_mut() = Some(Arc::clone(&ir));
+    let domain = Arc::new(Domain::new_identity(7).unwrap());
+    let records = &mut unit.attached_devices.get_mut().records;
+    records.ensure_capacity_for(2).unwrap();
+    for sid in [1u16, 2] {
+        let record = AttachmentRecord {
+            domain_id: domain.id(),
+            domain: Some(Arc::clone(&domain)),
+            state: AttachmentState::Live,
+            pending_quarantine_inv: QuarantineInvalidation::None,
+            fpd_flush_pending: false,
+            bme_epoch: u64::from(sid),
+            bme_disabled: false,
+            bme_sweep_pending: false,
+            first_fault_logged: false,
+        };
+        assert!(records.insert_unique_reserved(sid, record).is_ok());
+    }
+    drop(unit);
+    let retained = usize::from(quarantined);
+    assert_eq!(Arc::strong_count(&qi_owner), 1 + retained);
+    assert_eq!(Arc::strong_count(&ir), 1 + retained);
+    assert_eq!(Arc::strong_count(&domain), 1 + 2 * retained);
+}
+
+#[test]
+fn vtd_drop_quarantines_each_live_hardware_pointer_and_releases_idle_owners() {
+    for status in [
+        0, GSTS_WBFS, GSTS_TES, GSTS_RTPS, GSTS_IRES, GSTS_IRTPS, GSTS_QIES,
+    ] {
+        let mut regs = [0; 512];
+        let unit = mock_unit(&mut regs);
+        unsafe { VtdUnit::write_reg32(unit.reg_base, VTD_REG_GSTS, status) };
+        assert_unit_drop(unit, status != 0 && status != GSTS_WBFS);
+    }
+}
+
+#[test]
+fn vtd_drop_quarantines_software_poison_or_loaded_pointers_even_with_idle_gsts() {
+    let latches: [fn(&VtdUnit) -> &AtomicBool; 8] = [
+        |u| &u.translation_enabled,
+        |u| &u.root_pointer_loaded,
+        |u| &u.root_pointer_poisoned,
+        |u| &u.ir_poisoned,
+        |u| &u.qi_poisoned,
+        |u| &u.cache_poisoned,
+        |u| &u.gcmd_in_flight,
+        |u| &u.gcmd_ambiguous,
+    ];
+    for latch in latches {
+        let mut regs = [0; 512];
+        let unit = mock_unit(&mut regs);
+        unsafe { VtdUnit::write_reg32(unit.reg_base, VTD_REG_GSTS, 0) };
+        latch(&unit).store(true, Ordering::Release);
+        assert_unit_drop(unit, true);
+    }
+    let mut regs = [0; 512];
+    let unit = mock_unit(&mut regs);
+    unsafe { VtdUnit::write_reg32(unit.reg_base, VTD_REG_GSTS, 0) };
+    unit.qi_expected_tail.store(32, Ordering::Release);
+    assert_unit_drop(unit, true);
+
+    // No live register window means no safe way to prove quiescence.
+    let mut regs = [0; 512];
+    let mut unit = mock_unit(&mut regs);
+    unit._register_mapping.mapped_bytes = 0;
+    unit.reg_base = 0;
+    assert_unit_drop(unit, true);
 }
 
 #[test]

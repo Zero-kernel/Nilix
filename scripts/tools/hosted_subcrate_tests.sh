@@ -144,6 +144,12 @@ run_suite mm \
     --features host_harness \
     --lib --locked
 
+# Shared split-ring and PCI transport tests are not run by their dependents.
+run_suite virtio \
+    --manifest-path kernel/virtio/Cargo.toml \
+    --target x86_64-unknown-linux-gnu \
+    --lib --locked
+
 run_suite block \
     --manifest-path kernel/block/Cargo.toml \
     --target x86_64-unknown-linux-gnu \

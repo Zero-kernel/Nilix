@@ -102,6 +102,8 @@ pub use dmar::{DmarError, DmarTable};
 pub use domain::{Domain, DomainId, DomainType};
 pub use fault::{FaultConfig, FaultReason, FaultRecord, FaultType};
 pub use interrupt::{InterruptRemappingTable, Irte, IrteHandle};
+// Expose the unit type for inspection, but only validated DMAR discovery
+// in this crate may construct one and establish its MMIO lifetime.
 pub use vtd::{VtdError, VtdUnit};
 
 // ============================================================================

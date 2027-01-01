@@ -22,7 +22,7 @@ const PCI_COMMAND_OFFSET: u8 = 0x04;
 const PCI_COMMAND_MEMORY_SPACE: u16 = 0x02;
 const PCI_COMMAND_BUS_MASTER: u16 = 0x04;
 const PCI_BAR0_OFFSET: u8 = 0x10;
-const PCI_SUBSYSTEM_ID: u8 = 0x2E; // Subsystem ID (contains virtio device type)
+const PCI_SUBSYSTEM_ID: u8 = 0x2E; // VirtIO device type for transitional IDs only
 const PCI_CAP_PTR: u8 = 0x34;
 
 /// VirtIO PCI capability types (VirtIO 1.1 Section 4.1.4)
@@ -633,6 +633,16 @@ pub type ProbedVirtioBlkWithMsix = (
     Option<crate::pcie::PreprobedMsixBar>,
 );
 
+// Modern PCI IDs encode the device type directly. Only transitional devices
+// use the subsystem ID to identify the VirtIO function.
+fn is_virtio_blk(device: u16, subsystem_id: u16) -> bool {
+    match device {
+        VIRTIO_BLK_TRANSITIONAL => subsystem_id == virtio::VIRTIO_DEVICE_BLK as u16,
+        VIRTIO_BLK_MODERN => true,
+        _ => false,
+    }
+}
+
 /// Probe PCI buses for the first virtio-blk device, also capturing any
 /// pre-probed MSI-X table BAR while MSE/BME are still disabled so the driver
 /// can arm MSI-X without sizing BARs on a live device.
@@ -665,7 +675,8 @@ pub fn probe_virtio_blk_with_msix(iommu_required: bool) -> Option<ProbedVirtioBl
                 if vendor != VIRTIO_VENDOR {
                     continue;
                 }
-                if device != VIRTIO_BLK_TRANSITIONAL && device != VIRTIO_BLK_MODERN {
+                let subsystem_id = pci_config_read16(bus, dev, func, PCI_SUBSYSTEM_ID);
+                if !is_virtio_blk(device, subsystem_id) {
                     continue;
                 }
 
@@ -799,9 +810,7 @@ pub fn probe_virtio_blk_with_msix(iommu_required: bool) -> Option<ProbedVirtioBl
                         continue;
                     }
 
-                    // Read subsystem ID which contains the virtio device type
-                    let subsystem_id = pci_config_read16(bus, dev, func, PCI_SUBSYSTEM_ID);
-                    caps.virtio_device_type = subsystem_id;
+                    caps.virtio_device_type = virtio::VIRTIO_DEVICE_BLK as u16;
 
                     let dev_type = if device == VIRTIO_BLK_MODERN {
                         "modern"
@@ -814,7 +823,7 @@ pub fn probe_virtio_blk_with_msix(iommu_required: bool) -> Option<ProbedVirtioBl
                         bus,
                         dev,
                         func,
-                        subsystem_id,
+                        caps.virtio_device_type,
                         caps.common_cfg.phys()
                     );
                     let _ = pci_lock;
@@ -868,6 +877,16 @@ pub fn probe_virtio_blk_with_msix(iommu_required: bool) -> Option<ProbedVirtioBl
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn virtio_blk_matches_modern_id_and_filters_transitional_before_dma() {
+        for subsystem in [0x1100, 0x0000, 1, 2] {
+            assert!(is_virtio_blk(0x1042, subsystem));
+            assert_eq!(is_virtio_blk(0x1001, subsystem), subsystem == 2);
+            assert!(!is_virtio_blk(0x1041, subsystem));
+            assert!(!is_virtio_blk(0x1000, subsystem));
+        }
+    }
 
     #[test]
     fn pci_bus_master_readback_classifies_cleared_gone_and_stuck() {

@@ -5,7 +5,7 @@
 
 use alloc::vec;
 use alloc::vec::Vec;
-use core::ptr::{read_volatile, write_volatile};
+use core::ptr::{addr_of, addr_of_mut, read_volatile, write_volatile};
 use core::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use spin::Mutex;
 
@@ -316,19 +316,18 @@ impl VirtQueue {
             if self.fatal.load(Ordering::Acquire) {
                 return;
             }
-            let avail = &mut *self.avail;
-            let idx = read_volatile(&avail.idx);
+            let idx = read_volatile(addr_of!((*self.avail).idx));
             let ring_idx = (idx % self.size) as usize;
 
-            // Write to ring
-            let ring_ptr = avail.ring.as_mut_ptr();
+            // The variable-length ring begins after the two u16 header fields.
+            let ring_ptr = self.avail.cast::<u8>().add(4).cast::<u16>();
             write_volatile(ring_ptr.add(ring_idx), head);
 
             // Memory barrier before updating idx
             wmb();
 
             // Update index and ensure visibility before any subsequent doorbell kick.
-            write_volatile(&mut avail.idx, idx.wrapping_add(1));
+            write_volatile(addr_of_mut!((*self.avail).idx), idx.wrapping_add(1));
             mb();
         });
     }
@@ -339,8 +338,7 @@ impl VirtQueue {
             return false;
         }
         unsafe {
-            let used = &*self.used;
-            let used_idx = read_volatile(&used.idx);
+            let used_idx = read_volatile(addr_of!((*self.used).idx));
             let last = self.last_used_idx.load(Ordering::Acquire);
             used_idx != last
         }
@@ -362,8 +360,7 @@ impl VirtQueue {
                 return None;
             }
             unsafe {
-                let used = &*self.used;
-                let used_idx = read_volatile(&used.idx);
+                let used_idx = read_volatile(addr_of!((*self.used).idx));
                 let last = self.last_used_idx.load(Ordering::Acquire);
 
                 // Calculate how many entries are available
@@ -381,7 +378,7 @@ impl VirtQueue {
                 rmb();
 
                 let ring_idx = (last % self.size) as usize;
-                let ring_ptr = used.ring.as_ptr();
+                let ring_ptr = self.used.cast::<u8>().add(4).cast::<VringUsedElem>();
                 let elem = read_volatile(ring_ptr.add(ring_idx));
 
                 // Validate descriptor ID returned by the device.
@@ -398,30 +395,29 @@ impl VirtQueue {
         })
     }
 
-    /// Get mutable reference to a descriptor at the given index.
-    ///
-    /// # Safety
-    /// The caller must ensure the index is valid and the descriptor
-    /// is not currently in use by the device.
-    // virtio descriptor ring is device-shared memory accessed via a raw pointer; returning
-    // \&mut from \&self is the deliberate unsafe interior-mutability contract (callers audited).
-    #[allow(clippy::mut_from_ref)]
-    pub unsafe fn desc_mut(&self, idx: u16) -> &mut VringDesc {
+    #[inline]
+    fn desc_ptr(&self, idx: u16) -> *mut VringDesc {
         if idx >= self.size || self.fatal.load(Ordering::Acquire) {
             panic!("virtio descriptor index outside a live queue");
         }
-        &mut *self.desc.add(idx as usize)
+        // SAFETY: the descriptor table covers exactly size entries.
+        unsafe { self.desc.add(idx as usize) }
     }
 
-    /// Get a reference to a descriptor at the given index.
+    /// Fill a descriptor without borrowing device-shared memory.
     ///
     /// # Safety
-    /// The caller must ensure the index is valid.
-    pub unsafe fn desc(&self, idx: u16) -> &VringDesc {
-        if idx >= self.size || self.fatal.load(Ordering::Acquire) {
-            panic!("virtio descriptor index outside a live queue");
-        }
-        &*self.desc.add(idx as usize)
+    /// The caller must own this descriptor until the chain is published.
+    pub unsafe fn write_desc(&self, idx: u16, desc: VringDesc) {
+        write_volatile(self.desc_ptr(idx), desc);
+    }
+
+    /// Read a descriptor by value without borrowing device-shared memory.
+    ///
+    /// # Safety
+    /// The caller must ensure that no concurrent writer owns the descriptor.
+    pub unsafe fn read_desc(&self, idx: u16) -> VringDesc {
+        read_volatile(self.desc_ptr(idx))
     }
 
     /// Whether the queue has been quarantined after malformed device input.
@@ -437,6 +433,52 @@ mod tests {
     use alloc::vec;
 
     #[test]
+    fn volatile_descriptor_and_split_rings_wrap_at_the_last_slot() {
+        let size = 4;
+        let mut backing = vec![0u64; VirtQueue::layout_size(size) / 8];
+        let base = backing.as_mut_ptr() as u64;
+        // SAFETY: aligned backing covers all three regions for the whole test.
+        unsafe {
+            let queue = VirtQueue::new(base, size, 0, 0);
+            let head = queue.alloc_desc().unwrap();
+            let desc = VringDesc {
+                addr: 0x1234_5678_9abc_def0,
+                len: 512,
+                flags: crate::VRING_DESC_F_WRITE,
+                next: 0,
+            };
+            queue.write_desc(head, desc);
+            let snapshot = queue.read_desc(head);
+            assert_eq!(snapshot.addr, desc.addr);
+            assert_eq!(snapshot.len, desc.len);
+            assert_eq!(snapshot.flags, desc.flags);
+            let avail = queue.avail.cast::<u8>().add(4).cast::<u16>();
+            let used = queue.used.cast::<u8>().add(4).cast::<VringUsedElem>();
+            write_volatile(addr_of_mut!((*queue.avail).idx), u16::MAX);
+            write_volatile(avail.add(3), u16::MAX);
+            write_volatile(avail.add(4), 0xabcd); // used_event
+            queue.last_used_idx.store(u16::MAX, Ordering::Relaxed);
+            queue.push_avail(head);
+            assert_eq!(read_volatile(avail.add(3)), head);
+            assert_eq!(read_volatile(avail.add(4)), 0xabcd);
+            assert_eq!(read_volatile(addr_of!((*queue.avail).idx)), 0);
+            write_volatile(
+                used.add(3),
+                VringUsedElem {
+                    id: u32::from(head),
+                    len: 512,
+                },
+            );
+            write_volatile(addr_of_mut!((*queue.used).idx), 0);
+            assert!(queue.has_used());
+            assert_eq!(queue.pop_used().unwrap().len, 512);
+            assert!(!queue.has_used());
+            assert!(queue.pop_used().is_none());
+            assert!(!queue.is_fatal());
+        }
+    }
+
+    #[test]
     fn pop_used_stays_quarantined_after_fatal_poison() {
         let size = 4u16;
         let layout = VirtQueue::layout_size(size);
@@ -446,7 +488,7 @@ mod tests {
 
         // Poison the queue via an out-of-bounds used.idx jump.
         unsafe {
-            write_volatile(&mut (*vq.used).idx, size + 2);
+            write_volatile(addr_of_mut!((*vq.used).idx), size + 2);
         }
         assert!(vq.pop_used().is_none());
         assert!(vq.is_fatal());
@@ -454,9 +496,9 @@ mod tests {
         // Even if a malicious device later restores a valid used.idx and ring entry,
         // pop_used() must remain quarantined.
         unsafe {
-            write_volatile(&mut (*vq.used).idx, 1);
+            write_volatile(addr_of_mut!((*vq.used).idx), 1);
             write_volatile(
-                (*vq.used).ring.as_mut_ptr(),
+                vq.used.cast::<u8>().add(4).cast::<VringUsedElem>(),
                 VringUsedElem { id: 0, len: 16 },
             );
         }
