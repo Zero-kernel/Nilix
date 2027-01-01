@@ -21,7 +21,8 @@ use core::ops::{Deref, DerefMut, Index, IndexMut, RangeBounds};
 
 use crate::fallible_map::{FallibleOrderedMap, PreparedOrderedMapBacking};
 use crate::heap_admission::{
-    try_reserve, vec_charge_bytes, HeapAdmissionError, HeapCharge, HeapClass, HeapReservation,
+    try_reserve, try_reserve_owned, vec_charge_bytes, HeapAdmissionError, HeapCharge, HeapClass,
+    HeapReservation,
 };
 
 /// Whole-heap-admitted `Allocator` for `Arc<T, AdmittedArcAllocator>` and
@@ -203,6 +204,39 @@ fn reserve_vec<T>(
     capacity: usize,
 ) -> Result<HeapReservation, AdmittedAllocError> {
     Ok(try_reserve(class, vec_charge_bytes::<T>(capacity)?)?)
+}
+
+/// Shared kernel metadata still needs whole-heap and class admission, even
+/// when no single process or host UID owns the backing.
+fn reserve_vec_unowned<T>(
+    class: HeapClass,
+    capacity: usize,
+) -> Result<HeapReservation, AdmittedAllocError> {
+    Ok(try_reserve_owned(
+        class,
+        vec_charge_bytes::<T>(capacity)?,
+        None,
+    )?)
+}
+
+/// Use the same admission policy for both the amortized and exact attempts.
+fn prepare_growth<P>(
+    len: usize,
+    capacity: usize,
+    additional: usize,
+    prepare: impl Fn(usize) -> Result<P, AdmittedAllocError>,
+) -> Result<Option<P>, AdmittedAllocError> {
+    let required = len
+        .checked_add(additional)
+        .ok_or(HeapAdmissionError::ArithmeticOverflow)?;
+    if required <= capacity {
+        return Ok(None);
+    }
+    let preferred = growth_target(capacity, required)?;
+    match prepare(preferred) {
+        Err(_) if preferred != required => prepare(required).map(Some),
+        result => result.map(Some),
+    }
 }
 
 /// Detached backing plus its rollback-armed whole-heap reservation.
@@ -393,22 +427,49 @@ impl<T> AdmittedVec<T> {
         &self,
         additional: usize,
     ) -> Result<Option<PreparedAdmittedVecCapacity<T>>, AdmittedAllocError> {
-        let required =
-            self.values
-                .len()
-                .checked_add(additional)
-                .ok_or(AdmittedAllocError::Admission(
-                    HeapAdmissionError::ArithmeticOverflow,
-                ))?;
-        if required <= self.values.capacity() {
-            return Ok(None);
+        prepare_growth(self.len(), self.capacity(), additional, |target| {
+            self.prepare_target(target)
+        })
+    }
+
+    /// Prepare shared kernel backing without charging the current process or UID.
+    pub fn prepare_capacity_unowned(
+        &self,
+        additional: usize,
+    ) -> Result<Option<PreparedAdmittedVecCapacity<T>>, AdmittedAllocError> {
+        prepare_growth(self.len(), self.capacity(), additional, |target| {
+            PreparedAdmittedVecCapacity::with_reservation(
+                target,
+                reserve_vec_unowned::<T>(self.class, target)?,
+            )
+        })
+    }
+
+    /// Grow a kernel-owned table. Individual elements keep their own charges.
+    pub fn try_reserve_unowned(&mut self, additional: usize) -> Result<(), AdmittedAllocError> {
+        if let Some(prepared) = self.prepare_capacity_unowned(additional)? {
+            self.install_prepared(prepared)?;
         }
-        let preferred = growth_target(self.values.capacity(), required)?;
-        match self.prepare_target(preferred) {
-            Ok(prepared) => Ok(Some(prepared)),
-            Err(_) if preferred != required => self.prepare_target(required).map(Some),
-            Err(error) => Err(error),
+        Ok(())
+    }
+
+    /// Exact variant for compaction of shared kernel backing.
+    pub fn try_reserve_exact_unowned(
+        &mut self,
+        additional: usize,
+    ) -> Result<(), AdmittedAllocError> {
+        let target = self
+            .len()
+            .checked_add(additional)
+            .ok_or(HeapAdmissionError::ArithmeticOverflow)?;
+        if target > self.capacity() {
+            let reservation = reserve_vec_unowned::<T>(self.class, target)?;
+            self.install_prepared(PreparedAdmittedVecCapacity::with_reservation(
+                target,
+                reservation,
+            )?)?;
         }
+        Ok(())
     }
 
     /// Prepare exact detached capacity rather than amortized spare capacity.
@@ -936,22 +997,30 @@ impl<T> AdmittedDeque<T> {
         &self,
         additional: usize,
     ) -> Result<Option<PreparedAdmittedDequeCapacity<T>>, AdmittedAllocError> {
-        let required =
-            self.values
-                .len()
-                .checked_add(additional)
-                .ok_or(AdmittedAllocError::Admission(
-                    HeapAdmissionError::ArithmeticOverflow,
-                ))?;
-        if required <= self.values.capacity() {
-            return Ok(None);
+        prepare_growth(self.len(), self.capacity(), additional, |target| {
+            self.prepare_target(target)
+        })
+    }
+
+    /// Prepare shared kernel backing without charging the current process or UID.
+    pub fn prepare_capacity_unowned(
+        &self,
+        additional: usize,
+    ) -> Result<Option<PreparedAdmittedDequeCapacity<T>>, AdmittedAllocError> {
+        prepare_growth(self.len(), self.capacity(), additional, |target| {
+            PreparedAdmittedDequeCapacity::with_reservation(
+                target,
+                reserve_vec_unowned::<T>(self.class, target)?,
+            )
+        })
+    }
+
+    /// Grow a kernel-owned table. Individual elements keep their own charges.
+    pub fn try_reserve_unowned(&mut self, additional: usize) -> Result<(), AdmittedAllocError> {
+        if let Some(prepared) = self.prepare_capacity_unowned(additional)? {
+            self.install_prepared(prepared)?;
         }
-        let preferred = growth_target(self.values.capacity(), required)?;
-        match self.prepare_target(preferred) {
-            Ok(prepared) => Ok(Some(prepared)),
-            Err(_) if preferred != required => self.prepare_target(required).map(Some),
-            Err(error) => Err(error),
-        }
+        Ok(())
     }
 
     pub fn prepare_exact_capacity(
@@ -1208,7 +1277,13 @@ pub struct RetiredAdmittedMapCapacity<K: Ord, V> {
 impl<K: Ord, V> PreparedAdmittedMapCapacity<K, V> {
     /// Prepare exact detached capacity without borrowing the live map.
     pub fn try_new(class: HeapClass, target: usize) -> Result<Self, AdmittedAllocError> {
-        let mut reservation = reserve_vec::<(K, V)>(class, target)?;
+        Self::with_reservation(target, reserve_vec::<(K, V)>(class, target)?)
+    }
+
+    fn with_reservation(
+        target: usize,
+        mut reservation: HeapReservation,
+    ) -> Result<Self, AdmittedAllocError> {
         let backing = FallibleOrderedMap::try_prepare_backing_exact(target)
             .map_err(|_| AdmittedAllocError::AllocationFailed)?;
         reservation.resize(vec_charge_bytes::<(K, V)>(backing.capacity())?)?;
@@ -1475,22 +1550,30 @@ impl<K: Ord, V, Metadata> AdmittedMap<K, V, Metadata> {
         &self,
         additional: usize,
     ) -> Result<Option<PreparedAdmittedMapCapacity<K, V>>, AdmittedAllocError> {
-        let required =
-            self.map
-                .len()
-                .checked_add(additional)
-                .ok_or(AdmittedAllocError::Admission(
-                    HeapAdmissionError::ArithmeticOverflow,
-                ))?;
-        if required <= self.map.capacity() {
-            return Ok(None);
+        prepare_growth(self.len(), self.capacity(), additional, |target| {
+            self.prepare_target(target)
+        })
+    }
+
+    /// Prepare shared kernel backing without charging the current process or UID.
+    pub fn prepare_capacity_unowned(
+        &self,
+        additional: usize,
+    ) -> Result<Option<PreparedAdmittedMapCapacity<K, V>>, AdmittedAllocError> {
+        prepare_growth(self.len(), self.capacity(), additional, |target| {
+            PreparedAdmittedMapCapacity::with_reservation(
+                target,
+                reserve_vec_unowned::<(K, V)>(self.class, target)?,
+            )
+        })
+    }
+
+    /// Grow a kernel-owned table. Individual elements keep their own charges.
+    pub fn try_reserve_unowned(&mut self, additional: usize) -> Result<(), AdmittedAllocError> {
+        if let Some(prepared) = self.prepare_capacity_unowned(additional)? {
+            self.install_prepared(prepared)?;
         }
-        let preferred = growth_target(self.map.capacity(), required)?;
-        match self.prepare_target(preferred) {
-            Ok(prepared) => Ok(Some(prepared)),
-            Err(_) if preferred != required => self.prepare_target(required).map(Some),
-            Err(error) => Err(error),
-        }
+        Ok(())
     }
 
     pub fn install_prepared(
@@ -1593,13 +1676,31 @@ impl<K: Ord, V, Metadata> AdmittedMap<K, V, Metadata> {
     }
 
     pub fn try_insert(&mut self, key: K, value: V) -> Result<Option<V>, AdmittedAllocError> {
+        self.try_insert_with(key, value, Self::try_reserve)
+    }
+
+    /// Insert into a shared kernel table, charging growth only to its class.
+    pub fn try_insert_unowned(
+        &mut self,
+        key: K,
+        value: V,
+    ) -> Result<Option<V>, AdmittedAllocError> {
+        self.try_insert_with(key, value, Self::try_reserve_unowned)
+    }
+
+    fn try_insert_with(
+        &mut self,
+        key: K,
+        value: V,
+        reserve: impl FnOnce(&mut Self, usize) -> Result<(), AdmittedAllocError>,
+    ) -> Result<Option<V>, AdmittedAllocError> {
         if self.map.contains_key(&key) {
             return self
                 .map
                 .try_insert(key, value)
                 .map_err(|_| AdmittedAllocError::CapacityInvariant);
         }
-        self.ensure_capacity_for(1)?;
+        reserve(self, 1)?;
         self.map
             .insert_unique_reserved(key, value)
             .map(|()| None)
@@ -2310,6 +2411,75 @@ mod tests {
         assert_eq!(set.get_index(1), Some(&3));
         assert_eq!(set.try_insert(2), Ok(true));
         assert_eq!(set.get_index(1), Some(&2));
+    }
+
+    #[test]
+    fn unowned_growth_charges_class_through_exact_fallback_and_final_drop() {
+        use crate::heap_admission::{
+            class_snapshot, set_current_owner, HeapOwner, TEST_LEDGER_LOCK,
+        };
+
+        let _guard = TEST_LEDGER_LOCK.lock();
+        crate::heap_admission::publish();
+        let owner = HeapOwner::try_new_for_uid(916_001).unwrap();
+        struct ResetOwner;
+        impl Drop for ResetOwner {
+            fn drop(&mut self) {
+                set_current_owner(None);
+            }
+        }
+        set_current_owner(Some(owner.clone()));
+        let _reset = ResetOwner;
+        let class = HeapClass::NetnsConfig;
+        let before = class_snapshot(class);
+        let exact = vec_charge_bytes::<u64>(1).unwrap();
+        // Leave room for one entry only. The normal eight-entry reservation
+        // must fail, and its fallback must retain the same owner policy.
+        let fill = try_reserve_owned(
+            class,
+            before.capacity_bytes - before.committed_bytes - before.reserved_bytes - exact,
+            None,
+        )
+        .unwrap();
+        let mut values = AdmittedVec::<u64>::new(class);
+        values.try_reserve_unowned(1).unwrap();
+        values.push_reserved(42).unwrap();
+        assert_eq!(values.capacity(), 1);
+        assert_eq!(
+            class_snapshot(class).committed_bytes,
+            before.committed_bytes + exact
+        );
+        assert!(values.try_reserve_unowned(1).is_err());
+        assert_eq!(values.as_slice(), &[42]);
+        drop(fill);
+
+        let mut queue = AdmittedDeque::new(class);
+        let mut map = AdmittedMap::new(class);
+        for i in 0..17u64 {
+            queue.try_reserve_unowned(1).unwrap();
+            queue.push_back_reserved(i).unwrap();
+            assert_eq!(map.try_insert_unowned(i, i).unwrap(), None);
+        }
+        assert_eq!(map.try_insert_unowned(1, 7).unwrap(), Some(1));
+        values.try_reserve_exact_unowned(3).unwrap();
+        let bytes = vec_charge_bytes::<u64>(values.capacity()).unwrap()
+            + vec_charge_bytes::<u64>(queue.capacity()).unwrap()
+            + vec_charge_bytes::<(u64, u64)>(map.capacity()).unwrap();
+        assert_eq!(
+            class_snapshot(class).committed_bytes,
+            before.committed_bytes + bytes
+        );
+        assert_eq!(owner.snapshot().used_bytes, 0);
+        assert_eq!(owner.uid_snapshot().unwrap().used_bytes, 0);
+        drop((values, queue, map));
+        assert_eq!(class_snapshot(class), before);
+
+        // Ordinary admission still bills the active owner and UID.
+        let charge = try_reserve(class, exact).unwrap();
+        assert_eq!(owner.snapshot().used_bytes, exact);
+        assert_eq!(owner.uid_snapshot().unwrap().used_bytes, exact);
+        drop(charge);
+        assert_eq!(class_snapshot(class), before);
     }
 
     #[test]

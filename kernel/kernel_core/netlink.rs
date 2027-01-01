@@ -5657,7 +5657,7 @@ mod tests {
         // Allow UDP dport 9090 and TCP dport 9091 across all 3 namespaces (default firewall is
         // fail-closed Drop; reverse replies match ESTABLISHED automatically via conntrack/NAT).
         for ns in [&ns_client, &ns_router, &ns_server] {
-            let fw = net::firewall_table_for_ns(ns.id().0);
+            let fw = net::try_firewall_table_for_ns(ns.id().0).expect("namespace firewall");
             fw.apply_control_command("allow udp dport 9090")
                 .expect("allow udp 9090");
             fw.apply_control_command("allow tcp dport 9091")
