@@ -5106,9 +5106,13 @@ pub fn build_tcp_segment(
     .unwrap_or_default()
 }
 
-/// Checked segment builder. The compatibility wrapper returns an empty packet
-/// on error, while this API preserves the precise rejection reason.
-pub fn try_build_tcp_segment(
+/// Checked segment builder with optional deferred checksum (`net-tcp-stack-11`).
+/// When `compute_checksum` is `false`, bytes `[16..18]` remain zero and the
+/// returned [`WirePacket`] is marked `tcp_csum_deferred` so the L2/L3 egress
+/// path either replaces it with an O(1) partial pseudo-header offload seed or
+/// finalizes the full software checksum only when offload is unavailable.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_build_tcp_segment_admitted_csum(
     src_ip: Ipv4Addr,
     dst_ip: Ipv4Addr,
     src_port: u16,
@@ -5118,6 +5122,7 @@ pub fn try_build_tcp_segment(
     flags: u8,
     window: u16,
     payload: &[u8],
+    compute_checksum: bool,
 ) -> TcpResult<WirePacket> {
     let header = TcpHeader::new(src_port, dst_port, seq_num, ack_num, flags, window);
     // Use checked_add to guard against theoretical usize overflow
@@ -5136,12 +5141,39 @@ pub fn try_build_tcp_segment(
         WirePacket::try_zeroed(segment_len).map_err(|_| TcpError::AllocationFailed)?;
     segment[..TCP_HEADER_MIN_LEN].copy_from_slice(&header.to_bytes());
     segment[TCP_HEADER_MIN_LEN..].copy_from_slice(payload);
+    #[cfg(test)]
+    if !payload.is_empty() {
+        record_tcp_tx_payload_copy_for_test();
+    }
 
-    // Compute and set checksum
-    let checksum = try_compute_tcp_checksum(src_ip, dst_ip, &segment)?;
-    segment[16..18].copy_from_slice(&checksum.to_be_bytes());
+    if compute_checksum {
+        let checksum = try_compute_tcp_checksum(src_ip, dst_ip, &segment)?;
+        segment[16..18].copy_from_slice(&checksum.to_be_bytes());
+        #[cfg(test)]
+        record_tcp_tx_sw_csum_for_test();
+    } else {
+        segment.set_tcp_csum_deferred(true);
+    }
 
     Ok(segment)
+}
+
+/// Checked segment builder. The compatibility wrapper returns an empty packet
+/// on error, while this API preserves the precise rejection reason.
+pub fn try_build_tcp_segment(
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    src_port: u16,
+    dst_port: u16,
+    seq_num: u32,
+    ack_num: u32,
+    flags: u8,
+    window: u16,
+    payload: &[u8],
+) -> TcpResult<WirePacket> {
+    try_build_tcp_segment_admitted_csum(
+        src_ip, dst_ip, src_port, dst_port, seq_num, ack_num, flags, window, payload, true,
+    )
 }
 
 /// Build a serialized segment whose backing allocation remains charged until
@@ -5162,8 +5194,8 @@ pub(crate) fn try_build_tcp_segment_admitted(
     window: u16,
     payload: &[u8],
 ) -> TcpResult<WirePacket> {
-    try_build_tcp_segment(
-        src_ip, dst_ip, src_port, dst_port, seq_num, ack_num, flags, window, payload,
+    try_build_tcp_segment_admitted_csum(
+        src_ip, dst_ip, src_port, dst_port, seq_num, ack_num, flags, window, payload, true,
     )
 }
 
@@ -5211,8 +5243,10 @@ pub fn build_tcp_segment_with_options(
     .unwrap_or_default()
 }
 
-/// Checked option-bearing segment builder.
-pub fn try_build_tcp_segment_with_options(
+/// Checked option-bearing segment builder with optional deferred checksum
+/// (`net-tcp-stack-11`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_build_tcp_segment_with_options_csum(
     src_ip: Ipv4Addr,
     dst_ip: Ipv4Addr,
     src_port: u16,
@@ -5223,6 +5257,7 @@ pub fn try_build_tcp_segment_with_options(
     window: u16,
     options: &[TcpOptionKind],
     payload: &[u8],
+    compute_checksum: bool,
 ) -> TcpResult<WirePacket> {
     // Serialize bounded options into stack storage so final-packet admission
     // does not temporarily coexist with a second heap-backed wire buffer.
@@ -5260,12 +5295,73 @@ pub fn try_build_tcp_segment_with_options(
     segment[..TCP_HEADER_MIN_LEN].copy_from_slice(&header.to_bytes());
     segment[TCP_HEADER_MIN_LEN..header_len].copy_from_slice(&option_scratch[..options_len]);
     segment[header_len..].copy_from_slice(payload);
+    #[cfg(test)]
+    if !payload.is_empty() {
+        record_tcp_tx_payload_copy_for_test();
+    }
 
-    // Compute and set checksum
-    let checksum = try_compute_tcp_checksum(src_ip, dst_ip, &segment)?;
-    segment[16..18].copy_from_slice(&checksum.to_be_bytes());
+    if compute_checksum {
+        let checksum = try_compute_tcp_checksum(src_ip, dst_ip, &segment)?;
+        segment[16..18].copy_from_slice(&checksum.to_be_bytes());
+        #[cfg(test)]
+        record_tcp_tx_sw_csum_for_test();
+    } else {
+        segment.set_tcp_csum_deferred(true);
+    }
 
     Ok(segment)
+}
+
+/// Checked option-bearing segment builder.
+pub fn try_build_tcp_segment_with_options(
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    src_port: u16,
+    dst_port: u16,
+    seq_num: u32,
+    ack_num: u32,
+    flags: u8,
+    window: u16,
+    options: &[TcpOptionKind],
+    payload: &[u8],
+) -> TcpResult<WirePacket> {
+    try_build_tcp_segment_with_options_csum(
+        src_ip, dst_ip, src_port, dst_port, seq_num, ack_num, flags, window, options, payload, true,
+    )
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TCP_TX_PAYLOAD_COPY_COUNT_FOR_TEST: core::cell::Cell<usize> =
+        const { core::cell::Cell::new(0) };
+    static TCP_TX_SW_CSUM_COUNT_FOR_TEST: core::cell::Cell<usize> =
+        const { core::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+#[inline]
+pub(crate) fn record_tcp_tx_payload_copy_for_test() {
+    TCP_TX_PAYLOAD_COPY_COUNT_FOR_TEST.with(|c| c.set(c.get().saturating_add(1)));
+}
+
+#[cfg(test)]
+#[inline]
+pub(crate) fn record_tcp_tx_sw_csum_for_test() {
+    TCP_TX_SW_CSUM_COUNT_FOR_TEST.with(|c| c.set(c.get().saturating_add(1)));
+}
+
+#[cfg(test)]
+pub(crate) fn reset_tcp_tx_telemetry_for_test() {
+    TCP_TX_PAYLOAD_COPY_COUNT_FOR_TEST.with(|c| c.set(0));
+    TCP_TX_SW_CSUM_COUNT_FOR_TEST.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn snapshot_tcp_tx_telemetry_for_test() -> (usize, usize) {
+    (
+        TCP_TX_PAYLOAD_COPY_COUNT_FOR_TEST.with(core::cell::Cell::get),
+        TCP_TX_SW_CSUM_COUNT_FOR_TEST.with(core::cell::Cell::get),
+    )
 }
 
 // ============================================================================
