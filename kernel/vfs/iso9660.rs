@@ -10,18 +10,20 @@
 //! - Strictly read-only, fail-closed bounds checking, fallible heap allocations,
 //!   and exclusive [`BlockMountLease`] integration.
 
-use alloc::string::String;
 use alloc::sync::{Arc, Weak};
-use alloc::vec::Vec;
 use block::{BlockDevice, BlockError};
 use core::any::Any;
 use kernel_core::FileDescriptor;
+use mm::{AdmittedString, AdmittedVec, HeapAdmissionError, HeapCharge, HeapClass};
 use spin::Mutex;
 
 use crate::ext2::BlockMountLease;
 use crate::topology::MutationContext;
 use crate::traits::{DirectoryParent, FileSystem, Inode};
-use crate::types::{DirEntry, FileMode, FileType, FsError, FsStat, OpenFlags, Stat, TimeSpec};
+use crate::types::{
+    alloc_arc_vfs, try_dirent_name, DirEntry, FileMode, FileType, FsError, FsStat, OpenFlags, Stat,
+    TimeSpec,
+};
 use crate::PreparedFileHandle;
 
 /// Linux `ISOFS_SUPER_MAGIC`.
@@ -69,11 +71,12 @@ fn read_le_u32(buf: &[u8], off: usize) -> u32 {
     u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
 }
 
-fn alloc_zero_vec(len: usize) -> Result<Vec<u8>, FsError> {
-    let mut v = Vec::new();
-    v.try_reserve_exact(len).map_err(|_| FsError::NoMem)?;
-    v.resize(len, 0);
-    Ok(v)
+fn alloc_zero_vec(len: usize) -> Result<AdmittedVec<u8>, FsError> {
+    AdmittedVec::try_zeroed(HeapClass::Vfs, len).map_err(|_| FsError::NoMem)
+}
+
+fn admitted_str(value: &str) -> Result<AdmittedString, FsError> {
+    AdmittedString::try_from_str(HeapClass::Vfs, value).map_err(|_| FsError::NoMem)
 }
 
 fn map_block_err(err: BlockError) -> FsError {
@@ -110,7 +113,7 @@ fn read_device_bytes(dev: &dyn BlockDevice, offset: u64, out: &mut [u8]) -> Resu
     let max_bio_bytes = (dev.max_sectors_per_bio().max(1) as usize)
         .checked_mul(sector_size)
         .unwrap_or(sector_size);
-    let mut scratch = alloc_zero_vec(sector_size)?;
+    let mut scratch = AdmittedVec::new(HeapClass::Vfs);
     let mut done = 0usize;
     let mut cur_off = offset;
 
@@ -130,6 +133,9 @@ fn read_device_bytes(dev: &dyn BlockDevice, offset: u64, out: &mut [u8]) -> Resu
             done += chunk;
             cur_off += chunk as u64;
         } else {
+            if scratch.is_empty() {
+                scratch = alloc_zero_vec(sector_size)?;
+            }
             let got = dev.read_sync(sector, &mut scratch).map_err(map_block_err)?;
             if got < sector_size {
                 return Err(FsError::Io);
@@ -184,9 +190,8 @@ struct RootDirRecord {
     mtime: i64,
 }
 
-#[derive(Clone)]
 struct ParsedDirEntry {
-    name: String,
+    name: AdmittedString,
     ino: u64,
     extent_lba: u32,
     data_len: u32,
@@ -195,19 +200,19 @@ struct ParsedDirEntry {
     uid: u32,
     gid: u32,
     mtime: i64,
-    symlink_target: Option<String>,
+    symlink_target: Option<AdmittedString>,
     is_dot: bool,
     is_dotdot: bool,
 }
 
 #[derive(Default)]
 struct RockRidgeAttrs {
-    name: Option<String>,
+    name: Option<AdmittedString>,
     mode: Option<FileMode>,
     nlink: Option<u32>,
     uid: Option<u32>,
     gid: Option<u32>,
-    symlink: Option<String>,
+    symlink: Option<AdmittedString>,
     saw_rr: bool,
 }
 
@@ -237,7 +242,7 @@ fn validate_component_name(name: &str) -> Result<(), FsError> {
     Ok(())
 }
 
-fn decode_iso9660_name(raw: &[u8], is_dir: bool) -> Result<String, FsError> {
+fn decode_iso9660_name(raw: &[u8], is_dir: bool) -> Result<AdmittedString, FsError> {
     // Strip only a terminal ";1" default file version suffix, preserving
     // distinct non-;1 versions (e.g. "A.TXT;2") as separate addressable names.
     let without_ver = raw.strip_suffix(b";1").unwrap_or(raw);
@@ -247,9 +252,8 @@ fn decode_iso9660_name(raw: &[u8], is_dir: bool) -> Result<String, FsError> {
     } else {
         without_ver
     };
-    let mut out = String::new();
-    out.try_reserve_exact(trimmed.len())
-        .map_err(|_| FsError::NoMem)?;
+    let mut out = AdmittedString::new(HeapClass::Vfs);
+    out.try_reserve(trimmed.len()).map_err(|_| FsError::NoMem)?;
     for &b in trimmed {
         if b == 0 || b == b'/' {
             return Err(FsError::Invalid);
@@ -261,60 +265,34 @@ fn decode_iso9660_name(raw: &[u8], is_dir: bool) -> Result<String, FsError> {
         } else {
             return Err(FsError::Invalid);
         };
-        // lint-fallible: PREALLOCATED(try_reserve_exact(trimmed.len()) above)
-        out.push(ch);
+        out.try_push(ch).map_err(|_| FsError::NoMem)?;
     }
     validate_component_name(&out)?;
     Ok(out)
 }
 
-fn decode_joliet_name(raw: &[u8], is_dir: bool) -> Result<String, FsError> {
+fn decode_joliet_name(raw: &[u8], is_dir: bool) -> Result<AdmittedString, FsError> {
     if raw.len() % 2 != 0 {
         return Err(FsError::Invalid);
     }
-    let unit_count = raw.len() / 2;
-    let mut units: Vec<u16> = Vec::new();
-    units
-        .try_reserve_exact(unit_count)
+    let units = raw
+        .chunks_exact(2)
+        .map(|w| u16::from_be_bytes([w[0], w[1]]));
+    let mut out = AdmittedString::new(HeapClass::Vfs);
+    out.try_reserve(units.len() * 3)
         .map_err(|_| FsError::NoMem)?;
-    for i in 0..unit_count {
-        // lint-fallible: PREALLOCATED(try_reserve_exact(unit_count) above)
-        units.push(u16::from_be_bytes([raw[2 * i], raw[2 * i + 1]]));
-    }
-    let mut out = String::new();
-    out.try_reserve(unit_count * 3)
-        .map_err(|_| FsError::NoMem)?;
-    let mut idx = 0usize;
-    while idx < units.len() {
-        let u = units[idx];
-        idx += 1;
-        let ch = if (0xD800..=0xDBFF).contains(&u) {
-            if idx >= units.len() {
-                return Err(FsError::Invalid);
-            }
-            let low = units[idx];
-            if !(0xDC00..=0xDFFF).contains(&low) {
-                return Err(FsError::Invalid);
-            }
-            idx += 1;
-            let cp = 0x10000 + (((u32::from(u) - 0xD800) << 10) | (u32::from(low) - 0xDC00));
-            char::from_u32(cp).ok_or(FsError::Invalid)?
-        } else if (0xDC00..=0xDFFF).contains(&u) {
-            return Err(FsError::Invalid);
-        } else {
-            char::from_u32(u32::from(u)).ok_or(FsError::Invalid)?
-        };
+    for ch in char::decode_utf16(units) {
+        let ch = ch.map_err(|_| FsError::Invalid)?;
         if out.len().saturating_add(ch.len_utf8()) > MAX_NAME_LEN + 8 {
             return Err(FsError::Invalid);
         }
-        // lint-fallible: PREALLOCATED(try_reserve(unit_count * 3) above)
-        out.push(ch);
+        out.try_push(ch).map_err(|_| FsError::NoMem)?;
     }
     if out.ends_with(";1") {
         out.truncate(out.len() - 2);
     }
     if !is_dir && out.ends_with('.') && !out.ends_with("..") {
-        out.pop();
+        out.truncate(out.len() - 1);
     }
     validate_component_name(&out)?;
     Ok(out)
@@ -386,26 +364,37 @@ enum SuspParseMode {
 struct IsoSectorCacheEntry {
     block_idx: u64,
     last_use: u64,
-    data: Vec<u8>,
+    data: AdmittedVec<u8>,
 }
 
-/// Bounded per-mount LRU cache of 2 KiB logical ISO sectors (max 64 KiB).
-///
-/// Allocated lazily with fallible reservations; device I/O always runs with the
-/// cache lock dropped so blocking reads never serialize unrelated lookups.
+/// Keep cache ownership independent of the filesystem. A nonblocking reclaim
+/// callback must never drop the final block-device mount lease.
 struct IsoSectorCache {
+    lru: Mutex<SectorLru>,
+    _charge: HeapCharge,
+}
+
+struct SectorLru {
     clock: u64,
-    entries: Vec<IsoSectorCacheEntry>,
+    entries: AdmittedVec<IsoSectorCacheEntry>,
 }
 
 impl IsoSectorCache {
-    const fn new() -> Self {
-        Self {
-            clock: 0,
-            entries: Vec::new(),
-        }
+    fn try_new() -> Result<Arc<Self>, FsError> {
+        // Reserve descriptors once, before taking the spinlock. Each sector
+        // payload is allocated on demand and can be evicted independently.
+        let mut entries = AdmittedVec::new(HeapClass::Vfs);
+        entries
+            .try_reserve_exact(ISO_SECTOR_CACHE_SLOTS)
+            .map_err(|_| FsError::NoMem)?;
+        alloc_arc_vfs(|charge| Self {
+            lru: Mutex::new(SectorLru { clock: 0, entries }),
+            _charge: charge,
+        })
     }
+}
 
+impl SectorLru {
     fn copy_hit(&mut self, block_idx: u64, in_block: usize, dst: &mut [u8]) -> bool {
         if let Some(slot) = self.entries.iter_mut().find(|e| e.block_idx == block_idx) {
             self.clock = self.clock.wrapping_add(1);
@@ -417,29 +406,124 @@ impl IsoSectorCache {
         }
     }
 
-    fn cache_block(&mut self, block_idx: u64, block_data: Vec<u8>) {
+    // Return any displaced buffer for destruction outside the lock.
+    fn cache_block(
+        &mut self,
+        block_idx: u64,
+        data: AdmittedVec<u8>,
+    ) -> Option<IsoSectorCacheEntry> {
         self.clock = self.clock.wrapping_add(1);
-        let tick = self.clock;
+        let entry = IsoSectorCacheEntry {
+            block_idx,
+            last_use: self.clock,
+            data,
+        };
         if let Some(slot) = self.entries.iter_mut().find(|e| e.block_idx == block_idx) {
-            slot.last_use = tick;
-            slot.data = block_data;
-            return;
+            return Some(core::mem::replace(slot, entry));
         }
-        if self.entries.len() < ISO_SECTOR_CACHE_SLOTS && self.entries.try_reserve(1).is_ok() {
-            // lint-fallible: PREALLOCATED(try_reserve(1) succeeded above)
-            self.entries.push(IsoSectorCacheEntry {
-                block_idx,
-                last_use: tick,
-                data: block_data,
-            });
-            return;
+        if self.entries.len() < ISO_SECTOR_CACHE_SLOTS {
+            return self.entries.push_reserved(entry).err();
         }
-        if let Some(victim) = self.entries.iter_mut().min_by_key(|e| e.last_use) {
-            victim.block_idx = block_idx;
-            victim.last_use = tick;
-            victim.data = block_data;
+        self.entries
+            .iter_mut()
+            .min_by_key(|e| e.last_use)
+            .map(|slot| core::mem::replace(slot, entry))
+    }
+}
+
+// Same bound as the block mount lease table. Reclaim never needs to allocate.
+const MAX_ISO_MOUNTS: usize = 64;
+static ISO_CACHES: Mutex<[Option<Weak<IsoSectorCache>>; MAX_ISO_MOUNTS]> =
+    Mutex::new([const { None }; MAX_ISO_MOUNTS]);
+
+fn register_sector_cache(cache: &Arc<IsoSectorCache>) -> Result<(), FsError> {
+    mm::heap_admission::register_scoped_cache_reclaim_callback(reclaim_iso_caches);
+    mm::heap_admission::register_owner_cache_drain_callback(drain_iso_owner);
+    let mut registry = ISO_CACHES.lock();
+    let slot = registry
+        .iter_mut()
+        .find(|s| s.is_none())
+        .ok_or(FsError::NoMem)?;
+    *slot = Some(Arc::downgrade(cache));
+    Ok(())
+}
+
+impl Drop for Iso9660Fs {
+    fn drop(&mut self) {
+        let ptr = Arc::as_ptr(&self.sector_cache);
+        let mut registry = ISO_CACHES.lock();
+        if let Some(slot) = registry
+            .iter_mut()
+            .find(|s| s.as_ref().is_some_and(|w| w.as_ptr() == ptr))
+        {
+            *slot = None;
         }
     }
+}
+
+fn shrink_iso_caches(blocking: bool, matches: impl Fn(&AdmittedVec<u8>) -> bool) -> usize {
+    let mounts: [Option<Arc<IsoSectorCache>>; MAX_ISO_MOUNTS] = {
+        let registry = if blocking {
+            ISO_CACHES.lock()
+        } else if let Some(registry) = ISO_CACHES.try_lock() {
+            registry
+        } else {
+            return 0;
+        };
+        core::array::from_fn(|i| registry[i].as_ref().and_then(Weak::upgrade))
+    };
+    let mut freed = 0;
+    for cache in mounts.into_iter().flatten() {
+        // Bound each sweep even when concurrent readers keep refilling it.
+        for _ in 0..ISO_SECTOR_CACHE_SLOTS {
+            let removed = {
+                let mut lru = if blocking {
+                    cache.lru.lock()
+                } else if let Some(lru) = cache.lru.try_lock() {
+                    lru
+                } else {
+                    break;
+                };
+                let Some(index) = lru.entries.iter().rposition(|e| matches(&e.data)) else {
+                    break;
+                };
+                lru.entries.remove_retaining_capacity(index)
+            };
+            drop(removed);
+            freed += 1;
+        }
+    }
+    freed
+}
+
+fn reclaim_iso_caches(
+    err: HeapAdmissionError,
+    class: HeapClass,
+    owner: usize,
+    uid: Option<u32>,
+) -> usize {
+    use HeapAdmissionError::*;
+    match (err, class) {
+        (GlobalLimit, _) | (ClassLimit, HeapClass::Vfs) => shrink_iso_caches(false, |_| true),
+        (OwnerLimit, _) | (OwnerClassLimit, HeapClass::Vfs) if owner != 0 => {
+            shrink_iso_caches(false, |buf| buf.charge_owner_key() == owner)
+        }
+        (UidLimit, _) | (UidClassLimit, HeapClass::Vfs) if uid.is_some() => {
+            shrink_iso_caches(false, |buf| buf.charge_host_uid() == uid)
+        }
+        _ => 0,
+    }
+}
+
+fn drain_iso_owner(owner: usize) -> usize {
+    if owner == 0 {
+        return 0;
+    }
+    shrink_iso_caches(true, |buf| buf.charge_owner_key() == owner)
+}
+
+pub(crate) fn shrink_iso9660_caches() {
+    shrink_iso_caches(true, |_| true);
 }
 
 fn parse_susp_area(
@@ -471,13 +555,13 @@ where
     R: FnMut(u64, &mut [u8]) -> Result<(), FsError>,
 {
     let mut attrs = RockRidgeAttrs::default();
-    let mut name_raw: Option<Vec<u8>> = None;
+    let mut name_raw: Option<AdmittedVec<u8>> = None;
     let mut name_done = false;
     let mut name_continuing = false;
-    let mut symlink_raw: Option<Vec<u8>> = None;
+    let mut symlink_raw: Option<AdmittedVec<u8>> = None;
     let mut symlink_continuing = false;
     let mut symlink_continue_component = false;
-    let mut current_owned: Option<Vec<u8>>;
+    let mut current_owned: Option<AdmittedVec<u8>>;
     let mut cur_slice: &[u8] = if susp_skip <= initial_area.len() {
         &initial_area[susp_skip..]
     } else {
@@ -579,15 +663,14 @@ where
                         let name_bytes = &entry[5..len];
                         // Ignore CURRENT (0x02) / PARENT (0x04) NM flags; caller tracks ./..
                         if (nm_flags & 0x06) == 0 {
-                            let target = name_raw.get_or_insert_with(Vec::new);
+                            let target =
+                                name_raw.get_or_insert_with(|| AdmittedVec::new(HeapClass::Vfs));
                             if target.len().saturating_add(name_bytes.len()) > MAX_NAME_LEN {
                                 return Err(FsError::Invalid);
                             }
                             target
-                                .try_reserve(name_bytes.len())
+                                .try_extend_from_slice(name_bytes)
                                 .map_err(|_| FsError::NoMem)?;
-                            // lint-fallible: PREALLOCATED(try_reserve(name_bytes.len()) above)
-                            target.extend_from_slice(name_bytes);
                         }
                         if (nm_flags & 0x01) == 0 {
                             name_done = true;
@@ -608,7 +691,8 @@ where
                     if len >= 5 {
                         let sl_flags = entry[4];
                         let mut cpos = 5usize;
-                        let target = symlink_raw.get_or_insert_with(Vec::new);
+                        let target =
+                            symlink_raw.get_or_insert_with(|| AdmittedVec::new(HeapClass::Vfs));
                         while cpos + 2 <= len {
                             let cflags = entry[cpos];
                             let clen = entry[cpos + 1] as usize;
@@ -624,9 +708,7 @@ where
                                 if target.len() + 1 > MAX_SYMLINK_LEN {
                                     return Err(FsError::Invalid);
                                 }
-                                target.try_reserve(1).map_err(|_| FsError::NoMem)?;
-                                // lint-fallible: PREALLOCATED(try_reserve(1) above)
-                                target.push(b'/');
+                                target.try_push(b'/').map_err(|_| FsError::NoMem)?;
                                 symlink_continue_component = false;
                                 continue;
                             }
@@ -637,9 +719,7 @@ where
                                 if target.len() + 1 > MAX_SYMLINK_LEN {
                                     return Err(FsError::Invalid);
                                 }
-                                target.try_reserve(1).map_err(|_| FsError::NoMem)?;
-                                // lint-fallible: PREALLOCATED(try_reserve(1) above)
-                                target.push(b'/');
+                                target.try_push(b'/').map_err(|_| FsError::NoMem)?;
                             }
                             let seg: &[u8] = if (cflags & 0x02) != 0 {
                                 b"."
@@ -653,9 +733,9 @@ where
                             {
                                 return Err(FsError::Invalid);
                             }
-                            target.try_reserve(seg.len()).map_err(|_| FsError::NoMem)?;
-                            // lint-fallible: PREALLOCATED(try_reserve(seg.len()) above)
-                            target.extend_from_slice(seg);
+                            target
+                                .try_extend_from_slice(seg)
+                                .map_err(|_| FsError::NoMem)?;
                             symlink_continue_component = (cflags & 0x01) != 0;
                         }
                         symlink_continuing = (sl_flags & 0x01) != 0;
@@ -701,14 +781,14 @@ where
     }
 
     if let Some(raw) = name_raw {
-        let nm = String::from_utf8(raw).map_err(|_| FsError::Invalid)?;
-        validate_component_name(&nm)?;
-        attrs.name = Some(nm);
+        let nm = core::str::from_utf8(&raw).map_err(|_| FsError::Invalid)?;
+        validate_component_name(nm)?;
+        attrs.name = Some(admitted_str(nm)?);
     }
     if mode == SuspParseMode::Full {
         if let Some(raw) = symlink_raw {
-            let sl = String::from_utf8(raw).map_err(|_| FsError::Invalid)?;
-            attrs.symlink = Some(sl);
+            let sl = core::str::from_utf8(&raw).map_err(|_| FsError::Invalid)?;
+            attrs.symlink = Some(admitted_str(sl)?);
         }
     }
     Ok(attrs)
@@ -770,19 +850,41 @@ pub struct Iso9660Fs {
     root_dot_susp_skip: usize,
     susp_skip: usize,
     root_extent_lba: u32,
-    root_data_len: u32,
     use_joliet: bool,
-    sector_cache: Mutex<IsoSectorCache>,
+    sector_cache: Arc<IsoSectorCache>,
     root_inode: Mutex<Option<Arc<Iso9660Inode>>>,
     _mount_lease: BlockMountLease,
+    _charge: HeapCharge,
 }
 
-#[derive(Clone)]
+const ISO_MAX_DIR_DEPTH: usize = 4096;
+
+/// A directory retains the path verified on descent, independent of future
+/// reads of its on-disk parent pointer. There are no links back to children.
+struct DirParent {
+    meta: Iso9660InodeMeta,
+    _charge: HeapCharge,
+}
+
+impl Drop for DirParent {
+    fn drop(&mut self) {
+        // Never unwind a deep unshared ancestry on the kernel stack.
+        let mut link = self.meta.parent.take();
+        while let Some(mut node) = link.and_then(Arc::into_inner) {
+            link = node.meta.parent.take();
+        }
+    }
+}
+
+struct Iso9660ExportHandle {
+    meta: Iso9660InodeMeta,
+    _charge: HeapCharge,
+}
+
 struct Iso9660InodeMeta {
+    fs_id: u64,
     ino: u64,
-    parent_ino: u64,
-    parent_extent_lba: u32,
-    parent_data_len: u32,
+    parent: Option<Arc<DirParent>>,
     extent_lba: u32,
     data_len: u32,
     mode: FileMode,
@@ -790,27 +892,20 @@ struct Iso9660InodeMeta {
     uid: u32,
     gid: u32,
     mtime: i64,
-    symlink_target: Option<String>,
+    symlink_target: Option<AdmittedString>,
 }
 
 impl Iso9660InodeMeta {
     fn try_clone(&self) -> Result<Self, FsError> {
-        let symlink_target = match self.symlink_target.as_deref() {
-            Some(s) => {
-                let mut copy = String::new();
-                copy.try_reserve_exact(s.len())
-                    .map_err(|_| FsError::NoMem)?;
-                // lint-fallible: PREALLOCATED(try_reserve_exact(s.len()) above)
-                copy.push_str(s);
-                Some(copy)
-            }
-            None => None,
-        };
+        let symlink_target = self
+            .symlink_target
+            .as_deref()
+            .map(admitted_str)
+            .transpose()?;
         Ok(Self {
+            fs_id: self.fs_id,
             ino: self.ino,
-            parent_ino: self.parent_ino,
-            parent_extent_lba: self.parent_extent_lba,
-            parent_data_len: self.parent_data_len,
+            parent: self.parent.clone(),
             extent_lba: self.extent_lba,
             data_len: self.data_len,
             mode: self.mode,
@@ -825,7 +920,7 @@ impl Iso9660InodeMeta {
 
 /// Inode backed by an ISO 9660 directory record.
 pub struct Iso9660Inode {
-    fs_id: u64,
+    _charge: HeapCharge,
     fs: Weak<Iso9660Fs>,
     meta: Iso9660InodeMeta,
 }
@@ -966,7 +1061,9 @@ impl Iso9660Fs {
         };
 
         let fs_id = crate::identity::allocate_fs_id()?;
-        let fs = Arc::try_new(Self {
+        let sector_cache = IsoSectorCache::try_new()?;
+        let fs = alloc_arc_vfs(|charge| Self {
+            _charge: charge,
             fs_id,
             dev,
             volume_blocks,
@@ -975,13 +1072,11 @@ impl Iso9660Fs {
             root_dot_susp_skip: chosen_root_dot_skip,
             susp_skip: chosen_susp_skip,
             root_extent_lba: chosen_root.extent_lba,
-            root_data_len: chosen_root.data_len,
             use_joliet,
-            sector_cache: Mutex::new(IsoSectorCache::new()),
+            sector_cache,
             root_inode: Mutex::new(None),
             _mount_lease: mount_lease,
-        })
-        .map_err(|_| FsError::NoMem)?;
+        })?;
 
         let root_mode = root_rr
             .as_ref()
@@ -992,14 +1087,13 @@ impl Iso9660Fs {
         let root_uid = root_rr.as_ref().and_then(|rr| rr.uid).unwrap_or(0);
         let root_gid = root_rr.as_ref().and_then(|rr| rr.gid).unwrap_or(0);
 
-        let root_inode = Arc::try_new(Iso9660Inode {
-            fs_id,
+        let root_inode = alloc_arc_vfs(|charge| Iso9660Inode {
+            _charge: charge,
             fs: Arc::downgrade(&fs),
             meta: Iso9660InodeMeta {
+                fs_id,
                 ino: ROOT_INO,
-                parent_ino: ROOT_INO,
-                parent_extent_lba: chosen_root.extent_lba,
-                parent_data_len: chosen_root.data_len,
+                parent: None,
                 extent_lba: chosen_root.extent_lba,
                 data_len: chosen_root.data_len,
                 mode: root_mode,
@@ -1009,9 +1103,9 @@ impl Iso9660Fs {
                 mtime: chosen_root.mtime,
                 symlink_target: None,
             },
-        })
-        .map_err(|_| FsError::NoMem)?;
+        })?;
         *fs.root_inode.lock() = Some(root_inode);
+        register_sector_cache(&fs.sector_cache)?;
         Ok(fs)
     }
 
@@ -1093,11 +1187,11 @@ impl Iso9660Fs {
             let in_block = (cur_off % (ISO_BLOCK_SIZE as u64)) as usize;
             let take = (ISO_BLOCK_SIZE - in_block).min(out.len() - done);
 
-            if self
-                .sector_cache
-                .lock()
-                .copy_hit(block_idx, in_block, &mut out[done..done + take])
-            {
+            if self.sector_cache.lru.lock().copy_hit(
+                block_idx,
+                in_block,
+                &mut out[done..done + take],
+            ) {
                 done += take;
                 cur_off += take as u64;
                 continue;
@@ -1116,7 +1210,12 @@ impl Iso9660Fs {
             let mut block_buf = alloc_zero_vec(ISO_BLOCK_SIZE)?;
             read_device_bytes(self.dev.as_ref(), block_off, &mut block_buf[..block_len])?;
             out[done..done + take].copy_from_slice(&block_buf[in_block..in_block + take]);
-            self.sector_cache.lock().cache_block(block_idx, block_buf);
+            let old = self
+                .sector_cache
+                .lru
+                .lock()
+                .cache_block(block_idx, block_buf);
+            drop(old);
             done += take;
             cur_off += take as u64;
         }
@@ -1170,11 +1269,11 @@ impl Iso9660Fs {
         };
         let _ = dir_extent_lba;
         if let Some(nm) = rr_name {
-            Ok(nm == target_name)
+            Ok(nm.as_str() == target_name)
         } else if self.use_joliet {
-            Ok(decode_joliet_name(id_bytes, is_dir)? == target_name)
+            Ok(decode_joliet_name(id_bytes, is_dir)?.as_str() == target_name)
         } else {
-            Ok(decode_iso9660_name(id_bytes, is_dir)? == target_name)
+            Ok(decode_iso9660_name(id_bytes, is_dir)?.as_str() == target_name)
         }
     }
 
@@ -1237,17 +1336,9 @@ impl Iso9660Fs {
         };
 
         let name = if is_dot {
-            let mut s = String::new();
-            s.try_reserve_exact(1).map_err(|_| FsError::NoMem)?;
-            // lint-fallible: PREALLOCATED(try_reserve_exact(1) above)
-            s.push('.');
-            s
+            admitted_str(".")?
         } else if is_dotdot {
-            let mut s = String::new();
-            s.try_reserve_exact(2).map_err(|_| FsError::NoMem)?;
-            // lint-fallible: PREALLOCATED(try_reserve_exact(2) above)
-            s.push_str("..");
-            s
+            admitted_str("..")?
         } else if let Some(nm) = rr.name {
             nm
         } else if self.use_joliet {
@@ -1439,52 +1530,52 @@ impl Iso9660Fs {
         Ok(None)
     }
 
-    /// Stream through directory records one 2048-byte sector at a time,
-    /// stopping immediately when `pred` returns `true`.
-    fn find_dir_entry<F>(
+    /// Validate the two mandatory directory records once. Only the already
+    /// verified in-memory chain is used to resolve subsequent upward walks.
+    fn validate_dir_child(
         &self,
-        dir_extent_lba: u32,
-        dir_data_len: u32,
-        mut pred: F,
-    ) -> Result<Option<ParsedDirEntry>, FsError>
-    where
-        F: FnMut(&ParsedDirEntry) -> bool,
-    {
-        let (dir_off, len) = self.validate_dir_extent(dir_extent_lba, dir_data_len)?;
-        let mut sec_buf = alloc_zero_vec(ISO_BLOCK_SIZE)?;
-        let mut ce_budget = SuspCeBudget::new();
-        let mut sec_base = 0usize;
-
-        while sec_base < len {
-            let sec_bytes = (len - sec_base).min(ISO_BLOCK_SIZE);
-            self.read_cached_bytes(dir_off + sec_base as u64, &mut sec_buf[..sec_bytes])?;
-            let mut in_sec = 0usize;
-            while in_sec < sec_bytes {
-                let rec_len = sec_buf[in_sec] as usize;
-                if rec_len == 0 {
-                    break;
-                }
-                if rec_len < 33 || in_sec + rec_len > sec_bytes {
-                    return Err(FsError::Invalid);
-                }
-                if (sec_buf[in_sec + 25] & ISO_FLAG_ASSOCIATED) != 0 {
-                    in_sec += rec_len;
-                    continue;
-                }
-                let entry = self.parse_dir_record(
-                    dir_extent_lba,
-                    sec_base + in_sec,
-                    &sec_buf[in_sec..in_sec + rec_len],
-                    Some(&mut ce_budget),
-                )?;
-                if pred(&entry) {
-                    return Ok(Some(entry));
-                }
-                in_sec += rec_len;
+        parent: &Iso9660InodeMeta,
+        child: &ParsedDirEntry,
+    ) -> Result<(), FsError> {
+        let mut ancestor = parent;
+        let mut depth = 1;
+        loop {
+            if depth > ISO_MAX_DIR_DEPTH
+                || ancestor.ino == child.ino
+                || ancestor.extent_lba == child.extent_lba
+            {
+                return Err(FsError::Invalid);
             }
-            sec_base += ISO_BLOCK_SIZE;
+            let Some(link) = ancestor.parent.as_deref() else {
+                break;
+            };
+            ancestor = &link.meta;
+            depth += 1;
         }
-        Ok(None)
+        if ancestor.ino != ROOT_INO || ancestor.extent_lba != self.root_extent_lba {
+            return Err(FsError::Invalid);
+        }
+        let (pos, dot) = self
+            .read_dir_entry_at_offset(child.extent_lba, child.data_len, 0)?
+            .ok_or(FsError::Invalid)?;
+        if !dot.is_dot
+            || dot.mode.file_type != FileType::Directory
+            || dot.extent_lba != child.extent_lba
+            || dot.data_len != child.data_len
+        {
+            return Err(FsError::Invalid);
+        }
+        let (_, up) = self
+            .read_dir_entry_at_offset(child.extent_lba, child.data_len, pos)?
+            .ok_or(FsError::Invalid)?;
+        if !up.is_dotdot
+            || up.mode.file_type != FileType::Directory
+            || up.extent_lba != parent.extent_lba
+            || up.data_len != parent.data_len
+        {
+            return Err(FsError::Invalid);
+        }
+        Ok(())
     }
 
     /// Locate a directory child matching `target_extent_lba` without parsing
@@ -1532,7 +1623,9 @@ impl Iso9660Fs {
                         rec,
                         Some(&mut ce_budget),
                     )?;
-                    return Ok(Some(entry));
+                    if entry.mode.file_type == FileType::Directory {
+                        return Ok(Some(entry));
+                    }
                 }
                 in_sec += rec_len;
             }
@@ -1556,12 +1649,11 @@ impl Iso9660Fs {
     }
 
     fn make_inode(self: &Arc<Self>, meta: Iso9660InodeMeta) -> Result<Arc<dyn Inode>, FsError> {
-        let node = Arc::try_new(Iso9660Inode {
-            fs_id: self.fs_id,
+        let node = alloc_arc_vfs(|charge| Iso9660Inode {
+            _charge: charge,
             fs: Arc::downgrade(self),
             meta,
-        })
-        .map_err(|_| FsError::NoMem)?;
+        })?;
         Ok(node)
     }
 }
@@ -1618,9 +1710,11 @@ impl FileSystem for Iso9660Fs {
         let Some(iso) = inode.as_any().downcast_ref::<Iso9660Inode>() else {
             return Ok(None);
         };
-        let cloned = iso.meta.try_clone()?;
-        let payload: Arc<dyn Any + Send + Sync> =
-            Arc::try_new(cloned).map_err(|_| FsError::NoMem)?;
+        let meta = iso.meta.try_clone()?;
+        let payload = alloc_arc_vfs(|charge| Iso9660ExportHandle {
+            meta,
+            _charge: charge,
+        })?;
         Ok(Some(crate::traits::ExportHandleToken {
             inode_gen: 1,
             payload,
@@ -1632,10 +1726,11 @@ impl FileSystem for Iso9660Fs {
         ino: u64,
         token: &(dyn Any + Send + Sync),
     ) -> Result<Option<Arc<dyn Inode>>, FsError> {
-        let Some(meta) = token.downcast_ref::<Iso9660InodeMeta>() else {
+        let Some(handle) = token.downcast_ref::<Iso9660ExportHandle>() else {
             return Ok(None);
         };
-        if meta.ino != ino {
+        let meta = &handle.meta;
+        if meta.fs_id != self.fs_id || meta.ino != ino {
             return Ok(None);
         }
         if ino == ROOT_INO {
@@ -1660,50 +1755,33 @@ impl FileSystem for Iso9660Fs {
         }
         let fs = dir.fs.upgrade().ok_or(FsError::Io)?;
         if name == ".." {
-            if dir.meta.ino == ROOT_INO || dir.meta.parent_ino == ROOT_INO {
+            if dir.meta.ino == ROOT_INO {
                 return Ok(self.root_inode());
             }
-            // Look up parent's `.` and `..` records so chained `..` works cleanly.
-            let mut parent_dot: Option<(FileMode, u32, u32, u32, i64)> = None;
-            let mut gp: Option<(u64, u32, u32)> = None;
-            let _ =
-                self.find_dir_entry(dir.meta.parent_extent_lba, dir.meta.parent_data_len, |e| {
-                    if e.is_dot && parent_dot.is_none() {
-                        parent_dot = Some((e.mode, e.nlink, e.uid, e.gid, e.mtime));
-                    } else if e.is_dotdot && gp.is_none() {
-                        gp = Some((e.ino, e.extent_lba, e.data_len));
-                    }
-                    parent_dot.is_some() && gp.is_some()
-                })?;
-            let (gp_ino, gp_lba, gp_len) =
-                gp.unwrap_or((ROOT_INO, self.root_extent_lba, self.root_data_len));
-            let (p_mode, p_nlink, p_uid, p_gid, p_mtime) =
-                parent_dot.unwrap_or((FileMode::directory(0o555), 2, 0, 0, 0));
-            return fs.make_inode(Iso9660InodeMeta {
-                ino: dir.meta.parent_ino,
-                parent_ino: gp_ino,
-                parent_extent_lba: gp_lba,
-                parent_data_len: gp_len,
-                extent_lba: dir.meta.parent_extent_lba,
-                data_len: dir.meta.parent_data_len,
-                mode: p_mode,
-                nlink: p_nlink,
-                uid: p_uid,
-                gid: p_gid,
-                mtime: p_mtime,
-                symlink_target: None,
-            });
+            let link = dir.meta.parent.as_deref().ok_or(FsError::Invalid)?;
+            if link.meta.ino == ROOT_INO {
+                return Ok(self.root_inode());
+            }
+            return fs.make_inode(link.meta.try_clone()?);
         }
 
         let found = self
             .find_dir_entry_by_name(dir.meta.extent_lba, dir.meta.data_len, name)?
             .ok_or(FsError::NotFound)?;
-
+        let parent = if found.mode.file_type == FileType::Directory {
+            self.validate_dir_child(&dir.meta, &found)?;
+            let meta = dir.meta.try_clone()?;
+            Some(alloc_arc_vfs(|charge| DirParent {
+                meta,
+                _charge: charge,
+            })?)
+        } else {
+            None
+        };
         fs.make_inode(Iso9660InodeMeta {
+            fs_id: self.fs_id,
             ino: found.ino,
-            parent_ino: dir.meta.ino,
-            parent_extent_lba: dir.meta.extent_lba,
-            parent_data_len: dir.meta.data_len,
+            parent,
             extent_lba: found.extent_lba,
             data_len: found.data_len,
             mode: found.mode,
@@ -1731,7 +1809,7 @@ impl FileSystem for Iso9660Fs {
             .ok_or(FsError::NotFound)?;
         Ok(Some(DirectoryParent {
             inode: parent_inode,
-            name: entry.name,
+            name: try_dirent_name(entry.name.as_str())?,
             attached: true,
         }))
     }
@@ -1824,7 +1902,7 @@ impl Inode for Iso9660Inode {
     }
 
     fn fs_id(&self) -> u64 {
-        self.fs_id
+        self.meta.fs_id
     }
 
     fn is_io_throttled(&self, _op: kernel_core::cgroup::IoDirection) -> bool {
@@ -1849,7 +1927,7 @@ impl Inode for Iso9660Inode {
         };
         let ts = TimeSpec::new(self.meta.mtime, 0);
         Ok(Stat {
-            dev: self.fs_id,
+            dev: self.meta.fs_id,
             ino: self.meta.ino,
             mode: self.meta.mode,
             nlink: self.meta.nlink,
@@ -1943,7 +2021,7 @@ impl Inode for Iso9660Inode {
         Ok(Some((
             next_off,
             DirEntry {
-                name: entry.name,
+                name: try_dirent_name(entry.name.as_str())?,
                 ino: entry.ino,
                 file_type: entry.mode.file_type,
             },
@@ -2145,6 +2223,7 @@ impl Iso9660Inode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec::Vec;
     use block::{Bio, BlockGeometry, DurabilityGuarantee};
 
     struct MemOpticalDisk {
@@ -2282,10 +2361,260 @@ mod tests {
         vd
     }
 
+    // lint-fallible-fn: INFALLIBLE-OK(hosted ISO fixture)
+    fn directory_chain(depth: usize, first_parent: u32) -> Arc<dyn BlockDevice> {
+        let blocks = 19 + depth;
+        let mut data = alloc::vec![0; blocks * ISO_BLOCK_SIZE];
+        data[16 * 2048..17 * 2048].copy_from_slice(&build_pvd(blocks as u32, 18, 2048));
+        data[17 * 2048..18 * 2048].copy_from_slice(&build_term());
+        for level in 0..=depth {
+            let lba = (18 + level) as u32;
+            let parent = match level {
+                0 => 18,
+                1 => first_parent,
+                _ => lba - 1,
+            };
+            let sp = [b'S', b'P', 7, 1, 0xBE, 0xEF, 0];
+            let mut dir = make_dir_record(
+                lba,
+                2048,
+                ISO_FLAG_DIRECTORY,
+                &[0],
+                if level == 0 { &sp } else { &[] },
+            );
+            dir.extend(make_dir_record(parent, 2048, ISO_FLAG_DIRECTORY, &[1], &[]));
+            if level == 0 {
+                // The Rock Ridge type overrides the ISO directory bit.
+                dir.extend(make_dir_record(
+                    19,
+                    2048,
+                    ISO_FLAG_DIRECTORY,
+                    b"ALIAS",
+                    &rr_px(S_IFREG | 0o444, 1, 1, 2),
+                ));
+                dir.extend(make_dir_record(20, 2048, 0, b"ONLY", &[]));
+                let mut su = rr_px(S_IFLNK | 0o777, 1, 1, 2);
+                su.extend(rr_nm("link"));
+                su.extend(rr_sl(&[(0, b"target")]));
+                dir.extend(make_dir_record(0, 0, 0, b"LINK", &su));
+            }
+            if level < depth {
+                dir.extend(make_dir_record(
+                    lba + 1,
+                    2048,
+                    ISO_FLAG_DIRECTORY,
+                    b"NEXT",
+                    &[],
+                ));
+            }
+            if level > 0 {
+                dir.extend(make_dir_record(lba, 2048, ISO_FLAG_DIRECTORY, b"SELF", &[]));
+                dir.extend(make_dir_record(18, 2048, ISO_FLAG_DIRECTORY, b"BACK", &[]));
+            }
+            let offset = (18 + level) * ISO_BLOCK_SIZE;
+            data[offset..offset + dir.len()].copy_from_slice(&dir);
+        }
+        Arc::new(MemOpticalDisk {
+            name: "isotree",
+            sector_size: 2048,
+            data,
+        })
+    }
+
+    #[test]
+    fn iso9660_rejects_cycles_and_skips_non_directory_extent_aliases() {
+        let _lock = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        // A self-parent and a two-directory cycle both invalidate descent.
+        for bad_parent in [19, 20] {
+            let fs = Iso9660Fs::mount(directory_chain(2, bad_parent)).unwrap();
+            assert!(matches!(
+                fs.lookup(&fs.root_inode(), "next"),
+                Err(FsError::Invalid)
+            ));
+        }
+        let fs = Iso9660Fs::mount(directory_chain(2, 18)).unwrap();
+        let root = fs.root_inode();
+        let dir = fs.lookup(&root, "next").unwrap();
+        let leaf = fs.lookup(&dir, "next").unwrap();
+        assert!(!fs.lookup(&root, "alias").unwrap().is_dir());
+        assert!(fs
+            .find_dir_entry_by_extent_lba(18, 2048, 20)
+            .unwrap()
+            .is_none());
+        assert_eq!(fs.directory_parent(&dir).unwrap().unwrap().name, "next");
+        assert_eq!(
+            fs.directory_parent(&leaf).unwrap().unwrap().inode.ino(),
+            dir.ino()
+        );
+        for name in ["self", "back"] {
+            assert!(matches!(fs.lookup(&leaf, name), Err(FsError::Invalid)));
+        }
+        let up = fs.lookup(&leaf, "..").unwrap();
+        assert_eq!(up.ino(), dir.ino());
+        assert_eq!(fs.lookup(&up, "..").unwrap().ino(), ROOT_INO);
+        assert_eq!(fs.lookup(&root, "..").unwrap().ino(), ROOT_INO);
+        assert!(fs.directory_parent(&root).unwrap().is_none());
+    }
+
+    #[test]
+    fn iso9660_export_tokens_bind_mount_and_preserve_ancestry() {
+        let _lock = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let fs = Iso9660Fs::mount(directory_chain(2, 18)).unwrap();
+        let other = Iso9660Fs::mount(directory_chain(2, 18)).unwrap();
+        let root = fs.root_inode();
+        let dir = fs.lookup(&root, "next").unwrap();
+        let leaf = fs.lookup(&dir, "next").unwrap();
+        let parent_ino = dir.ino();
+        drop(dir);
+        for inode in [fs.lookup(&root, "link").unwrap(), leaf, root] {
+            let ino = inode.ino();
+            let token = fs.encode_file_handle(&inode).unwrap().unwrap();
+            assert!(other.encode_file_handle(&inode).unwrap().is_none());
+            drop(inode);
+            let payload = token.payload.as_ref();
+            assert!(other.decode_file_handle(ino, payload).unwrap().is_none());
+            assert!(fs.decode_file_handle(ino + 1, payload).unwrap().is_none());
+            let decoded = fs.decode_file_handle(ino, payload).unwrap().unwrap();
+            drop(token);
+            assert_eq!((decoded.fs_id(), decoded.ino()), (fs.fs_id(), ino));
+            if decoded.is_symlink() {
+                let mut buf = [0; 6];
+                assert_eq!(decoded.read_at(0, &mut buf), Ok(6));
+                assert_eq!(&buf, b"target");
+            } else if ino != ROOT_INO {
+                let up = fs.lookup(&decoded, "..").unwrap();
+                assert_eq!(up.ino(), parent_ino);
+                assert_eq!(fs.lookup(&up, "..").unwrap().ino(), ROOT_INO);
+            }
+        }
+    }
+
+    #[test]
+    fn iso9660_vfs_admission_reclaims_sectors_and_charges_handles() {
+        let _lock = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        crate::cache::drop_caches();
+        let heap = || mm::heap_class_snapshot(HeapClass::Vfs);
+        let before = heap();
+        {
+            let fs = Iso9660Fs::mount(directory_chain(2, 18)).unwrap();
+            let root = fs.root_inode();
+            let mounted = heap();
+            assert!(mounted.committed_bytes > before.committed_bytes);
+            let link = fs.lookup(&root, "link").unwrap();
+            let cached = heap();
+            assert!(cached.committed_bytes >= mounted.committed_bytes + ISO_BLOCK_SIZE);
+            let token = fs.encode_file_handle(&link).unwrap().unwrap();
+            assert!(heap().committed_bytes > cached.committed_bytes);
+            drop(token);
+            assert_eq!(heap(), cached);
+
+            // Scoped refusal and busy caches must leave these charges alone.
+            let limit = HeapAdmissionError::ClassLimit;
+            assert_eq!(reclaim_iso_caches(limit, HeapClass::Pipe, 0, None), 0);
+            assert_eq!(
+                reclaim_iso_caches(
+                    HeapAdmissionError::OwnerLimit,
+                    HeapClass::Vfs,
+                    usize::MAX,
+                    None
+                ),
+                0
+            );
+            {
+                let _busy = fs.sector_cache.lru.lock();
+                assert_eq!(reclaim_iso_caches(limit, HeapClass::Vfs, 0, None), 0);
+            }
+            assert_eq!(heap(), cached);
+            assert_eq!(reclaim_iso_caches(limit, HeapClass::Vfs, 0, None), 1);
+            assert!(heap().committed_bytes > mounted.committed_bytes);
+            drop(link);
+            assert_eq!(heap(), mounted);
+
+            // Refill the sector cache and check the explicit VFS flush path.
+            drop(fs.lookup(&root, "link").unwrap());
+            assert!(heap().committed_bytes >= mounted.committed_bytes + ISO_BLOCK_SIZE);
+            crate::cache::drop_caches();
+            assert!(fs.sector_cache.lru.lock().entries.is_empty());
+            assert_eq!(heap(), mounted);
+        }
+        assert_eq!(heap(), before);
+    }
+
+    #[test]
+    fn iso9660_heap_pressure_retries_then_fails_without_leaking() {
+        let _lock = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let fs = Iso9660Fs::mount(directory_chain(2, 18)).unwrap();
+        let root = fs.root_inode();
+        let dir = fs.lookup(&root, "next").unwrap();
+        let heap = || mm::heap_class_snapshot(HeapClass::Vfs);
+        let cached = heap();
+        // This request can only succeed after the registered shrinker runs.
+        let pin = mm::try_reserve_heap(
+            HeapClass::Vfs,
+            cached.capacity_bytes - cached.committed_bytes - cached.reserved_bytes + 1,
+        )
+        .unwrap();
+        assert!(fs.sector_cache.lru.lock().entries.is_empty());
+        let rest = heap();
+        let full = mm::try_reserve_heap(
+            HeapClass::Vfs,
+            rest.capacity_bytes - rest.committed_bytes - rest.reserved_bytes,
+        )
+        .unwrap();
+        let pinned = heap();
+        assert!(matches!(fs.encode_file_handle(&dir), Err(FsError::NoMem)));
+        assert!(matches!(fs.lookup(&root, "link"), Err(FsError::NoMem)));
+        assert!(matches!(
+            Iso9660Fs::mount(directory_chain(2, 18)),
+            Err(FsError::NoMem)
+        ));
+        assert_eq!(heap(), pinned);
+        drop(full);
+        drop(pin);
+        assert!(fs.lookup(&root, "link").unwrap().is_symlink());
+    }
+
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn iso9660_bounds_directory_depth_and_drops_parents_iteratively() {
+        extern crate std;
+        struct Restore(usize);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                mm::heap_admission::set_scale_for_host_test(self.0);
+            }
+        }
+        let _lock = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let _restore = Restore(mm::admission_scale());
+        mm::heap_admission::set_scale_for_host_test(8);
+        let before = mm::heap_class_snapshot(HeapClass::Vfs);
+        let fs = Iso9660Fs::mount(directory_chain(ISO_MAX_DIR_DEPTH + 1, 18)).unwrap();
+        let mut dir = fs.root_inode();
+        for _ in 0..ISO_MAX_DIR_DEPTH {
+            dir = fs.lookup(&dir, "next").unwrap();
+        }
+        assert!(matches!(fs.lookup(&dir, "next"), Err(FsError::Invalid)));
+        drop(fs);
+        std::thread::Builder::new()
+            .stack_size(32 * 1024)
+            .spawn(move || drop(dir))
+            .unwrap()
+            // lint-fallible: INFALLIBLE-OK(hosted JoinHandle wait)
+            .join()
+            .unwrap();
+        assert_eq!(mm::heap_class_snapshot(HeapClass::Vfs), before);
+    }
+
     #[test]
     // lint-fallible-fn: INFALLIBLE-OK(hosted unit test)
     fn iso9660_rock_ridge_dirs_files_symlinks_and_2048b_sectors() {
         let _lock = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
         let total_blocks = 24u32;
         let mut img = alloc::vec![0u8; (total_blocks as usize) * ISO_BLOCK_SIZE];
         // Sector 16: PVD, Sector 17: Terminator, Sector 18: Root dir, Sector 19: Subdir `live`,
@@ -2437,6 +2766,7 @@ mod tests {
     // lint-fallible-fn: INFALLIBLE-OK(hosted unit test)
     fn iso9660_joliet_utf16be_fallback_on_512b_sectors() {
         let _lock = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
         let total_blocks = 24u32;
         let mut img = alloc::vec![0u8; (total_blocks as usize) * ISO_BLOCK_SIZE];
         // Sector 16: PVD (no Rock Ridge), Sector 17: Joliet SVD, Sector 18: Terminator
@@ -2513,6 +2843,7 @@ mod tests {
     // lint-fallible-fn: INFALLIBLE-OK(hosted unit test)
     fn iso9660_rejects_corrupt_pvd_and_oob_extents() {
         let _lock = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
         // Missing CD001 signature
         let bad_dev: Arc<dyn BlockDevice> = Arc::new(MemOpticalDisk {
             name: "sr_bad0",
@@ -2615,6 +2946,7 @@ mod tests {
     // lint-fallible-fn: INFALLIBLE-OK(hosted unit test for #466 vfs-otherfs-18)
     fn crafted_iso_ce_storm_is_bounded_by_ce_budget_name_filter_and_sector_cache() {
         let _lock = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
         use core::sync::atomic::{AtomicUsize, Ordering};
 
         struct CountingOpticalDisk {

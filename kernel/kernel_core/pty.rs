@@ -106,6 +106,19 @@ pub const TIOCSPTLCK: u64 = 0x4004_5431;
 pub const TIOCGPTLCK: u64 = 0x8004_5439;
 pub const TIOCGPTPEER: u64 = 0x5441;
 
+/// Validate the entire ioctl word before narrowing. CLOEXEC is a descriptor
+/// flag and must never become part of the peer's file status flags.
+pub fn parse_peer_open_flags(raw: u64) -> Result<(u32, bool), SyscallError> {
+    const O_ACCMODE: u64 = 3;
+    const O_NOCTTY: u64 = 0o400;
+    const O_NONBLOCK: u64 = 0o4000;
+    const O_CLOEXEC: u64 = 0o2000000;
+    if raw & !(O_ACCMODE | O_NOCTTY | O_NONBLOCK | O_CLOEXEC) != 0 || raw & O_ACCMODE == O_ACCMODE {
+        return Err(SyscallError::EINVAL);
+    }
+    Ok(((raw & !O_CLOEXEC) as u32, raw & O_CLOEXEC != 0))
+}
+
 // `TCXONC` flow-control actions
 pub const TCOOFF: u64 = 0;
 pub const TCOON: u64 = 1;
@@ -2852,11 +2865,11 @@ pub(crate) fn open_slave_peer_descriptor(
 // ============================================================================
 
 #[cfg(test)]
+pub(crate) static PTY_TEST_SERIAL: spin::Mutex<()> = spin::Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use spin::Mutex as TestMutex;
-
-    static PTY_TEST_SERIAL: TestMutex<()> = TestMutex::new(());
 
     fn read_to_vec(ep: &PtyEndpoint, cap: usize, nonblock: bool) -> Result<Vec<u8>, SyscallError> {
         let mut buf = alloc::vec![0u8; cap];

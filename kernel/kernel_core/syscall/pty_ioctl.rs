@@ -150,16 +150,11 @@ fn dispatch_pty_ioctl(ep: pty::PtyEndpointRef, cmd: u64, arg: u64) -> SyscallRes
             if !ep.is_master {
                 return Err(SyscallError::ENOTTY);
             }
+            let (open_flags, cloexec) = pty::parse_peer_open_flags(arg)?;
             if pair.is_locked() {
                 return Err(SyscallError::EIO);
             }
-            const O_ACCMODE: u32 = 0o3;
             const O_NOCTTY: u32 = 0o400;
-            const O_NONBLOCK: u32 = 0o4000;
-            const O_CLOEXEC: u32 = 0o2000000;
-            let raw_flags = arg as u32;
-            let cloexec = (raw_flags & O_CLOEXEC) != 0;
-            let open_flags = raw_flags & (O_ACCMODE | O_NOCTTY | O_NONBLOCK);
             let pid = current_pid().ok_or(SyscallError::ESRCH)?;
             let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
             let fd_reservation = FdPublicationReservation::try_new(proc_arc, cloexec)?;
@@ -378,5 +373,31 @@ fn dispatch_pty_ioctl(ep: pty::PtyEndpointRef, cmd: u64, arg: u64) -> SyscallRes
             Ok(0)
         }
         _ => Err(SyscallError::ENOTTY),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tiocgptpeer_validates_full_ioctl_word_before_narrowing() {
+        for access in 0..=2 {
+            for flags in [0, 0o400, 0o4000, 0o4400] {
+                let status = access | flags;
+                for cloexec in [false, true] {
+                    let raw = u64::from(status) | if cloexec { 0o2000000 } else { 0 };
+                    assert_eq!(pty::parse_peer_open_flags(raw), Ok((status, cloexec)));
+                }
+            }
+        }
+        let _serial = pty::PTY_TEST_SERIAL.lock();
+        let master = pty::allocate_pty(0, 0).unwrap();
+        let peer = |flags| dispatch_pty_ioctl(master.endpoint_ref(), TIOCGPTPEER, flags);
+        // The locked pair produces EIO only after the full word passes validation.
+        assert_eq!(peer(0), Err(SyscallError::EIO));
+        for flags in [3, 0o2004403, 0o100, 0o1000, 1 << 31, 1 << 32, 1 << 63] {
+            assert_eq!(peer(flags), Err(SyscallError::EINVAL));
+        }
     }
 }

@@ -751,6 +751,28 @@ pub struct DacMeta {
     pub gid: u32,
 }
 
+impl DacMeta {
+    /// Apply one authorized metadata update while the inode's write lock is held.
+    ///
+    /// Per the [`SetAttr::clear_setid`] contract and Linux/POSIX semantics,
+    /// `clear_setid` strips `S_ISUID | S_ISGID` only on non-directory inodes
+    /// (preserving directory setgid inheritance across `chown(2)`).
+    pub(crate) fn apply_setattr(&mut self, attr: &SetAttr, is_dir: bool) {
+        if let Some(mode) = attr.mode {
+            self.perm = mode & 0o7777;
+        }
+        if !is_dir && attr.clear_setid {
+            self.perm &= !0o6000;
+        }
+        if let Some(uid) = attr.uid {
+            self.uid = uid;
+        }
+        if let Some(gid) = attr.gid {
+            self.gid = gid;
+        }
+    }
+}
+
 /// Compact metadata needed to validate and publish an `open()` syscall without
 /// acquiring full `stat()` metadata locks on lock-free filesystems like RamFS.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

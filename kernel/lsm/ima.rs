@@ -704,7 +704,15 @@ fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
     core::hint::black_box(diff) == 0
 }
 
-/// Set global IMA/EVM mode.
+/// Publish a policy upgrade atomically. A concurrent upgrade must never be
+/// overwritten by a writer that observed an older, less restrictive mode.
+#[must_use]
+pub fn try_raise_ima_mode(mode: ImaMode) -> bool {
+    IMA_MODE.fetch_max(mode as u8, Ordering::AcqRel) <= mode as u8
+}
+
+/// Hosted tests in this crate and its dependents restore their prior mode.
+#[cfg(any(test, not(target_os = "none")))]
 pub fn set_ima_mode(mode: ImaMode) {
     IMA_MODE.store(mode as u8, Ordering::Release);
 }

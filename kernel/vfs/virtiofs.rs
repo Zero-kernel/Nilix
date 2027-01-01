@@ -10,9 +10,9 @@ use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::any::Any;
-use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
-use mm::{arc_charge_bytes, try_reserve_heap, AdmittedVec, HeapCharge, HeapClass};
-use spin::Mutex;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use mm::{try_reserve_heap, AdmittedVec, HeapCharge, HeapClass};
+use spin::{Mutex, RwLock};
 
 use drivers::virtio_fs::{
     lookup_virtio_fs_transport, VirtioFsConfig, VirtioFsSession, VirtioFsTransport, FUSE_FSYNC,
@@ -29,7 +29,7 @@ use crate::traits::{
     PreparedFileHandle,
 };
 use crate::types::{
-    try_dirent_name, DirEntry, FileMode, FileType, FsError, OpenFlags, Stat, TimeSpec,
+    alloc_arc_vfs, try_dirent_name, DirEntry, FileMode, FileType, FsError, OpenFlags, Stat,
 };
 
 /// Linux `FUSE_SUPER_MAGIC` (`0x6573_5546`, shared by `virtiofs`).
@@ -81,19 +81,6 @@ fn fuse_dtype_to_file_type(dtype: u32) -> FileType {
         1 => FileType::Fifo,
         12 => FileType::Socket,
         _ => FileType::Regular,
-    }
-}
-
-fn fuse_raw_mode_to_file_mode(raw_mode: u32) -> FileMode {
-    let perm = (raw_mode & 0o7777) as u16;
-    match raw_mode & 0o170000 {
-        0o040000 => FileMode::directory(perm),
-        0o120000 => FileMode::symlink(perm),
-        0o020000 => FileMode::char_device(perm),
-        0o060000 => FileMode::block_device(perm),
-        0o010000 => FileMode::fifo(perm),
-        0o140000 => FileMode::socket(perm),
-        _ => FileMode::regular(perm),
     }
 }
 
@@ -197,6 +184,9 @@ struct VirtioFsCore {
     session: Mutex<VirtioFsSession>,
     transport: Arc<dyn VirtioFsTransport>,
     nodes: Mutex<NodeIndex>,
+    /// Monotonic mutation epoch bumped on local write/truncate operations so
+    /// delayed `FUSE_LOOKUP` responses cannot overwrite newer cached attributes.
+    attr_write_epoch: AtomicU64,
 }
 
 impl VirtioFsCore {
@@ -336,10 +326,10 @@ impl VirtioFsCore {
         body[0..4].copy_from_slice(&valid.to_le_bytes());
         body[16..24].copy_from_slice(&size.to_le_bytes());
         let resp = self.round_trip_fuse(FUSE_SETATTR, nodeid, &body)?;
-        if resp.len() >= 104 {
-            Ok(Some(decode_fuse_attr_out(&resp)?))
-        } else {
+        if resp.is_empty() {
             Ok(None)
+        } else {
+            decode_fuse_attr_out(&resp).map(Some)
         }
     }
 
@@ -712,25 +702,14 @@ impl VirtioFsDirReadCache {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct FuseAttrDecoded {
-    size: u64,
-    blocks: u64,
-    raw_mode: u32,
-    nlink: u32,
-    uid: u32,
-    gid: u32,
-    atime_sec: i64,
-    atime_nsec: i64,
-    mtime_sec: i64,
-    mtime_nsec: i64,
-    ctime_sec: i64,
-    ctime_nsec: i64,
-    attr_valid: u64,
-    attr_valid_nsec: u32,
+    stat: Stat,
+    valid_until_ns: u64,
 }
 
-/// Decode Linux `struct fuse_attr` (88 bytes) starting at `attr_slice`.
+/// VirtIO-FS requires a complete 88-byte fuse_attr. Share FUSE's strict
+/// S_IFMT validation, device number and block-size decoding.
 fn decode_fuse_attr_slice(
     attr_slice: &[u8],
     attr_valid: u64,
@@ -739,39 +718,9 @@ fn decode_fuse_attr_slice(
     if attr_slice.len() < 88 {
         return Err(FsError::Io);
     }
-    let size = u64::from_le_bytes(attr_slice[8..16].try_into().map_err(|_| FsError::Io)?);
-    let blocks = u64::from_le_bytes(attr_slice[16..24].try_into().map_err(|_| FsError::Io)?);
-    let atime_sec =
-        u64::from_le_bytes(attr_slice[24..32].try_into().map_err(|_| FsError::Io)?) as i64;
-    let mtime_sec =
-        u64::from_le_bytes(attr_slice[32..40].try_into().map_err(|_| FsError::Io)?) as i64;
-    let ctime_sec =
-        u64::from_le_bytes(attr_slice[40..48].try_into().map_err(|_| FsError::Io)?) as i64;
-    let atime_nsec =
-        u32::from_le_bytes(attr_slice[48..52].try_into().map_err(|_| FsError::Io)?) as i64;
-    let mtime_nsec =
-        u32::from_le_bytes(attr_slice[52..56].try_into().map_err(|_| FsError::Io)?) as i64;
-    let ctime_nsec =
-        u32::from_le_bytes(attr_slice[56..60].try_into().map_err(|_| FsError::Io)?) as i64;
-    let raw_mode = u32::from_le_bytes(attr_slice[60..64].try_into().map_err(|_| FsError::Io)?);
-    let nlink = u32::from_le_bytes(attr_slice[64..68].try_into().map_err(|_| FsError::Io)?);
-    let uid = u32::from_le_bytes(attr_slice[68..72].try_into().map_err(|_| FsError::Io)?);
-    let gid = u32::from_le_bytes(attr_slice[72..76].try_into().map_err(|_| FsError::Io)?);
     Ok(FuseAttrDecoded {
-        size,
-        blocks,
-        raw_mode,
-        nlink,
-        uid,
-        gid,
-        atime_sec,
-        atime_nsec,
-        mtime_sec,
-        mtime_nsec,
-        ctime_sec,
-        ctime_nsec,
-        attr_valid,
-        attr_valid_nsec,
+        stat: crate::fuse::parse_fuse_attr(0, 0, attr_slice)?,
+        valid_until_ns: compute_valid_until_ns(attr_valid, attr_valid_nsec),
     })
 }
 
@@ -792,20 +741,15 @@ struct VirtioFsNodeState {
     core: Arc<VirtioFsCore>,
     fs_id: u64,
     nodeid: u64,
-    uid: AtomicU32,
-    gid: AtomicU32,
-    mode_raw: AtomicU32,
-    nlink: AtomicU32,
-    size: AtomicU64,
-    blocks: AtomicU64,
-    atime_sec: AtomicI64,
-    atime_nsec: AtomicI64,
-    mtime_sec: AtomicI64,
-    mtime_nsec: AtomicI64,
-    ctime_sec: AtomicI64,
-    ctime_nsec: AtomicI64,
+    file_type: FileType,
+    // Publish the complete response and its expiry in a single critical section.
+    attrs: RwLock<Option<FuseAttrDecoded>>,
+    /// Monotonic per-node attribute mutation generation. Bumped before and on
+    /// completion of every mutating operation (`write_at`, `truncate`) so an
+    /// in-flight `FUSE_GETATTR` started before the mutation cannot overwrite
+    /// newer cached attributes or regress `st.size`.
+    attr_gen: AtomicU64,
     nlookup: AtomicU64,
-    attr_valid_until_ns: AtomicU64,
     /// Per-inode sleepable lock serializing concurrent `O_APPEND`
     /// `stat() + rlimit_clamp + write_at()` sequences across threads.
     append_lock: crate::traits::SleepableInodeLock,
@@ -813,77 +757,158 @@ struct VirtioFsNodeState {
 
 impl VirtioFsNodeState {
     #[inline]
-    fn file_mode(&self) -> FileMode {
-        fuse_raw_mode_to_file_mode(self.mode_raw.load(Ordering::Acquire))
+    fn bump_attr_gen(&self) -> u64 {
+        // Monotonic 64-bit generation counter (cannot wrap in practical uptime).
+        // lint-fetch-add: allow
+        let next = self.attr_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        // lint-fetch-add: allow
+        self.core.attr_write_epoch.fetch_add(1, Ordering::AcqRel);
+        next
     }
 
-    fn apply_attrs(&self, attr: FuseAttrDecoded) {
-        self.size.store(attr.size, Ordering::Release);
-        self.blocks.store(attr.blocks, Ordering::Release);
-        self.mode_raw.store(attr.raw_mode, Ordering::Release);
-        self.nlink.store(attr.nlink, Ordering::Release);
-        self.uid.store(attr.uid, Ordering::Release);
-        self.gid.store(attr.gid, Ordering::Release);
-        self.atime_sec.store(attr.atime_sec, Ordering::Release);
-        self.atime_nsec.store(attr.atime_nsec, Ordering::Release);
-        self.mtime_sec.store(attr.mtime_sec, Ordering::Release);
-        self.mtime_nsec.store(attr.mtime_nsec, Ordering::Release);
-        self.ctime_sec.store(attr.ctime_sec, Ordering::Release);
-        self.ctime_nsec.store(attr.ctime_nsec, Ordering::Release);
-        let valid_until = compute_valid_until_ns(attr.attr_valid, attr.attr_valid_nsec);
-        self.attr_valid_until_ns
-            .store(valid_until, Ordering::Release);
+    fn apply_attrs(&self, attr: FuseAttrDecoded) -> Result<(), FsError> {
+        if attr.stat.mode.file_type != self.file_type {
+            return Err(FsError::Io);
+        }
+        *self.attrs.write() = Some(attr);
+        Ok(())
+    }
+
+    fn apply_attrs_if_gen(
+        &self,
+        expected_gen: u64,
+        attr: FuseAttrDecoded,
+    ) -> Result<bool, FsError> {
+        if attr.stat.mode.file_type != self.file_type {
+            return Err(FsError::Io);
+        }
+        let mut guard = self.attrs.write();
+        if self.attr_gen.load(Ordering::Acquire) != expected_gen {
+            return Ok(false);
+        }
+        *guard = Some(attr);
+        Ok(true)
+    }
+
+    fn apply_attrs_if_epoch(
+        &self,
+        expected_epoch: u64,
+        attr: FuseAttrDecoded,
+    ) -> Result<(), FsError> {
+        if attr.stat.mode.file_type != self.file_type {
+            return Err(FsError::Io);
+        }
+        let mut guard = self.attrs.write();
+        if self.core.attr_write_epoch.load(Ordering::Acquire) == expected_epoch {
+            *guard = Some(attr);
+        }
+        Ok(())
     }
 
     fn stat_with_fh(&self, fh: Option<u64>) -> Result<Stat, FsError> {
-        let valid_until = self.attr_valid_until_ns.load(Ordering::Acquire);
-        if valid_until == 0 || monotonic_now_ns() >= valid_until {
+        let mut stat = None;
+        for _ in 0..3 {
+            let now = monotonic_now_ns();
+            if let Some(cached) = self
+                .attrs
+                .read()
+                .as_ref()
+                .filter(|attr| now < attr.valid_until_ns)
+                .map(|attr| attr.stat.clone())
+            {
+                stat = Some(cached);
+                break;
+            }
+            // No spin guard may span the transport round trip. Snapshot
+            // `attr_gen` before issuing `FUSE_GETATTR` so a concurrent write or
+            // truncate invalidates any stale response instead of regressing size.
+            let gen_before = self.attr_gen.load(Ordering::Acquire);
             let refreshed = self.core.fuse_getattr(self.nodeid, fh)?;
-            self.apply_attrs(refreshed);
+            let refreshed_stat = refreshed.stat.clone();
+            if self.apply_attrs_if_gen(gen_before, refreshed)? {
+                stat = Some(refreshed_stat);
+                break;
+            }
+            // A concurrent mutation advanced `attr_gen` while `FUSE_GETATTR`
+            // was in flight; never cache the stale response. Prefer any fresher
+            // cached stat (extended by the writer) or retry `FUSE_GETATTR`.
+            let now_after = monotonic_now_ns();
+            if let Some(fresher) = self
+                .attrs
+                .read()
+                .as_ref()
+                .filter(|attr| now_after < attr.valid_until_ns)
+                .map(|attr| attr.stat.clone())
+            {
+                stat = Some(fresher);
+                break;
+            }
         }
-        let mode = self.file_mode();
-        let size = self.size.load(Ordering::Acquire);
-        let atime = TimeSpec::new(
-            self.atime_sec.load(Ordering::Acquire),
-            self.atime_nsec.load(Ordering::Acquire),
-        );
-        let mtime = TimeSpec::new(
-            self.mtime_sec.load(Ordering::Acquire),
-            self.mtime_nsec.load(Ordering::Acquire),
-        );
-        let ctime = TimeSpec::new(
-            self.ctime_sec.load(Ordering::Acquire),
-            self.ctime_nsec.load(Ordering::Acquire),
-        );
-        Ok(Stat {
-            dev: self.fs_id,
-            ino: self.nodeid,
-            mode,
-            nlink: self.nlink.load(Ordering::Acquire),
-            uid: self.uid.load(Ordering::Acquire),
-            gid: self.gid.load(Ordering::Acquire),
-            rdev: 0,
-            size,
-            blksize: 4096,
-            blocks: self.blocks.load(Ordering::Acquire),
-            atime,
-            mtime,
-            ctime,
-        })
+        let mut stat = match stat {
+            Some(s) => s,
+            None => {
+                // Concurrent mutations kept advancing across retries; issue one
+                // final uncached read without overwriting the newer cache.
+                let refreshed = self.core.fuse_getattr(self.nodeid, fh)?;
+                if refreshed.stat.mode.file_type != self.file_type {
+                    return Err(FsError::Io);
+                }
+                refreshed.stat
+            }
+        };
+        // The VFS identity is the mount and nodeid, never the backend's st_ino.
+        stat.dev = self.fs_id;
+        stat.ino = self.nodeid;
+        Ok(stat)
+    }
+
+    fn invalidate_attrs(&self) {
+        let mut guard = self.attrs.write();
+        self.bump_attr_gen();
+        *guard = None;
+    }
+
+    fn finish_write_size(&self, expected_gen: u64, end: u64) {
+        let mut guard = self.attrs.write();
+        let raced = self.attr_gen.load(Ordering::Acquire) != expected_gen;
+        self.bump_attr_gen();
+        if raced {
+            *guard = None;
+        } else if let Some(attr) = guard.as_mut() {
+            attr.stat.size = attr.stat.size.max(end);
+        }
     }
 
     fn truncate_with_fh(&self, fh: Option<u64>, len: u64) -> Result<(), FsError> {
-        if self.file_mode().is_dir() {
+        if self.file_type == FileType::Directory {
             return Err(FsError::IsDir);
         }
-        let attr_opt = self.core.fuse_setattr_size(self.nodeid, fh, len)?;
-        if let Some(attr) = attr_opt {
-            self.apply_attrs(attr);
-        } else {
-            self.size.store(len, Ordering::Release);
-            self.attr_valid_until_ns.store(0, Ordering::Release);
+        let gen_req = self.bump_attr_gen();
+        match self.core.fuse_setattr_size(self.nodeid, fh, len) {
+            Ok(Some(attr)) => {
+                if attr.stat.mode.file_type != self.file_type {
+                    self.invalidate_attrs();
+                    return Err(FsError::Io);
+                }
+                let mut guard = self.attrs.write();
+                let raced = self.attr_gen.load(Ordering::Acquire) != gen_req;
+                self.bump_attr_gen();
+                if raced {
+                    *guard = None;
+                } else {
+                    *guard = Some(attr);
+                }
+                Ok(())
+            }
+            Ok(None) => {
+                self.invalidate_attrs();
+                Ok(())
+            }
+            Err(err) => {
+                self.invalidate_attrs();
+                Err(err)
+            }
         }
-        Ok(())
     }
 }
 
@@ -909,13 +934,6 @@ pub struct VirtioFs {
     root: Arc<VirtioFsInode>,
 }
 
-fn alloc_virtiofs_arc_vfs<T>(build: impl FnOnce(HeapCharge) -> T) -> Result<Arc<T>, FsError> {
-    let bytes = arc_charge_bytes::<T>().map_err(|_| FsError::NoMem)?;
-    let res = try_reserve_heap(HeapClass::Vfs, bytes).map_err(|_| FsError::NoMem)?;
-    let charge = res.commit().map_err(|_| FsError::NoMem)?;
-    Arc::try_new(build(charge)).map_err(|_| FsError::NoMem)
-}
-
 struct VirtioFsInode {
     node: Arc<VirtioFsNodeState>,
     _heap_charge: HeapCharge,
@@ -931,15 +949,15 @@ impl Inode for VirtioFsInode {
     }
 
     fn is_dir(&self) -> bool {
-        self.node.file_mode().is_dir()
+        self.node.file_type == FileType::Directory
     }
 
     fn is_file(&self) -> bool {
-        self.node.file_mode().is_file()
+        self.node.file_type == FileType::Regular
     }
 
     fn is_symlink(&self) -> bool {
-        self.node.file_mode().is_symlink()
+        self.node.file_type == FileType::Symlink
     }
 
     fn stat(&self) -> Result<Stat, FsError> {
@@ -968,7 +986,7 @@ impl Inode for VirtioFsInode {
         if !self.is_dir() {
             return Err(FsError::NotDir);
         }
-        let opened = alloc_virtiofs_arc_vfs(|charge| VirtioFsOpenDirInode {
+        let opened = alloc_arc_vfs(|charge| VirtioFsOpenDirInode {
             node: Arc::clone(&self.node),
             persistent: Arc::clone(pin),
             open_state: Mutex::new(None),
@@ -989,7 +1007,7 @@ impl Inode for VirtioFsInode {
     }
 
     fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
-        if !self.node.file_mode().is_dir() {
+        if self.node.file_type != FileType::Directory {
             return Err(FsError::NotDir);
         }
         let (fh, _) = self.node.core.fuse_open_with_opcode(
@@ -1011,11 +1029,10 @@ impl Inode for VirtioFsInode {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
-        let mode = self.node.file_mode();
-        if mode.is_dir() {
+        if self.node.file_type == FileType::Directory {
             return Err(FsError::IsDir);
         }
-        if mode.file_type == FileType::Symlink {
+        if self.node.file_type == FileType::Symlink {
             return self.node.core.fuse_readlink(self.node.nodeid, offset, buf);
         }
         let (fh, _) = self.node.core.fuse_open_with_opcode(
@@ -1034,7 +1051,7 @@ impl Inode for VirtioFsInode {
     }
 
     fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize, FsError> {
-        if self.node.file_mode().is_dir() {
+        if self.node.file_type == FileType::Directory {
             return Err(FsError::IsDir);
         }
         let (fh, _) = self.node.core.fuse_open_with_opcode(
@@ -1042,6 +1059,7 @@ impl Inode for VirtioFsInode {
             self.node.nodeid,
             OpenFlags::O_WRONLY,
         )?;
+        let gen_req = self.node.bump_attr_gen();
         let res = self
             .node
             .core
@@ -1054,7 +1072,9 @@ impl Inode for VirtioFsInode {
         );
         if let Ok(written) = res {
             let new_end = offset.saturating_add(written as u64);
-            let _ = self.node.size.fetch_max(new_end, Ordering::AcqRel);
+            self.node.finish_write_size(gen_req, new_end);
+        } else {
+            self.node.invalidate_attrs();
         }
         res
     }
@@ -1071,7 +1091,7 @@ impl Inode for VirtioFsInode {
         direct_align: Option<usize>,
         _sync: bool,
     ) -> Result<Option<(usize, u64)>, FsError> {
-        if self.node.file_mode().is_dir() {
+        if self.node.file_type == FileType::Directory {
             return Err(FsError::IsDir);
         }
         let _append_guard = self.node.append_lock.lock();
@@ -1105,14 +1125,13 @@ fn open_virtiofs_node(
     flags: OpenFlags,
     prepared: PreparedFileHandle,
 ) -> Result<FileDescriptor, FsError> {
-    let mode = node.file_mode();
     // Strip O_TRUNC on FUSE_OPEN so VFS controls truncation via explicit
     // FUSE_SETATTR(FATTR_SIZE) only after all permission/lease checks pass.
     let wire_flags = flags.0 & !OpenFlags::O_TRUNC;
-    if mode.is_dir() {
+    if node.file_type == FileType::Directory {
         let persistent: Arc<dyn Inode> = match existing_persistent {
             Some(p) => p,
-            None => alloc_virtiofs_arc_vfs(|charge| VirtioFsInode {
+            None => alloc_arc_vfs(|charge| VirtioFsInode {
                 node: Arc::clone(node),
                 _heap_charge: charge,
             })?,
@@ -1120,7 +1139,7 @@ fn open_virtiofs_node(
         // Reserve VFS heap admission and pre-allocate the directory wrapper
         // BEFORE issuing `FUSE_OPENDIR` so OOM cannot happen after the host
         // has granted a live directory handle.
-        let opened = alloc_virtiofs_arc_vfs(|charge| VirtioFsOpenDirInode {
+        let opened = alloc_arc_vfs(|charge| VirtioFsOpenDirInode {
             node: Arc::clone(node),
             persistent,
             open_state: Mutex::new(None),
@@ -1184,15 +1203,15 @@ impl Inode for VirtioFsOpenInode {
     }
 
     fn is_dir(&self) -> bool {
-        self.node.file_mode().is_dir()
+        self.node.file_type == FileType::Directory
     }
 
     fn is_file(&self) -> bool {
-        self.node.file_mode().is_file()
+        self.node.file_type == FileType::Regular
     }
 
     fn is_symlink(&self) -> bool {
-        self.node.file_mode().is_symlink()
+        self.node.file_type == FileType::Symlink
     }
 
     fn stat(&self) -> Result<Stat, FsError> {
@@ -1228,13 +1247,22 @@ impl Inode for VirtioFsOpenInode {
     }
 
     fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize, FsError> {
-        let written = self
+        let gen_req = self.node.bump_attr_gen();
+        let res = self
             .node
             .core
-            .fuse_write(self.node.nodeid, self.fh, offset, data)?;
-        let new_end = offset.saturating_add(written as u64);
-        let _ = self.node.size.fetch_max(new_end, Ordering::AcqRel);
-        Ok(written)
+            .fuse_write(self.node.nodeid, self.fh, offset, data);
+        match res {
+            Ok(written) => {
+                let new_end = offset.saturating_add(written as u64);
+                self.node.finish_write_size(gen_req, new_end);
+                Ok(written)
+            }
+            Err(err) => {
+                self.node.invalidate_attrs();
+                Err(err)
+            }
+        }
     }
 
     fn append_write(&self, data: &[u8]) -> Result<(usize, u64), FsError> {
@@ -1632,6 +1660,7 @@ impl VirtioFs {
             session: Mutex::new(session),
             transport,
             nodes: Mutex::new(NodeIndex::default()),
+            attr_write_epoch: AtomicU64::new(0),
         })
         .map_err(|_| FsError::NoMem)?;
 
@@ -1639,27 +1668,16 @@ impl VirtioFs {
             core: core.clone(),
             fs_id,
             nodeid: FUSE_ROOT_ID,
-            uid: AtomicU32::new(0),
-            gid: AtomicU32::new(0),
-            mode_raw: AtomicU32::new(0o040755),
-            nlink: AtomicU32::new(2),
-            size: AtomicU64::new(0),
-            blocks: AtomicU64::new(0),
-            atime_sec: AtomicI64::new(0),
-            atime_nsec: AtomicI64::new(0),
-            mtime_sec: AtomicI64::new(0),
-            mtime_nsec: AtomicI64::new(0),
-            ctime_sec: AtomicI64::new(0),
-            ctime_nsec: AtomicI64::new(0),
+            file_type: FileType::Directory,
+            // Fetch the real root metadata on first stat.
+            attrs: RwLock::new(None),
+            attr_gen: AtomicU64::new(0),
             nlookup: AtomicU64::new(1),
-            // Start expired so the first `stat` fetches the real exported root
-            // directory mode, owner, and timestamps via `FUSE_GETATTR`.
-            attr_valid_until_ns: AtomicU64::new(0),
             append_lock: crate::traits::SleepableInodeLock::new(),
         })
         .map_err(|_| FsError::NoMem)?;
 
-        let root = alloc_virtiofs_arc_vfs(|charge| VirtioFsInode {
+        let root = alloc_arc_vfs(|charge| VirtioFsInode {
             node: root_node,
             _heap_charge: charge,
         })?;
@@ -1685,12 +1703,10 @@ impl VirtioFs {
         &self,
         nodeid: u64,
         attr: FuseAttrDecoded,
+        lookup_epoch: u64,
     ) -> Result<Arc<VirtioFsNodeState>, FsError> {
         if nodeid == FUSE_ROOT_ID {
-            if !fuse_raw_mode_to_file_mode(attr.raw_mode).is_dir() {
-                return Err(FsError::Io);
-            }
-            self.root.node.apply_attrs(attr);
+            self.root.node.apply_attrs_if_epoch(lookup_epoch, attr)?;
             return Ok(self.root.node.clone());
         }
         // A miss allocates outside the lock and rechecks the same ID once.
@@ -1701,7 +1717,7 @@ impl VirtioFs {
             let mut nodes = self.core.nodes.lock();
             let slot = nodes.slot(nodeid);
             if let Some(node) = slot.as_ref().and_then(|link| link.entry.state.upgrade()) {
-                if (node.mode_raw.load(Ordering::Acquire) & 0o170000) != (attr.raw_mode & 0o170000)
+                if node.file_type != attr.stat.mode.file_type
                     || node
                         .nlookup
                         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
@@ -1711,12 +1727,15 @@ impl VirtioFs {
                     self.core.send_forget(nodeid, 1);
                     return Err(FsError::Io);
                 }
-                node.apply_attrs(attr);
                 drop(nodes);
+                node.apply_attrs_if_epoch(lookup_epoch, attr)?;
                 self.core.transport.release_duplicate_lookup();
                 return Ok(node);
             }
             if let Some((mut link, node)) = prepared {
+                if self.core.attr_write_epoch.load(Ordering::Acquire) == lookup_epoch {
+                    *node.attrs.write() = Some(attr);
+                }
                 if let Some(expired) = slot {
                     core::mem::swap(&mut link.entry.children, &mut expired.entry.children);
                 }
@@ -1727,16 +1746,19 @@ impl VirtioFs {
                 return Ok(node);
             }
             drop(nodes);
-            prepared = Some(self.prepare_node(nodeid, attr).inspect_err(|_| {
-                self.core.send_forget(nodeid, 1);
-            })?);
+            prepared = Some(
+                self.prepare_node(nodeid, attr.stat.mode.file_type)
+                    .inspect_err(|_| {
+                        self.core.send_forget(nodeid, 1);
+                    })?,
+            );
         }
     }
 
     fn prepare_node(
         &self,
         nodeid: u64,
-        attr: FuseAttrDecoded,
+        file_type: FileType,
     ) -> Result<(NodeLink, Arc<VirtioFsNodeState>), FsError> {
         let bytes = mm::allocation_charge_bytes(
             core::mem::size_of::<NodeEntry>(),
@@ -1744,25 +1766,14 @@ impl VirtioFs {
         )
         .map_err(|_| FsError::NoMem)?;
         let reservation = try_reserve_heap(HeapClass::Vfs, bytes).map_err(|_| FsError::NoMem)?;
-        let valid_until = compute_valid_until_ns(attr.attr_valid, attr.attr_valid_nsec);
         let candidate = Arc::try_new(VirtioFsNodeState {
             core: self.core.clone(),
             fs_id: self.fs_id,
             nodeid,
-            uid: AtomicU32::new(attr.uid),
-            gid: AtomicU32::new(attr.gid),
-            mode_raw: AtomicU32::new(attr.raw_mode),
-            nlink: AtomicU32::new(attr.nlink),
-            size: AtomicU64::new(attr.size),
-            blocks: AtomicU64::new(attr.blocks),
-            atime_sec: AtomicI64::new(attr.atime_sec),
-            atime_nsec: AtomicI64::new(attr.atime_nsec),
-            mtime_sec: AtomicI64::new(attr.mtime_sec),
-            mtime_nsec: AtomicI64::new(attr.mtime_nsec),
-            ctime_sec: AtomicI64::new(attr.ctime_sec),
-            ctime_nsec: AtomicI64::new(attr.ctime_nsec),
+            file_type,
+            attrs: RwLock::new(None),
+            attr_gen: AtomicU64::new(0),
             nlookup: AtomicU64::new(0),
-            attr_valid_until_ns: AtomicU64::new(valid_until),
             append_lock: crate::traits::SleepableInodeLock::new(),
         })
         .map_err(|_| FsError::NoMem)?;
@@ -1964,6 +1975,7 @@ impl FileSystem for VirtioFs {
         let mut req_name = [0u8; 256];
         req_name[..name.len()].copy_from_slice(name.as_bytes());
         req_name[name.len()] = 0; // NUL-terminated FUSE_LOOKUP name
+        let lookup_epoch = self.core.attr_write_epoch.load(Ordering::Acquire);
         let body = self.round_trip_fuse(FUSE_LOOKUP, parent.ino(), &req_name[..=name.len()])?;
         // Linux struct fuse_entry_out (128 bytes):
         //   0..8:   nodeid (u64)
@@ -2003,13 +2015,13 @@ impl FileSystem for VirtioFs {
             // this FUSE_LOOKUP reply while retaining the mount's permanent
             // root reference.
             self.core.send_forget_raw(FUSE_ROOT_ID, 1);
-            if name == ".." && fuse_raw_mode_to_file_mode(attr.raw_mode).is_dir() {
+            if name == ".." && attr.stat.mode.is_dir() {
                 return Ok(self.root.clone());
             }
             return Err(FsError::Io);
         }
-        let node = self.get_or_insert_node(nodeid, attr)?;
-        let inode = alloc_virtiofs_arc_vfs(|charge| VirtioFsInode {
+        let node = self.get_or_insert_node(nodeid, attr, lookup_epoch)?;
+        let inode = alloc_arc_vfs(|charge| VirtioFsInode {
             node,
             _heap_charge: charge,
         })?;
@@ -2087,6 +2099,9 @@ mod tests {
         #[cfg(feature = "host_harness")]
         fail_after_lookup: Mutex<Option<usize>>,
         fail_next: AtomicBool,
+        reply_mode: Mutex<Option<u32>>,
+        #[cfg(feature = "host_harness")]
+        on_getattr_after_read: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     }
 
     impl VirtioFsTransport for MockFuseTransport {
@@ -2220,9 +2235,15 @@ mod tests {
                     let mut attr_out = [0u8; 104];
                     match hdr.nodeid {
                         42 => {
-                            attr_out[24..32].copy_from_slice(
-                                &(self.file_data.lock().len() as u64).to_le_bytes(),
-                            );
+                            let cur_len = self.file_data.lock().len() as u64;
+                            #[cfg(feature = "host_harness")]
+                            {
+                                let hook = self.on_getattr_after_read.lock().take();
+                                if let Some(f) = hook {
+                                    f();
+                                }
+                            }
+                            attr_out[24..32].copy_from_slice(&cur_len.to_le_bytes());
                             attr_out[32..40].copy_from_slice(&8u64.to_le_bytes()); // blocks
                             attr_out[40..48].copy_from_slice(&1_700_000_001u64.to_le_bytes()); // atime
                             attr_out[48..56].copy_from_slice(&1_700_000_002u64.to_le_bytes()); // mtime
@@ -2418,6 +2439,16 @@ mod tests {
                     out.extend_from_slice(&resp.encode());
                 }
             }
+            if let Some(mode) = *self.reply_mode.lock() {
+                let start = match hdr.opcode {
+                    FUSE_LOOKUP => 16 + 40,
+                    FUSE_GETATTR | FUSE_SETATTR => 16 + 16,
+                    _ => unreachable!(),
+                };
+                out[start + 60..start + 64].copy_from_slice(&mode.to_le_bytes());
+                out[start + 76..start + 80].copy_from_slice(&0x1234u32.to_le_bytes());
+                out[start + 80..start + 84].copy_from_slice(&8192u32.to_le_bytes());
+            }
             #[cfg(feature = "host_harness")]
             if hdr.opcode == FUSE_LOOKUP {
                 if let Some(index) = self.fail_after_lookup.lock().take() {
@@ -2442,6 +2473,140 @@ mod tests {
 
     fn node_of(inode: &Arc<dyn Inode>) -> &Arc<VirtioFsNodeState> {
         &inode.as_any().downcast_ref::<VirtioFsInode>().unwrap().node
+    }
+
+    #[test]
+    fn virtiofs_rejects_invalid_and_changed_types_without_publishing_attrs() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        let (fs, mock) = mount_node_test();
+        let root = fs.root_inode();
+        for mode in [0o777, 0o030600, 0o170777] {
+            *mock.reply_mode.lock() = Some(mode);
+            assert!(matches!(fs.lookup(&root, "hello.txt"), Err(FsError::Io)));
+        }
+        assert_eq!(mock.forgets.lock().as_slice(), &[(42, 1); 3]);
+        *mock.reply_mode.lock() = Some(0o020660);
+        let device = fs.lookup(&root, "hello.txt").unwrap();
+        let st = device.stat().unwrap();
+        assert_eq!(st.mode, FileMode::char_device(0o660));
+        assert_eq!((st.rdev, st.blksize), (0x1234, 8192));
+        *mock.reply_mode.lock() = Some(0o040755);
+        assert!(matches!(device.stat(), Err(FsError::Io)));
+        assert!(matches!(fs.lookup(&root, "hello.txt"), Err(FsError::Io)));
+        assert!(!device.is_dir());
+        let node = node_of(&device);
+        {
+            let saved = node.attrs.read();
+            let saved = &saved.as_ref().unwrap().stat;
+            assert_eq!((saved.mode, saved.size), (st.mode, st.size));
+        }
+        assert_eq!(device.truncate(1), Err(FsError::Io));
+        assert!(node.attrs.read().is_none());
+        assert!(matches!(fs.lookup(&root, "hello.txt"), Err(FsError::Io)));
+        assert!(node.attrs.read().is_none());
+        assert_eq!(node.nlookup.load(Ordering::Acquire), 1);
+    }
+
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn virtiofs_stale_getattr_does_not_regress_size_after_write() {
+        extern crate std;
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        let (fs, mock) = mount_node_test();
+        *mock.file_data.lock() = alloc::vec![b'a'; 4];
+        let file = fs.lookup(&fs.root_inode(), "hello.txt").unwrap();
+        let node = node_of(&file);
+        // Seed valid cached attrs with size=4, then expire cache so thread A
+        // must issue a FUSE_GETATTR that reads size=4 BEFORE thread B writes.
+        let mut init_attr = node.attrs.read().clone().unwrap();
+        init_attr.stat.size = 4;
+        init_attr.valid_until_ns = 0;
+        *node.attrs.write() = Some(init_attr);
+
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let write_done = Arc::new(std::sync::Barrier::new(2));
+        let entered_cb = Arc::clone(&entered);
+        let write_done_cb = Arc::clone(&write_done);
+        *mock.on_getattr_after_read.lock() = Some(Arc::new(move || {
+            // Thread A has already read the stale length (4) from backend;
+            // let thread B complete its extending write before thread A returns.
+            entered_cb.wait();
+            write_done_cb.wait();
+        }));
+
+        let file_a = Arc::clone(&file);
+        let stat_res = std::thread::scope(|s| {
+            let t = s.spawn(move || file_a.stat().unwrap());
+            entered.wait();
+            // Seed a fresh valid cache before write so extend_size updates it.
+            {
+                let mut cur = node.attrs.write();
+                if let Some(a) = cur.as_mut() {
+                    a.valid_until_ns = u64::MAX;
+                }
+            }
+            assert_eq!(file.write_at(4, b"0123456789").unwrap(), 10);
+            assert_eq!(node.attrs.read().as_ref().unwrap().stat.size, 14);
+            write_done.wait();
+            t.join().unwrap()
+        });
+
+        assert_eq!(
+            stat_res.size, 14,
+            "concurrent stat() must not return stale pre-write size 4"
+        );
+        assert_eq!(
+            node.attrs.read().as_ref().unwrap().stat.size,
+            14,
+            "stale GETATTR response must not overwrite cached size 14 with 4"
+        );
+        // Subsequent append must use size 14, not regressed size 4.
+        let (written, end) = file.append_write(b"!!").unwrap();
+        assert_eq!((written, end), (2, 16));
+        assert_eq!(mock.file_data.lock().len(), 16);
+    }
+
+    #[test]
+    fn virtiofs_stat_and_dac_are_complete_snapshots() {
+        extern crate std;
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        let (fs, _mock) = mount_node_test();
+        let file = fs.lookup(&fs.root_inode(), "hello.txt").unwrap();
+        let node = node_of(&file);
+        let make = |id: u32| {
+            let mut wire = [0u8; 88];
+            wire[8..16].copy_from_slice(&u64::from(id).to_le_bytes());
+            wire[60..64].copy_from_slice(&(0o100000 | id).to_le_bytes());
+            wire[68..72].copy_from_slice(&id.to_le_bytes());
+            wire[72..76].copy_from_slice(&id.to_le_bytes());
+            wire[76..80].copy_from_slice(&id.to_le_bytes());
+            wire[80..84].copy_from_slice(&id.to_le_bytes());
+            decode_fuse_attr_slice(&wire, u64::MAX, 0).unwrap()
+        };
+        let updates = [make(1), make(2)];
+        node.apply_attrs(updates[0].clone()).unwrap();
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                start.wait();
+                for i in 0..4096 {
+                    node.apply_attrs(updates[i % 2].clone()).unwrap();
+                }
+            });
+            start.wait();
+            for _ in 0..4096 {
+                let st = file.stat().unwrap();
+                let id = st.uid;
+                assert!(matches!(id, 1 | 2));
+                assert_eq!((st.dev, st.ino), (fs.fs_id(), 42));
+                assert_eq!(
+                    (st.mode.perm, st.gid, st.size, st.rdev, st.blksize),
+                    (id as u16, id, u64::from(id), id, id)
+                );
+                let dac = file.dac_meta().unwrap();
+                assert_eq!((dac.perm, dac.gid), (dac.uid as u16, dac.uid));
+            }
+        });
     }
 
     #[test]

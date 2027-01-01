@@ -14,6 +14,226 @@ use crate::types::{FileMode, FsError, OpenFlags, ResolveFlags, SetAttr};
 use kernel_core::pty;
 use kernel_core::syscall::SyscallError;
 
+/// Peer opens authorize the current process. Install a complete caller with
+/// real fsuid/fsgid, namespace roots and a place to attach Landlock policy.
+pub(super) struct PeerCaller {
+    pid: kernel_core::ProcessId,
+    previous: Option<kernel_core::ProcessId>,
+    task: kernel_core::process::ProcessArc,
+}
+
+impl PeerCaller {
+    pub(super) fn new(vfs: &Vfs, uid: u32) -> Self {
+        use kernel_core::process::{self, Process, ProcessNameSnapshot};
+        let [pid] = process::reserve_test_pids();
+        let name = ProcessNameSnapshot::from_parts("pty-peer", "");
+        let task = Process::try_new_pcb(pid, 1, name, 120).unwrap();
+        let context = context_at(vfs, "/", "/", uid);
+        task.lock().fs.replace(context.fs);
+        #[cfg(feature = "host_harness")]
+        task.lock()
+            .shared_credentials()
+            .hosted_mutate_credentials(|creds| {
+                creds.uid = uid;
+                creds.gid = uid;
+                creds.euid = uid;
+                creds.egid = uid;
+                creds.fsuid = uid;
+                creds.fsgid = uid;
+                creds.cap_effective = context.cap_effective;
+            });
+        let previous = kernel_core::current_pid();
+        process::insert_process_for_test(pid, Arc::clone(&task));
+        process::set_current_pid(Some(pid));
+        Self {
+            pid,
+            previous,
+            task,
+        }
+    }
+}
+
+impl Drop for PeerCaller {
+    fn drop(&mut self) {
+        kernel_core::process::set_current_pid(self.previous);
+        kernel_core::process::remove_process_for_test(self.pid, &self.task);
+    }
+}
+
+#[cfg(feature = "host_harness")]
+#[test]
+fn devpts_tiocgptpeer_checks_flags_nodev_dac_landlock_and_lsm() {
+    use kernel_core::syscall::{
+        LandlockDomain, LandlockLayer, LandlockPathRule, LANDLOCK_ACCESS_FS_READ_FILE,
+        LANDLOCK_ACCESS_FS_WRITE_FILE,
+    };
+    const CLOEXEC: u32 = 0o2000000;
+    let _serial = crate::HEAP_TEST_LOCK.lock();
+    mm::publish_heap_budgets();
+    for flags in [
+        3,
+        3 | CLOEXEC,
+        OpenFlags::O_CREAT,
+        OpenFlags::O_TRUNC,
+        OpenFlags::O_PATH,
+        1 << 31,
+    ] {
+        assert_eq!(
+            open_slave_peer(0, 0, 0, flags).err(),
+            Some(SyscallError::EINVAL)
+        );
+    }
+    // The production Landlock walk observes the global namespace table.
+    // Mount the test slave in that same view and remove it on teardown.
+    super::tests::global_namespace_fixture();
+    let vfs = &*VFS;
+    const PTS: &str = "/pts-peer-check";
+    vfs.create_trusted(PTS, FileMode::directory(0o755)).unwrap();
+    let fs = crate::devpts::DevPtsFs::try_new().unwrap();
+    vfs.mount_in_namespace(&ROOT_MNT_NAMESPACE, PTS, fs.clone())
+        .unwrap();
+    let mount = vfs
+        .lookup_using(
+            PTS,
+            ResolveFlags::empty(),
+            FinalLink::Follow,
+            &context_at(vfs, "/", "/", 0),
+        )
+        .unwrap()
+        .mount;
+    let caller = PeerCaller::new(vfs, 1000);
+    let master = fs
+        .allocate_master_direct_mount(1000, 1001, Some(mount.clone()))
+        .unwrap();
+    let generation = master.generation();
+    let index = master.index();
+    pty::get_pty_by_generation(generation)
+        .unwrap()
+        .set_locked(false);
+    let peer = |flags| open_slave_peer(fs.fs_id(), index, generation, flags);
+    let denied = |flags| assert_eq!(peer(flags).err(), Some(SyscallError::EACCES));
+
+    let flags = mount.flags();
+    mount
+        .try_set_flags(flags | crate::path::MOUNT_FLAG_NODEV, true)
+        .unwrap();
+    denied(OpenFlags::O_RDWR);
+    mount.try_set_flags(flags, true).unwrap();
+    drop(peer(OpenFlags::O_RDWR | OpenFlags::O_NOCTTY | OpenFlags::O_NONBLOCK | CLOEXEC).unwrap());
+
+    let chmod = |mode| {
+        pty::set_slave_attrs_in_instance(
+            fs.fs_id(),
+            index,
+            generation,
+            Some(mode),
+            None,
+            None,
+            false,
+        )
+        .unwrap()
+    };
+    chmod(0o400);
+    drop(peer(OpenFlags::O_RDONLY).unwrap());
+    denied(OpenFlags::O_WRONLY);
+    denied(OpenFlags::O_RDWR);
+    chmod(0o200);
+    drop(peer(OpenFlags::O_WRONLY).unwrap());
+    denied(OpenFlags::O_RDONLY);
+    chmod(0o600);
+
+    let slave = fs
+        .lookup(&fs.root_inode(), &alloc::format!("{index}"))
+        .unwrap();
+    let restrict = |allowed: u64, target: &Arc<dyn Inode>| {
+        let mut rules = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+        rules
+            .try_push(LandlockPathRule::new(
+                target.fs_id(),
+                target.ino(),
+                target.landlock_generation().unwrap(),
+                allowed,
+                Arc::try_new(0u8).unwrap(),
+            ))
+            .unwrap();
+        caller.task.lock().landlock_domain = Some(
+            LandlockDomain::try_new(
+                None,
+                1,
+                LandlockLayer {
+                    handled_access_fs: LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE,
+                    handled_access_net: 0,
+                    path_rules: rules,
+                    net_rules: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+                },
+            )
+            .unwrap(),
+        );
+    };
+    restrict(LANDLOCK_ACCESS_FS_READ_FILE, &slave);
+    drop(peer(OpenFlags::O_RDONLY).unwrap());
+    denied(OpenFlags::O_WRONLY);
+    denied(OpenFlags::O_RDWR);
+    restrict(LANDLOCK_ACCESS_FS_WRITE_FILE, &fs.root_inode());
+    drop(peer(OpenFlags::O_WRONLY).unwrap());
+    denied(OpenFlags::O_RDONLY);
+    denied(OpenFlags::O_RDWR);
+    caller.task.lock().landlock_domain = None;
+
+    struct DenyPeer;
+    impl lsm::LsmPolicy for DenyPeer {
+        fn name(&self) -> &'static str {
+            "deny-peer"
+        }
+        fn file_open(
+            &self,
+            subject: &lsm::ProcessCtx,
+            ino: u64,
+            flags: lsm::OpenFlags,
+            file: &lsm::FileCtx,
+        ) -> lsm::LsmResult {
+            if subject.euid == 1000
+                && file.inode == ino
+                && file.mode == 0o020600
+                && flags.0 == OpenFlags::O_RDWR
+            {
+                return Err(lsm::LsmError::Denied);
+            }
+            Ok(())
+        }
+
+        fn file_permission(
+            &self,
+            subject: &lsm::ProcessCtx,
+            _ino: u64,
+            mask: u32,
+        ) -> lsm::LsmResult {
+            if subject.euid == 1000 && mask == 2 {
+                return Err(lsm::LsmError::Denied);
+            }
+            Ok(())
+        }
+    }
+    struct ResetPolicy;
+    impl Drop for ResetPolicy {
+        fn drop(&mut self) {
+            lsm::init();
+        }
+    }
+    let _reset = ResetPolicy;
+    lsm::set_policy(&DenyPeer);
+    denied(OpenFlags::O_RDWR);
+    denied(OpenFlags::O_WRONLY);
+    drop(peer(OpenFlags::O_RDONLY).unwrap());
+    drop(_reset);
+    drop(slave);
+    drop(master);
+    drop(caller);
+    drop(mount);
+    vfs.umount_in_namespace(&ROOT_MNT_NAMESPACE, PTS).unwrap();
+    vfs.unlink_trusted(PTS, Some(true)).unwrap();
+}
+
 #[test]
 fn devpts_tiocgptpeer_pins_instance_across_umount_and_fails_closed_when_missing() {
     let _serial = crate::HEAP_TEST_LOCK.lock();
@@ -27,12 +247,7 @@ fn devpts_tiocgptpeer_pins_instance_across_umount_and_fails_closed_when_missing(
         .expect("mkdir /pts_ephemeral");
 
     let root_ctx = || context_at(&vfs, "/", "/", 0);
-    let test_pid: kernel_core::ProcessId = 0x55AB_467A;
-    let prev_pid = kernel_core::current_pid();
-    kernel_core::process::set_current_pid(Some(test_pid));
-    let _creds_guard =
-        crate::context::ActiveOpCredsGuard::register_for_test(test_pid, Some(1000), Some(1000))
-            .expect("register creds");
+    let _caller = PeerCaller::new(&vfs, 1000);
 
     vfs.mount_syscall_with_context(
         Some("devpts"),
@@ -136,9 +351,6 @@ fn devpts_tiocgptpeer_pins_instance_across_umount_and_fails_closed_when_missing(
         .err(),
         Some(SyscallError::ENODEV)
     );
-
-    drop(_creds_guard);
-    kernel_core::process::set_current_pid(prev_pid);
 }
 
 #[test]
@@ -553,12 +765,7 @@ fn devpts_sibling_ptmx_enodev_cached_ramfs_and_non_root_bind_rejection() {
         drop(topo);
     }
 
-    let test_pid: kernel_core::ProcessId = 0x55AB_467D;
-    let prev_pid = kernel_core::current_pid();
-    kernel_core::process::set_current_pid(Some(test_pid));
-    let _creds_guard =
-        crate::context::ActiveOpCredsGuard::register_for_test(test_pid, Some(1000), Some(1000))
-            .expect("register creds");
+    let _caller = PeerCaller::new(&vfs, 1000);
 
     // 1. Missing sibling `pts` returns FsError::NotFound (ENOENT), matching Linux `path_pts()`.
     let err = vfs
@@ -763,8 +970,6 @@ fn devpts_sibling_ptmx_enodev_cached_ramfs_and_non_root_bind_rejection() {
         .expect("umount /badbind/pts");
     vfs.umount2_syscall_with_context("/box/pts", 0, true, Some(root_ctx()))
         .expect("umount /box/pts");
-    drop(_creds_guard);
-    kernel_core::process::set_current_pid(prev_pid);
 }
 
 #[test]
@@ -1296,12 +1501,7 @@ fn devpts_external_ptmx_open_by_handle_at_resolves_sibling_and_fails_closed() {
         drop(topo);
     }
 
-    let test_pid: kernel_core::ProcessId = 0x55AB_467F;
-    let prev_pid = kernel_core::current_pid();
-    kernel_core::process::set_current_pid(Some(test_pid));
-    let _creds_guard =
-        crate::context::ActiveOpCredsGuard::register_for_test(test_pid, Some(1000), Some(1000))
-            .expect("register creds");
+    let _caller = PeerCaller::new(&vfs, 1000);
 
     const AT_FDCWD: i32 = -100;
     // 1. Missing sibling `pts` fails closed with ENOENT (never primary_devpts).
@@ -1485,8 +1685,6 @@ fn devpts_external_ptmx_open_by_handle_at_resolves_sibling_and_fails_closed() {
         .expect("umount /box/pts");
     vfs.umount2_syscall_with_context("/dev/pts", 0, true, Some(root_ctx_with_dac_read_search()))
         .expect("umount /dev/pts");
-    drop(_creds_guard);
-    kernel_core::process::set_current_pid(prev_pid);
 }
 
 #[test]
@@ -1515,12 +1713,7 @@ fn devpts_single_file_bind_rename_unmapped_root_and_master_close_cleanup() {
         .expect("create /box_b/ptmx mountpoint");
 
     let root_ctx = || context_at(&vfs, "/", "/", 0);
-    let test_pid: kernel_core::ProcessId = 0x55AB_4680;
-    let prev_pid = kernel_core::current_pid();
-    kernel_core::process::set_current_pid(Some(test_pid));
-    let _creds_guard =
-        crate::context::ActiveOpCredsGuard::register_for_test(test_pid, Some(1000), Some(1000))
-            .expect("register creds");
+    let _caller = PeerCaller::new(&vfs, 1000);
 
     // 1. Single-file bind mount of instance A's `ptmx` onto `/box_b/ptmx` where `/box_b/pts`
     // is instance B: allocation MUST target instance A (gid=11, mode=0620), NOT B (gid=22),
@@ -1929,8 +2122,6 @@ fn devpts_single_file_bind_rename_unmapped_root_and_master_close_cleanup() {
         vfs.umount2_syscall_with_context(target, 0, true, Some(root_ctx()))
             .expect("umount");
     }
-    drop(_creds_guard);
-    kernel_core::process::set_current_pid(prev_pid);
 }
 
 #[test]
@@ -1965,12 +2156,7 @@ fn devpts_dir_bind_ms_move_hardlink_rename_missing_sibling_and_opath_meta() {
         .expect("create /move_b/ptmx");
 
     let root_ctx = || context_at(&vfs, "/", "/", 0);
-    let test_pid: kernel_core::ProcessId = 0x55AB_4681;
-    let prev_pid = kernel_core::current_pid();
-    kernel_core::process::set_current_pid(Some(test_pid));
-    let _creds_guard =
-        crate::context::ActiveOpCredsGuard::register_for_test(test_pid, Some(1000), Some(1000))
-            .expect("register creds");
+    let _caller = PeerCaller::new(&vfs, 1000);
 
     let ptmx_rdev: u64 = (((pty::PTMX_MAJOR & 0xFFF) << 8)
         | (pty::PTMX_MINOR & 0xFF)
@@ -2593,6 +2779,4 @@ fn devpts_dir_bind_ms_move_hardlink_rename_missing_sibling_and_opath_meta() {
         vfs.umount2_syscall_with_context(target, 0, true, Some(root_ctx()))
             .expect("umount");
     }
-    drop(_creds_guard);
-    kernel_core::process::set_current_pid(prev_pid);
 }

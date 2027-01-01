@@ -937,11 +937,13 @@ pub fn open_slave_peer(
     raw_flags: u32,
 ) -> Result<FileDescriptor, kernel_core::syscall::SyscallError> {
     use kernel_core::syscall::SyscallError;
+    let (flags, _) = pty::parse_peer_open_flags(u64::from(raw_flags))?;
+    let open_flags = OpenFlags::new(flags);
     let pair = pty::get_pty_by_generation(generation)
-        .filter(|p| p.devpts_instance() == devpts_instance && p.index() == index);
+        .filter(|p| p.devpts_instance() == devpts_instance && p.index() == index)
+        .ok_or(SyscallError::ENODEV)?;
     let (fs, mount) = if let Some(po) = pair
-        .as_ref()
-        .and_then(|p| p.owner())
+        .owner()
         .and_then(|o| o.downcast_ref::<DevPtsPeerOwner>())
     {
         let mount = match &po.source {
@@ -981,25 +983,75 @@ pub fn open_slave_peer(
         };
         (devpts.ok_or(SyscallError::ENODEV)?, None)
     };
-    let charge_bytes = arc_charge_bytes::<DevPtsSlaveInode>().map_err(|_| SyscallError::ENOMEM)?;
-    let reservation =
-        try_reserve_heap(HeapClass::Vfs, charge_bytes).map_err(|_| SyscallError::ENOMEM)?;
-    let charge = reservation.commit().map_err(|_| SyscallError::ENOMEM)?;
-    let inode = Arc::try_new(DevPtsSlaveInode {
+    if mount.as_ref().is_some_and(|m| m.is_nodev()) {
+        return Err(SyscallError::EACCES);
+    }
+    let context =
+        crate::context::OperationContext::current().map_err(crate::manager::fs_error_to_syscall)?;
+    let inode: Arc<dyn Inode> = crate::types::alloc_arc_vfs(|charge| DevPtsSlaveInode {
         fs_id: fs.fs_id(),
         pty_instance: devpts_instance,
         index,
         generation,
-        pair,
+        pair: Some(pair),
         _heap_charge: charge,
     })
-    .map_err(|_| SyscallError::ENOMEM)?;
+    .map_err(crate::manager::fs_error_to_syscall)?;
+    // This path bypasses pathname lookup. Authorize the live slave, not
+    // the master that supplied its identity, before acquiring an endpoint.
+    let stat = inode.stat().map_err(crate::manager::fs_error_to_syscall)?;
+    let read = open_flags.is_readable();
+    let write = open_flags.is_writable();
+    let permitted = match &mount {
+        Some(m) => context.permits_on_mount(m, &stat, read, write, false),
+        None => context.permits(&stat, read, write, false),
+    };
+    if !permitted {
+        return Err(SyscallError::EACCES);
+    }
+    if let Some(domain) = context
+        .landlock_domain
+        .as_ref()
+        .filter(|d| d.has_fs_restrictions())
+    {
+        let access = crate::manager::Vfs::landlock_open_access(open_flags, false);
+        let allowed = match &mount {
+            Some(m) => crate::manager::VFS.landlock_allows_target_access(
+                &context,
+                m,
+                &inode,
+                Some(&fs.root_inode()),
+                access,
+            ),
+            None => {
+                // A legacy, unmounted pair has no verified path ancestors.
+                let mut eval = domain.fs_evaluator();
+                eval.visit_ancestor(inode.fs_id(), inode.ino(), generation);
+                eval.permits(access)
+            }
+        };
+        if !allowed {
+            return Err(SyscallError::EACCES);
+        }
+    }
+    lsm::hook_file_open(
+        &context.subject,
+        stat.ino,
+        lsm::OpenFlags(open_flags.0),
+        &lsm::FileCtx::new(stat.ino, stat.mode.to_raw(), 0),
+    )
+    .map_err(|_| SyscallError::EACCES)?;
+    let mask = (if read { 4 } else { 0 }) | (if write { 2 } else { 0 });
+    lsm::hook_file_permission(&context.subject, stat.ino, mask)
+        .map_err(|_| SyscallError::EACCES)?;
+    context
+        .revalidate()
+        .map_err(crate::manager::fs_error_to_syscall)?;
     let prepared = PreparedFileHandle::try_new().map_err(|_| SyscallError::ENOMEM)?;
     let prepared = match mount {
         Some(mount) => prepared.bind_mount_only_owned(mount),
         None => prepared.bind_filesystem(fs),
     };
-    let open_flags = OpenFlags::new(raw_flags);
     inode.open(open_flags, prepared).map_err(|e| match e {
         FsError::NoMem => SyscallError::ENOMEM,
         FsError::NotFound | FsError::NoSuchDevice => SyscallError::ENODEV,
