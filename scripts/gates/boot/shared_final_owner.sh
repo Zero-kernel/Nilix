@@ -4,9 +4,25 @@
 # sets NILIX_ST_K2_FINAL_OWNER_NEGATIVE=1 and must fail this unchanged gate.
 set -u
 ROOT="$(dirname "$(dirname "$(dirname "$(dirname "$(realpath "${BASH_SOURCE[0]}")")")")")"
-ESP="${1:-$ROOT/esp}"
-BOOT_LOG="$(mktemp)" || exit 2
-trap 'rm -f -- "$BOOT_LOG"' EXIT
+ESP="${1:-$ROOT/kernel-target/syscall-focused/esp}"
+# Only the outer caller decides whether to retain this run. Nested inputs
+# and receipts are all under a directory we own, including on early exits.
+artifact_dir=$(mktemp -d "${TMPDIR:-/tmp}/nilix-syscall-focused.XXXXXXXX") || exit 2
+[[ -n "$artifact_dir" && -d "$artifact_dir" ]] || exit 2
+keep_logs="${KEEP_LOGS:-${KERNEL_TEST_KEEP_LOGS:-0}}"
+cleanup() {
+    if [[ "$keep_logs" == 1 ]]; then
+        echo "FINAL-OWNER ARTIFACTS: $artifact_dir"
+    else
+        rm -rf -- "$artifact_dir"
+    fi
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+BOOT_LOG="$artifact_dir/boot.log"
+export TMPDIR="$artifact_dir"
 # Always collect at completion: the Extended lane exports window mode for its
 # stability gates, but this focused release-window probe must not idle to the
 # deadline after it has already reached its verdict. Export it so the later
@@ -16,13 +32,13 @@ KERNEL_TEST_COMPLETION_PROFILE=ring3 KERNEL_TEST_KEEP_LOGS=1 \
     bash "$ROOT/scripts/gates/boot/kernel_test.sh" "$ESP" > "$BOOT_LOG" 2>&1
 boot_status=$?
 grep -E 'GATE-LOG|KERNEL-TEST' "$BOOT_LOG"
-ser="$(sed -n 's/^KERNEL-TEST ARTIFACTS: serial=\([^ ]*\).*/\1/p' "$BOOT_LOG" | tail -1)"
-if [ -z "$ser" ] || [ ! -f "$ser" ]; then
+ser="$(sed -n 's/^KERNEL-TEST ARTIFACTS: serial=\(.*\) intlog=.*/\1/p' "$BOOT_LOG" | tail -1)"
+if [[ "$ser" != "$artifact_dir/"* || ! -s "$ser" ]]; then
     echo 'FINAL-OWNER BLOCKED: missing serial artifact'
     exit 2
 fi
 source "$ROOT/scripts/ci/qemu_run.sh"
-timeoutlog="$(sed -n 's/.* timeoutlog=\([^ ]*\).*/\1/p' "$BOOT_LOG" | tail -1)"
+timeoutlog="$(sed -n 's/.* timeoutlog=\(.*\) counts=.*/\1/p' "$BOOT_LOG" | tail -1)"
 qemu_status="$(cat "$ser.qemu.status" 2>/dev/null || echo 125)"
 fail=0
 # This focused guest has no deliberate fatal faults. Preserve all underlying
@@ -42,5 +58,9 @@ fi
 if [ "$fail" -ne 0 ]; then
     echo 'FINAL-OWNER FAIL: focused guest did not satisfy release/accounting oracle'
     exit 1
+fi
+if [ "$boot_status" -eq 3 ]; then
+    echo 'FINAL-OWNER QUALIFIED: release/accounting passed with runtime qualifications'
+    exit 3
 fi
 echo 'FINAL-OWNER PASS: focused guest release/accounting oracle'

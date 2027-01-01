@@ -26,6 +26,8 @@
     "seccomp": {
       "accepted_native_filter_ends_in_its_own_ret": [],
       "accepted_linux_filter_ends_in_its_own_ret": [],
+      "accepted_linux_filter_with_ret_a_stays_in_bounds": [],
+      "linux_fast_allow_rejects_tainted_divisors": [],
       "native_fast_allow_agrees_with_the_filter": ["len4", "len5"],
       "linux_fast_allow_agrees_with_the_filter": ["len3"],
       "linux_fast_allow_agrees_for_four_instructions": [],
@@ -47,15 +49,18 @@
       "stores_stay_inside_the_object": ["own_stack_1", "own_stack_2", "own_stack_4", "own_stack_8", "caller_stack_1", "caller_stack_2", "caller_stack_4", "caller_stack_8", "ctx_1", "ctx_2", "ctx_4", "ctx_8", "map_value_1", "map_value_2", "map_value_4", "map_value_8", "ringbuf_1", "ringbuf_2", "ringbuf_4", "ringbuf_8"],
       "register_stores_stay_inside_the_object": ["own_stack_1", "own_stack_2", "own_stack_4", "own_stack_8", "caller_stack_1", "caller_stack_2", "caller_stack_4", "caller_stack_8", "ctx_1", "ctx_2", "ctx_4", "ctx_8", "map_value_1", "map_value_2", "map_value_4", "map_value_8", "ringbuf_1", "ringbuf_2", "ringbuf_4", "ringbuf_8"],
       "unsafe_accesses_are_refused": ["uninitialized", "known_number", "unknown_number", "function", "map", "maybe_null_map_value", "maybe_null_ringbuf", "missing_frame", "other_modes", "load_into_frame_pointer", "store_of_a_pointer"],
-      "helper_calls_are_safe": ["map_lookup", "map_lookup_irq", "map_update", "map_update_irq", "map_delete", "map_delete_irq", "tail_call", "tail_call_irq", "get_current_comm", "probe_read_to_stack", "probe_read_to_map_value", "probe_read_to_ringbuf", "probe_read_user", "probe_read_kernel_str", "ringbuf_output", "ringbuf_output_irq", "ringbuf_reserve", "ringbuf_reserve_irq", "ringbuf_submit", "ringbuf_submit_irq", "ringbuf_discard", "ringbuf_discard_irq", "ringbuf_query"],
+      "helper_calls_are_safe": ["map_lookup", "map_lookup_irq", "map_update", "map_update_irq", "map_delete", "map_delete_irq", "tail_call", "tail_call_irq", "redirect", "redirect_map", "get_prandom_u32", "get_smp_processor_id", "get_current_comm", "probe_read_to_stack", "probe_read_to_map_value", "probe_read_to_ringbuf", "probe_read_user", "probe_read_kernel_str", "ringbuf_output", "ringbuf_output_irq", "ringbuf_reserve", "ringbuf_reserve_irq", "ringbuf_submit", "ringbuf_submit_irq", "ringbuf_discard", "ringbuf_discard_irq", "ringbuf_query"],
       "map_sizes_are_safe": ["lookup", "update", "update_irq", "delete", "delete_irq"],
       "large_keys_are_not_found_in_interrupts": [],
       "other_ids_are_refused": [],
-      "wrong_arguments_are_refused": ["map_lookup", "map_update", "map_delete", "tail_call", "get_current_comm", "probe_read", "redirect", "redirect_map", "ringbuf_output", "ringbuf_reserve", "ringbuf_submit", "ringbuf_discard", "ringbuf_query"]
+      "loop_callback_is_bounded": [],
+      "wrong_arguments_are_refused": ["map_lookup", "map_update", "map_delete", "tail_call", "get_current_comm", "probe_read", "bpf_loop", "redirect", "redirect_map", "ringbuf_output", "ringbuf_reserve", "ringbuf_submit", "ringbuf_discard", "ringbuf_query"]
     }
   },
   "slow": ["seccomp::linux_fast_allow_agrees_for_four_instructions"],
   "cover_rules": [
+    "seccomp::accepted_linux_filter_with_ret_a_stays_in_bounds",
+    "ebpf::loop_callback_is_bounded",
     "ebpf::helper_calls_are_safe",
     "ebpf::map_sizes_are_safe",
     "ebpf::large_keys_are_not_found_in_interrupts",
@@ -538,6 +543,56 @@
       "from": "if let Some(map) = self.maps.get(slot.map_idx) {\n                    if commit {",
       "to": "if let Some(map) = self.maps.get(0) {\n                    if commit {",
       "caught_by": "ebpf::helper_calls_are_safe::ringbuf_submit"
+    },
+    {
+      "bug": "a Linux RET A falls through instead of returning its action",
+      "file": "seccomp/types.rs",
+      "from": "return decode_linux_seccomp_action(a);",
+      "to": "pc = prog.len();",
+      "caught_by": "seccomp::accepted_linux_filter_with_ret_a_stays_in_bounds",
+      "allow_unsatisfied_cover": true
+    },
+    {
+      "bug": "the fast path ignores a tainted DIV_X or MOD_X divisor",
+      "file": "seccomp/types.rs",
+      "from": "            CBPF_ALU_DIV_X | CBPF_ALU_MOD_X if self.x => return false,\n",
+      "to": "            // missing tainted divisor guard\n",
+      "caught_by": "seccomp::linux_fast_allow_rejects_tainted_divisors"
+    },
+    {
+      "bug": "a faulting kernel probe leaves partial data in the destination",
+      "file": "kernel_core/ebpf.rs",
+      "from": "dst.fill(0);\n                e as u64\n            }\n        }\n    }\n\n    unsafe fn helper_probe_read_user(",
+      "to": "if false { dst.fill(0); }\n                e as u64\n            }\n        }\n    }\n\n    unsafe fn helper_probe_read_user(",
+      "caught_by": "ebpf::helper_calls_are_safe::probe_read_to_stack"
+    },
+    {
+      "bug": "a repeated lookup fails despite a matching active slot",
+      "file": "kernel_core/ebpf.rs",
+      "from": "return slot.val.as_mut_slice().as_mut_ptr() as u64;",
+      "to": "return 0;",
+      "caught_by": "ebpf::helper_calls_are_safe::map_lookup"
+    },
+    {
+      "bug": "map_delete leaves a pending writeback for the deleted key",
+      "file": "kernel_core/ebpf.rs",
+      "from": "if slot.active && slot.matches_map(map_idx, map_id) && slot.key.as_slice() == key_slice\n            {\n                slot.active = false;",
+      "to": "if slot.active && slot.matches_map(map_idx, map_id) && slot.key.as_slice() == key_slice\n            {\n                slot.active = true;",
+      "caught_by": "ebpf::helper_calls_are_safe::map_delete"
+    },
+    {
+      "bug": "bpf_loop accepts a recursive callback",
+      "file": "kernel_core/ebpf.rs",
+      "from": "if state.frames.iter().any(|f| f.subprog_idx == cb_subprog_idx) {",
+      "to": "if false {",
+      "caught_by": "ebpf::loop_callback_is_bounded"
+    },
+    {
+      "bug": "redirect returns a value beyond the verified range",
+      "file": "kernel_core/ebpf.rs",
+      "from": "env.set_xdp_redirect(BPF_XDP_REDIRECT_DEV, ifindex as u32);\n        4 // XDP_REDIRECT",
+      "to": "env.set_xdp_redirect(BPF_XDP_REDIRECT_DEV, ifindex as u32);\n        5 // invalid",
+      "caught_by": "ebpf::helper_calls_are_safe::redirect"
     }
   ]
 }

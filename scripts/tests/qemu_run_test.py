@@ -152,6 +152,18 @@ class SupervisorTests(unittest.TestCase):
                                  "", self.stderr.read_text(), "", status,
                                  termination_mode="completion", termination_receipt=receipt)
 
+    def test_qmp_stays_under_long_or_comma_separated_artifact_paths(self):
+        parent = self.root / ("test," + "x" * 105)
+        parent.mkdir()
+        with qemu_run.qmp_endpoint(parent) as endpoint:
+            self.assertLessEqual(len(os.fsencode(endpoint)), 107)
+            self.assertNotIn(",", endpoint)
+            self.assertEqual(Path(endpoint).resolve().parent.parent, parent.resolve())
+        self.assertEqual(list(parent.iterdir()), [])
+        self.serial = parent / "serial"
+        self.assertEqual(self.finish(self.start())["reason"], "completed")
+        self.assertFalse(list(parent.glob("nilix-qmp-*")))
+
     def test_collects_without_waiting_for_3600_seconds_and_retains_tail(self):
         process = self.start(timeout=3600)
         receipt = self.finish(process)

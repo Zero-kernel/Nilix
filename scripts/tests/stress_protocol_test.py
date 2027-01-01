@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
+import os
 import json
 import shutil
 import struct
@@ -197,6 +199,110 @@ class ConfigTests(unittest.TestCase):
             protocol.StressConfig.from_bytes(bytes(encoded) + b"\0")
 
 
+    def test_guest_rejects_unimplemented_controls(self):
+        for profile in protocol.PROFILE_IDS:
+            with self.subTest(profile=profile), self.assertRaises(protocol.StressProtocolError):
+                make_config(profile, rounds_per_heartbeat=2)
+        for key, value in (("memory_limit_delta", 16 << 20), ("reclaim_percent", 100),
+                           ("churn_waves", 2), ("churn_fanout", 4), ("io_slots", 12)):
+            with self.subTest(key=key), self.assertRaises(protocol.StressProtocolError):
+                make_config("combined", **{key: value})
+        with self.assertRaises(protocol.StressProtocolError):
+            make_config("memory", reclaim_percent=50)
+        with self.assertRaises(protocol.StressProtocolError):
+            make_config("memory", workers=2)
+        for profile, unsupported in (("combined", protocol.FLAG_REQUIRE_OOM),
+                                     ("cpu", protocol.FLAG_PIN_WORKERS)):
+            config = make_config(profile)
+            with self.assertRaises(protocol.StressProtocolError):
+                dataclasses.replace(config, flags=config.flags | unsupported).validate()
+
+    def test_shell_rejects_silent_overrides_before_launch(self):
+        gate = Path(protocol.__file__).with_name("stress_test.sh")
+        for name, value in (("STRESS_RECLAIM_PERCENT", "90"), ("STRESS_ROUNDS_PER_HEARTBEAT", "2"),
+                            ("STRESS_COMBINED_MEMORY_LIMIT_DELTA", "4096"),
+                            ("STRESS_COMBINED_CHURN_WAVES", "1")):
+            with self.subTest(name=name):
+                result = subprocess.run(["bash", gate], text=True, capture_output=True,
+                                        env={**os.environ, name: value}, timeout=5)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(name, result.stderr)
+
+
+class ProfileEvidenceTests(unittest.TestCase):
+    def test_combined_counts_are_independent_and_bound_to_heartbeat(self):
+        config = make_config("combined")
+        counts = dict(memory_ops=2, cpu_ops=800000, smp_ops=20000, process_ops=1, io_ops=16)
+
+        def validate(fields, ops):
+            body = " ".join(f"{k}={v}" for k, v in fields.items())
+            lines = [begin(config), ready(config, "normal"),
+                     f"NILIX_STRESS_V2_COMBINED run={config.run_hex} seq=1 {body} checksum={CHECKSUM_A}",
+                     common_pass(config, ops, CHECKSUM_A), heartbeat(config, 1, ops, CHECKSUM_A)]
+            protocol.validate_normal_markers([protocol.parse_marker(line) for line in lines], config, 1)
+
+        total = sum(counts.values())
+        validate(counts, total)
+        for name in counts:
+            with self.subTest(name=name), self.assertRaisesRegex(protocol.StressProtocolError, name):
+                validate({**counts, name: counts[name] + 1}, total + 1)
+        with self.assertRaisesRegex(protocol.StressProtocolError, "ops delta"):
+            validate(counts, total + 1)
+
+    def test_oom_evidence_is_fresh_in_every_round(self):
+        config = make_config("memory")
+
+        def validate(events=2, ops=128, peak=33554432):
+            def memory(seq, count):
+                return (f"NILIX_STRESS_V2_MEMORY run={config.run_hex} seq={seq} baseline=0 "
+                        f"limit=33554432 peak={peak} recovered=0 oom_events={count} checksum={CHECKSUM_A}")
+            lines = [begin(config), ready(config, "normal"), memory(1, 1),
+                     common_pass(config, 64, CHECKSUM_A), heartbeat(config, 1, 64, CHECKSUM_A),
+                     memory(2, events), heartbeat(config, 2, ops, CHECKSUM_A)]
+            protocol.validate_normal_markers([protocol.parse_marker(line) for line in lines], config, 2)
+
+        validate()
+        for args in ({"events": 0}, {"events": 1}, {"ops": 65}, {"peak": 4096}):
+            with self.subTest(args=args), self.assertRaises(protocol.StressProtocolError):
+                validate(**args)
+
+    def test_monitor_and_parser_agree_across_every_byte_and_prompt_split(self):
+        config = make_config("memory")
+        records = [begin(config), ready(config, "normal"), heartbeat(config, 1, 64, CHECKSUM_A)]
+        wire = ("arbitrary " + records[0] + "\n" + "/ nilix# " + records[0] + "\r\n"
+                + records[1] + "\r\n/ nilix# " + records[2] + "\r\n").encode()
+        with tempfile.TemporaryDirectory() as directory:
+            serial = Path(directory) / "log"
+            offset, pending, observed = 0, b"", []
+            with serial.open("wb", buffering=0) as stream:
+                for byte in wire:
+                    stream.write(bytes((byte,)))
+                    offset, pending, lines = protocol.scan_new_protocol_lines(serial, offset, pending)
+                    observed.extend(lines)
+                    self.assertEqual(observed, protocol.protocol_lines(serial, live=True))
+            self.assertEqual((offset, pending, observed), (len(wire), b"", records))
+            self.assertEqual(protocol.protocol_lines(serial), observed)
+            serial.write_bytes(b"")
+            with self.assertRaisesRegex(protocol.StressProtocolError, "truncated"):
+                protocol.scan_new_protocol_lines(serial, offset, pending)
+
+    def test_exact_prompt_cannot_hide_a_failure_or_invent_a_host_cut(self):
+        config = make_config("memory")
+        failure = (f"NILIX_STRESS_V2_FAIL run={config.run_hex} profile=memory seq=1 "
+                   "stage=mmap errno=1 detail=1")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "serial"
+            path.write_text("/ nilix# " + failure + "\r\n")
+            args = argparse.Namespace(pid=os.getpid(), serial=path, duration=10)
+            with self.assertRaisesRegex(protocol.StressProtocolError, "guest failed"):
+                protocol.command_wait_window(args)
+            path.write_text("/ nilix# NILIX_STRESS_V2_MEMORY run=12")
+            self.assertEqual(protocol.protocol_lines(path, host_cut=True), [])
+            path.write_text("/ nilix# NILIX_STRESS_V2_FAIL run=12")
+            with self.assertRaises(protocol.StressProtocolError):
+                protocol.parse_protocol_log(path, host_cut=True)
+
+
 class BlockDurabilityTests(unittest.TestCase):
     RUN = "0123456789abcdef"
 
@@ -262,10 +368,10 @@ class MarkerStateMachineTests(unittest.TestCase):
         self.log = self.root / "serial.log"
         self.events = self.root / "events.jsonl"
         self.round1 = smp_round(self.config, 1, CHECKSUM_A)
-        self.pass1 = common_pass(self.config, 40, CHECKSUM_A)
-        self.hb1 = heartbeat(self.config, 1, 40, CHECKSUM_A)
+        self.pass1 = common_pass(self.config, 20, CHECKSUM_A)
+        self.hb1 = heartbeat(self.config, 1, 20, CHECKSUM_A)
         self.round2 = smp_round(self.config, 2, CHECKSUM_B)
-        self.hb2 = heartbeat(self.config, 2, 80, CHECKSUM_B)
+        self.hb2 = heartbeat(self.config, 2, 40, CHECKSUM_B)
 
     def tearDown(self) -> None:
         self.temp.cleanup()
@@ -287,6 +393,12 @@ class MarkerStateMachineTests(unittest.TestCase):
             event_times = [1_000_000_000, 1_500_000_000, 2_000_000_000]
         event_lines = [lines[1], self.hb1, self.hb2]
         write_events(self.events, list(zip(event_times, event_lines, strict=True)))
+        for i, name in enumerate(("before", "after")):
+            (self.root / name).write_text(json.dumps({
+                "captured_ns": (1 + i) * 1_000_000_000,
+                "cpus": [{"cpu_index": cpu, "thread_id": 10 + cpu, "ticks": i * 100}
+                         for cpu in range(2)],
+            }))
         protocol.validate_log(
             config=self.config,
             serial_path=str(self.log),
@@ -295,17 +407,14 @@ class MarkerStateMachineTests(unittest.TestCase):
             events_path=str(self.events),
             end_ns=2_500_000_000,
             heartbeat_grace_ms=0,
-            qmp_before_path=None,
-            qmp_after_path=None,
+            qmp_before_path=str(self.root / "before"),
+            qmp_after_path=str(self.root / "after"),
         )
 
     def test_valid_normal_protocol(self) -> None:
-        # Remove the QMP requirement for this state-machine-only fixture.
-        object.__setattr__(self.config, "flags", protocol.FLAG_HOST_TERMINATED)
         self.validate(self.valid_lines())
 
     def test_duplicate_and_out_of_order_markers_are_rejected(self) -> None:
-        object.__setattr__(self.config, "flags", protocol.FLAG_HOST_TERMINATED)
         lines = self.valid_lines()
         with self.assertRaises(protocol.StressProtocolError):
             self.validate([lines[0], lines[0], *lines[1:]])
@@ -313,7 +422,6 @@ class MarkerStateMachineTests(unittest.TestCase):
             self.validate([lines[0], lines[1], self.hb1, self.round1, self.pass1, self.round2, self.hb2])
 
     def test_wrong_run_profile_and_digest_are_rejected(self) -> None:
-        object.__setattr__(self.config, "flags", protocol.FLAG_HOST_TERMINATED)
         for original, replacement in (
             (self.config.run_hex, "ffffffffffffffff"),
             ("profile=smp", "profile=cpu"),
@@ -326,7 +434,6 @@ class MarkerStateMachineTests(unittest.TestCase):
                     self.validate(lines)
 
     def test_gapped_and_stale_heartbeats_are_rejected(self) -> None:
-        object.__setattr__(self.config, "flags", protocol.FLAG_HOST_TERMINATED)
         lines = self.valid_lines()
         lines[-1] = lines[-1].replace("seq=2", "seq=3").replace("cycles=2", "cycles=3")
         with self.assertRaises(protocol.StressProtocolError):
@@ -335,7 +442,6 @@ class MarkerStateMachineTests(unittest.TestCase):
             self.validate(self.valid_lines(), [1_000_000_000, 2_500_000_001, 3_000_000_000])
 
     def test_wrong_profile_arithmetic_and_unknown_prefix_are_rejected(self) -> None:
-        object.__setattr__(self.config, "flags", protocol.FLAG_HOST_TERMINATED)
         lines = self.valid_lines()
         lines[2] = lines[2].replace("counter=20", "counter=19")
         with self.assertRaises(protocol.StressProtocolError):
@@ -347,15 +453,17 @@ class MarkerStateMachineTests(unittest.TestCase):
 
     def test_qmp_count_and_progress_failures(self) -> None:
         valid_before = {
+            "captured_ns": 1_000_000_000,
             "cpus": [
                 {"cpu_index": 0, "thread_id": 10, "ticks": 100},
                 {"cpu_index": 1, "thread_id": 11, "ticks": 200},
             ]
         }
         valid_after = {
+            "captured_ns": 2_000_000_000,
             "cpus": [
-                {"cpu_index": 0, "thread_id": 10, "ticks": 101},
-                {"cpu_index": 1, "thread_id": 11, "ticks": 201},
+                {"cpu_index": 0, "thread_id": 10, "ticks": 180},
+                {"cpu_index": 1, "thread_id": 11, "ticks": 280},
             ]
         }
         protocol.validate_qmp_progress(valid_before, valid_after, 2)
@@ -365,6 +473,30 @@ class MarkerStateMachineTests(unittest.TestCase):
         stalled["cpus"][1]["ticks"] = 200
         with self.assertRaises(protocol.StressProtocolError):
             protocol.validate_qmp_progress(valid_before, stalled, 2)
+
+
+    def test_qmp_ticks_scale_with_workload_and_elapsed_window(self):
+        def sample(seconds, ticks):
+            return {"captured_ns": seconds * 10**9, "cpus": [
+                {"cpu_index": cpu, "thread_id": 20 + cpu, "ticks": ticks} for cpu in range(2)
+            ]}
+        first = sample(1, 0)
+        hz = os.sysconf("SC_CLK_TCK")
+        for profile, percent in (("cpu", 5), ("smp", 2), ("combined", 1)):
+            with self.subTest(profile=profile):
+                required = hz * percent
+                protocol.validate_qmp_progress(first, sample(101, required), 2, profile=profile)
+                for after in (sample(101, 1), sample(101, required - 1), sample(201, required), first):
+                    with self.assertRaises(protocol.StressProtocolError):
+                        protocol.validate_qmp_progress(first, after, 2, profile=profile)
+                with self.assertRaises(protocol.StressProtocolError):
+                    protocol.validate_qmp_progress(first, sample(2, hz), 2, profile=profile,
+                                                   minimum_seconds=100)
+        for key, value in (("thread_id", 20), ("cpu_index", 0), ("ticks", "500"), ("ticks", -1)):
+            broken = sample(2, hz)
+            broken["cpus"][1][key] = value
+            with self.assertRaises(protocol.StressProtocolError):
+                protocol.validate_qmp_progress(first, broken, 2)
 
 
 def thread_round(
@@ -777,12 +909,12 @@ class BlockRecoveryTests(unittest.TestCase):
             f"NILIX_STRESS_V2_BLOCK_RECOVERY_WRITE run={self.config.run_hex} generation=21 "
             f"slot=9 checksum={CHECKSUM_A}",
             f"NILIX_STRESS_V2_BLOCK run={self.config.run_hex} seq=1 generation=21 "
-            f"valid_slots=12 read_bytes=98304 write_bytes=4096 checksum={CHECKSUM_A}",
-            common_pass(self.config, 25, CHECKSUM_A),
-            heartbeat(self.config, 1, 25, CHECKSUM_A),
+            f"valid_slots=12 read_bytes=49152 write_bytes=4096 checksum={CHECKSUM_A}",
+            common_pass(self.config, 12, CHECKSUM_A),
+            heartbeat(self.config, 1, 12, CHECKSUM_A),
             f"NILIX_STRESS_V2_BLOCK run={self.config.run_hex} seq=2 generation=21 "
             f"valid_slots=12 read_bytes=49152 write_bytes=0 checksum={CHECKSUM_A}",
-            heartbeat(self.config, 2, 37, CHECKSUM_A),
+            heartbeat(self.config, 2, 24, CHECKSUM_A),
         ]
         markers = [protocol.parse_marker(line) for line in lines]
         protocol.validate_header(markers, self.config, "recovery")

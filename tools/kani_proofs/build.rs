@@ -108,14 +108,22 @@ fn seccomp(source: &str) -> String {
             "for nr in proofs::one_syscall() {",
         );
     }
-    // See `arith` in src/model.rs.
+    // RET A can legitimately decode to Kill, the same action returned by
+    // the fallthrough guard. Observe the PC at that guard independently of
+    // the action. Every harness admits only validated filters.
+    replace_once(
+        &mut parts[3],
+        "\n    SeccompAction::Kill\n}\n\n/// Shadow the interpreter",
+        "\n    panic!(\"accepted Linux filter ran past its end\")\n}\n\n/// Shadow the interpreter",
+    );
+    // See `agreed` in src/model.rs.
     for (from, to) in [
-        ("a = a.wrapping_mul(insn.k);", "a = arith::mul(a, insn.k);"),
-        ("a = a.wrapping_mul(x);", "a = arith::mul(a, x);"),
-        ("a /= insn.k;", "a = arith::div(a, insn.k);"),
-        ("a /= x;", "a = arith::div(a, x);"),
-        ("a %= insn.k;", "a = arith::rem(a, insn.k);"),
-        ("a %= x;", "a = arith::rem(a, x);"),
+        ("a = a.wrapping_mul(insn.k);", "a = agreed::mul(a, insn.k);"),
+        ("a = a.wrapping_mul(x);", "a = agreed::mul(a, x);"),
+        ("a /= insn.k;", "a = agreed::div(a, insn.k);"),
+        ("a /= x;", "a = agreed::div(a, x);"),
+        ("a %= insn.k;", "a = agreed::rem(a, insn.k);"),
+        ("a %= x;", "a = agreed::rem(a, x);"),
     ] {
         replace_once(&mut parts[3], from, to);
     }
@@ -309,9 +317,8 @@ pub fn verify_jump(
 /// `helper_calls_are_safe` and `wrong_arguments_are_refused`, then add it here.
 const HELPERS: &str = "MAP_LOOKUP_ELEM MAP_UPDATE_ELEM MAP_DELETE_ELEM PROBE_READ KTIME_GET_NS GET_PRANDOM_U32 GET_SMP_PROCESSOR_ID TAIL_CALL GET_CURRENT_PID_TGID GET_CURRENT_UID_GID GET_CURRENT_COMM REDIRECT REDIRECT_MAP GET_CURRENT_CGROUP_ID PROBE_READ_USER PROBE_READ_KERNEL PROBE_READ_USER_STR PROBE_READ_KERNEL_STR KTIME_GET_BOOT_NS RINGBUF_OUTPUT RINGBUF_RESERVE RINGBUF_SUBMIT RINGBUF_DISCARD RINGBUF_QUERY KTIME_GET_COARSE_NS LOOP";
 
-/// Both sides of a helper call: the verifier's checks, and the helpers that use
-/// the program's pointers. `bpf_loop` and the helpers that only return a number
-/// are left out.
+/// Both sides of a helper call. The loop verifier schedules a callback;
+/// executing callback programs is outside the single-instruction model.
 fn ebpf_call(source: &str) -> String {
     let ids = source.lines().filter_map(|line| {
         let id = line.strip_prefix("pub const BPF_FUNC_")?;
@@ -323,16 +330,11 @@ fn ebpf_call(source: &str) -> String {
         let parts = parts.iter().map(|(start, end)| section(source, start, end));
         parts.collect::<Vec<_>>().join("\n")
     };
-    let verify_call = join(&[
-        (
-            "                        match insn.imm {\n                            BPF_FUNC_MAP_LOOKUP_ELEM => {\n",
-            "                            BPF_FUNC_LOOP => {\n                                let RegState::Scalar",
-        ),
-        (
-            "                            _ => {\n                                verify_log_write(&mut log, \"ebpf: unknown or disallowed helper\\n\");",
-            "                    if op == BPF_JA {\n                        if !is_64\n",
-        ),
-    ]);
+    let verify_call = section(
+        source,
+        "                        match insn.imm {\n                            BPF_FUNC_MAP_LOOKUP_ELEM => {\n",
+        "                    if op == BPF_JA {\n                        if !is_64\n",
+    );
     let slots = join(&[(
         "pub const BPF_IRQ_LOOKUP_SLOTS: usize",
         "/// Optional fault-safe memory probe callbacks",
@@ -347,8 +349,12 @@ fn ebpf_call(source: &str) -> String {
             "impl Drop for BpfExecEnv<'_> {",
         ),
         (
-            "extern \"C\" fn jit_helper_get_current_comm(",
+            "/// Lock-free xorshift64* PRNG state",
             "extern \"C\" fn jit_helper_get_current_cgroup_id(",
+        ),
+        (
+            "extern \"C\" fn jit_helper_redirect(",
+            "fn helper_fn_address(helper_id: i32)",
         ),
         (
             "extern \"C\" fn jit_helper_ringbuf_output(",
@@ -377,12 +383,12 @@ fn ebpf_call(source: &str) -> String {
             "                        BPF_FUNC_KTIME_GET_NS => jit_helper_ktime_get_ns(\n",
         ),
         (
-            "                        BPF_FUNC_TAIL_CALL => {\n                            let _ = ",
+            "                        BPF_FUNC_GET_PRANDOM_U32 => jit_helper_get_prandom_u32(\n",
             "                        BPF_FUNC_GET_CURRENT_PID_TGID => jit_helper_get_pid_tgid(\n",
         ),
         (
             "                        BPF_FUNC_GET_CURRENT_COMM => jit_helper_get_current_comm(\n",
-            "                        BPF_FUNC_REDIRECT => jit_helper_redirect(\n",
+            "                        BPF_FUNC_GET_CURRENT_CGROUP_ID => jit_helper_get_current_cgroup_id(\n",
         ),
         (
             "                        BPF_FUNC_PROBE_READ_USER => jit_helper_probe_read_user(\n",
@@ -404,9 +410,13 @@ pub fn verify_call(
 ) -> Result<bool, SyscallError> {{
     let mut log = ();
     let mut has_tail_call = false;
+    let mut dfs_stack = mm::AdmittedVec(Vec::new());
     for _ in 0..1 {{
         {{
 {verify_call}
+    }}
+    if let Some(DfsEntry::Enter(callback)) = dfs_stack.0.pop() {{
+        state.subprog_table = Some(callback.frames.last().unwrap().clone());
     }}
     Ok(has_tail_call)
 }}
@@ -420,6 +430,32 @@ pub fn run_call(regs: &[u64; 11], insn: BpfInsn, env: &mut BpfExecEnv<'_>) -> u6
 }}
 "
     )
+}
+
+/// Native regression tests use the actual byte writes, including those made
+/// before an injected read fault. Only the external memory reader is a stub.
+fn probe_test_source(source: &str) -> String {
+    let limit = section(
+        source,
+        "pub const BPF_STACK_SIZE:",
+        "pub const BPF_STATIC_CTX_SIZE:",
+    );
+    let callback = section(
+        source,
+        "pub type ProbeReadFn =",
+        "/// Execution environment shared by one invocation",
+    );
+    let read_string = section(
+        source,
+        "fn probe_read_str_via(",
+        "/// Lock-free, `.ex_table`-protected kernel virtual memory probe reader",
+    );
+    let probe = section(
+        source,
+        "    unsafe fn helper_probe_read_kernel(",
+        "    unsafe fn helper_probe_read_user(",
+    );
+    format!("{limit}\n{callback}\n{read_string}\nimpl ProbeEnv {{\n{probe}\n}}")
 }
 
 fn main() {
@@ -464,6 +500,7 @@ fn main() {
     fs::write(out.join("ebpf.rs"), ebpf(&source)).unwrap();
     fs::write(out.join("ebpf_jump.rs"), ebpf_jump(&source)).unwrap();
     fs::write(out.join("ebpf_call.rs"), ebpf_call(&source)).unwrap();
+    fs::write(out.join("probe_test.rs"), probe_test_source(&source)).unwrap();
 
     if env::var("KANI_MUTATION_FILE").is_ok() {
         assert_eq!(

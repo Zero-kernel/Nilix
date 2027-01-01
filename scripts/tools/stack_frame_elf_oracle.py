@@ -6,7 +6,7 @@ image via llvm-objdump and proves fail-closed that:
 1. Every runtime kernel function stays within MAX_RUNTIME_FRAME_BYTES (13 KiB),
    accounting for callee-saved prologue pushes, unrolled inline stack probes
    (`sub rsp, 0x1000; ...`), `add rsp, -imm`, `enter`, and probed `lea [rsp-N]`.
-2. Strictly audited boot-only functions (running once on the 64 KiB BSP stack)
+2. Strictly audited boot-only functions (running once on the 256 KiB BSP stack)
    stay within their individual upper caps and can never grow silently.
 3. Critical hot-path, syscall, HARDIRQ, and `#DF` IST symbols stay within tight
    per-symbol frame budgets so fat-LTO inlining cannot silently reintroduce
@@ -56,15 +56,32 @@ R_X86_64_RELATIVE = 8
 # page, and HARDIRQ stacks are 28 KiB usable.
 MAX_RUNTIME_FRAME_BYTES = 13 * 1024  # 13,312 B
 
-# Strictly audited boot-only functions executing exclusively on the 64 KiB BSP
-# boot stack before Ring-3 tasks run. Maps cleaned symbol -> tight upper cap.
+# The guarded BSP stack (kernel/src/stack_guard.rs) has 64 usable 4 KiB
+# pages. kernel_main initializes PAGE_CACHE before starting runtime tasks.
+PAGE_CACHE_INIT = (
+    "<spin::once::Once<mm::page_cache::GlobalPageCache>>::try_call_once_slow::"
+    "<<spin::once::Once<mm::page_cache::GlobalPageCache>>::call_once<"
+    "<mm::page_cache::PAGE_CACHE as core::ops::deref::Deref>::deref::"
+    "__static_ref_initialize>::{closure#0}, core::convert::Infallible>"
+)
+# These allocations use counted probe loops. Pin the boot callers too so
+# moving a constructor to a task stack cannot silently inherit a BSP budget.
+BOOT_ONLY_CALLERS = {
+    "net::init": {"kernel::kernel_main"},
+    "<net::e1000::E1000Device>::probe_pci": {"net::init"},
+    "<iommu::vtd::VtdUnit>::try_new_arc": {"iommu::init"},
+    "mm::page_cache::run_page_cache_policy_self_test": {"kernel::integration_test::run_all_tests"},
+    "<mm::page_cache::GlobalPageCache>::new": {
+        PAGE_CACHE_INIT, "mm::page_cache::run_page_cache_policy_self_test",
+    },
+}
 BOOT_ONLY_FRAME_ALLOWLIST: dict[str, int] = {
-    (
-        "<spin::once::Once<mm::page_cache::GlobalPageCache>>::try_call_once_slow::"
-        "<<spin::once::Once<mm::page_cache::GlobalPageCache>>::call_once<"
-        "<mm::page_cache::PAGE_CACHE as core::ops::deref::Deref>::deref::"
-        "__static_ref_initialize>::{closure#0}, core::convert::Infallible>"
-    ): 34 * 1024,
+    PAGE_CACHE_INIT: 34 * 1024,
+    "net::init": 66 * 1024,
+    "<net::e1000::E1000Device>::probe_pci": 64 * 1024,
+    "<iommu::vtd::VtdUnit>::try_new_arc": 57 * 1024,
+    "mm::page_cache::run_page_cache_policy_self_test": 65 * 1024,
+    "<mm::page_cache::GlobalPageCache>::new": 38 * 1024,
     "<net::socket::SocketTable>::run_per_ns_budget_self_test": 24 * 1024,
     "<iommu::vtd::PendingFaultQueue>::try_new": 20 * 1024,
     "kernel::integration_test::run_all_tests": 16 * 1024,
@@ -145,11 +162,8 @@ BOUNDED_CHAIN_CAPS: tuple[tuple[str, int, bool], ...] = (
 
 SYMBOL_RE = re.compile(r"^([0-9a-fA-F]+)\s+<(.+)>:\s*$")
 INSN_RE = re.compile(r"^\s*([0-9a-fA-F]+):\s+([a-zA-Z0-9_.]+)(?:\s+(.*?))?\s*$")
-SUB_RSP_RE = re.compile(r"^rsp,\s*(0x[0-9a-fA-F]+|\d+)$", re.IGNORECASE)
-ADD_RSP_NEG_RE = re.compile(r"^rsp,\s*-(0x[0-9a-fA-F]+|\d+)$", re.IGNORECASE)
-LEA_RSP_NEG_RE = re.compile(
-    r"^[a-z0-9]+,\s*\[rsp\s*-\s*(0x[0-9a-fA-F]+|\d+)\]$", re.IGNORECASE
-)
+RSP_IMM_RE = re.compile(r"rsp,\s*(-?(?:0x[\da-f]+|\d+))")
+LEA_RSP_NEG_RE = re.compile(r"(r\w+),\s*\[rsp\s*-\s*(0x[\da-f]+|\d+)\]")
 ENTER_RE = re.compile(r"^(0x[0-9a-fA-F]+|\d+)\s*,", re.IGNORECASE)
 DIRECT_ADDR_RE = re.compile(r"^(?:0x)?([0-9a-fA-F]+)(?:\s+<.+>)?$")
 RUST_HASH_RE = re.compile(r"::h[0-9a-f]{16}$")
@@ -159,16 +173,26 @@ class OracleError(RuntimeError):
     """Raised when the ELF fails stack-frame or call-graph verification."""
 
 
+FunctionKey = tuple[int, str]
+Instruction = tuple[int, str, str]
+ChainStep = tuple[FunctionKey, bool]
+
+
 @dataclass
 class FunctionRecord:
+    start_addr: int
     raw_name: str
     clean_name: str
     frame_bytes: int
     prologue_pushes: int
     prologue_sub_bytes: int
     max_body_sub_bytes: int
-    call_targets: tuple[str, ...]
-    tail_targets: tuple[str, ...]
+    call_targets: tuple[FunctionKey, ...]
+    tail_targets: tuple[FunctionKey, ...]
+
+    @property
+    def key(self) -> FunctionKey:
+        return self.start_addr, self.raw_name
 
 
 def strip_rust_hash(symbol: str) -> str:
@@ -270,168 +294,209 @@ def resolve_llvm_objdump(explicit: str | None = None) -> Path:
     raise OracleError("llvm-objdump not found (install llvm-tools-preview or llvm-objdump)")
 
 
-def parse_disassembly(text: str) -> dict[str, FunctionRecord]:
-    """Parse llvm-objdump Intel-syntax disassembly into per-symbol frame records."""
-    # Per-definition state keyed by raw symbol name:
-    # [pushes, prologue_sub, max_body_sub, probe_lea, call_addrs, jmp_addrs, saw_branch, first_sub]
-    addr_to_sym: dict[int, str] = {}
-    raw_funcs: dict[str, list] = {}
-    cur_sym: str | None = None
-    info: list | None = None
+def _direct_addr(ops: str) -> int | None:
+    match = DIRECT_ADDR_RE.fullmatch(ops)
+    return int(match[1], 16) if match else None
 
-    for line in text.splitlines():
-        if not line:
-            continue
-        if line[-1] == ":" and ">:" in line:
-            sym_match = SYMBOL_RE.match(line)
-            if sym_match:
-                addr = int(sym_match.group(1), 16)
-                cur_sym = sym_match.group(2)
-                addr_to_sym[addr] = cur_sym
-                info = raw_funcs.get(cur_sym)
-                if info is None:
-                    info = [0, 0, 0, 0, set(), set(), False, False]
-                    raw_funcs[cur_sym] = info
-                else:
-                    # Reset prologue trackers if the same symbol appears in a
-                    # second disassembly block while keeping maxes monotonic.
-                    info[6] = True
-                    info[7] = True
-                continue
-        if info is None:
-            continue
 
-        # Fast substring pre-filter avoids regex overhead on ~85% of lines.
-        if (
-            "call" not in line
-            and "rsp" not in line
-            and "jmp" not in line
-            and "enter" not in line
-            and (info[6] or ("\tj" not in line and " j" not in line and "push" not in line))
+def _probe_loops(insns: list[Instruction], offsets: dict[int, int]) -> dict[int, int]:
+    """Fold LLVM's page-touch loop into a single allocation at its latch.
+
+    The loop bound is an address derived from the *current* RSP. Require a
+    matching compare, back edge and exact stride before suppressing that edge.
+    """
+    loops = {}
+    for i, (_, op, args) in enumerate(insns):
+        if op not in ("jne", "jnz") or i < 3:
+            continue
+        head = offsets.get(_direct_addr(args))
+        if head is None or head < 1 or i - head not in (2, 3):
+            continue
+        _, step, operand = insns[head]
+        stride = RSP_IMM_RE.fullmatch(operand)
+        if step != "sub" or not stride or int(stride[1], 0) != 4096:
+            continue
+        if i - head == 3 and insns[head + 1][1:] not in (
+            ("mov", "qword ptr [rsp], 0x0"), ("mov", "qword ptr [rsp], 0"),
+            ("or", "qword ptr [rsp], 0x0"), ("or", "qword ptr [rsp], 0"),
         ):
             continue
-
-        im = INSN_RE.match(line)
-        if not im:
+        _, cmp_op, cmp_args = insns[i - 1]
+        if cmp_op != "cmp":
             continue
-        mnem = im.group(2).lower()
-        ops = (im.group(3) or "").split("#", 1)[0].strip()
+        _, setup, source = insns[head - 1]
+        if setup == "lea":
+            bound = LEA_RSP_NEG_RE.fullmatch(source)
+        elif setup == "sub" and head >= 2:
+            bound = re.fullmatch(r"(r\w+),\s*(0x[\da-f]+|\d+)", source)
+            if bound and insns[head - 2][1:] != ("mov", f"{bound[1]}, rsp"):
+                continue
+        else:
+            continue
+        if not bound or bound[1] == "rsp":
+            continue
+        if cmp_args not in (f"rsp, {bound[1]}", f"{bound[1]}, rsp"):
+            continue
+        span = int(bound[2], 0)
+        if span and span % 4096 == 0:
+            loops[i] = span - 4096  # The first sub has already been counted.
+    return loops
 
-        if mnem == "push" and not info[6] and not info[7]:
-            info[0] += 1
-        elif mnem == "sub" and ops.lower().startswith("rsp,"):
-            sm = SUB_RSP_RE.match(ops)
-            if sm:
-                val = int(sm.group(1), 0)
-                if not info[6]:
-                    info[1] += val
-                if val > info[2]:
-                    info[2] = val
-                info[7] = True
-        elif mnem == "add" and ops.lower().startswith("rsp, -"):
-            am = ADD_RSP_NEG_RE.match(ops)
-            if am:
-                val = int(am.group(1), 0)
-                if not info[6]:
-                    info[1] += val
-                if val > info[2]:
-                    info[2] = val
-                info[7] = True
-        elif mnem == "lea" and not info[6] and "[rsp" in ops.lower():
-            lm = LEA_RSP_NEG_RE.match(ops)
-            if lm:
-                val = int(lm.group(1), 0)
-                if val > info[3]:
-                    info[3] = val
-        elif mnem == "enter":
-            em = ENTER_RE.match(ops)
-            if em:
-                val = int(em.group(1), 0) + 8
-                if not info[6]:
-                    info[1] += val
-                if val > info[2]:
-                    info[2] = val
-                info[7] = True
-        elif mnem == "call":
-            info[6] = True
-            dm = DIRECT_ADDR_RE.match(ops)
-            if dm:
-                info[4].add(int(dm.group(1), 16))
-        elif mnem == "jmp":
-            info[6] = True
-            dm = DIRECT_ADDR_RE.match(ops)
-            if dm:
-                info[5].add(int(dm.group(1), 16))
-        elif mnem.startswith("j"):
-            info[6] = True
 
-    if not raw_funcs:
+def _kpti_stack_alias(insns: list[Instruction], i: int, name: str) -> bool:
+    """These two entry stubs translate an offset between aliases of one stack."""
+    if strip_rust_hash(name) not in (
+        "arch::interrupts::nmi_stub",
+        "arch::interrupts::machine_check_stub",
+    ):
+        return False
+    first = i - 1 if insns[i][1] == "add" else i
+    if first < 0 or first + 1 >= len(insns):
+        return False
+    pair = (insns[first][1:], insns[first + 1][1:])
+    # kernel/arch/interrupts.rs subtracts the old top and adds the new
+    # one, undoing the translation with the two per-CPU fields on return.
+    return pair in (
+        (("sub", "rsp, rcx"), ("add", "rsp, rax")),
+        (("sub", "rsp, qword ptr gs:[0x88]"), ("add", "rsp, qword ptr gs:[0x80]")),
+    )
+
+
+def _signed_imm(operand: str) -> int:
+    value = int(operand, 0)
+    return value - (1 << 64) if 1 << 63 <= value < 1 << 64 else value
+
+
+def _frame_usage(insns: list[Instruction], name: str) -> tuple[int, int, int, int]:
+    """Propagate the largest RSP displacement at each control-flow join.
+
+    Transfer functions are monotone, so a smaller incoming depth can never
+    increase the peak. An improving path with more edges than instructions
+    contains a positive stack-growth cycle, not a bounded frame.
+    """
+    offsets = {addr: i for i, (addr, _, _) in enumerate(insns)}
+    probes = _probe_loops(insns, offsets)
+    incoming = [-1] * len(insns)
+    pending = [(0, 0, 0, 0)]
+    peak = peak_pushes = largest_sub = 0
+    while pending:
+        i, depth, pushes, length = pending.pop()
+        while i < len(insns) and depth > incoming[i]:
+            if length >= len(insns):
+                raise OracleError(f"unbounded stack growth in {name} at {insns[i][0]:#x}")
+            incoming[i] = depth
+            _, op, args = insns[i]
+            length += 1
+            delta = 0
+            if op in ("push", "pushq", "pushfq"):
+                pushes += 1
+                delta = 8
+            elif op in ("pop", "popq", "popfq"):
+                pushes = max(0, pushes - 1)
+                delta = -8
+            elif op in ("sub", "add", "and") and args.startswith("rsp,"):
+                if m := RSP_IMM_RE.fullmatch(args):
+                    val = _signed_imm(m[1])
+                    if op == "and":
+                        delta = max(0, -val - 1)  # worst alignment padding
+                    else:
+                        delta = val if op == "sub" else -val
+                elif not _kpti_stack_alias(insns, i, name):
+                    raise OracleError(
+                        f"unknown RSP adjustment in {name} at {insns[i][0]:#x}: {op} {args}"
+                    )
+            elif op == "lea" and args.startswith("rsp,"):
+                if m := LEA_RSP_NEG_RE.fullmatch(args):
+                    delta = int(m[2], 0)
+                elif m := re.fullmatch(r"rsp,\s*\[rsp\s*\+\s*(0x[\da-f]+|\d+)\]", args):
+                    delta = -int(m[1], 0)
+                elif re.fullmatch(r"rsp,\s*\[rbp(?:\s*[+-]\s*(?:0x[\da-f]+|\d+))?\]", args):
+                    # Standard frame-pointer epilogue restore before callee-saved pops.
+                    delta = 0
+                else:
+                    raise OracleError(
+                        f"unknown RSP adjustment in {name} at {insns[i][0]:#x}: {op} {args}"
+                    )
+            elif op == "enter" and (m := ENTER_RE.match(args)):
+                delta = int(m[1], 0) + 8
+            elif op == "leave":
+                depth = pushes = 0
+            elif i in probes:
+                delta = probes[i]
+            elif op.startswith("j") or op.startswith("loop"):
+                target = offsets.get(_direct_addr(args))
+                if target is not None:
+                    pending.append((target, depth, pushes, length))
+                if op in ("jmp", "jmpq"):
+                    break
+            elif op in ("ret", "retq", "iretq", "sysretq", "ud2"):
+                break
+            depth = max(0, depth + delta)
+            if depth > peak:
+                peak, peak_pushes = depth, min(pushes, depth // 8)
+            largest_sub = max(largest_sub, delta)
+            i += 1
+    return 8 + peak, peak_pushes, peak - 8 * peak_pushes, largest_sub
+
+
+def parse_disassembly(text: str) -> dict[FunctionKey, FunctionRecord]:
+    """Resolve edges and account frames separately for every symbol definition."""
+    lines = text.splitlines()
+    headers = {}
+    addr_to_sym = {}
+    for i, line in enumerate(lines):
+        if line.rstrip().endswith(">:") and (m := SYMBOL_RE.match(line)):
+            key = (int(m[1], 16), m[2])
+            headers[i] = key
+            addr_to_sym[key[0]] = key
+    if not headers:
         raise OracleError("disassembly contained 0 function symbols")
 
-    records: dict[str, FunctionRecord] = {}
-    for raw_name, st in raw_funcs.items():
-        pushes, prologue_sub, max_body_sub, probe_lea, call_addrs, jmp_addrs = (
-            st[0],
-            st[1],
-            st[2],
-            st[3],
-            st[4],
-            st[5],
-        )
-        effective_sub = max(prologue_sub, max_body_sub, probe_lea)
-        frame_bytes = 8 + pushes * 8 + effective_sub
-        call_targets = tuple(
-            sorted(
-                {
-                    addr_to_sym[a]
-                    for a in call_addrs
-                    if a in addr_to_sym
-                    and addr_to_sym[a] != raw_name
-                    and not addr_to_sym[a].startswith("__llvm_retpoline_")
-                }
-            )
-        )
-        tail_targets = tuple(
-            sorted(
-                {
-                    addr_to_sym[a]
-                    for a in jmp_addrs
-                    if a in addr_to_sym
-                    and addr_to_sym[a] != raw_name
-                    and not addr_to_sym[a].startswith("__llvm_retpoline_")
-                }
-            )
-        )
-        records[raw_name] = FunctionRecord(
-            raw_name=raw_name,
-            clean_name=strip_rust_hash(raw_name),
-            frame_bytes=frame_bytes,
-            prologue_pushes=pushes,
-            prologue_sub_bytes=prologue_sub,
-            max_body_sub_bytes=max_body_sub,
-            call_targets=call_targets,
-            tail_targets=tail_targets,
+    records = {}
+    ends = list(headers)[1:] + [len(lines)]
+    for (start, key), end in zip(headers.items(), ends):
+        addr, name = key
+        calls, tails = set(), set()
+        insns = []
+        for line in lines[start + 1:end]:
+            if not (m := INSN_RE.match(line)):
+                continue
+            op = m[2].lower()
+            args = (m[3] or "").split(" #", 1)[0].strip().lower()
+            if op in ("mov", "or", "cmp") and "," in args and ", " not in args:
+                args = args.replace(",", ", ", 1)
+            insns.append((int(m[1], 16), op, args))
+            if op in ("call", "callq") or op.startswith("j"):
+                target = addr_to_sym.get(_direct_addr(args))
+                if target and not target[1].startswith("__llvm_retpoline_"):
+                    if op in ("call", "callq"):
+                        calls.add(target)
+                    elif target != key or op in ("jmp", "jmpq"):
+                        tails.add(target)
+        records[key] = FunctionRecord(
+            addr, name, strip_rust_hash(name), *_frame_usage(insns, name),
+            tuple(sorted(calls)), tuple(sorted(tails)),
         )
     return records
 
 
 def compute_worst_chains(
-    records: dict[str, FunctionRecord],
+    records: dict[FunctionKey, FunctionRecord],
     *,
     include_cold_sinks: bool = False,
-) -> tuple[dict[str, int], dict[str, list[str]]]:
+) -> tuple[dict[FunctionKey, int | float], dict[FunctionKey, list[ChainStep]]]:
     """Deterministic Tarjan-SCC + reverse-topological DAG DP worst call chains."""
     nodes = sorted(
         n
         for n, rec in records.items()
-        if not n.startswith("__llvm_retpoline_")
+        if not rec.raw_name.startswith("__llvm_retpoline_")
         and (include_cold_sinks or not is_excluded_cold_sink(rec.clean_name))
     )
     node_set = set(nodes)
-    adj: dict[str, list[tuple[str, bool]]] = {}
+    adj: dict[FunctionKey, list[tuple[FunctionKey, bool]]] = {}
     for n in nodes:
         rec = records[n]
-        edges: list[tuple[str, bool]] = []
+        edges: list[tuple[FunctionKey, bool]] = []
         for c in rec.call_targets:
             if c in node_set:
                 edges.append((c, False))
@@ -442,17 +507,16 @@ def compute_worst_chains(
 
     # Iterative Tarjan's SCC (emits SCCs in reverse topological order).
     index_counter = 0
-    index: dict[str, int] = {}
-    lowlink: dict[str, int] = {}
-    on_stack: set[str] = set()
-    tarjan_stack: list[str] = []
-    sccs: list[list[str]] = []
-    scc_of: dict[str, int] = {}
+    index: dict[FunctionKey, int] = {}
+    lowlink: dict[FunctionKey, int] = {}
+    on_stack: set[FunctionKey] = set()
+    tarjan_stack: list[FunctionKey] = []
+    sccs: list[list[FunctionKey]] = []
 
     for start in nodes:
         if start in index:
             continue
-        call_stack: list[tuple[str, int]] = [(start, 0)]
+        call_stack: list[tuple[FunctionKey, int]] = [(start, 0)]
         index[start] = lowlink[start] = index_counter
         index_counter += 1
         tarjan_stack.append(start)
@@ -478,61 +542,41 @@ def compute_worst_chains(
                     if lowlink[v] < lowlink[parent]:
                         lowlink[parent] = lowlink[v]
                 if lowlink[v] == index[v]:
-                    cid = len(sccs)
-                    comp: list[str] = []
+                    comp: list[FunctionKey] = []
                     while True:
                         w = tarjan_stack.pop()
                         on_stack.remove(w)
-                        scc_of[w] = cid
                         comp.append(w)
                         if w == v:
                             break
                     comp.sort()
                     sccs.append(comp)
 
-    dp_cost: dict[str, int] = {}
-    dp_path: dict[str, list[str]] = {}
-    for cid, comp in enumerate(sccs):
-        comp_set = set(comp)
-        in_scc_visited: dict[str, frozenset[str]] = {}
-        for u in comp:
-            u_frame = records[u].frame_bytes
-            best_c = u_frame
-            best_p = [u]
-            for v, is_tail in adj[u]:
-                if scc_of[v] == cid:
-                    continue
-                cand = dp_cost[v] if is_tail else u_frame + dp_cost[v]
-                if cand > best_c:
-                    best_c = cand
-                    best_p = ([f"{u} [tail]"] if is_tail else [u]) + dp_path[v]
-            dp_cost[u] = best_c
-            dp_path[u] = best_p
-            in_scc_visited[u] = frozenset((u,))
-
-        if len(comp) > 1:
-            # Bounded simple-path Bellman-Ford inside non-trivial SCCs.
-            for _ in range(len(comp)):
-                changed = False
-                for u in comp:
-                    u_frame = records[u].frame_bytes
-                    for v, is_tail in adj[u]:
-                        if v not in comp_set or u in in_scc_visited[v]:
-                            continue
-                        cand = dp_cost[v] if is_tail else u_frame + dp_cost[v]
-                        if cand > dp_cost[u]:
-                            dp_cost[u] = cand
-                            dp_path[u] = ([f"{u} [tail]"] if is_tail else [u]) + dp_path[v]
-                            in_scc_visited[u] = in_scc_visited[v] | {u}
-                            changed = True
-                if not changed:
-                    break
+    dp_cost: dict[FunctionKey, int | float] = {}
+    dp_path: dict[FunctionKey, list[ChainStep]] = {}
+    for comp in sccs:
+        # Any cycle makes the bound unprovable, including a direct self-call.
+        # Propagate infinity to all callers, even through a tail edge.
+        if len(comp) > 1 or any(v == comp[0] for v, _ in adj[comp[0]]):
+            for u in comp:
+                dp_cost[u] = float("inf")
+                dp_path[u] = [(u, False)]
+            continue
+        u = comp[0]
+        frame = records[u].frame_bytes
+        dp_cost[u] = frame
+        dp_path[u] = [(u, False)]
+        for v, is_tail in adj[u]:
+            cost = dp_cost[v] if is_tail else frame + dp_cost[v]
+            if cost > dp_cost[u]:
+                dp_cost[u] = cost
+                dp_path[u] = [(u, is_tail)] + dp_path[v]
 
     return dp_cost, dp_path
 
 
 def analyze_records(
-    records: dict[str, FunctionRecord],
+    records: dict[FunctionKey, FunctionRecord],
     *,
     max_runtime_frame: int = MAX_RUNTIME_FRAME_BYTES,
     boot_allowlist: dict[str, int] = BOOT_ONLY_FRAME_ALLOWLIST,
@@ -546,7 +590,10 @@ def analyze_records(
         raise OracleError("no functions supplied")
 
     by_clean: dict[str, list[FunctionRecord]] = {}
+    callers: dict[FunctionKey, set[str]] = {}
     for rec in records.values():
+        for target in (*rec.call_targets, *rec.tail_targets):
+            callers.setdefault(target, set()).add(rec.clean_name)
         by_clean.setdefault(rec.clean_name, []).append(rec)
 
     violations: list[str] = []
@@ -557,6 +604,12 @@ def analyze_records(
     for rec in sorted(records.values(), key=lambda r: (-r.frame_bytes, r.clean_name)):
         if rec.clean_name in boot_allowlist:
             cap = boot_allowlist[rec.clean_name]
+            expected = BOOT_ONLY_CALLERS.get(rec.clean_name)
+            actual = callers.get(rec.key, set())
+            if expected and rec.frame_bytes > max_runtime_frame and (not actual or actual - expected):
+                violations.append(
+                    f"unverified boot-only callers for {rec.clean_name}: {sorted(actual)}"
+                )
             boot_observed[rec.clean_name] = max(
                 boot_observed.get(rec.clean_name, 0), rec.frame_bytes
             )
@@ -605,20 +658,27 @@ def analyze_records(
     dp_cost, dp_path = compute_worst_chains(records, include_cold_sinks=False)
     chain_observed: dict[str, dict] = {}
     for sym, cap, required in bounded_chains:
-        matches = [m for m in by_clean.get(sym, []) if m.raw_name in dp_cost]
+        matches = [m for m in by_clean.get(sym, []) if m.key in dp_cost]
         if not matches:
             if required and require_critical_symbols:
                 violations.append(f"required chain-budget symbol missing from ELF: {sym}")
             continue
-        best_match = max(matches, key=lambda m: dp_cost[m.raw_name])
-        chain_bytes = dp_cost[best_match.raw_name]
+        best_match = max(matches, key=lambda m: dp_cost[m.key])
+        chain_bytes = dp_cost[best_match.key]
+        if chain_bytes == float("inf"):
+            cycle, _ = dp_path[best_match.key][-1]
+            violations.append(
+                f"unbounded call-chain: {sym} reaches recursive cycle at "
+                f"{cycle[1]} ({cycle[0]:#x})"
+            )
+            continue
         chain_steps = [
             {
-                "symbol": strip_rust_hash(step.replace(" [tail]", "")),
-                "frame_bytes": records[step.replace(" [tail]", "")].frame_bytes,
-                "tail_call": step.endswith(" [tail]"),
+                "symbol": records[step].clean_name,
+                "frame_bytes": records[step].frame_bytes,
+                "tail_call": tail,
             }
-            for step in dp_path[best_match.raw_name]
+            for step, tail in dp_path[best_match.key]
         ]
         chain_observed[sym] = {
             "chain_bytes": chain_bytes,
@@ -809,6 +869,13 @@ def _is_plain_register(operand: str) -> bool:
     return _canon_gpr(operand) is not None
 
 
+# Strong protection is selective. Count distinct stack-allocating definitions
+# with both halves of a check, never raw references in one function.
+# The pinned release ELF has >8,000 such definitions (over 90%). Leave
+# room for codegen changes but reject partial or single-file instrumentation.
+MIN_PROTECTED_FUNCTIONS = 1024
+
+
 def verify_stack_protector_disasm(
     disasm_text: str,
     *,
@@ -822,7 +889,11 @@ def verify_stack_protector_disasm(
     guard_re = _compile_hex_addr_re({guard_addr, *guard_got_slots})
     fail_refs = 0
     guard_refs = 0
-    current_excluded = False
+    current_excluded = True
+    current = None
+    allocating = set()
+    guarded = set()
+    checked = set()
     # Per-function canonical 64-bit register tracking:
     # - `fail_regs`: registers currently holding `__stack_chk_fail` address from
     #   RIP-relative GOT/LEA materialization, counted only when consumed by an
@@ -835,6 +906,7 @@ def verify_stack_protector_disasm(
     for line in disasm_text.splitlines():
         sym_match = SYMBOL_RE.match(line)
         if sym_match is not None:
+            current = int(sym_match[1], 16)
             clean_sym = strip_rust_hash(sym_match.group(2).strip())
             current_excluded = _is_stack_protector_excluded_symbol(clean_sym)
             fail_regs.clear()
@@ -859,6 +931,12 @@ def verify_stack_protector_disasm(
         src_operand = operands_l.split(",", 1)[1].strip() if has_comma else ""
         dst_canon = _canon_gpr(dst_operand)
 
+        if (mnemonic == "enter"
+                or (mnemonic == "lea" and dst_operand == "rsp" and LEA_RSP_NEG_RE.fullmatch(operands_l))
+                or (mnemonic in ("add", "sub") and (m := RSP_IMM_RE.fullmatch(operands_l))
+                    and _signed_imm(m[1]) * (1 if mnemonic == "sub" else -1) > 0)):
+            allocating.add(current)
+
         if mnemonic in ("call", "callq", "jmp", "jmpq"):
             if (
                 "<__stack_chk_fail>" in operands_l
@@ -866,6 +944,7 @@ def verify_stack_protector_disasm(
                 or (fail_re is not None and fail_re.search(comment_l) is not None)
             ):
                 fail_refs += 1
+                checked.add(current)
                 fail_regs.clear()
                 guard_addr_regs.clear()
                 continue
@@ -878,6 +957,7 @@ def verify_stack_protector_disasm(
                 for reg in fail_regs
             ):
                 fail_refs += 1
+                checked.add(current)
             fail_regs.clear()
             guard_addr_regs.clear()
             continue
@@ -923,6 +1003,7 @@ def verify_stack_protector_disasm(
         ):
             if mnemonic in ("cmp", "cmpq") or "[rip" not in dst_operand:
                 guard_refs += 1
+                guarded.add(current)
             if dst_canon is not None and mnemonic not in ("cmp", "cmpq"):
                 fail_regs.discard(dst_canon)
                 guard_addr_regs.discard(dst_canon)
@@ -943,6 +1024,7 @@ def verify_stack_protector_disasm(
             )
             if is_read:
                 guard_refs += 1
+                guarded.add(current)
 
         # Clear canonical register tracking on any clobbering write (including
         # sub-register aliases like `xor r11d, r11d` and single-operand ops like `pop r11`).
@@ -950,16 +1032,21 @@ def verify_stack_protector_disasm(
             fail_regs.discard(dst_canon)
             guard_addr_regs.discard(dst_canon)
 
-    if fail_refs == 0 or guard_refs == 0:
+    protected = len(allocating & guarded & checked)
+    minimum = max(MIN_PROTECTED_FUNCTIONS, (len(allocating) + 1) // 2)
+    if protected < minimum:
         raise OracleError(
             "stack-protector instrumentation missing from kernel ELF "
-            f"(guard_refs={guard_refs}, fail_refs={fail_refs}; build requires -Z stack-protector)"
+            f"(protected={protected}/{len(allocating)}, required={minimum}, "
+            f"guard_refs={guard_refs}, fail_refs={fail_refs}; build requires -Z stack-protector)"
         )
     return {
         "guard_addr": f"0x{guard_addr:x}",
         "fail_addr": f"0x{fail_addr:x}",
         "guard_refs": guard_refs,
         "fail_refs": fail_refs,
+        "stack_allocating_functions": len(allocating),
+        "protected_functions": protected,
     }
 
 
@@ -1093,6 +1180,12 @@ ffffffff80100235: ret
             pass
 
     # Positive + negative stack-protector disassembly oracle self-tests.
+    def instrumented_sample(body: str) -> str:
+        return "".join(
+            re.sub(r"(?m)^[0-9a-f]+ <", f"{i:x} <", body).replace(">:\n", ">:\n0: sub rsp, 0x20\n")
+            for i in range(1, MIN_PROTECTED_FUNCTIONS + 1)
+        )
+
     sp_good = """
 ffffffff80100300 <kernel::instrumented>:
 ffffffff80100300: mov rax, qword ptr [rip + 0x1000] # 0xffffffff81001000
@@ -1100,26 +1193,26 @@ ffffffff80100307: mov r11, qword ptr [rip + 0x1008] # 0xffffffff81001008
 ffffffff8010030e: call 0xffffffff80100000 <__llvm_retpoline_r11>
 """
     sp_report = verify_stack_protector_disasm(
-        sp_good,
+        instrumented_sample(sp_good),
         guard_addr=0xFFFFFFFF81200000,
         fail_addr=0xFFFFFFFF80200000,
         guard_got_slots={0xFFFFFFFF81001000},
         fail_got_slots={0xFFFFFFFF81001008},
     )
-    assert sp_report["guard_refs"] == 1 and sp_report["fail_refs"] == 1
+    assert sp_report["guard_refs"] == MIN_PROTECTED_FUNCTIONS and sp_report["fail_refs"] == MIN_PROTECTED_FUNCTIONS
     sp_direct = """
 ffffffff80100340 <kernel::instrumented_direct>:
 ffffffff80100340: mov rax, qword ptr [rip + 0x2000] # 0xffffffff81200000
 ffffffff80100347: call 0xffffffff80200000 <__stack_chk_fail>
 """
     sp_direct_report = verify_stack_protector_disasm(
-        sp_direct,
+        instrumented_sample(sp_direct),
         guard_addr=0xFFFFFFFF81200000,
         fail_addr=0xFFFFFFFF80200000,
         guard_got_slots=set(),
         fail_got_slots=set(),
     )
-    assert sp_direct_report["guard_refs"] == 1 and sp_direct_report["fail_refs"] == 1
+    assert sp_direct_report["guard_refs"] == MIN_PROTECTED_FUNCTIONS and sp_direct_report["fail_refs"] == MIN_PROTECTED_FUNCTIONS
     sp_lea_relaxed = """
 ffffffff80100360 <kernel::instrumented_lea_relaxed>:
 ffffffff80100360: lea rax, [rip + 0x2000] # 0xffffffff81200000
@@ -1127,13 +1220,13 @@ ffffffff80100367: mov rcx, qword ptr [rax]
 ffffffff8010036a: call 0xffffffff80200000 <__stack_chk_fail>
 """
     sp_lea_report = verify_stack_protector_disasm(
-        sp_lea_relaxed,
+        instrumented_sample(sp_lea_relaxed),
         guard_addr=0xFFFFFFFF81200000,
         fail_addr=0xFFFFFFFF80200000,
         guard_got_slots=set(),
         fail_got_slots=set(),
     )
-    assert sp_lea_report["guard_refs"] == 1 and sp_lea_report["fail_refs"] == 1
+    assert sp_lea_report["guard_refs"] == MIN_PROTECTED_FUNCTIONS and sp_lea_report["fail_refs"] == MIN_PROTECTED_FUNCTIONS
 
     # Isolated negative 1: valid guard load exists, but fail_refs must remain 0
     # despite `__stack_chk_fail`'s own PC, a hex-substring `[rip]` load followed
@@ -1328,10 +1421,10 @@ ffffffff8010056c: call 0xffffffff80200000 <__stack_chk_fail>
         tmp = Path(tmpdir)
         valid_elf = tmp / "valid_sp.elf"
         valid_elf.write_bytes(_build_synthetic_sp_elf())
-        elf_report = verify_stack_protector_elf(valid_elf, sp_good)
+        elf_report = verify_stack_protector_elf(valid_elf, instrumented_sample(sp_good))
         assert elf_report["guard_addr"] == "0xffffffff81200000"
         assert elf_report["fail_addr"] == "0xffffffff80200000"
-        assert elf_report["guard_refs"] == 1 and elf_report["fail_refs"] == 1
+        assert elf_report["guard_refs"] == MIN_PROTECTED_FUNCTIONS and elf_report["fail_refs"] == MIN_PROTECTED_FUNCTIONS
 
         negative_elf_cases = [
             ("missing __stack_chk_guard", dict(include_guard=False)),
@@ -1349,7 +1442,7 @@ ffffffff8010056c: call 0xffffffff80200000 <__stack_chk_fail>
             bad_elf = tmp / f"bad_sp_{idx}.elf"
             bad_elf.write_bytes(_build_synthetic_sp_elf(**kwargs))
             try:
-                verify_stack_protector_elf(bad_elf, sp_good)
+                verify_stack_protector_elf(bad_elf, instrumented_sample(sp_good))
                 raise AssertionError(f"synthetic ELF case was not rejected: {label}")
             except OracleError:
                 pass

@@ -34,6 +34,18 @@ def check(serial: str = CLEAN, **overrides: object) -> gate_log.GateResult:
 
 
 class ParserTests(unittest.TestCase):
+    def test_ring3_mm_allows_only_complete_user_page_faults(self):
+        user = "[PF ENTRY] err=0x0000000000000006"
+        debug = "[PF ENTRY] CR2=0x0000000000001000 err=0x0000000000000004"
+        for entry in (user, debug):
+            self.assertEqual(check(entry + "\n" + CLEAN).status, 1)
+            self.assertEqual(check(entry + "\n" + CLEAN, allow_user_page_faults=True).status, 0)
+        for bad in (user[:-1] + "2", user[:-1] + "e", user + " junk", "[PF ENTRY]",
+                    user + "\nKERNEL PANIC", user + "\n[PAGE FAULT]"):
+            self.assertEqual(check(bad + "\n" + CLEAN, allow_user_page_faults=True).status, 1)
+        self.assertEqual(check(allow_user_page_faults=True, qemu_stderr=user).status, 1)
+        self.assertEqual(check(allow_user_page_faults=True, interrupts="v=0e e=0011").status, 1)
+
     def test_clean_fixture(self):
         result = check()
         self.assertEqual(result.status, 0)
@@ -366,7 +378,7 @@ exit 0
         result = subprocess.run(
             [shutil.which("bash"), "--noprofile", "--norc",
              self.shell_path(self.work / "scripts" / self.script_locations[name])],
-            env=environment, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
+            cwd=self.work, env=environment, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
         )
         self.assertNotIn("integer expression expected", result.stderr)
         return result
@@ -376,6 +388,25 @@ exit 0
         if expected != 0:
             for banner in ("BOOT-CHECK OK", "SMP-TEST OK", "IOMMU-Q35-CHECK OK", "EXTENDED-SMP-TEST PASS"):
                 self.assertNotIn(banner, result.stdout)
+
+    def test_temp_allocation_failure_cannot_remove_caller_files(self):
+        for name in ("kernel_test.sh", "smp_test.sh", "smp_test_4core.sh",
+                     "extended_smp_test.sh", "musl_check.sh"):
+            with self.subTest(script=name):
+                self.write_tool("mktemp", '#!/bin/bash\necho "$@" >> "$GATE_ARGUMENTS.alloc"\nexit 1\n')
+                allocation = self.work / "qemu.arguments.alloc"
+                allocation.unlink(missing_ok=True)
+                self.write_tool("zstd", "#!/bin/bash\nexit 1\n")
+                for path in (".inputs/sentinel", ".run.json", ".qemu.status", ".gate.status"):
+                    sentinel = self.work / path
+                    sentinel.parent.mkdir(exist_ok=True)
+                    sentinel.write_text("preserved")
+                self.assert_gate(self.run_gate(name), 2)
+                self.assertEqual(len(allocation.read_text().splitlines()), 1)
+                self.assertTrue(allocation.read_text().startswith("-d "))
+                self.assertFalse((self.work / "qemu.arguments").exists())
+                for path in (".inputs/sentinel", ".run.json", ".qemu.status", ".gate.status"):
+                    self.assertEqual((self.work / path).read_text(), "preserved")
 
     def test_all_callers_propagate_summary_and_qualification_results(self):
         for name in self.scripts:

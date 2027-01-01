@@ -155,7 +155,8 @@ jobs:
       - uses: ./.github/actions/setup-kernel
         with:
           cache-key: host-tools
-      - run: bash scripts/ci/entrypoint.sh tools
+      - name: Check hosted tools and workspace fuzz_executor
+        run: bash scripts/ci/entrypoint.sh tools
       - uses: actions/upload-artifact@v7
         if: always()
         with:

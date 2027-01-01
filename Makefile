@@ -13,7 +13,12 @@ OVMF_PATH = $(shell \
 		find /usr/share/OVMF/ -type f -name "OVMF_CODE*.fd" 2>/dev/null | head -n 1; \
 	fi)
 QEMU = qemu-system-x86_64
-QEMU_ESP ?= esp
+QEMU_ESP ?= $(BUILD_ESP)
+# BLOCK_DISK is a read-only seed. Only PERSISTENT_DISK=/path/to/user.img
+# opts into offline preparation and guest writes on an existing user disk.
+BLOCK_DISK ?= disk-ext2.img
+PERSISTENT_DISK ?=
+export BLOCK_DISK PERSISTENT_DISK
 # Resolve caller-supplied paths once, before changing into a Cargo workspace.
 # Use `$(value ...)` and export resolved paths to recipes so literal `$` or `"`
 # characters in `CARGO_TARGET_DIR` are preserved verbatim without shell expansion.
@@ -23,9 +28,29 @@ NILIX_USERSPACE_TARGET := $(or $(CARGO_OUTPUT),$(CURDIR)/userspace/target)
 NILIX_SYSTEM_TARGET := $(or $(CARGO_OUTPUT),$(CURDIR)/userspace/system/target)
 export NILIX_USERSPACE_TARGET
 export NILIX_SYSTEM_TARGET
-ESP_DIR = $(shell pwd)/esp/EFI/BOOT
 KERNEL_LD = $(shell pwd)/kernel/kernel.ld
 KERNEL_FEATURES ?= retpoline
+# Preserve the default release layout. Each other feature set has its own
+# Cargo output AND its own final boot input, even under parallel makes.
+comma := ,
+ifeq ($(KERNEL_FEATURES),retpoline)
+BUILD_TARGET_DIR := kernel-target
+BUILD_ESP := esp
+else
+BUILD_TARGET_DIR := kernel-target/features-$(subst $(comma),+,$(KERNEL_FEATURES))
+BUILD_ESP := $(BUILD_TARGET_DIR)/esp
+endif
+SHELL_TARGET_DIR := kernel-target/shell
+SHELL_ESP := $(SHELL_TARGET_DIR)/esp
+SYSCALL_FOCUSED_TARGET := kernel-target/syscall-focused
+SYSCALL_TARGET_DIR := $(if $(filter 1,$(NILIX_ST_K2_FINAL_OWNER_FOCUSED)),$(SYSCALL_FOCUSED_TARGET),kernel-target/syscall)
+SYSCALL_ESP := $(SYSCALL_TARGET_DIR)/esp
+CLONE_TARGET_DIR := kernel-target/clone
+CLONE_ESP := $(CLONE_TARGET_DIR)/esp
+# The focused and standard syscall programs have different compile-time inputs.
+# Keep their guest binaries separate all the way through include_bytes!.
+export NILIX_SHELL_TARGET := $(or $(CARGO_OUTPUT),$(CURDIR)/$(SHELL_TARGET_DIR))/guest-shell
+export NILIX_SYSCALL_TARGET := $(or $(CARGO_OUTPUT),$(CURDIR)/$(SYSCALL_TARGET_DIR))/guest-$(notdir $(SYSCALL_TARGET_DIR))
 MUSL_TARGET_DIR := kernel-target/musl
 MUSL_KERNEL := $(MUSL_TARGET_DIR)/x86_64-unknown-none/release/kernel
 # RF180-59 FIX: the feature artifact's final package/boot input is isolated too.
@@ -82,105 +107,60 @@ SYZ_FUZZER_BIN := $(SYZ_FUZZER_TARGET_DIR)/$(SYZ_FUZZER_HOST_TARGET)/release/nil
 
 all: build
 
-build:
-	@echo "=== 构建 Bootloader (UEFI) ==="
+# $(1) Cargo target directory, $(2) ESP, $(3) kernel features.
+define build_kernel
 	cd bootloader && \
 	CARGO_TARGET_DIR=../bootloader-target cargo build --release --target x86_64-unknown-uefi --features kaslr
-
-	@echo "=== 构建 Kernel (Bare Metal) ==="
 	cd kernel && \
-	CARGO_TARGET_DIR=../kernel-target RUSTFLAGS="-C link-arg=-T$(KERNEL_LD) -C link-arg=-nostdlib -C link-arg=-static -C link-arg=-pie -C relocation-model=pie -C code-model=kernel -C panic=abort -Z retpoline --cfg nilix_retpoline -Z stack-protector=strong" \
-	cargo build --release --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins --features $(KERNEL_FEATURES)
+	CARGO_TARGET_DIR="../$(1)" RUSTFLAGS="-C link-arg=-T$(KERNEL_LD) -C link-arg=-nostdlib -C link-arg=-static -C link-arg=-pie -C relocation-model=pie -C code-model=kernel -C panic=abort -Z retpoline --cfg nilix_retpoline -Z stack-protector=strong" \
+	cargo build --release --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins --features "$(3)"
+	mkdir -p "$(2)/EFI/BOOT"
+	cp bootloader-target/x86_64-unknown-uefi/release/bootloader.efi "$(2)/EFI/BOOT/BOOTX64.EFI"
+	cp "$(1)/x86_64-unknown-none/release/kernel" "$(2)/kernel.elf"
+	cmp -s "$(1)/x86_64-unknown-none/release/kernel" "$(2)/kernel.elf"
+	@readelf -h "$(2)/kernel.elf" | grep "Entry\|Type"
+endef
 
-	@echo "=== 准备 EFI ESP 目录 ==="
-	mkdir -p $(ESP_DIR)
+.PHONY: print-build-esp build-syscall-test build-clone-test run-syscall-test run-clone-test
+print-build-esp:
+	@printf '%s\n' "$(BUILD_ESP)"
 
-	@echo "复制 Bootloader 到 ESP/BOOTX64.EFI"
-	cp bootloader-target/x86_64-unknown-uefi/release/bootloader.efi $(ESP_DIR)/BOOTX64.EFI
-
-	@echo "复制 Kernel 到 ESP/kernel.elf"
-	cp kernel-target/x86_64-unknown-none/release/kernel esp/kernel.elf
+build:
+	$(call build_kernel,$(BUILD_TARGET_DIR),$(BUILD_ESP),$(KERNEL_FEATURES))
 
 	@echo "=== 验证 Retpoline ELF 覆盖率 ==="
-	python3 scripts/tools/retpoline_elf_oracle.py esp/kernel.elf
+	python3 scripts/tools/retpoline_elf_oracle.py "$(BUILD_ESP)/kernel.elf"
 
 	@echo "=== 验证 Kernel ELF 最大栈帧阈值 ==="
-	python3 scripts/tools/stack_frame_elf_oracle.py esp/kernel.elf
-
-	@echo "=== 内核信息 ==="
-	@readelf -h esp/kernel.elf | grep "Entry\|Type"
-	@echo "=== 构建完成 ==="
+	python3 scripts/tools/stack_frame_elf_oracle.py "$(BUILD_ESP)/kernel.elf"
 
 .PHONY: retpoline-check stack-frame-check
 retpoline-check:
-	python3 scripts/tools/retpoline_elf_oracle.py --self-test esp/kernel.elf
+	python3 scripts/tools/retpoline_elf_oracle.py --self-test "$(BUILD_ESP)/kernel.elf"
 
 stack-frame-check:
-	python3 scripts/tools/stack_frame_elf_oracle.py --self-test esp/kernel.elf
+	python3 scripts/tools/stack_frame_elf_oracle.py --self-test "$(BUILD_ESP)/kernel.elf"
 
 # Build with interactive shell instead of hello test
+build-shell: export NILIX_SHELL_ELF := $(NILIX_SHELL_TARGET)/x86_64-unknown-none/release/shell
 build-shell:
-	@echo "=== 构建 Shell 用户程序 ==="
 	cd userspace && \
-	cargo build --release --target-dir "$$NILIX_USERSPACE_TARGET" --bin shell --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins
-	cp "$$NILIX_USERSPACE_TARGET/x86_64-unknown-none/release/shell" kernel/src/shell.elf
-
-	@echo "=== 构建 Bootloader (UEFI) ==="
-	cd bootloader && \
-	CARGO_TARGET_DIR=../bootloader-target cargo build --release --target x86_64-unknown-uefi --features kaslr
-
-	@echo "=== 构建 Kernel (Bare Metal) with Shell ==="
-	cd kernel && \
-	CARGO_TARGET_DIR=../kernel-target RUSTFLAGS="-C link-arg=-T$(KERNEL_LD) -C link-arg=-nostdlib -C link-arg=-static -C link-arg=-pie -C relocation-model=pie -C code-model=kernel -C panic=abort -Z retpoline --cfg nilix_retpoline -Z stack-protector=strong" \
-	cargo build --release --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins --features retpoline,shell
-
-	@echo "=== 准备 EFI ESP 目录 ==="
-	mkdir -p $(ESP_DIR)
-
-	@echo "复制 Bootloader 到 ESP/BOOTX64.EFI"
-	cp bootloader-target/x86_64-unknown-uefi/release/bootloader.efi $(ESP_DIR)/BOOTX64.EFI
-
-	@echo "复制 Kernel 到 ESP/kernel.elf"
-	cp kernel-target/x86_64-unknown-none/release/kernel esp/kernel.elf
-
-	@echo "=== 内核信息 ==="
-	@readelf -h esp/kernel.elf | grep "Entry\|Type"
-	@echo "=== 构建完成（Shell模式）==="
+	cargo build --release --target-dir "$$NILIX_SHELL_TARGET" --bin shell --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins
+	$(call build_kernel,$(SHELL_TARGET_DIR),$(SHELL_ESP),retpoline$(comma)shell)
 
 # Build with syscall test program
+build-syscall-test: export NILIX_SYSCALL_TEST_ELF := $(NILIX_SYSCALL_TARGET)/x86_64-unknown-none/release/syscall_test
 build-syscall-test:
-	@echo "=== 构建 Syscall Test 用户程序 ==="
 	cd userspace && \
-	cargo build --release --target-dir "$$NILIX_USERSPACE_TARGET" --bin syscall_test --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins
-	cp "$$NILIX_USERSPACE_TARGET/x86_64-unknown-none/release/syscall_test" kernel/src/syscall_test.elf
-
-	@echo "=== 构建 Bootloader (UEFI) ==="
-	cd bootloader && \
-	CARGO_TARGET_DIR=../bootloader-target cargo build --release --target x86_64-unknown-uefi --features kaslr
-
-	@echo "=== 构建 Kernel (Bare Metal) with Syscall Test ==="
-	cd kernel && \
-	CARGO_TARGET_DIR=../kernel-target RUSTFLAGS="-C link-arg=-T$(KERNEL_LD) -C link-arg=-nostdlib -C link-arg=-static -C link-arg=-pie -C relocation-model=pie -C code-model=kernel -C panic=abort -Z retpoline --cfg nilix_retpoline -Z stack-protector=strong" \
-	cargo build --release --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins --features retpoline,syscall_test
-
-	@echo "=== 准备 EFI ESP 目录 ==="
-	mkdir -p $(ESP_DIR)
-
-	@echo "复制 Bootloader 到 ESP/BOOTX64.EFI"
-	cp bootloader-target/x86_64-unknown-uefi/release/bootloader.efi $(ESP_DIR)/BOOTX64.EFI
-
-	@echo "复制 Kernel 到 ESP/kernel.elf"
-	cp kernel-target/x86_64-unknown-none/release/kernel esp/kernel.elf
-
-	@echo "=== 内核信息 ==="
-	@readelf -h esp/kernel.elf | grep "Entry\|Type"
-	@echo "=== 构建完成（Syscall Test模式）==="
+	cargo build --release --target-dir "$$NILIX_SYSCALL_TARGET" --bin syscall_test --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins
+	$(call build_kernel,$(SYSCALL_TARGET_DIR),$(SYSCALL_ESP),retpoline$(comma)syscall_test)
 
 # Run syscall test (serial output)
+run-syscall-test: QEMU_ESP := $(SYSCALL_ESP)
 run-syscall-test: build-syscall-test
 	@echo "=== 启动内核（Syscall Test模式）==="
 	@echo "提示：按Ctrl+A然后按X退出QEMU"
-	$(QEMU) $(QEMU_COMMON) \
+	$(RUN_QEMU) $(QEMU_COMMON) \
 		-nographic
 
 # Build with musl test program
@@ -235,44 +215,23 @@ run-musl-test: QEMU_ESP := $(MUSL_ESP)
 run-musl-test: build-musl-test
 	@echo "=== 启动内核（Musl Test模式）==="
 	@echo "提示：按Ctrl+A然后按X退出QEMU"
-	$(QEMU) $(QEMU_COMMON) \
+	$(RUN_QEMU) $(QEMU_COMMON) \
 		-nographic
 
 # Build with clone test program
+build-clone-test: export NILIX_CLONE_TEST_ELF := $(CURDIR)/$(CLONE_TARGET_DIR)/clone_test.elf
 build-clone-test:
-	@echo "=== 编译 clone 测试程序 ==="
-	cd userspace && musl-gcc -static -o clone_test.elf clone_test.c
-	cp userspace/clone_test.elf kernel/src/clone_test.elf
-
-	@echo "=== 构建 Bootloader (UEFI) ==="
-	cd bootloader && \
-	CARGO_TARGET_DIR=../bootloader-target cargo build --release --target x86_64-unknown-uefi --features kaslr
-
-	@echo "=== 构建 Kernel (Bare Metal) with Clone Test ==="
-	cd kernel && \
-	CARGO_TARGET_DIR=../kernel-target RUSTFLAGS="-C link-arg=-T$(KERNEL_LD) -C link-arg=-nostdlib -C link-arg=-static -C link-arg=-pie -C relocation-model=pie -C code-model=kernel -C panic=abort -Z retpoline --cfg nilix_retpoline -Z stack-protector=strong" \
-	cargo build --release --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins --features retpoline,clone_test
-
-	@echo "=== 准备 EFI ESP 目录 ==="
-	mkdir -p $(ESP_DIR)
-
-	@echo "复制 Bootloader 到 ESP/BOOTX64.EFI"
-	cp bootloader-target/x86_64-unknown-uefi/release/bootloader.efi $(ESP_DIR)/BOOTX64.EFI
-
-	@echo "复制 Kernel 到 ESP/kernel.elf"
-	cp kernel-target/x86_64-unknown-none/release/kernel esp/kernel.elf
-
-	@echo "=== 内核信息 ==="
-	@readelf -h esp/kernel.elf | grep "Entry\|Type"
-	@echo "=== clone ELF 信息 ==="
-	@readelf -h kernel/src/clone_test.elf | grep "Entry\|Type"
-	@echo "=== 构建完成（Clone Test模式）==="
+	mkdir -p "$(CLONE_TARGET_DIR)"
+	musl-gcc -static -o "$$NILIX_CLONE_TEST_ELF" userspace/clone_test.c
+	$(call build_kernel,$(CLONE_TARGET_DIR),$(CLONE_ESP),retpoline$(comma)clone_test)
+	@readelf -h "$$NILIX_CLONE_TEST_ELF" | grep "Entry\|Type"
 
 # Run clone test (serial output)
+run-clone-test: QEMU_ESP := $(CLONE_ESP)
 run-clone-test: build-clone-test
 	@echo "=== 启动内核（Clone Test模式）==="
 	@echo "提示：按Ctrl+A然后按X退出QEMU"
-	$(QEMU) $(QEMU_COMMON) \
+	$(RUN_QEMU) $(QEMU_COMMON) \
 		-nographic
 
 # Build the bounded static-musl workload embedded by the monthly stress kernel.
@@ -307,7 +266,7 @@ build-stress: build-stress-runner
 	@readelf -h "$(STRESS_ESP)/kernel.elf" | grep "Entry\|Type"
 
 run-stress: QEMU_ESP := $(STRESS_ESP)
-run-stress: build-stress ensure-ext3-image
+run-stress: build-stress disk-ext2.img
 	@echo "=== Starting configured combined Ring-3 stress profile ==="
 	@STRESS_PROFILES=combined STRESS_PROFILE_LIMIT=1 bash scripts/gates/stress/stress_test.sh "$(STRESS_ESP)"
 
@@ -474,27 +433,27 @@ nginx-gate: build-busybox
 userspace-rootfs-gate: build
 	@echo "=== Running Nilix Hybrid Userspace FHS rootfs QEMU gate ==="
 	OVMF_PATH="$(OVMF_PATH)" python3 scripts/gates/conformance/userspace_rootfs_gate.py \
-		--esp esp
+		--esp "$(BUILD_ESP)"
 
 userspace-selfhost-tcc-gate: build
 	@echo "=== Running Nilix Self-Hosting Userspace QEMU gate (BusyBox + TCC + musl-dev + GNU Make) ==="
 	OVMF_PATH="$(OVMF_PATH)" python3 scripts/gates/conformance/userspace_rootfs_gate.py \
-		--esp esp --profile tcc
+		--esp "$(BUILD_ESP)" --profile tcc
 
 userspace-selfhost-gcc-gate: build
 	@echo "=== Running Nilix Self-Hosting Userspace QEMU gate (BusyBox + GCC 14 + Binutils + GNU Make) ==="
 	OVMF_PATH="$(OVMF_PATH)" python3 scripts/gates/conformance/userspace_rootfs_gate.py \
-		--esp esp --profile gcc
+		--esp "$(BUILD_ESP)" --profile gcc
 
 userspace-selfhost-rust-gate: build
 	@echo "=== Running Nilix Self-Hosting Userspace QEMU gate (BusyBox + GCC 14 + Rustc + Cargo) ==="
 	OVMF_PATH="$(OVMF_PATH)" python3 scripts/gates/conformance/userspace_rootfs_gate.py \
-		--esp esp --profile rust
+		--esp "$(BUILD_ESP)" --profile rust
 
 # Standalone bootable UEFI Live ISO image (`build/nilix-live-x86_64.iso`).
 iso: build
 	@echo "=== Building Nilix Bootable UEFI Live ISO ==="
-	python3 scripts/iso/build_live_iso.py --esp esp --output build/nilix-live-x86_64.iso
+	python3 scripts/iso/build_live_iso.py --esp "$(BUILD_ESP)" --output build/nilix-live-x86_64.iso
 
 NILIX_VERSION ?= 1.0.0
 
@@ -515,39 +474,39 @@ userspace-dist:
 
 edition-base: build userspace-dist
 	@echo "=== Building Nilix OS Base Edition (BusyBox + apk) ==="
-	python3 scripts/iso/build_desktop_image.py --edition base --version "$(NILIX_VERSION)" --esp esp --dist target/userspace-dist --out-dir build/edition-base
+	python3 scripts/iso/build_desktop_image.py --edition base --version "$(NILIX_VERSION)" --esp "$(BUILD_ESP)" --dist target/userspace-dist --out-dir build/edition-base
 
 edition-x11: build userspace-dist
 	@echo "=== Building Nilix OS X11 Desktop Edition (Xorg 21 + Openbox + Tint2 + XTerm) ==="
-	python3 scripts/iso/build_desktop_image.py --edition x11 --version "$(NILIX_VERSION)" --esp esp --dist target/userspace-dist --out-dir build/edition-x11
+	python3 scripts/iso/build_desktop_image.py --edition x11 --version "$(NILIX_VERSION)" --esp "$(BUILD_ESP)" --dist target/userspace-dist --out-dir build/edition-x11
 
 edition-wayland: build userspace-dist
 	@echo "=== Building Nilix OS Wayland Desktop Edition (Weston 14 + seatd + Foot) ==="
-	python3 scripts/iso/build_desktop_image.py --edition wayland --version "$(NILIX_VERSION)" --esp esp --dist target/userspace-dist --out-dir build/edition-wayland
+	python3 scripts/iso/build_desktop_image.py --edition wayland --version "$(NILIX_VERSION)" --esp "$(BUILD_ESP)" --dist target/userspace-dist --out-dir build/edition-wayland
 
 edition-glibc-base: build userspace-dist
 	@echo "=== Building Nilix OS GNU/glibc Base Edition (Debian Trixie glibc 2.41) ==="
-	python3 scripts/iso/build_glibc_image.py --edition base --version "$(NILIX_VERSION)" --userspace-dir target/userspace-dist --out-dir build/edition-glibc-base
+	python3 scripts/iso/build_glibc_image.py --edition base --version "$(NILIX_VERSION)" --efi-bin "$(BUILD_ESP)/EFI/BOOT/BOOTX64.EFI" --kernel-elf "$(BUILD_ESP)/kernel.elf" --userspace-dir target/userspace-dist --out-dir build/edition-glibc-base
 
 edition-glibc-x11: build userspace-dist
 	@echo "=== Building Nilix OS GNU/glibc X11 Desktop Edition (Debian Trixie glibc 2.41 + Xorg + GTK3) ==="
-	python3 scripts/iso/build_glibc_image.py --edition x11 --version "$(NILIX_VERSION)" --userspace-dir target/userspace-dist --out-dir build/edition-glibc-x11
+	python3 scripts/iso/build_glibc_image.py --edition x11 --version "$(NILIX_VERSION)" --efi-bin "$(BUILD_ESP)/EFI/BOOT/BOOTX64.EFI" --kernel-elf "$(BUILD_ESP)/kernel.elf" --userspace-dir target/userspace-dist --out-dir build/edition-glibc-x11
 
 edition-glibc-wayland: build userspace-dist
 	@echo "=== Building Nilix OS GNU/glibc Wayland Desktop Edition (Debian Trixie glibc 2.41 + Weston 14 + Foot) ==="
-	python3 scripts/iso/build_glibc_image.py --edition wayland --version "$(NILIX_VERSION)" --userspace-dir target/userspace-dist --out-dir build/edition-glibc-wayland
+	python3 scripts/iso/build_glibc_image.py --edition wayland --version "$(NILIX_VERSION)" --efi-bin "$(BUILD_ESP)/EFI/BOOT/BOOTX64.EFI" --kernel-elf "$(BUILD_ESP)/kernel.elf" --userspace-dir target/userspace-dist --out-dir build/edition-glibc-wayland
 
 edition-glibc-workstation: build userspace-dist
 	@echo "=== Building Nilix OS GNU/glibc Developer Workstation (Wayland + GCC/Rust/Python/Node/Go/Java) ==="
-	python3 scripts/iso/build_glibc_image.py --edition workstation --version "$(NILIX_VERSION)" --userspace-dir target/userspace-dist --out-dir build/edition-glibc-workstation
+	python3 scripts/iso/build_glibc_image.py --edition workstation --version "$(NILIX_VERSION)" --efi-bin "$(BUILD_ESP)/EFI/BOOT/BOOTX64.EFI" --kernel-elf "$(BUILD_ESP)/kernel.elf" --userspace-dir target/userspace-dist --out-dir build/edition-glibc-workstation
 
 edition-glibc-gnome: build userspace-dist
 	@echo "=== Building Nilix OS GNU/glibc GNOME Shell 48 Workstation (Mutter + OpenGL ES 3.2 + D-Bus) ==="
-	python3 scripts/iso/build_glibc_image.py --edition gnome --version "$(NILIX_VERSION)" --userspace-dir target/userspace-dist --out-dir build/edition-glibc-gnome
+	python3 scripts/iso/build_glibc_image.py --edition gnome --version "$(NILIX_VERSION)" --efi-bin "$(BUILD_ESP)/EFI/BOOT/BOOTX64.EFI" --kernel-elf "$(BUILD_ESP)/kernel.elf" --userspace-dir target/userspace-dist --out-dir build/edition-glibc-gnome
 
 edition-glibc-kde: build userspace-dist
 	@echo "=== Building Nilix OS GNU/glibc KDE Plasma 6 Desktop (KWin Wayland + Plasma + Konsole) ==="
-	python3 scripts/iso/build_glibc_image.py --edition kde --version "$(NILIX_VERSION)" --userspace-dir target/userspace-dist --out-dir build/edition-glibc-kde
+	python3 scripts/iso/build_glibc_image.py --edition kde --version "$(NILIX_VERSION)" --efi-bin "$(BUILD_ESP)/EFI/BOOT/BOOTX64.EFI" --kernel-elf "$(BUILD_ESP)/kernel.elf" --userspace-dir target/userspace-dist --out-dir build/edition-glibc-kde
 
 editions-all: edition-glibc-base edition-glibc-x11 edition-glibc-wayland edition-glibc-workstation edition-glibc-gnome edition-glibc-kde
 
@@ -610,22 +569,22 @@ run-desktop-glibc-kde: edition-glibc-kde
 # standalone UEFI ESP / virtual-FAT bundle, and FHS rootfs tarball.
 release-images: build
 	@echo "=== Building Nilix Multi-Format Release Images ==="
-	python3 scripts/iso/build_release_images.py --esp esp --out-dir dist
+	python3 scripts/iso/build_release_images.py --esp "$(BUILD_ESP)" --out-dir dist
 
 # End-to-end UEFI El Torito CD-ROM Live ISO QEMU boot gate.
 iso-live-gate: build
 	@echo "=== Running Nilix UEFI Live ISO QEMU boot gate ==="
-	OVMF_PATH="$(OVMF_PATH)" python3 scripts/gates/conformance/iso_live_gate.py --esp esp
+	OVMF_PATH="$(OVMF_PATH)" python3 scripts/gates/conformance/iso_live_gate.py --esp "$(BUILD_ESP)"
 
 # End-to-end Live ISO -> Blank Disk UEFI GPT/FAT32/Ext2 Install -> Cold Reboot QEMU gate.
 iso-install-gate: build
 	@echo "=== Running Nilix Live ISO -> Disk Install -> Cold Reboot QEMU gate ==="
-	OVMF_PATH="$(OVMF_PATH)" python3 scripts/gates/conformance/iso_install_gate.py --esp esp
+	OVMF_PATH="$(OVMF_PATH)" python3 scripts/gates/conformance/iso_install_gate.py --esp "$(BUILD_ESP)"
 
 # End-to-end CD-ROM AHCI ATAPI (/dev/sr0) -> ISO9660 -> Loop SquashFS -> OverlayFS QEMU gate.
 iso-cdrom-gate: build
 	@echo "=== Running Nilix CD-ROM ISO9660 -> SquashFS + OverlayFS QEMU gate ==="
-	OVMF_PATH="$(OVMF_PATH)" python3 scripts/gates/conformance/iso_cdrom_gate.py --esp esp
+	OVMF_PATH="$(OVMF_PATH)" python3 scripts/gates/conformance/iso_cdrom_gate.py --esp "$(BUILD_ESP)"
 
 # P0 Bootloader Schema v2, 16-entry menu, SHA-256 verification & fail-safe rollback QEMU/OVMF gate.
 boot-rollback-gate:
@@ -695,7 +654,7 @@ run-fuzz-runner: QEMU_ESP := $(KCOV_ESP)
 run-fuzz-runner: build-fuzz-runner
 	@echo "=== 启动内核（KCOV Fuzz Runner模式）==="
 	@echo "提示：按Ctrl+A然后按X退出QEMU"
-	$(QEMU) $(QEMU_COMMON) \
+	$(RUN_QEMU) $(QEMU_COMMON) \
 		-nographic
 
 # === Phase 7: Syzkaller-Style Coverage-Guided Fuzzing ===
@@ -776,8 +735,9 @@ musl-check test-comprehensive: export MUSL_CHECK_CPU_PROFILE := $(QEMU_CPU_PROFI
 # 使用默认的i440FX机器类型，其PCI内存布局将BAR放在4GB以下
 # (q35会将某些BAR放在高于4GB的地址，超出bootloader的identity mapping范围)
 # R39-8 FIX: Add CPU model with SMEP/SMAP/UMIP/RDRAND support
+RUN_QEMU = bash scripts/tools/run_qemu.sh "$(QEMU_ESP)" $(QEMU)
+RUN_BLOCK_QEMU = bash scripts/tools/run_qemu.sh "$(QEMU_ESP)" --block $(QEMU)
 QEMU_COMMON = -bios $(OVMF_PATH) \
-	-drive "format=raw,file=fat:rw:$$(sh scripts/tools/esp_run_copy.sh $(QEMU_ESP))" \
 	-m 256M \
 	-vga std \
 	-no-reboot -no-shutdown \
@@ -790,12 +750,10 @@ VIRTIO_BLK_TRANSPORT ?= pci
 VIRTIO_MMIO_ADDR = 0x10001000
 
 # PCI transport: 标准x86 QEMU配置
-QEMU_BLK_PCI = -drive if=none,file=disk-ext2.img,format=raw,id=vdisk0,cache=writeback,discard=unmap \
-	-device virtio-blk-pci,drive=vdisk0
+QEMU_BLK_PCI = -device virtio-blk-pci,drive=vdisk0
 
 # MMIO transport: 用于非PCI平台或特殊配置
-QEMU_BLK_MMIO = -drive if=none,file=disk-ext2.img,format=raw,id=vdisk0,cache=writeback,discard=unmap \
-	-device virtio-blk-device,drive=vdisk0
+QEMU_BLK_MMIO = -device virtio-blk-device,drive=vdisk0
 
 ifeq ($(VIRTIO_BLK_TRANSPORT),mmio)
 QEMU_BLK = $(QEMU_BLK_MMIO)
@@ -882,36 +840,35 @@ ensure-ext3-image: disk-ext2.img
 run: build
 	@echo "=== 启动内核（图形窗口模式）==="
 	@echo "提示：使用Ctrl+Alt+G释放鼠标，Ctrl+Alt+2切换到QEMU监视器"
-	$(QEMU) $(QEMU_COMMON) $(QEMU_NET)
+	$(RUN_QEMU) $(QEMU_COMMON) $(QEMU_NET)
 
 # 串口输出模式 - 通过串口查看内核输出
 run-serial: build
 	@echo "=== 启动内核（串口输出模式）==="
 	@echo "提示：按Ctrl+A然后按X退出QEMU"
-	$(QEMU) $(QEMU_COMMON) $(QEMU_NET) \
+	$(RUN_QEMU) $(QEMU_COMMON) $(QEMU_NET) \
 		-nographic
 
 # virtio-blk 图形模式 - 附加ext2磁盘镜像
-run-blk: build ensure-ext3-image
+run-blk: build
 	@echo "=== 启动内核（virtio-blk 图形模式）==="
-	@echo "磁盘: disk-ext2.img (64MB Ext3/JBD2)"
 	@echo "提示：使用Ctrl+Alt+G释放鼠标，Ctrl+Alt+2切换到QEMU监视器"
-	$(QEMU) $(QEMU_COMMON) $(QEMU_BLK) $(QEMU_NET)
+	$(RUN_BLOCK_QEMU) $(QEMU_COMMON) $(QEMU_BLK) $(QEMU_NET)
 
 # virtio-blk 串口模式 - 便于查看挂载日志
-run-blk-serial: build ensure-ext3-image
+run-blk-serial: build
 	@echo "=== 启动内核（virtio-blk 串口模式）==="
-	@echo "磁盘: disk-ext2.img (64MB Ext3/JBD2)"
 	@echo "提示：按Ctrl+A然后按X退出QEMU"
-	$(QEMU) $(QEMU_COMMON) $(QEMU_BLK) $(QEMU_NET) \
+	$(RUN_BLOCK_QEMU) $(QEMU_COMMON) $(QEMU_BLK) $(QEMU_NET) \
 		-nographic
 
 # Shell模式 - 运行交互式Shell（串口输出）
+run-shell run-shell-gui: QEMU_ESP := $(SHELL_ESP)
 run-shell: build-shell
 	@echo "=== 启动内核（Shell串口模式）==="
 	@echo "提示：这是一个交互式Shell，输入 help 查看可用命令"
 	@echo "提示：按Ctrl+A然后按X退出QEMU"
-	$(QEMU) $(QEMU_COMMON) \
+	$(RUN_QEMU) $(QEMU_COMMON) \
 		-nographic
 
 # Shell图形模式 - 运行交互式Shell（VGA窗口 + PS/2键盘）
@@ -919,13 +876,13 @@ run-shell-gui: build-shell
 	@echo "=== 启动内核（Shell图形模式）==="
 	@echo "提示：这是一个交互式Shell，输入 help 查看可用命令"
 	@echo "提示：使用Ctrl+Alt+G释放鼠标，Ctrl+Alt+2切换到QEMU监视器"
-	$(QEMU) $(QEMU_COMMON)
+	$(RUN_QEMU) $(QEMU_COMMON)
 
 # 调试模式 - 显示详细的CPU状态和中断信息
 run-debug: build
 	@echo "=== 启动内核（调试模式）==="
 	@echo "提示：查看详细的CPU状态、中断和内存访问信息"
-	$(QEMU) $(QEMU_COMMON) \
+	$(RUN_QEMU) $(QEMU_COMMON) \
 		-nographic \
 		-serial mon:stdio \
 		-d int,cpu_reset \
@@ -935,7 +892,7 @@ run-debug: build
 run-verbose: build
 	@echo "=== 启动内核（详细调试模式）==="
 	@echo "提示：所有调试信息将记录到qemu-verbose.log"
-	$(QEMU) $(QEMU_COMMON) \
+	$(RUN_QEMU) $(QEMU_COMMON) \
 		-nographic \
 		-d int,cpu,mmu,guest_errors \
 		-D qemu-verbose.log
@@ -943,9 +900,9 @@ run-verbose: build
 # GDB调试模式 - 等待GDB连接
 debug: build
 	@echo "=== 启动内核（GDB调试模式）==="
-	@echo "在另一个终端运行: gdb esp/kernel.elf"
+	@echo "在另一个终端运行: gdb $(BUILD_ESP)/kernel.elf"
 	@echo "然后在GDB中执行: target remote :1234"
-	$(QEMU) $(QEMU_COMMON) \
+	$(RUN_QEMU) $(QEMU_COMMON) \
 		-nographic \
 		-s -S
 
@@ -953,7 +910,7 @@ debug: build
 run-both: build
 	@echo "=== 启动内核（图形+串口模式）==="
 	@echo "提示：VGA输出在图形窗口，串口输出在终端"
-	$(QEMU) $(QEMU_COMMON) \
+	$(RUN_QEMU) $(QEMU_COMMON) \
 		-serial stdio
 
 # Runtime suite gate (P1-C VT-2 / Gate #4) — exit code reflects REAL suite health.
@@ -962,20 +919,20 @@ run-both: build
 # via scripts/gates/boot/kernel_test.sh (exit 0 PASS / 1 FAILED / 2 NOT-RUN).
 test: build
 	@echo "=== 启动内核（运行时测试套件门禁）==="
-	@OVMF_PATH="$(OVMF_PATH)" bash scripts/gates/boot/kernel_test.sh esp
+	@OVMF_PATH="$(OVMF_PATH)" bash scripts/gates/boot/kernel_test.sh "$(BUILD_ESP)"
 
 # ST-K2-MREMAP / ST-K2-P2 ring-3 memory oracle. Boots the `syscall_test` guest
 # (built by `build-syscall-test`) and checks the Ring-3 verdict for the
 # anonymous-resize and shared-anonymous legs. Separate from `test` because that
-# workload demand-faults by design, which `kernel_test.sh` bans outright.
+# workload deliberately faults user pages and requires the MM fault policy.
 .PHONY: test-shared-final-owner
 test-shared-final-owner:
 	NILIX_ST_K2_FINAL_OWNER_FOCUSED=1 $(MAKE) build-syscall-test
-	@OVMF_PATH="$(OVMF_PATH)" bash scripts/gates/boot/shared_final_owner.sh esp
+	@OVMF_PATH="$(OVMF_PATH)" bash scripts/gates/boot/shared_final_owner.sh "$(SYSCALL_FOCUSED_TARGET)/esp"
 
 test-ring3-mm: build-syscall-test
 	@echo "=== Running Ring-3 memory-management oracle ==="
-	@OVMF_PATH="$(OVMF_PATH)" bash scripts/gates/boot/ring3_mm_oracle.sh esp
+	@OVMF_PATH="$(OVMF_PATH)" bash scripts/gates/boot/ring3_mm_oracle.sh "$(SYSCALL_ESP)"
 
 # STRICT-Q strict runtime gates. ZERO_OS_STRICT_TESTS=1 makes gate_log.py
 # turn a qualified result (warnings, deferred tests or skips) into a failure,
@@ -983,11 +940,11 @@ test-ring3-mm: build-syscall-test
 # strict scope lands (#64); `make test` keeps the qualified verdict.
 test-strict: build
 	@echo "=== Running strict runtime gate (1 CPU) ==="
-	@OVMF_PATH="$(OVMF_PATH)" ZERO_OS_STRICT_TESTS=1 bash scripts/gates/boot/kernel_test.sh esp
+	@OVMF_PATH="$(OVMF_PATH)" ZERO_OS_STRICT_TESTS=1 bash scripts/gates/boot/kernel_test.sh "$(BUILD_ESP)"
 
 test-strict-smp4: build
 	@echo "=== Running strict runtime gate (4 CPUs) ==="
-	@OVMF_PATH="$(OVMF_PATH)" ZERO_OS_STRICT_TESTS=1 KERNEL_TEST_CPUS=4 bash scripts/gates/boot/kernel_test.sh esp
+	@OVMF_PATH="$(OVMF_PATH)" ZERO_OS_STRICT_TESTS=1 KERNEL_TEST_CPUS=4 bash scripts/gates/boot/kernel_test.sh "$(BUILD_ESP)"
 
 # R180-6 production filesystem gate: attach the reproducibly journaled image
 # so the mounted-image probe exercises real JBD2 transactions.
@@ -1003,7 +960,7 @@ test_dir=$$(mktemp -d "$(CURDIR)/.r180-ext3-test.XXXXXX") || exit 1; \
 	trap 'rm -f "$$test_image"; rmdir "$$test_dir"' 0; \
 	trap 'exit 129' 1; trap 'exit 130' 2; trap 'exit 131' 3; trap 'exit 143' 15; \
 	$(ENSURE_EXT3_MAKE) -C "$$test_dir" -f "$(CURDIR)/Makefile" ensure-ext3-image || exit 1; \
-	OVMF_PATH="$(OVMF_PATH)" KERNEL_TEST_DISK="$$test_image" bash scripts/gates/boot/kernel_test.sh esp
+	OVMF_PATH="$(OVMF_PATH)" KERNEL_TEST_DISK="$$test_image" bash scripts/gates/boot/kernel_test.sh "$(BUILD_ESP)"
 endef
 
 test-ext3: build
@@ -1014,7 +971,7 @@ test-ext3: build
 # and asserts the kernel reaches userspace with zero NX-violation #PF. See
 # scripts/gates/boot/boot_check.sh and the D1-BOOT-NX-KASLR-LAYOUT process lesson.
 boot-check: build
-	@OVMF_PATH="$(OVMF_PATH)" bash scripts/gates/boot/boot_check.sh esp
+	@OVMF_PATH="$(OVMF_PATH)" bash scripts/gates/boot/boot_check.sh "$(BUILD_ESP)"
 
 # M0 conformance gate (item 3): prove a REAL static-musl binary runs end-to-end
 # (crt+auxv -> musl stdio printf/writev -> clean exit). Exit code reflects real
@@ -1029,30 +986,28 @@ musl-check: build-musl-test
 # 2-core test validates basic SMP operation, 4-core validates scaling.
 test-smp: build
 	@echo "=== Running 2-Core SMP Stress Test ==="
-	@OVMF_PATH="$(OVMF_PATH)" bash scripts/gates/boot/smp_test.sh esp
+	@OVMF_PATH="$(OVMF_PATH)" bash scripts/gates/boot/smp_test.sh "$(BUILD_ESP)"
 
 test-smp-4core: build
 	@echo "=== Running 4-Core SMP Stress Test ==="
-	@OVMF_PATH="$(OVMF_PATH)" bash scripts/gates/boot/smp_test_4core.sh esp
+	@OVMF_PATH="$(OVMF_PATH)" bash scripts/gates/boot/smp_test_4core.sh "$(BUILD_ESP)"
 
 # SMP测试模式 - 启用多核支持
 # 使用 -smp 指定CPU数量（默认2个）
 # ACPI MADT表会自动生成，使内核能够发现多核
 SMP_CPUS ?= 2
-run-smp: build ensure-ext3-image
+run-smp: build
 	@echo "=== 启动内核（SMP模式 - $(SMP_CPUS)核）==="
-	@echo "磁盘: disk-ext2.img (64MB Ext3/JBD2)"
 	@echo "提示：按Ctrl+A然后按X退出QEMU"
-	$(QEMU) $(QEMU_COMMON) $(QEMU_BLK) $(QEMU_NET) \
+	$(RUN_BLOCK_QEMU) $(QEMU_COMMON) $(QEMU_BLK) $(QEMU_NET) \
 		-smp cpus=$(SMP_CPUS) \
 		-nographic
 
 # SMP调试模式 - 详细的APIC/IPI日志
-run-smp-debug: build ensure-ext3-image
+run-smp-debug: build
 	@echo "=== 启动内核（SMP调试模式 - $(SMP_CPUS)核）==="
-	@echo "磁盘: disk-ext2.img (64MB Ext3/JBD2)"
 	@echo "提示：中断日志记录到 qemu-smp.log"
-	$(QEMU) $(QEMU_COMMON) $(QEMU_BLK) $(QEMU_NET) \
+	$(RUN_BLOCK_QEMU) $(QEMU_COMMON) $(QEMU_BLK) $(QEMU_NET) \
 		-smp cpus=$(SMP_CPUS) \
 		-nographic \
 		-d int,cpu_reset \
@@ -1293,12 +1248,12 @@ stress-test-selftest:
 	@bash scripts/tests/stress_test_test.sh
 
 # Stress test suite - catches resource leaks and stability issues
-stress-test: build-stress ensure-ext3-image
+stress-test: build-stress disk-ext2.img
 	@echo "=== Running Stress Test Suite ==="
 	@bash scripts/tests/stress_test_test.sh
 	@STRESS_DURATION=900 STRESS_CPUS=4 bash scripts/gates/stress/stress_test.sh "$(STRESS_ESP)"
 
-stress-test-extended: build-stress ensure-ext3-image
+stress-test-extended: build-stress disk-ext2.img
 	@echo "=== Running Extended Stress Test Suite ==="
 	@bash scripts/tests/stress_test_test.sh
 	@STRESS_DURATION=900 STRESS_CPUS=4 bash scripts/gates/stress/stress_test.sh "$(STRESS_ESP)"
@@ -1315,6 +1270,7 @@ test-megatest: build
 	@echo "=== Running Nilix OS KVM Megatest & Regression Gate ($(MEGATEST_SUITES)) ==="
 	@test -x target/userspace-dist/sbin/nilix-init || bash userspace/system/build-musl.sh target/userspace-dist
 	@python3 scripts/gates/conformance/megatest_gate.py \
+		--kernel-elf "$(BUILD_ESP)/kernel.elf" --efi-bin "$(BUILD_ESP)/EFI/BOOT/BOOTX64.EFI" \
 		--suites "$(MEGATEST_SUITES)" \
 		$(MEGATEST_ARGS)
 
@@ -1349,42 +1305,40 @@ test-security-mitigations:
 		--input-manifest "$(MITIGATION_INPUT_MANIFEST)" --revision "$(MITIGATION_REVISION)" \
 		--build-command-json "$(MITIGATION_BUILD_JSON)" --artifacts "$(MITIGATION_ARTIFACTS)"
 
-# Melting test - sustained maximum load (real hardware only)
+# Reserved for an instrumented hardware workload. Never report a placeholder pass.
 test-melting:
-	@echo "=== Running Melting Test Suite ==="
-	@echo "WARNING: Melting tests should be run on real hardware"
-	@MELT_DURATION=900 bash scripts/gates/performance/melting_test.sh
+	@bash scripts/gates/performance/melting_test.sh --non-interactive
 
 # Extended SMP validation - 8-core and 16-core stress
 test-smp-extended: build
 	@echo "=== Running Extended SMP Test Suite ==="
-	@bash scripts/gates/boot/extended_smp_test.sh esp
+	@bash scripts/gates/boot/extended_smp_test.sh "$(BUILD_ESP)"
 
 # Independent 32-vCPU functional check; window mode retains the full soak.
 test-smp-32core: build
-	@EXTENDED_SMP_CPUS=32 bash scripts/gates/boot/extended_smp_test.sh esp
+	@EXTENDED_SMP_CPUS=32 bash scripts/gates/boot/extended_smp_test.sh "$(BUILD_ESP)"
 
 # Comprehensive test suite - all test categories
 test-comprehensive: build build-musl-test build-stress
 	@echo "=== Running Comprehensive Test Suite ==="
 	@echo ""
 	@echo "1. Boot health check..."
-	@bash scripts/gates/boot/boot_check.sh esp || exit 1
+	@bash scripts/gates/boot/boot_check.sh "$(BUILD_ESP)" || exit 1
 	@echo ""
 	@echo "2. Runtime test suite..."
-	@bash scripts/gates/boot/kernel_test.sh esp || exit 1
+	@bash scripts/gates/boot/kernel_test.sh "$(BUILD_ESP)" || exit 1
 	@echo ""
 	@echo "3. Musl conformance..."
 	@bash scripts/gates/boot/musl_check.sh "$(MUSL_ESP)" || exit 1
 	@echo ""
 	@echo "4. SMP 2-core validation..."
-	@bash scripts/gates/boot/smp_test.sh esp || exit 1
+	@bash scripts/gates/boot/smp_test.sh "$(BUILD_ESP)" || exit 1
 	@echo ""
 	@echo "5. SMP 4-core validation..."
-	@bash scripts/gates/boot/smp_test_4core.sh esp || exit 1
+	@bash scripts/gates/boot/smp_test_4core.sh "$(BUILD_ESP)" || exit 1
 	@echo ""
 	@echo "6. Extended SMP validation..."
-	@bash scripts/gates/boot/extended_smp_test.sh esp || exit 1
+	@bash scripts/gates/boot/extended_smp_test.sh "$(BUILD_ESP)" || exit 1
 	@echo ""
 	@comp_dir=$$(mktemp -d "$(CURDIR)/.r180-comprehensive-disk.XXXXXX") || exit 1; \
 	base_image="$$comp_dir/disk-ext2.img"; \
@@ -1394,7 +1348,7 @@ test-comprehensive: build build-musl-test build-stress
 	$(ENSURE_EXT3_MAKE) -C "$$comp_dir" -f "$(CURDIR)/Makefile" ensure-ext3-image || exit 1; \
 	cp "$$base_image" "$$ext3_image" || exit 1; \
 	echo "7. Ext3/JBD2 production gate..."; \
-	OVMF_PATH="$(OVMF_PATH)" KERNEL_TEST_DISK="$$ext3_image" bash scripts/gates/boot/kernel_test.sh esp || exit 1; \
+	OVMF_PATH="$(OVMF_PATH)" KERNEL_TEST_DISK="$$ext3_image" bash scripts/gates/boot/kernel_test.sh "$(BUILD_ESP)" || exit 1; \
 	echo ""; \
 	echo "8. Stress test suite..."; \
 	bash scripts/tests/stress_test_test.sh || exit 1; \
@@ -1408,8 +1362,8 @@ test-comprehensive: build build-musl-test build-stress
 # Quick smoke test - essential gates only
 test-quick: build
 	@echo "=== Running Quick Smoke Test ==="
-	@bash scripts/gates/boot/boot_check.sh esp || exit 1
-	@bash scripts/gates/boot/kernel_test.sh esp || exit 1
+	@bash scripts/gates/boot/boot_check.sh "$(BUILD_ESP)" || exit 1
+	@bash scripts/gates/boot/kernel_test.sh "$(BUILD_ESP)" || exit 1
 	@echo "=== ✅ Quick Smoke Test PASSED ==="
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -1486,7 +1440,7 @@ afl-fuzz: build afl-seeds
 	@echo "    See docs/fuzz/AFL_STATUS.md for alternatives (userspace wrappers or libFuzzer)."
 	@echo ""
 	chmod +x scripts/fuzz/afl_fuzz.sh
-	./scripts/fuzz/afl_fuzz.sh --kernel kernel-target/x86_64-unknown-none/release/kernel
+	./scripts/fuzz/afl_fuzz.sh --kernel $(BUILD_TARGET_DIR)/x86_64-unknown-none/release/kernel
 
 afl-fuzz-parallel: build afl-seeds
 	@echo "=== 运行AFL++并行模糊测试 ==="
@@ -1495,7 +1449,7 @@ afl-fuzz-parallel: build afl-seeds
 	@echo ""
 	chmod +x scripts/fuzz/afl_parallel.sh
 	./scripts/fuzz/afl_parallel.sh \
-		--kernel kernel-target/x86_64-unknown-none/release/kernel \
+		--kernel $(BUILD_TARGET_DIR)/x86_64-unknown-none/release/kernel \
 		--instances $(INSTANCES)
 
 afl-triage:
@@ -1611,7 +1565,7 @@ run-kcov: QEMU_ESP := $(KCOV_ESP)
 run-kcov: build-kcov
 	@echo "=== 启动内核（KCOV模式）==="
 	@echo "提示：按Ctrl+A然后按X退出QEMU"
-	$(QEMU) $(QEMU_COMMON) \
+	$(RUN_QEMU) $(QEMU_COMMON) \
 		-nographic
 
 # Boot QEMU and validate the deterministic guest executor markers.
@@ -1661,7 +1615,7 @@ run-syz-kcov: QEMU_ESP := $(SYZ_ESP)
 run-syz-kcov: build-syz-kcov
 	@echo "=== 启动内核（syz executor 模式）==="
 	@echo "提示：按Ctrl+A然后按X退出QEMU"
-	$(QEMU) $(QEMU_COMMON) \
+	$(RUN_QEMU) $(QEMU_COMMON) \
 		-nographic
 
 

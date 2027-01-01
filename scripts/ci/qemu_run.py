@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -140,6 +141,23 @@ def request_quit(path: str, deadline: float) -> None:
                     raise TimeoutError("QMP quit response timed out")
 
 
+@contextmanager
+def qmp_endpoint(parent: Path):
+    """Keep the socket below the run directory even for deep artifact paths."""
+    with tempfile.TemporaryDirectory(prefix="nilix-qmp-", dir=parent) as control:
+        path = str(Path(control) / "qmp")
+        if len(os.fsencode(path)) <= 107 and "," not in path:
+            yield path
+            return
+        # Linux sockaddr_un is bounded and QEMU treats commas as separators.
+        # A directory fd keeps the same private socket reachable by both peers.
+        fd = os.open(control, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            yield f"/proc/{os.getpid()}/fd/{fd}/qmp"
+        finally:
+            os.close(fd)
+
+
 def run(args: argparse.Namespace) -> int:
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     if not command or "-qmp" in command:
@@ -160,10 +178,7 @@ def run(args: argparse.Namespace) -> int:
     for signum in (signal.SIGHUP, signal.SIGINT, signal.SIGQUIT, signal.SIGTERM):
         previous_handlers[signum] = signal.signal(signum, cancelled)
     try:
-        # A short private pathname also works when artifact directories exceed
-        # the Unix socket path limit. The socket is never network-accessible.
-        with tempfile.TemporaryDirectory(prefix="nilix-qmp-", dir="/tmp") as control:
-            endpoint = str(Path(control) / "qmp")
+        with qmp_endpoint(args.serial.parent) as endpoint:
             if args.trace_policy == "phased":
                 phase = TracePhase(endpoint, args.serial, args.intlog, args.trace_cpus)
             for path in (args.serial, args.qemu_stderr):

@@ -35,6 +35,13 @@ SERIAL_FATAL = re.compile(
     r"\[(?:PF ENTRY|PAGE FAULT|DOUBLE FAULT|GPF|#UD|FATAL)\]|\btriple fault\b",
     re.IGNORECASE,
 )
+# The Ring-3 MM fixture deliberately takes guard-page faults. Match only
+# complete kernel records with the x86 USER bit set and no reserved-bit fault.
+# A kernel fault, a malformed record or a second marker stays fatal.
+USER_PAGE_FAULT = re.compile(
+    r"^\[PF ENTRY\] (?:CR2=0x[0-9a-f]{16} )?err=0x0{14}[01][4567]\r?$",
+    re.MULTILINE,
+)
 INTERRUPT_FATAL = re.compile(
     r"^\s*[0-9]+: v=(?:06|08|0d|0e) .*cpl=0 "
     r"IP=0008:(?:ffffffff[0-9a-f]{8}|0000000000008[0-9a-f]{3})|"
@@ -237,6 +244,7 @@ def evaluate(
     qemu_status: int,
     *,
     require_iommu: bool = False,
+    allow_user_page_faults: bool = False,
     strict: bool = False,
     termination_mode: str = "window",
     termination_receipt: dict | None = None,
@@ -271,7 +279,8 @@ def evaluate(
         warning_markers += 1
     skipped_markers = sum(bool(SKIPPED.search(line)) for line in diagnostic_lines)
 
-    if SERIAL_FATAL.search(serial) or SERIAL_FATAL.search(qemu_stderr):
+    fault_log = USER_PAGE_FAULT.sub("", serial) if allow_user_page_faults else serial
+    if SERIAL_FATAL.search(fault_log) or SERIAL_FATAL.search(qemu_stderr):
         failures.append("fatal serial/QEMU marker (including markers after completion)")
     if INTERRUPT_FATAL.search(interrupts):
         failures.append("NX, reset or fatal kernel/AP-trampoline exception in interrupt log")
@@ -385,6 +394,33 @@ INTERRUPT_FATAL_BYTES = re.compile(
 INTERRUPT_FATAL_NEEDLES = (b"v=06 ", b"v=08 ", b"v=0d ", b"v=0e ", b"cpu_reset", b"triple fault")
 
 
+def check_kcov_interrupt_trace(path: Path) -> None:
+    """Require a complete, single-vCPU QEMU -d int,cpu_reset trace.
+
+    QEMU may reset the BSP twice on startup. Only canonical CPU 0 resets
+    before the first interrupt are startup events. Any later reset is fatal.
+    """
+    if not path.is_file() or not path.stat().st_mode & 0o444:
+        raise ValueError("missing or unreadable interrupt trace")
+    reset_count = 0
+    saw_interrupt = False
+    vector = re.compile(rb"^\s*\d+: v=[0-9a-f]{2} e=[0-9a-f]{4}\b", re.IGNORECASE)
+    with path.open("rb") as stream:
+        for number, line in enumerate(stream, start=1):
+            if not line.endswith(b"\n") or b"\x00" in line:
+                raise ValueError(f"incomplete interrupt trace at line {number}")
+            if INTERRUPT_FATAL_BYTES.search(line):
+                raise ValueError(f"fatal QEMU interrupt at line {number}")
+            if b"cpu reset" in line.lower():
+                reset_count += 1
+                if saw_interrupt or reset_count > 2 or line.rstrip(b"\r\n") != b"CPU Reset (CPU 0)":
+                    raise ValueError(f"unexpected CPU reset at line {number}")
+            if vector.match(line):
+                saw_interrupt = True
+    if not saw_interrupt:
+        raise ValueError("interrupt trace contains no QEMU interrupt records")
+
+
 ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 
 
@@ -491,6 +527,7 @@ def main() -> int:
     parser.add_argument("--termination-mode", choices=("window", "completion"), default="window")
     parser.add_argument("--termination-receipt", type=Path)
     parser.add_argument("--require-iommu", action="store_true")
+    parser.add_argument("--allow-user-page-faults", action="store_true")
     parser.add_argument("--strict", action="store_true", default=os.environ.get("ZERO_OS_STRICT_TESTS") == "1")
     parser.add_argument("--json-output", type=Path)
     parser.add_argument("--trace-policy", choices=POLICIES)
@@ -517,6 +554,7 @@ def main() -> int:
         except (AttributeError, OSError, ValueError) as error:
             missing.append(f"cannot read termination receipt: {error}")
     result = evaluate(*contents, arguments.qemu_status, require_iommu=arguments.require_iommu,
+                      allow_user_page_faults=arguments.allow_user_page_faults,
                       strict=arguments.strict, termination_mode=arguments.termination_mode,
                       termination_receipt=receipt)
     if missing:

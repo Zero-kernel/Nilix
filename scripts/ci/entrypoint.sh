@@ -96,18 +96,11 @@ extended_smp() {
     # fit the 120-minute job budget; keep every first result and leave time for
     # build, log analysis and upload.
     check smp-8-16 --allow-qualified -- bash scripts/gates/boot/extended_smp_test.sh esp
-    # PR86-1 runs after the runtime lane so its focused rebuild cannot replace
-    # the normal image used above. Keep a private copy for the focused guest,
-    # then restore the normal image before any later gate in the combined
-    # `extended` group. Completion mode stops at the verdict.
+    # The focused guest has its own Cargo targets and packaged ESP.
     gate final-owner-build -- env NILIX_ST_K2_FINAL_OWNER_FOCUSED=1 NILIX_ST_K2_FINAL_OWNER_ITERS=200 \
         make build-syscall-test
-    focused_esp="$(mktemp -d "$out/focused-esp.XXXXXX")" || exit 2
-    cp -a esp/. "$focused_esp/" || exit 2
     check final-owner-16 --allow-qualified -- env KERNEL_TEST_CPUS=16 KERNEL_TEST_TIMEOUT=2700 \
-        NILIX_ST_K2_FINAL_OWNER_ITERS=200 bash scripts/gates/boot/shared_final_owner.sh "$focused_esp"
-    rm -rf -- "$focused_esp"
-    gate restore-build -- make build
+        NILIX_ST_K2_FINAL_OWNER_ITERS=200 bash scripts/gates/boot/shared_final_owner.sh kernel-target/syscall-focused/esp
 }
 smp_32() {
     # Preserve the first 32-vCPU result; a stalled probe must not repeat a
@@ -116,10 +109,11 @@ smp_32() {
 }
 extended_ext3() {
     check_guest ext3 --allow-qualified -- bash -c '
-        make ensure-ext3-image || exit
-        image=$(mktemp "$PWD/.ci-ext3.XXXXXX") || exit
-        trap '\''rm -f -- "$image"'\'' EXIT
-        cp disk-ext2.img "$image" || exit
+        work=$(mktemp -d "$PWD/.ci-ext3.XXXXXXXX") || exit
+        trap '\''rm -rf -- "$work"'\'' EXIT
+        image="$work/disk-ext2.img"
+        cp --reflink=auto disk-ext2.img "$image" || exit
+        make -C "$work" -f "$PWD/Makefile" ensure-ext3-image || exit
         KERNEL_TEST_DISK="$image" bash scripts/gates/boot/kernel_test.sh esp
     '
 }
@@ -154,6 +148,9 @@ case "$group" in
         ;;
     tools)
         check crypto-reference -- python3 scripts/tools/crypto_validation.py --output "$out/crypto-reference.json"
+        check fuzz-executor-check -- cargo check --locked -p fuzz_executor --all-targets
+        check fuzz-executor-tests -- cargo test --locked -p fuzz_executor --all-targets
+        check fuzz-executor-fmt -- cargo fmt -p fuzz_executor --check
         check fuzzer-tests -- cargo test --locked --manifest-path userspace/fuzzer/Cargo.toml --all-targets --target x86_64-unknown-linux-gnu
         check fuzzer-clippy -- cargo clippy --locked --manifest-path userspace/fuzzer/Cargo.toml --all-targets --target x86_64-unknown-linux-gnu -- -D warnings
         check concurrency-models -- python3 scripts/tools/fuzz_coverage.py --models --output "$out/concurrency-models.json"

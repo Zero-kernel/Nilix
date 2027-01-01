@@ -7,7 +7,23 @@ import json
 import os
 from pathlib import Path
 import re
+import sys
 import xml.etree.ElementTree as ET
+
+
+# The aggregate job uses python -I and a trusted checkout. Load the registry
+# next to this script even when the script directory is absent from sys.path.
+if __package__:
+    from .select_jobs import ALL_JOBS, ALWAYS
+else:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from select_jobs import ALL_JOBS, ALWAYS
+
+EXPECTED_JOBS = {
+    'ci': frozenset(('changes', *ALL_JOBS)),
+    'extended': frozenset({'lane'}),
+    'fuzz': frozenset({'fuzz-tools-test', 'cargo-fuzz-targets', 'candidate-reporting'}),
+}
 
 
 # gate_log.py case statuses, in table order; the last three are STRICT-Q
@@ -137,15 +153,26 @@ def report(root):
     return '\n'.join(lines)
 
 
-def aggregate(needs, planned=None):
+def aggregate(needs, planned=None, *, workflow="ci"):
     """Summarize job results. `planned` lists the jobs the change selected
     (scripts/ci/select_jobs.py); a job outside it must be skipped, not run."""
-    if not needs:
+    if not isinstance(needs, dict) or not needs:
         raise ValueError('required job results are missing')
     lines = ['## CI overview', '', '| Required group | Result |', '| --- | --- |']
+    expected = EXPECTED_JOBS[workflow]
     failed = False
-    for name, value in sorted(needs.items()):
-        result = value['result']
+    if planned is not None:
+        if workflow != 'ci' or not set(ALWAYS) <= set(planned) <= set(ALL_JOBS):
+            lines.append('| Selector | Invalid job plan |')
+            failed = True
+    for name in sorted(expected | needs.keys()):
+        if name not in needs or name not in expected:
+            problem = 'missing' if name not in needs else 'unexpected'
+            lines.append(f'| {cell(name)} | {problem} job result |')
+            failed = True
+            continue
+        value = needs[name]
+        result = value.get('result') if isinstance(value, dict) else None
         if planned is None or name == 'changes' or name in planned:
             # No skipped/cancelled prerequisite can satisfy the stable required check.
             failed |= result != 'success'
@@ -162,11 +189,13 @@ def planned_jobs(raw):
     jobs = json.loads(raw)
     if not isinstance(jobs, list) or not jobs or not all(isinstance(job, str) for job in jobs):
         raise ValueError(f'invalid job plan: {raw!r}')
+    if len(set(jobs)) != len(jobs) or not set(ALWAYS) <= set(jobs) <= set(ALL_JOBS):
+        raise ValueError(f'invalid job plan: {raw!r}')
     return set(jobs)
 
 
 def fuzz_report(root, expected, needs):
-    text, status = aggregate(needs)
+    text, status = aggregate(needs, workflow="fuzz")
     files = list(root.rglob('fuzz-result.txt'))
     candidates = 0
     if expected < 1 or len(files) != expected:
@@ -188,6 +217,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('artifacts', type=Path, nargs='?')
     parser.add_argument('--aggregate', action='store_true')
+    parser.add_argument('--workflow', choices=('ci', 'extended'), default='ci')
     parser.add_argument('--fuzz', action='store_true')
     parser.add_argument('--expected-manifests', type=int, default=11)
     args = parser.parse_args()
@@ -202,10 +232,10 @@ def main():
         planned = os.environ.get('CI_PLANNED_JOBS')
         try:
             planned = None if planned is None else planned_jobs(planned)
-        except ValueError:
-            # No usable plan (the selector failed): every job must succeed.
-            planned = None
-        text, status = aggregate(json.loads(os.environ['CI_JOB_RESULTS']), planned)
+            text, status = aggregate(json.loads(os.environ['CI_JOB_RESULTS']), planned,
+                                     workflow=args.workflow)
+        except ValueError as exc:
+            text, status = f'Invalid CI results or job selection: {cell(exc)}', 1
     else:
         if args.artifacts is None:
             parser.error('artifacts directory is required')

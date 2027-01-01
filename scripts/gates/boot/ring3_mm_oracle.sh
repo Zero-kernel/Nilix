@@ -5,17 +5,10 @@
 # the Ring-3 verdict: every expected [PASS] line is present, `Results: N passed,
 # 0 failed`, and PID 1 exits 0.
 #
-# WHY THIS IS A SEPARATE GATE
-# `scripts/gates/boot/kernel_test.sh` treats ANY `[PF ENTRY]` line as fatal. That
-# ban is right for its own fixture (`hello.elf`), which never demand-faults. It
-# is inapplicable here: legs end tasks with deliberate faults (the stack guard
-# page leg's SIGSEGV), and the kernel traces every such unresolved fault with
-# `[PF ENTRY]` (a debug kernel traces handled demand faults too). This gate
-# therefore reuses the boot harness for everything mechanical (firmware, ESP,
-# artifacts, QEMU invocation) and applies the fault-tolerant verdict the same
-# way `scripts/gates/qemu/open_fault_probe.py` does for the musl workload:
-# require terminal fault outcomes and clean completion instead of the absence of
-# handled faults.
+# This workload deliberately faults user guard pages. The harness admits
+# only those user-mode records and retains all mechanical, input-integrity,
+# termination, kernel-fault and interrupt checks. The guest verdict below
+# independently requires the intended outcomes of the MM legs.
 #
 # Exit: 0 = oracle passed, 1 = failed, 2 = blocked, 3 = qualified (migration skipped).
 #
@@ -25,27 +18,52 @@
 set -u
 
 ROOT="$(dirname "$(dirname "$(dirname "$(dirname "$(realpath "${BASH_SOURCE[0]:-$0}")")")")")"
-ESP="${1:-$ROOT/esp}"
+ESP="${1:-$ROOT/kernel-target/syscall/esp}"
 case "$ESP" in /*) ;; *) ESP="$ROOT/$ESP" ;; esac
 
 # Terminal fault outcomes only. Deliberately omits `[PF ENTRY]`; see above.
 FATAL='KERNEL PANIC|panicked at|PANIC:|\[(PAGE FAULT|DOUBLE FAULT|GPF|#UD|FATAL)\]|triple fault'
 
-BOOT_LOG="$(mktemp)" || exit 2
-trap 'rm -f -- "$BOOT_LOG"' EXIT
+# Only the outer caller decides whether to retain this run. Nested inputs
+# and receipts are all under a directory we own, including on early exits.
+artifact_dir=$(mktemp -d "${TMPDIR:-/tmp}/nilix-syscall.XXXXXXXX") || exit 2
+[[ -n "$artifact_dir" && -d "$artifact_dir" ]] || exit 2
+keep_logs="${KEEP_LOGS:-${KERNEL_TEST_KEEP_LOGS:-0}}"
+cleanup() {
+    if [[ "$keep_logs" == 1 ]]; then
+        echo "RING3-MM ARTIFACTS: $artifact_dir"
+    else
+        rm -rf -- "$artifact_dir"
+    fi
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+BOOT_LOG="$artifact_dir/boot.log"
+export TMPDIR="$artifact_dir"
 
-# The boot gate's own status is NOT this gate's verdict: it will report failure
-# solely because of those `[PF ENTRY]` lines. Everything mechanical is
-# still reused, and its summary is printed for the record.
-# THREAD-HB C1: this verdict reads only serial evidence, so the harness reduces
-# QEMU's interrupt trace to `cpu_reset` after boot (scripts/ci/qemu_trace.py).
+# The MM gate uses phased tracing. A full-trace override remains valid.
+KERNEL_TEST_RING3_MM=1 \
 KERNEL_TEST_TRACE_DEFAULT=phased KERNEL_TEST_COMPLETION_PROFILE=ring3 KERNEL_TEST_KEEP_LOGS=1 \
     bash "$ROOT/scripts/gates/boot/kernel_test.sh" "$ESP" > "$BOOT_LOG" 2>&1
 boot_status=$?
-grep -E 'GATE-LOG|KERNEL-TEST' "$BOOT_LOG" | sed 's/^/  boot-harness: /'
+# Print the harness verdict and its specific reasons before cleaning up.
+sed -e '/^--- serial tail ---/,$d' -e '/^KERNEL-TEST ARTIFACTS:/d' \
+    -e 's/^/  boot-harness: /' "$BOOT_LOG"
+serial="$(sed -n 's/^KERNEL-TEST ARTIFACTS: serial=\(.*\) intlog=.*/\1/p' "$BOOT_LOG" | tail -1)"
+case "$boot_status" in
+    0|3) ;;
+    2) echo "RING3-MM BLOCKED: boot harness incomplete"; exit 2 ;;
+    *)
+        if [[ "$serial" == "$artifact_dir/"* && -s "$serial" ]]; then
+            grep -aE '^\[FAIL\]|^  Results:' "$serial" | tail -20
+        fi
+        echo "RING3-MM FAIL: boot harness failed (status $boot_status)"
+        exit 1 ;;
+esac
 
-serial="$(sed -n 's/^KERNEL-TEST ARTIFACTS: serial=\([^ ]*\).*/\1/p' "$BOOT_LOG" | tail -1)"
-if [ -z "$serial" ] || [ ! -f "$serial" ]; then
+if [[ "$serial" != "$artifact_dir/"* || ! -s "$serial" ]]; then
     echo "RING3-MM BLOCKED: boot harness did not report a serial artifact"
     exit 2
 fi
@@ -56,12 +74,11 @@ report_fail() {
     fail=1
 }
 
-# The generic boot verdict includes deliberate fixture faults, but its process
-# termination proof is mandatory for this independent oracle as well.
+# Bind the supervisor and trace receipts to the serial evidence being checked.
 # shellcheck source=scripts/ci/qemu_run.sh
 source "$ROOT/scripts/ci/qemu_run.sh"
 ser="$serial"
-timeoutlog="$(sed -n 's/.* timeoutlog=\([^ ]*\).*/\1/p' "$BOOT_LOG" | tail -1)"
+timeoutlog="$(sed -n 's/.* timeoutlog=\(.*\) counts=.*/\1/p' "$BOOT_LOG" | tail -1)"
 qemu_status="$(cat "$ser.qemu.status" 2>/dev/null || echo 125)"
 if ! verify_gate_termination; then
     report_fail "missing or invalid QEMU termination evidence"
@@ -70,7 +87,7 @@ trace_policy="$(qemu_trace_policy phased)" || exit 2
 python3 "$ROOT/scripts/ci/qemu_trace.py" verify --policy "$trace_policy" --default phased \
     --receipt "$ser.trace.json" --serial "$ser" | sed 's/^/  /'
 trace_status=${PIPESTATUS[0]}
-if [ "$trace_status" -eq 1 ]; then
+if [ "$trace_status" -ne 0 ] && [ "$trace_status" -ne 2 ]; then
     report_fail "interrupt-trace receipt does not match the serial log"
 fi
 
@@ -329,27 +346,28 @@ else
     reloc_pages=$(reloc_field pages)
     reloc_holds=$(reloc_field holds)
     reloc_max=$(reloc_field max_pages)
-    if [ "$reloc_max" -lt 1 ] || [ "$reloc_max" -gt 64 ] || [ "$reloc_holds" -lt $((2 * ((reloc_pages + 63) / 64))) ]; then
-        report_fail "unbounded or incomplete mremap batches: pages=$reloc_pages holds=$reloc_holds max_pages=$reloc_max"
-    fi
     reloc_staged=$(reloc_field staged)
     reloc_used=$(reloc_field used)
     reloc_returned=$(reloc_field returned)
-    if [ $((reloc_used + reloc_returned)) -ne "$reloc_staged" ] || [ $((reloc_used + 1)) -lt $((reloc_pages / 512)) ]; then
+    minimum="${RING3_MM_MIN_RELOC_PAGES-1}"
+    # Validate canonical decimal fields before Bash arithmetic (octal and
+    # signed overflow must never turn an invalid marker into a passing one).
+    if [[ ! "$minimum" =~ ^[1-9][0-9]{0,15}$ ]]; then
+        report_fail "RING3_MM_MIN_RELOC_PAGES must be a positive integer"
+    elif [[ ! "$reloc_pages" =~ ^[1-9][0-9]{0,15}$ || ! "$reloc_holds" =~ ^[1-9][0-9]{0,15}$ ||
+            ! "$reloc_max" =~ ^[1-9][0-9]?$ || ! "$reloc_staged" =~ ^(0|[1-9][0-9]{0,15})$ ||
+            ! "$reloc_used" =~ ^(0|[1-9][0-9]{0,15})$ || ! "$reloc_returned" =~ ^(0|[1-9][0-9]{0,15})$ ]]; then
+        report_fail "invalid relocation evidence: $reloc"
+    elif (( reloc_pages < minimum || reloc_max > 64 || reloc_max > reloc_pages ||
+            reloc_holds < 2 * ((reloc_pages + 63) / 64) )); then
+        report_fail "unbounded or incomplete mremap batches: pages=$reloc_pages holds=$reloc_holds max_pages=$reloc_max minimum=$minimum"
+    elif (( reloc_used + reloc_returned != reloc_staged || reloc_used + 1 < reloc_pages / 512 )); then
         report_fail "R192-RES-2a relocation tables do not add up: pages=$reloc_pages staged=$reloc_staged used=$reloc_used returned=$reloc_returned"
-    fi
-    if [ -n "${RING3_MM_MIN_RELOC_PAGES:-}" ]; then
-        if [[ ! "$RING3_MM_MIN_RELOC_PAGES" =~ ^[1-9][0-9]*$ ]]; then
-            report_fail "RING3_MM_MIN_RELOC_PAGES must be a positive integer"
-        elif [ "$reloc_pages" -lt "$RING3_MM_MIN_RELOC_PAGES" ]; then
-            report_fail "the large relocation moved $reloc_pages pages, below RING3_MM_MIN_RELOC_PAGES=$RING3_MM_MIN_RELOC_PAGES"
-        fi
     fi
 fi
 
 if [ "$fail" -ne 0 ]; then
     echo "RING3-MM FAIL"
-    echo "RING3-MM ARTIFACTS: serial=$serial"
     echo "--- serial tail ---"
     tail -25 "$serial" 2>/dev/null | sed 's/^/    /'
     exit 1
@@ -361,13 +379,15 @@ if [ "$trace_status" -ne 0 ]; then
 fi
 if grep -Fq '[SKIP] shared-anon migration: requires host-root fixture' "$serial"; then
     echo "RING3-MM QUALIFIED: executed memory legs passed; cgroup migration not executed"
-    echo "RING3-MM ARTIFACTS: serial=$serial"
     exit 3
 fi
 if ! grep -Fq '[PASS] shared-anon cgroup ownership across migration' "$serial"; then
     echo "RING3-MM BLOCKED: missing migration verdict"
     exit 2
 fi
-echo "RING3-MM OK: Ring-3 memory-management oracle passed (boot harness status was $boot_status)"
-echo "RING3-MM ARTIFACTS: serial=$serial"
+if [[ "$boot_status" == 3 ]]; then
+    echo "RING3-MM QUALIFIED: memory legs passed with runtime qualifications"
+    exit 3
+fi
+echo "RING3-MM OK: Ring-3 memory-management oracle passed"
 exit 0

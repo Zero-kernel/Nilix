@@ -96,7 +96,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          make build KERNEL_FEATURES=retpoline,ci_fault_diagnostics
+          features=retpoline,ci_fault_diagnostics
+          make build KERNEL_FEATURES="$features"
+          esp=$(make -s print-build-esp KERNEL_FEATURES="$features")
+          echo "MEGATEST_ESP=$esp" >> "$GITHUB_ENV"
           bash userspace/system/build-musl.sh target/userspace-dist
 
       - name: Run KVM Megatest & Regression Gate
@@ -118,6 +121,7 @@ jobs:
           fi
           echo "Running suites: $SUITES (trinity_ops=$TRINITY_OPS, trinity_timeout=${TRINITY_TIMEOUT}s)"
           python3 scripts/gates/conformance/megatest_gate.py \
+            --kernel-elf "$MEGATEST_ESP/kernel.elf" --efi-bin "$MEGATEST_ESP/EFI/BOOT/BOOTX64.EFI" \
             --suites "$SUITES" \
             --trinity-ops "$TRINITY_OPS" \
             --trinity-timeout "$TRINITY_TIMEOUT" \

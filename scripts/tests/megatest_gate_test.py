@@ -3,7 +3,12 @@
 
 from __future__ import annotations
 
+import argparse
+import hashlib
+import json
 import os
+import re
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -99,6 +104,189 @@ class MegatestDiskSyncTests(unittest.TestCase):
             self.assertEqual(updated[part_offset + part_len :], orig[part_offset + part_len :])
             self.assertFalse(img.with_suffix(".p2.ext3").exists())
             self.assertFalse(img.with_suffix(".debugfs").exists())
+
+
+class MegatestVerdictTests(unittest.TestCase):
+    def test_exact_checks_and_unique_clean_summaries(self):
+        for suite, count in (("regression", 27), ("storage", 8), ("kselftest", 16)):
+            lines = [f"GATE_CHECK PASS check_{i}\r\n" for i in range(count)]
+            summary = "" if suite == "kselftest" else f"{suite.upper()}_FAILS=0\r\n"
+            good = "".join(lines)
+            self.assertFalse(megatest_gate.suite_checks(suite, good + summary)[1])
+            for bad in (lines[:-1], lines + [lines[0]], lines[:-1] + [lines[0]]):
+                self.assertTrue(megatest_gate.suite_checks(suite, "".join(bad) + summary)[1])
+            if summary:
+                for bad in ("", summary * 2, summary.replace("=0", "=1"), summary.replace("=0", "=0x")):
+                    self.assertTrue(megatest_gate.suite_checks(suite, good + bad)[1])
+
+    def test_main_requires_summaries_and_positive_guest_verdicts(self):
+        def run(suite, text):
+            with tempfile.TemporaryDirectory() as td, (
+                mock.patch.object(megatest_gate, "ensure_base_image", return_value=Path(td))
+            ), mock.patch.object(megatest_gate, "run_kvm_boot", return_value={
+                "done": True, "panic": False, "timeout": False, "elapsed_s": 1, "text": text,
+            }), mock.patch("sys.argv", ["gate", "--suites", suite, "--work-dir", td + "/work",
+                                       "--out-dir", td]), mock.patch("builtins.print"):
+                return megatest_gate.main()
+
+        metrics = "".join(f"BENCH {key}=1.0\r\n" for key in megatest_gate.BENCH_METRICS)
+        bench = "GATE_CHECK PASS bench_suite_complete\r\n"
+        self.assertEqual(run("bench", metrics + bench), 0)
+        for bad in (metrics, metrics + metrics + bench, metrics.split("\n", 1)[1] + bench):
+            self.assertNotEqual(run("bench", bad), 0)
+        self.assertNotEqual(run("trinity", ""), 0)
+        self.assertEqual(run("trinity", "GATE_CHECK PASS trinity_zero_panic_zero_deadlock\n"), 0)
+        for extra in (" broken", "\nGATE_CHECK FAIL", "\nGATE_CHECK FAI"):
+            self.assertNotEqual(run("trinity", "GATE_CHECK PASS trinity_zero_panic_zero_deadlock" + extra + "\n"), 0)
+        for suite, count in (("regression", 27), ("storage", 8)):
+            checks = "".join(f"GATE_CHECK PASS check_{i}\n" for i in range(count))
+            self.assertNotEqual(run(suite, checks), 0)
+            self.assertEqual(run(suite, checks + f"{suite.upper()}_FAILS=0\n"), 0)
+
+
+@unittest.skipUnless(os.name == "posix", "guest fragment tests use /bin/sh")
+class MegatestGuestTests(unittest.TestCase):
+    def guest(self, script, prelude="", **env):
+        with tempfile.TemporaryDirectory() as td:
+            script = re.sub(r"/var/tmp/ci_(reg|d5|d6|d7)", td, script)
+            return subprocess.run(["/bin/sh", "-c", prelude + "\n" + script], cwd=td, timeout=5,
+                                  env={**os.environ, **env}, capture_output=True, text=True)
+
+    def test_fio_rc_and_error_summary_are_both_required_for_every_job(self):
+        script = megatest_gate.STORAGE_SCRIPT.split('echo "=== [5.2]')[0]
+        for rc, log, verdict in [
+            ("0", "err= 0, READ:", "PASS"),
+            ("0", "seqw: (groupid=0, jobs=1): err= 0: pid=123:", "PASS"),
+            ("0", "seqw: (groupid=0, jobs=1): err= 0): pid=123:", "PASS"),
+            ("1", "err= 0, WRITE:", "FAIL"),
+            ("0", "READ:", "FAIL"),
+            ("0", "err= 5,", "FAIL"),
+            ("0", "seqw: (groupid=0, jobs=1): err= 5: pid=123:", "FAIL"),
+            ("0", "err= 0,\nerr= 1,", "FAIL"),
+            ("0", "err= 01,", "FAIL"),
+        ]:
+            result = self.guest(script, 'fio() { echo "$FIO_LOG"; return "$FIO_RC"; }',
+                                FIO_LOG=log, FIO_RC=rc)
+            self.assertEqual(result.stdout.count(f"GATE_CHECK {verdict} fio_"), 5, result)
+
+    def test_abi_compile_or_execution_failure_is_explicit(self):
+        script = "if ! gcc -O2 ci_abi" + megatest_gate.REGRESSION_SCRIPT.split(
+            "if ! gcc -O2 ci_abi", 1)[1].split('echo "=== [3]')[0]
+        for rc in ("0", "1"):
+            result = self.guest(script, 'gcc() { return "$CC_RC"; }', CC_RC=rc)
+            self.assertIn("GATE_CHECK FAIL ci_abi_binary", result.stdout)
+
+    def test_trinity_requires_progress_and_normal_exit(self):
+        script = megatest_gate.make_trinity_script(100, 10)
+        script = script.replace("chmod 000 /dev/watchdog", "true")
+        for rc, progress, ok in [
+            ("0", "Ran 10 syscalls. Successes: 9", True),
+            ("0", "Ran 0 syscalls.", False), ("0", "will run 100 syscalls", False),
+            ("139", "Executed 100 syscalls", False), ("1", "Ran 100 syscalls", False),
+            ("137", "Ran 100 syscalls", False), ("143", "Ran 100 syscalls", False),
+        ]:
+            result = self.guest(script, 'trinity() { echo "$LOG"; return "$RC"; }\n'
+                                'sleep() { /bin/sleep 0.03; }', RC=rc, LOG=progress)
+            self.assertEqual("GATE_CHECK PASS" in result.stdout, ok, result)
+            self.assertEqual(result.returncode == 0, ok, result)
+        missing = re.sub(r"export PATH=.*", "export PATH=/nonexistent", script)
+        self.assertIn("GATE_CHECK FAIL", self.guest(missing).stdout)
+        # Early progress followed by permanent stall must fail on SIGTERM.
+        stalled = self.guest(
+            script,
+            'trinity() { echo "Ran 10 syscalls."; /bin/sleep 5; }\nsleep() { /bin/sleep 0.03; }',
+        )
+        self.assertIn("GATE_CHECK FAIL", stalled.stdout)
+        self.assertNotEqual(stalled.returncode, 0)
+        # Process ignoring SIGTERM and requiring SIGKILL must fail.
+        hung = self.guest(
+            script,
+            'trinity() { trap "" TERM; echo "Ran 10 syscalls."; /bin/sleep 5; }\nsleep() { /bin/sleep 0.03; }',
+        )
+        self.assertIn("hung_sigkill", hung.stdout)
+        self.assertNotEqual(hung.returncode, 0)
+
+    def test_bench_requires_both_hackbench_runs_and_all_metrics(self):
+        metrics = "".join(f"BENCH {key}=1.1\n" for key in megatest_gate.BENCH_METRICS)
+        prelude = r'''
+hackbench() {
+    echo 'Time: 0.02'
+    case "$*" in *-T) return "$THREADED";; *) return "$HACK";; esac
+}
+gcc() {
+    printf '#!/bin/sh\nprintf "%%s" "$METRICS"\nexit "$MICRO"\n' > bench_micro
+    chmod +x bench_micro
+}
+'''
+        for hack, threaded, micro, data, ok in [
+            ("0", "0", "0", metrics, True), ("1", "0", "0", metrics, False),
+            ("0", "1", "0", metrics, False), ("0", "0", "1", metrics, False),
+            ("0", "0", "0", metrics.split("\n", 1)[1], False),
+            ("0", "0", "0", metrics.replace("1.1", "NaN"), False),
+        ]:
+            result = self.guest(megatest_gate.BENCH_SCRIPT, prelude, HACK=hack,
+                                THREADED=threaded, MICRO=micro, METRICS=data)
+            self.assertEqual("GATE_CHECK PASS" in result.stdout, ok, result)
+
+
+class ReusedEspTests(unittest.TestCase):
+    def test_every_replaced_kernel_gets_exactly_one_hash(self):
+        digest = "0" * 64
+        cfg = "entry first\r\n  kernel /kernel.elf\r\nentry second\r\n  kernel /nilix/fallback/kernel.elf"
+        updated = megatest_gate.refresh_kernel_config(cfg, digest)
+        self.assertEqual(updated.count("\r\n  kernel_sha256 " + digest), 1)
+        self.assertEqual(updated.count("kernel_sha256 " + digest), 2)
+        self.assertEqual(megatest_gate.refresh_kernel_config(updated, digest), updated)
+        for bad in ("entry other\n  kernel /other.elf", cfg + "\n  kernel_sha256 short",
+                    updated + "\n  kernel_sha256 " + digest, cfg + "\n  kernel /kernel.elf"):
+            with self.assertRaises(ValueError):
+                megatest_gate.refresh_kernel_config(bad, digest)
+
+    def test_gpt_geometry_must_identify_one_esp(self):
+        esp = {"type": "C12A7328-F81F-11D2-BA4B-00A0C93EC93B", "start": 800}
+        table = {"label": "gpt", "unit": "sectors", "sectorsize": 4096}
+        for partitions in ([], [esp, esp], [{"type": "other"}, esp]):
+            table["partitions"] = partitions
+            with mock.patch("subprocess.check_output", return_value=json.dumps({"partitiontable": table})):
+                if partitions and partitions[0] != esp:
+                    self.assertEqual(megatest_gate.esp_offset_bytes(Path("disk")), 800 * 4096)
+                else:
+                    with self.assertRaises(ValueError):
+                        megatest_gate.esp_offset_bytes(Path("disk"))
+
+    @unittest.skipUnless(all(shutil.which(t) for t in ("sfdisk", "mformat", "mcopy", "mmd", "mtype")),
+                         "needs util-linux and mtools")
+    def test_refresh_real_gpt_esp_at_nondefault_offset(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            image = root / "base.img"
+            with image.open("wb") as handle:
+                handle.truncate(32 * 1024 * 1024)
+            subprocess.run(["sfdisk", str(image)], text=True, check=True, capture_output=True,
+                           input="label: gpt\nstart=8192, size=32768, type=U\n")
+            esp = f"{image}@@{8192 * 512}"
+            subprocess.run(["mformat", "-i", esp, "-T", "32768", "::"], check=True)
+            for folder in ("EFI", "EFI/BOOT", "loader", "nilix", "nilix/gen", "nilix/gen/g0001",
+                           "nilix/fallback"):
+                subprocess.run(["mmd", "-i", esp, "::/" + folder], check=True)
+            cfg = root / "nilix.cfg"
+            old = "a" * 64
+            cfg.write_text("".join(f"entry test\n    kernel {path}\n    kernel_sha256 {old}\n"
+                                   for path in (r"\nilix\gen\g0001\kernel.elf",
+                                                r"\nilix\fallback\kernel.elf", r"\other.elf")))
+            subprocess.run(["mcopy", "-i", esp, str(cfg), "::/loader/nilix.cfg"], check=True)
+            kernel, loader = root / "kernel", root / "loader"
+            kernel.write_bytes(b"new kernel")
+            loader.write_bytes(b"new loader")
+            args = argparse.Namespace(base_img=image, kernel_elf=kernel, efi_bin=loader)
+            self.assertEqual(megatest_gate.ensure_base_image(args), image)
+            def read(name):
+                return subprocess.check_output(["mtype", "-i", esp, "::" + name])
+            for path in megatest_gate.KERNEL_PATHS:
+                self.assertEqual(read(path), kernel.read_bytes())
+            self.assertEqual(read("/EFI/BOOT/BOOTX64.EFI"), loader.read_bytes())
+            digest = hashlib.sha256(kernel.read_bytes()).hexdigest()
+            self.assertEqual(read("/loader/nilix.cfg").decode(), cfg.read_text().replace(old, digest, 2))
 
 
 class MegatestPanicRegexTests(unittest.TestCase):

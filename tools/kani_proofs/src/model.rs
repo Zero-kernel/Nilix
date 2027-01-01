@@ -187,7 +187,7 @@ pub mod mm {
 /// Multiplication, division and remainder where two pieces of code must agree,
 /// which are too costly to reason about exactly.
 ///
-/// The result is arbitrary, but repeating the last operation on the same inputs
+/// The result is arbitrary, but repeating an operation on the same inputs
 /// repeats its result. A rule that holds for this holds for the real operation.
 pub mod agreed {
     pub trait Word: Copy {
@@ -216,18 +216,38 @@ pub mod agreed {
     type Call = (char, usize, u64, u64);
 
     // Only under Kani, where each proof runs alone on one thread.
-    static mut LAST: Option<(Call, u64)> = None;
+    // Each of two executions of a four-insn filter can use three arithmetic
+    // instructions before RET. Remember non-adjacent calls across both runs.
+    const SLOTS: usize = 6;
+    static mut RESULTS: [Option<(Call, u64)>; SLOTS] = [None; SLOTS];
+    static mut MEMO: bool = true;
+
+    /// Single-execution proofs do not need repeated calls to agree; skipping the
+    /// associative table avoids unnecessary CBMC state-space blowup.
+    pub fn disable_memo() {
+        // SAFETY: single-threaded proof, set before any arithmetic executes.
+        unsafe { MEMO = false }
+    }
 
     fn result<W: Word>(op: char, a: W, b: W) -> W {
+        // SAFETY: single-threaded proof, no reference escapes.
+        if !unsafe { MEMO } {
+            return W::cut(kani::any());
+        }
         let call = (op, core::mem::size_of::<W>(), a.widen(), b.widen());
-        // SAFETY: single-threaded proof, see `LAST`.
-        let value = match unsafe { LAST } {
-            Some((last, value)) if last == call => value,
-            _ => kani::any(),
-        };
-        // SAFETY: single-threaded proof, see `LAST`.
-        unsafe { LAST = Some((call, value)) }
-        W::cut(value)
+        for i in 0..SLOTS {
+            // SAFETY: single-threaded proof, no reference escapes.
+            match unsafe { RESULTS[i] } {
+                Some((key, value)) if key == call => return W::cut(value),
+                Some(_) => continue,
+                None => {
+                    let value = kani::any();
+                    unsafe { RESULTS[i] = Some((call, value)) }
+                    return W::cut(value);
+                }
+            }
+        }
+        panic!("arithmetic model capacity exceeded");
     }
 
     pub fn mul<W: Word>(a: W, b: W) -> W {
@@ -242,28 +262,5 @@ pub mod agreed {
     pub fn rem<W: Word>(a: W, b: W) -> W {
         assert!(b.widen() != 0, "remainder by zero");
         result('%', a, b)
-    }
-}
-
-/// 32-bit multiplication, division and remainder in the Linux filter
-/// interpreter, which are too costly to reason about exactly.
-///
-/// Each returns an arbitrary value, so a rule holds for the real operation and
-/// for every other one. Two calls with equal inputs may differ, so a rule that
-/// compares two runs must leave these instructions out. A zero divisor still
-/// fails.
-pub mod arith {
-    pub fn mul(_a: u32, _b: u32) -> u32 {
-        kani::any()
-    }
-
-    pub fn div(_a: u32, b: u32) -> u32 {
-        assert!(b != 0, "division by zero");
-        kani::any()
-    }
-
-    pub fn rem(_a: u32, b: u32) -> u32 {
-        assert!(b != 0, "remainder by zero");
-        kani::any()
     }
 }

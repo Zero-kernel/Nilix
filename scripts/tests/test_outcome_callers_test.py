@@ -306,11 +306,11 @@ class OtherCallerOutcomeTests(unittest.TestCase):
         }
         for has_probe, expected in ((False, 1), (True, 0)):
             with self.subTest(has_probe=has_probe), mock.patch.dict(os.environ, environment):
-                before = set((self.fixture.work / "tmp").glob("*.counts.json"))
+                before = set((self.fixture.work / "tmp").glob("nilix-kernel-test.*/serial.log.counts.json"))
                 serial = gate_fixture.CLEAN + (self.DISK_PROBES if has_probe else "")
                 result = self.fixture.run_gate("kernel_test.sh", serial)
                 self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
-                produced = set((self.fixture.work / "tmp").glob("*.counts.json")) - before
+                produced = set((self.fixture.work / "tmp").glob("nilix-kernel-test.*/serial.log.counts.json")) - before
                 self.assertEqual(len(produced), 1, result.stdout + result.stderr)
                 counts_path = produced.pop()
                 evidence = json.loads(counts_path.read_text(encoding="utf-8"))

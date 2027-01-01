@@ -269,7 +269,7 @@ ffffffff80100527: ret
         )
         records = oracle.parse_disassembly(ok_probe)
         self.assertEqual(
-            records["kernel::probed_ok::h0123456789abcdef"].frame_bytes,
+            records[0xFFFFFFFF80100500, "kernel::probed_ok::h0123456789abcdef"].frame_bytes,
             8 + 16 + 0x2400,
         )
         report = oracle.analyze_records(records, require_critical_symbols=True)
@@ -416,7 +416,7 @@ ffffffff8010092c: ret
             "ffffffff801000a9: call 0xffffffff80100900 <<kernel_core::evdev::Helper<u64>>::step_a>\n"
             "ffffffff801000ae: ret",
         )
-        with self.assertRaisesRegex(oracle.OracleError, "bounded call-chain exceeded cap"):
+        with self.assertRaisesRegex(oracle.OracleError, "recursive cycle"):
             oracle.analyze_records(
                 oracle.parse_disassembly(cyclic_dis), require_critical_symbols=True
             )
@@ -440,6 +440,148 @@ ffffffff80100a07: ret
             report["bounded_chains"]["arch::interrupts::double_fault_handler"]["chain_bytes"],
             8 + 0x800,
         )
+
+    def test_boot_probe_allowance_is_scoped_to_its_callers(self):
+        dis = """
+10 <kernel::kernel_main>:
+10: call 20
+11: ret
+20 <net::init>:
+20: sub rsp, 0x10000
+21: ret
+"""
+        oracle.analyze_records(oracle.parse_disassembly(dis), require_critical_symbols=False)
+        with self.assertRaisesRegex(oracle.OracleError, "unverified boot-only"):
+            oracle.analyze_records(oracle.parse_disassembly(dis.replace("kernel_main", "task")),
+                                   require_critical_symbols=False)
+
+    def test_duplicate_definitions_keep_their_own_frames_and_edges(self):
+        records = oracle.parse_disassembly("""
+10 <root>:
+10: call 30 <local>
+11: ret
+20 <local>:
+20: sub rsp, 0x10
+21: ret
+30 <local>:
+30: jne 39 <local+0x9>
+31: push rbx
+32: sub rsp, 0x1000
+33: sub rsp, 0x1000
+34: add rsp, 0x2000
+35: pop rbx
+39: ret
+""")
+        self.assertEqual(records[0x20, "local"].frame_bytes, 24)
+        self.assertEqual(records[0x30, "local"].frame_bytes, 0x2010)
+        self.assertEqual(records[0x10, "root"].call_targets, ((0x30, "local"),))
+        with self.assertRaisesRegex(oracle.OracleError, "bounded call-chain exceeded cap"):
+            oracle.analyze_records(records, bounded_chains=(("root", 0x2010, True),),
+                                   require_critical_symbols=False)
+
+    def test_branch_join_keeps_largest_depth_and_balanced_loops(self):
+        records = oracle.parse_disassembly("""
+10 <guarded>:
+10: je 20
+11: sub rsp, 0x40
+12: jmp 30
+20: sub rsp, 0x80
+30: push rax
+31: call rax
+32: add rsp, -0x100
+33: add rsp, 0x100
+34: pop rax
+35: jne 30
+36: ret
+""")
+        self.assertEqual(records[0x10, "guarded"].frame_bytes, 8 + 0x80 + 8 + 0x100)
+        with self.assertRaisesRegex(oracle.OracleError, "unbounded stack"):
+            oracle.parse_disassembly("10 <bad>:\n10: push rax\n11: jne 10")
+
+    def test_guarded_probe_loop_and_remainder(self):
+        for setup in ("11: lea r11, [rsp - 0x3000]", "11: mov r11, rsp\n12: sub r11, 0x3000"):
+            records = oracle.parse_disassembly(f"""
+10 <probe>:
+10: je 20
+{setup}
+13: sub rsp, 0x1000
+14: mov qword ptr [rsp], 0x0
+15: cmp rsp, r11
+16: jne 13
+17: sub rsp, 0x400
+20: ret
+""")
+            self.assertEqual(records[0x10, "probe"].frame_bytes, 0x3408)
+
+    def test_dynamic_adjustment_must_be_an_audited_stack_alias(self):
+        body = "10: sub rsp, rcx\n11: add rsp, rax\n12: ret\n"
+        for name in (
+            "arch::interrupts::nmi_stub",
+            "arch::interrupts::nmi_stub::h0123456789abcdef",
+            "arch::interrupts::machine_check_stub",
+        ):
+            dis = f"10 <{name}>:\n" + body
+            self.assertEqual(oracle.parse_disassembly(dis)[0x10, name].frame_bytes, 8)
+            with self.assertRaisesRegex(oracle.OracleError, "unknown RSP"):
+                oracle.parse_disassembly(dis.replace("rax", "rbx"))
+        with self.assertRaisesRegex(oracle.OracleError, "unknown RSP"):
+            oracle.parse_disassembly("10 <regular>:\n" + body)
+        for bad_lea in ("lea rsp, [rsp + rax]", "lea rsp, [rsp - rax]", "lea rsp, [rcx]"):
+            with self.assertRaisesRegex(oracle.OracleError, "unknown RSP"):
+                oracle.parse_disassembly(f"10 <dyn_lea>:\n10: {bad_lea}\n11: ret\n")
+        fp_epilogue = oracle.parse_disassembly(
+            "10 <fp_fn>:\n10: push rbp\n11: mov rbp, rsp\n12: sub rsp, 0x40\n"
+            "13: lea rsp, [rbp - 0x28]\n14: pop rbp\n15: ret\n"
+        )
+        self.assertEqual(fp_epilogue[0x10, "fp_fn"].frame_bytes, 8 + 8 + 0x40)
+
+    def test_signed_hex_adjustment_and_compact_probe_operands(self):
+        records = oracle.parse_disassembly(
+            "10 <compact>:   \n10: add rsp,0xffffffffffffffe0\n11: mov r11,rsp\n"
+            "12: sub r11,0x3000\n13: sub rsp,0x1000\n14: mov qword ptr [rsp],0\n"
+            "15: cmp rsp,r11\n16: jne 13\n17: ret\n"
+        )
+        self.assertEqual(records[0x10, "compact"].frame_bytes, 8 + 32 + 0x3000)
+
+    def test_even_tiny_reachable_cycles_are_unbounded(self):
+        for edge in ("call 20", "jmp 20", "call 30"):
+            dis = f"""
+10 <root>:
+10: call 20
+11: ret
+20 <a>:
+20: {edge}
+21: ret
+30 <b>:
+30: call 20
+31: ret
+"""
+            opts = dict(bounded_chains=(("root", 999999, True),), require_critical_symbols=False)
+            with self.assertRaisesRegex(oracle.OracleError, "recursive cycle"):
+                oracle.analyze_records(oracle.parse_disassembly(dis), **opts)
+            oracle.analyze_records(oracle.parse_disassembly(dis.replace("10: call 20", "10: ret")),
+                                   **opts)
+
+    def test_stack_protector_requires_distinct_paired_functions(self):
+        def sample(i, guard=True, fail=True):
+            return (f"{i:x} <local>:\n10: sub rsp, 0x20\n"
+                    + ("11: mov rax, [rip + 5] # 0x1234\n" if guard else "")
+                    + ("12: call 0xabcd <__stack_chk_fail>\n" if fail else ""))
+
+        def verify(dis):
+            return oracle.verify_stack_protector_disasm(
+                dis, guard_addr=0x1234, fail_addr=0xabcd, guard_got_slots=set(), fail_got_slots=set()
+            )
+
+        floor = oracle.MIN_PROTECTED_FUNCTIONS
+        for dis in (sample(1), sample(1) * floor,
+                    "".join(sample(i, i % 2, not i % 2) for i in range(2 * floor))):
+            with self.assertRaisesRegex(oracle.OracleError, "stack-protector"):
+                verify(dis)
+        good = "".join(sample(i) for i in range(floor))
+        self.assertEqual(verify(good)["protected_functions"], floor)
+        with self.assertRaisesRegex(oracle.OracleError, "stack-protector"):
+            verify(good + "".join(sample(i, False, False) for i in range(floor, floor * 5)))
 
     def test_elf64_exec_section_enumeration(self) -> None:
         elf_bytes = build_minimal_elf64([

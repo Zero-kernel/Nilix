@@ -4,7 +4,7 @@ import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 
-from scripts.ci.ci_report import aggregate, fuzz_report, planned_jobs, report
+from scripts.ci.ci_report import EXPECTED_JOBS, aggregate, fuzz_report, planned_jobs, report
 
 
 class ReportTests(unittest.TestCase):
@@ -69,13 +69,14 @@ class ReportTests(unittest.TestCase):
                 text, status = aggregate({'build': {'result': 'success'}, 'runtime': {'result': state}})
                 self.assertEqual(status, 1)
                 self.assertIn(state, text)
-        self.assertEqual(aggregate({'build': {'result': 'success'}})[1], 0)
+        self.assertEqual(aggregate({'build': {'result': 'success'}})[1], 1)
+        self.assertEqual(aggregate({job: {'result': 'success'} for job in EXPECTED_JOBS['ci']})[1], 0)
         with self.assertRaises(ValueError):
             aggregate({})
 
     def test_only_jobs_outside_the_plan_may_be_skipped(self):
-        docs_only = {'changes': {'result': 'success'}, 'license': {'result': 'success'},
-                     'build': {'result': 'skipped'}, 'runtime': {'result': 'skipped'}}
+        docs_only = {job: {'result': 'skipped'} for job in EXPECTED_JOBS['ci']}
+        docs_only.update(changes={'result': 'success'}, license={'result': 'success'})
         text, status = aggregate(docs_only, {'license'})
         self.assertEqual(status, 0)
         self.assertIn('not needed for this change', text)
@@ -90,9 +91,29 @@ class ReportTests(unittest.TestCase):
 
     def test_a_missing_or_malformed_plan_is_rejected(self):
         self.assertEqual(planned_jobs('["license", "build"]'), {'license', 'build'})
-        for raw in ('', '[]', '{}', '["license", 3]', 'license'):
+        for raw in ('', '[]', '{}', '["license", "extra"]', '["license", "license"]', '["build"]', '["license", 3]', 'license'):
             with self.subTest(raw=raw), self.assertRaises(ValueError):
                 planned_jobs(raw)
+
+    def test_complete_job_registry_is_required_even_for_skipped_jobs(self):
+        for workflow, jobs in EXPECTED_JOBS.items():
+            complete = {job: {'result': 'success'} for job in jobs}
+            self.assertEqual(aggregate(complete, workflow=workflow)[1], 0)
+            for missing in jobs:
+                partial = complete.copy()
+                del partial[missing]
+                if partial:
+                    text, status = aggregate(partial, workflow=workflow)
+                    self.assertEqual(status, 1)
+                    self.assertIn('missing job result', text)
+            extra = {**complete, 'extra': {'result': 'skipped'}}
+            self.assertEqual(aggregate(extra, workflow=workflow)[1], 1)
+        selected = {job: {'result': 'skipped'} for job in EXPECTED_JOBS['ci']}
+        selected.update(changes={'result': 'success'}, license={'result': 'success'})
+        self.assertEqual(aggregate(selected, {'license', 'unknown'})[1], 1)
+        del selected['runtime']
+        self.assertEqual(aggregate(selected, {'license'})[1], 1)
+        self.assertEqual(aggregate(selected, {'license', 'runtime'})[1], 1)
 
     def test_rust_test_names_and_failures_reach_junit(self):
         suites = self.root / 'suites'
@@ -140,7 +161,7 @@ class ReportTests(unittest.TestCase):
         self.assertIn('attempt=2/2 status=0 action=recovered', text)
 
     def test_fuzz_report_rejects_missing_duplicate_or_malformed_public_results(self):
-        needs = {'campaign': {'result': 'success'}}
+        needs = {job: {'result': 'success'} for job in EXPECTED_JOBS['fuzz']}
         valid = 'Schema: nilix-fuzz-result-v1\nStatus: completed\nCandidate-Count: 2\n'
         first = self.root / 'one'
         first.mkdir()

@@ -12,6 +12,24 @@ pub mod program {
     /// Address and size of the last buffer that was filled with zeros.
     static mut CLEARED: Option<(u64, usize)> = None;
 
+    static mut PROBE_FAILED: bool = false;
+
+    /// A reader may write a prefix before it faults. The pre-clear is
+    /// necessary but cannot witness the post-error scrub.
+    pub fn dirty(buffer: &[u8], failed: bool) {
+        assert!(cleared() == Some((buffer.as_ptr() as u64, buffer.len())));
+        // SAFETY: single-threaded proof, one probe per call.
+        unsafe {
+            CLEARED = None;
+            PROBE_FAILED = failed;
+        }
+    }
+
+    pub fn probe_failed() -> bool {
+        // SAFETY: as above.
+        unsafe { PROBE_FAILED }
+    }
+
     pub fn clear(buffer: &[u8]) {
         // SAFETY: each proof is single-threaded and keeps no reference.
         unsafe { CLEARED = Some((buffer.as_ptr() as u64, buffer.len())) }
@@ -179,7 +197,14 @@ impl Map {
         assert!(key.len() == self.key_size as usize && out.len() == self.value_size as usize);
         kani::any()
     }
+    fn lookup_devmap_target_irq(&self, key: &[u8]) -> Option<(u32, u64)> {
+        assert_eq!(key.len(), 4);
+        kani::any()
+    }
     fn lookup_copy_cpu_irq(&self, key: &[u8], cpu: u32, out: &mut [u8]) -> bool {
+        if self.map_type == BPF_MAP_TYPE_CPUMAP && out.len() == 4 {
+            out.copy_from_slice(&kani::any::<u32>().to_ne_bytes());
+        }
         self.lookup_copy_cpu(key, cpu, out)
     }
     fn update_copy_cpu(&self, key: &[u8], _cpu: u32, value: &[u8], _flags: u64) -> i64 {
@@ -242,12 +267,10 @@ impl Program {
 
 type ProbeReadFn = fn(&mut [u8], u64) -> Result<(), i64>;
 
-fn default_probe_read_kernel(_into: &mut [u8], _from: u64) -> Result<(), i64> {
-    if kani::any() {
-        Ok(())
-    } else {
-        Err(kani::any())
-    }
+fn default_probe_read_kernel(into: &mut [u8], _from: u64) -> Result<(), i64> {
+    let result: Result<(), i64> = kani::any();
+    program::dirty(into, result.is_err());
+    result
 }
 
 fn default_probe_read_user(into: &mut [u8], from: u64) -> Result<(), i64> {
@@ -255,14 +278,17 @@ fn default_probe_read_user(into: &mut [u8], from: u64) -> Result<(), i64> {
 }
 
 /// Safe code that gets the destination as a slice, so it cannot leave it.
-fn probe_read_str_via(_into: &mut [u8], _from: u64, _read: ProbeReadFn) -> Result<i64, i64> {
-    kani::any()
+fn probe_read_str_via(into: &mut [u8], _from: u64, _read: ProbeReadFn) -> Result<i64, i64> {
+    let result: Result<i64, i64> = kani::any();
+    program::dirty(into, result.is_err());
+    result
 }
 
 /// The fields that the extracted helpers use.
 pub struct BpfExecEnv<'a> {
     tail_active: u64,
     tail_ret: u64,
+    ktime_ns: u64,
     maps: &'a [Map],
     lookup_slots: mm::AdmittedVec<LookupSlot>,
     ringbuf_slots: mm::AdmittedVec<RingbufReserveSlot>,
@@ -280,15 +306,46 @@ pub struct BpfExecEnv<'a> {
 static mut IRQ_SCRATCH: BpfIrqScratch = BpfIrqScratch::empty();
 
 impl<'a> BpfExecEnv<'a> {
-    /// The start of a program, in task context or in an interrupt.
-    pub fn start(maps: &'a [Map], irq: bool) -> Self {
+    /// One task-context lookup may already have a pending writeback.
+    /// Program reads model zero bytes. One different key byte suffices to
+    /// distinguish equal and unequal keys without symbolic large buffers.
+    pub fn start(maps: &'a [Map], irq: bool, helper: i32) -> Self {
+        let cpu_id = kani::any();
+        let mut slots = Vec::new();
+        if !irq
+            && matches!(
+                helper,
+                BPF_FUNC_MAP_LOOKUP_ELEM | BPF_FUNC_MAP_UPDATE_ELEM | BPF_FUNC_MAP_DELETE_ELEM
+            )
+            && kani::any()
+        {
+            let map = maps[1];
+            let mut key = vec![0; map.key_size as usize];
+            if let Some(byte) = key.first_mut() {
+                *byte = kani::any();
+            }
+            let mut val = vec![0; map.value_size as usize];
+            if let Some(byte) = val.first_mut() {
+                *byte = 1; // a previous in-place modification
+            }
+            slots.push(LookupSlot {
+                map_idx: 1,
+                map_id: map.map_id(),
+                cpu_id: if kani::any() { cpu_id } else { kani::any() },
+                key: mm::AdmittedVec(key),
+                val: mm::AdmittedVec(val),
+                orig: mm::AdmittedVec(vec![0; map.value_size as usize]),
+                active: true,
+            });
+        }
         Self {
             tail_active: 0,
             tail_ret: kani::any(),
+            ktime_ns: kani::any(),
             maps,
-            lookup_slots: mm::AdmittedVec(Vec::new()),
+            lookup_slots: mm::AdmittedVec(slots),
             ringbuf_slots: mm::AdmittedVec(Vec::new()),
-            cpu_id: kani::any(),
+            cpu_id,
             tail_call_cnt: kani::any(),
             caller_prog_type: kani::any(),
             comm: kani::any(),
@@ -302,6 +359,25 @@ impl<'a> BpfExecEnv<'a> {
                 core::ptr::null_mut()
             },
         }
+    }
+
+    // The redirect helpers' side effects are outside the R0 range proof.
+    fn set_xdp_redirect(&self, _kind: u32, _target: u32) {}
+    fn set_xdp_redirect_dev_gen(&self, _target: u32, _generation: u64) {}
+
+    /// Independent witness for the entry that predates this instruction.
+    pub fn earlier_lookup(&self) -> Option<(u64, bool, bool)> {
+        let slot = self.lookup_slots.as_slice().first()?;
+        let same_key = slot.key.as_slice().first().copied().unwrap_or(0) == 0;
+        Some((
+            slot.val.as_slice().as_ptr() as u64,
+            same_key,
+            slot.cpu_id == self.cpu_id,
+        ))
+    }
+
+    pub fn pending_writeback(&self) -> bool {
+        self.lookup_slots.as_slice()[0].active
     }
 
     /// Writes the program's changes back to its maps. No program pointer is used.

@@ -137,20 +137,18 @@ fi
 
 if [ -n "${MUSL_CHECK_LOG_DIR:-}" ]; then
     mkdir -p -- "$MUSL_CHECK_LOG_DIR" || exit 2
-    artifact_dir="$(mktemp -d "$MUSL_CHECK_LOG_DIR/musl.XXXXXX")" || exit 2
-    ser="$artifact_dir/serial.log"
-    intlog="$artifact_dir/interrupts.log"
-    echo "MUSL-CHECK ARTIFACTS: $artifact_dir"
-else
-    ser="$(mktemp)"
-    intlog="$(mktemp)"
 fi
+artifact_dir=$(mktemp -d "${MUSL_CHECK_LOG_DIR:-${TMPDIR:-/tmp}}/musl.XXXXXXXX") || exit 2
+[[ -n "$artifact_dir" && -d "$artifact_dir" ]] || exit 2
+ser="$artifact_dir/serial.log"
+intlog="$artifact_dir/interrupts.log"
 qemuerr="$ser.qemu.stderr"
 timeoutlog="$ser.timeout.stderr"
 cleanup() {
     if [ -z "${MUSL_CHECK_LOG_DIR:-}" ]; then
-        rm -rf -- "$ser.inputs"
-        rm -f "$ser" "$intlog" "$qemuerr" "$timeoutlog" "$ser.qemu.status" "$ser.gate.status" "$ser.run.json"
+        rm -rf -- "$artifact_dir"
+    else
+        echo "MUSL-CHECK ARTIFACTS: $artifact_dir"
     fi
 }
 trap cleanup EXIT

@@ -178,16 +178,16 @@ struct AlignedElfData<const N: usize>([u8; N]);
 ///
 /// Built-in commands: help, echo, pid, ppid, clear, exit
 #[cfg(feature = "shell")]
-static USER_ELF_ALIGNED: AlignedElfData<{ include_bytes!("shell.elf").len() }> =
-    AlignedElfData(*include_bytes!("shell.elf"));
+static USER_ELF_ALIGNED: AlignedElfData<{ include_bytes!(env!("NILIX_SHELL_ELF")).len() }> =
+    AlignedElfData(*include_bytes!(env!("NILIX_SHELL_ELF")));
 
 /// Embedded syscall test program with proper alignment
 ///
 /// Tests new musl-required syscalls:
 /// - gettid, set_tid_address, set_robust_list, getrandom
 #[cfg(feature = "syscall_test")]
-static USER_ELF_ALIGNED: AlignedElfData<{ include_bytes!("syscall_test.elf").len() }> =
-    AlignedElfData(*include_bytes!("syscall_test.elf"));
+static USER_ELF_ALIGNED: AlignedElfData<{ include_bytes!(env!("NILIX_SYSCALL_TEST_ELF")).len() }> =
+    AlignedElfData(*include_bytes!(env!("NILIX_SYSCALL_TEST_ELF")));
 
 /// Embedded musl libc test program with proper alignment
 ///
@@ -238,8 +238,8 @@ static USER_ELF_ALIGNED: AlignedElfData<
 /// - Shared address space between parent and child
 /// - Thread-like execution
 #[cfg(feature = "clone_test")]
-static USER_ELF_ALIGNED: AlignedElfData<{ include_bytes!("clone_test.elf").len() }> =
-    AlignedElfData(*include_bytes!("clone_test.elf"));
+static USER_ELF_ALIGNED: AlignedElfData<{ include_bytes!(env!("NILIX_CLONE_TEST_ELF")).len() }> =
+    AlignedElfData(*include_bytes!(env!("NILIX_CLONE_TEST_ELF")));
 
 /// Embedded KCOV fuzz runner test program with proper alignment
 ///

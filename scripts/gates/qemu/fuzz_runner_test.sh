@@ -9,7 +9,7 @@ ESP="${1:-$ROOT/esp-kcov}"
 case "$ESP" in /*) ;; *) ESP="$ROOT/$ESP" ;; esac
 TEST_TIMEOUT="${KERNEL_TEST_TIMEOUT:-900}"
 
-if ! [[ "$TEST_TIMEOUT" =~ ^[1-9][0-9]*$ ]] ||
+if ! [[ "$TEST_TIMEOUT" =~ ^[1-9][0-9]{0,2}$ ]] ||
    [ "$TEST_TIMEOUT" -lt 5 ] || [ "$TEST_TIMEOUT" -gt 900 ]; then
     echo "KCOV-E2E BLOCKED: KERNEL_TEST_TIMEOUT must be an integer from 5 to 900"
     exit 2
@@ -41,7 +41,8 @@ if ! command -v "$QEMU" >/dev/null 2>&1; then
     exit 2
 fi
 
-temp_dir="$(mktemp -d)"
+temp_dir="$(mktemp -d)" || exit 2
+[[ -n "$temp_dir" && -d "$temp_dir" ]] || exit 2
 serial_log="$temp_dir/serial.log"
 normalized_log="$temp_dir/serial.normalized.log"
 interrupt_log="$temp_dir/qemu-interrupt.log"
@@ -51,7 +52,7 @@ qemu_exit_code=""
 
 stop_qemu() {
     if [ -z "${qemu_pid:-}" ]; then
-        return
+        return 0
     fi
 
     if kill -0 "$qemu_pid" 2>/dev/null; then
@@ -74,6 +75,7 @@ stop_qemu() {
 
 cleanup() {
     local status=$?
+    set +e
     stop_qemu
     if [ "${KCOV_KEEP_LOGS:-0}" = 1 ]; then
         printf '%s\n' "$status" > "$temp_dir/gate.status"
@@ -81,8 +83,8 @@ cleanup() {
         echo "KCOV-E2E ARTIFACTS: $temp_dir"
         return "$status"
     fi
-    rm -f "$serial_log" "$normalized_log" "$interrupt_log" "$qemu_stderr"
-    rmdir "$temp_dir" 2>/dev/null || true
+    rm -rf -- "$temp_dir" 2>/dev/null || true
+    return "$status"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -104,30 +106,51 @@ failure_log() {
     exit 1
 }
 
-count_regex() {
-    local pattern="$1"
-    local count
-    count=$(grep -Ec "$pattern" "$normalized_log" 2>/dev/null || true)
-    printf '%s' "$count"
+# grep -c emits zero *and exits 1* for no matches. Do not turn a read
+# error, empty output or out-of-range number into a successful comparison.
+checked_count() {
+    local status=0
+    GREP_COUNT=$(grep -ac "$@" "$normalized_log") || status=$?
+    if (( status > 1 )) || [[ ! "$GREP_COUNT" =~ ^(0|[1-9][0-9]{0,8})$ ]] ||
+       (( (status == 1) != (GREP_COUNT == 0) )); then
+        failure_log "invalid grep count or unreadable serial log (status $status)"
+    fi
+}
+
+# The live scan is advisory for timing, but a broken reader is a gate failure.
+# A final scan after shutdown checks the complete trace and serial log.
+live_match() {
+    local status=0
+    grep -aq "$@" || status=$?
+    case "$status" in
+        0) return 0 ;;
+        1) return 1 ;;
+        *) failure_log "cannot scan live log (grep status $status)" ;;
+    esac
+}
+
+reject_matches() {
+    local description="$1" status=0
+    shift
+    grep -a "$@" >/dev/null || status=$?
+    case "$status" in
+        0) failure_log "$description" ;;
+        1) ;;
+        *) failure_log "cannot scan diagnostic log (grep status $status)" ;;
+    esac
 }
 
 require_one_regex() {
-    local pattern="$1"
-    local description="$2"
-    local count
-    count="$(count_regex "$pattern")"
-    if [ "$count" -ne 1 ]; then
-        failure_log "$description marker count was $count, expected 1"
+    checked_count -E "$1"
+    if [[ "$GREP_COUNT" != 1 ]]; then
+        failure_log "$2 marker count was $GREP_COUNT, expected 1"
     fi
 }
 
 require_one_fixed() {
-    local marker="$1"
-    local description="$2"
-    local count
-    count=$(grep -Fxc "$marker" "$normalized_log" 2>/dev/null || true)
-    if [ "$count" -ne 1 ]; then
-        failure_log "$description marker count was $count, expected 1"
+    checked_count -Fx "$1"
+    if [[ "$GREP_COUNT" != 1 ]]; then
+        failure_log "$2 marker count was $GREP_COUNT, expected 1"
     fi
 }
 
@@ -140,11 +163,11 @@ parse_sequence() {
     local line
     local pattern
 
-    pattern="^NILIX_KCOV_E2E_SEQ name=${name} iteration=${iteration} ops=2 count=[1-9][0-9]* popcount=[1-9][0-9]* hash=[0-9a-f]{16}$"
+    pattern="^NILIX_KCOV_E2E_SEQ name=${name} iteration=${iteration} ops=2 count=[1-9][0-9]{0,8} popcount=[1-9][0-9]{0,8} hash=[0-9a-f]{16}$"
     require_one_regex "$pattern" "sequence ${name}/${iteration}"
-    line=$(grep -E "$pattern" "$normalized_log" | head -n 1 || true)
+    line=$(grep -aE "$pattern" "$normalized_log") || failure_log "cannot read sequence marker"
 
-    if [[ "$line" =~ count=([1-9][0-9]*)[[:space:]]popcount=([1-9][0-9]*)[[:space:]]hash=([0-9a-f]{16})$ ]]; then
+    if [[ "$line" =~ count=([1-9][0-9]{0,8})[[:space:]]popcount=([1-9][0-9]{0,8})[[:space:]]hash=([0-9a-f]{16})$ ]]; then
         PARSED_COUNT="${BASH_REMATCH[1]}"
         PARSED_POPCOUNT="${BASH_REMATCH[2]}"
         PARSED_HASH="${BASH_REMATCH[3]}"
@@ -162,6 +185,9 @@ echo "Kernel:  $ESP/kernel.elf"
 echo "OVMF:    $OVMF"
 echo "Timeout: ${TEST_TIMEOUT}s"
 
+: > "$serial_log"
+: > "$interrupt_log"
+: > "$qemu_stderr"
 "$QEMU" -bios "$OVMF" \
     -drive format=raw,file=fat:"$ESP",snapshot=on \
     -accel tcg -smp 1 -m 512M \
@@ -175,16 +201,15 @@ qemu_pid=$!
 deadline=$((SECONDS + TEST_TIMEOUT))
 run_state=""
 while true; do
-    if grep -Fq 'NILIX_KCOV_E2E_FAIL ' "$serial_log" 2>/dev/null ||
-       grep -Eq 'KERNEL PANIC|kernel panicked|panicked at' "$serial_log" 2>/dev/null; then
+    if live_match -E 'NILIX_KCOV_E2E_FAIL |KERNEL PANIC|kernel panicked|panicked at' "$serial_log"; then
         run_state="guest-failure"
         break
     fi
-    if grep -Eiq 'triple[ -]?fault' "$interrupt_log" "$qemu_stderr" 2>/dev/null; then
+    if live_match -Ei 'triple[ -]?fault' "$interrupt_log" "$qemu_stderr"; then
         run_state="triple-fault"
         break
     fi
-    if grep -Fq 'NILIX_KCOV_E2E_PASS' "$serial_log" 2>/dev/null; then
+    if live_match -F 'NILIX_KCOV_E2E_PASS' "$serial_log"; then
         run_state="complete"
         break
     fi
@@ -200,9 +225,6 @@ while true; do
 done
 
 stop_qemu
-# Normalize: remove \r and strip shell prompts from E2E marker lines
-tr -d '\r' < "$serial_log" | sed 's/^.*nilix# \(NILIX_KCOV_E2E_\)/\1/' > "$normalized_log"
-
 case "$run_state" in
     complete) ;;
     guest-failure)
@@ -222,28 +244,45 @@ case "$run_state" in
         ;;
 esac
 
-if grep -Eq 'KERNEL PANIC|kernel panicked|panicked at' "$normalized_log"; then
-    failure_log "kernel panic detected"
+if [[ "$qemu_exit_code" != 0 && "$qemu_exit_code" != 143 ]]; then
+    failure_log "abnormal QEMU exit after guest verdict (status $qemu_exit_code)"
 fi
-if grep -Eiq 'triple[ -]?fault' "$interrupt_log" "$qemu_stderr" 2>/dev/null; then
-    failure_log "QEMU triple-fault marker detected"
+if [[ ! -s "$serial_log" || ! -r "$serial_log" || ! -f "$interrupt_log" ||
+      ! -s "$interrupt_log" || ! -r "$interrupt_log" || ! -r "$qemu_stderr" ]]; then
+    failure_log "missing, empty or unreadable guest evidence"
 fi
-if grep -q '^NILIX_KCOV_E2E_FAIL ' "$normalized_log"; then
-    failure_log "guest failure marker detected"
-fi
+sed -e 's/\r$//' -e 's|^/ nilix# \(NILIX_KCOV_E2E_\)|\1|' "$serial_log" > "$normalized_log" ||
+    failure_log "cannot normalize serial log"
+reject_matches "guest failure marker detected" -F 'NILIX_KCOV_E2E_FAIL ' "$normalized_log"
+reject_matches "QEMU triple fault or kernel panic" -Ei 'triple[ -]?fault|kernel panicked|KERNEL PANIC|panicked at' \
+    "$interrupt_log" "$qemu_stderr" "$normalized_log"
+if ! python3 - "$ROOT/scripts/ci" "$interrupt_log" "$qemu_stderr" "$normalized_log" <<'PY'
+from pathlib import Path
+import sys
 
-nx_count=$(grep -cF 'v=0e e=0011' "$interrupt_log" 2>/dev/null || true)
-if [ "$nx_count" -ne 0 ]; then
-    failure_log "$nx_count NX violation(s) detected"
+sys.path.insert(0, sys.argv[1])
+from gate_log import INTERRUPT_FATAL, SERIAL_FATAL, check_kcov_interrupt_trace
+
+try:
+    check_kcov_interrupt_trace(Path(sys.argv[2]))
+    stderr, serial = (Path(p).read_text(errors="replace") for p in sys.argv[3:])
+    if (INTERRUPT_FATAL.search(stderr) or "cpu reset" in stderr.lower()
+            or SERIAL_FATAL.search(stderr) or SERIAL_FATAL.search(serial)):
+        raise ValueError("fatal serial/QEMU marker")
+except (OSError, ValueError) as error:
+    sys.exit(str(error))
+PY
+then
+    failure_log "invalid interrupt trace or fatal diagnostic"
 fi
 
 if ! grep -Fq '[KCOV] Coverage infrastructure initialized' "$normalized_log"; then
     failure_log "kernel KCOV initialization marker missing"
 fi
 
-marker_count=$(grep -c '^NILIX_KCOV_E2E_' "$normalized_log" 2>/dev/null || true)
-if [ "$marker_count" -ne 10 ]; then
-    failure_log "guest emitted $marker_count E2E markers, expected exactly 10"
+checked_count '^NILIX_KCOV_E2E_'
+if [[ "$GREP_COUNT" != 10 ]]; then
+    failure_log "guest emitted $GREP_COUNT E2E markers, expected exactly 10"
 fi
 
 require_one_fixed 'NILIX_KCOV_E2E_BEGIN version=1' 'begin'
@@ -252,9 +291,9 @@ a1_count="$PARSED_COUNT"
 a1_popcount="$PARSED_POPCOUNT"
 a1_hash="$PARSED_HASH"
 
-disabled_pattern='^NILIX_KCOV_E2E_DISABLED count=([1-9][0-9]*) popcount=([1-9][0-9]*) hash=([0-9a-f]{16}) stable=1$'
+disabled_pattern='^NILIX_KCOV_E2E_DISABLED count=([1-9][0-9]{0,8}) popcount=([1-9][0-9]{0,8}) hash=([0-9a-f]{16}) stable=1$'
 require_one_regex "$disabled_pattern" 'disabled-coverage'
-disabled_line=$(grep -E "$disabled_pattern" "$normalized_log" | head -n 1 || true)
+disabled_line=$(grep -aE "$disabled_pattern" "$normalized_log") || failure_log "cannot read disabled marker"
 if [[ "$disabled_line" =~ $disabled_pattern ]]; then
     disabled_count="${BASH_REMATCH[1]}"
     disabled_popcount="${BASH_REMATCH[2]}"

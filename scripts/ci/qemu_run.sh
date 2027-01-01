@@ -52,7 +52,8 @@ run_gate_qemu() {
         echo 'QEMU-RUN BLOCKED: QEMU_TRACE_COMPRESS needs exactly one -D "$QEMU_TRACE_INTLOG"'
         return 2
     fi
-    control="$(mktemp -d /tmp/nilix-trace-XXXXXX)" || return 2
+    control="$ser.trace-control"
+    mkdir -m 700 -- "$control" || return 2
     if ! mkfifo "$control/intlog"; then rm -rf -- "$control"; return 2; fi
     # Open both ends here so neither zstd nor QEMU can block in open(2). The
     # read-write end is the writer zstd waits on until QEMU has exited, and no
@@ -94,11 +95,23 @@ run_gate_qemu_traced() {
         window)
             # GNU timeout stays the parent, so the window contract (status 124,
             # one TERM, no KILL) is unchanged; a sidecar owns the QMP switch.
-            local qmp_args=() control="" sidecar="" status
+            local qmp_args=() control="" sidecar="" status control_fd endpoint
             if [ "$phased" = 1 ]; then
-                control="$(mktemp -d /tmp/nilix-qmp-XXXXXX)" || return 2
-                qmp_args=(-qmp "unix:$control/qmp,server=on,wait=off")
-                python3 "$ROOT/scripts/ci/qemu_trace.py" switch --qmp "$control/qmp" --serial "$ser" \
+                # Start the sidecar only after its inputs exist. QEMU opens
+                # its output files later and cannot win this race reliably.
+                if [[ -s "$ser" || -s "$QEMU_TRACE_INTLOG" ]]; then
+                    echo "QEMU-RUN BLOCKED: refusing stale diagnostic output"
+                    return 2
+                fi
+                : > "$ser" || return 2
+                : > "$QEMU_TRACE_INTLOG" || return 2
+                control="$ser.qmp-control"
+                mkdir -m 700 -- "$control" || return 2
+                # Use the same short Linux socket spelling as qemu_run.py.
+                if ! exec {control_fd}<"$control"; then rmdir -- "$control"; return 2; fi
+                endpoint="/proc/$BASHPID/fd/$control_fd/qmp"
+                qmp_args=(-qmp "unix:$endpoint,server=on,wait=off")
+                python3 "$ROOT/scripts/ci/qemu_trace.py" switch --qmp "$endpoint" --serial "$ser" \
                     --intlog "$QEMU_TRACE_INTLOG" --cpus "$QEMU_TRACE_CPUS" --receipt "$ser.trace.json" \
                     --timeout "$window" --watch-parent >/dev/null &
                 sidecar=$!
@@ -110,6 +123,7 @@ run_gate_qemu_traced() {
             if [ -n "$sidecar" ]; then
                 kill -TERM "$sidecar" 2>/dev/null || true
                 wait "$sidecar" 2>/dev/null || true
+                exec {control_fd}<&-
                 rm -rf -- "$control"
             fi
             return "$status"

@@ -248,34 +248,43 @@ _OFFSETOF_RE = re.compile(r"core::mem::offset_of!\(\s*(\w+)\s*,\s*(\w+)\s*\)")
 _SIZEOF_RE = re.compile(r"core::mem::size_of::<\s*(\w+)\s*>\(\)")
 
 
-def _find_const_rhs(texts, name):
-    """Return (rhs_str, source_key) for `const <name>` across the given sources,
-    including function-local consts. Raise SourceDriftError if absent -- naming the
-    regex's visibility/type limits so a re-scoped (`pub(crate)`) or re-typed const
-    yields an actionable message rather than a bare miss."""
+def _find_const_rhs(texts, name, src=None, function=None):
+    """Resolve a unique declaration, never relying on file iteration order.
+
+    The two sigaction implementations each have a local SIGACTION_BYTES.
+    Restrict those lookups to the named rustfmt-formatted function body.
+    """
+    if src is not None and src not in texts:
+        raise SourceDriftError(f"unknown const source {src!r}")
     rx = re.compile(_CONST_DECL_RE_TMPL.format(name=re.escape(name)))
+    matches = []
     for key, text in texts.items():
-        m = rx.search(text)
-        if m:
-            return m.group(1).strip(), key
-    raise SourceDriftError(
-        f"const {name!r} not found. The const regex matches only `[pub] const "
-        f"NAME: {{u64|u32|usize|i64|i32|u16}} = ...;` -- a `pub(crate)` visibility "
-        f"or a type outside that set will miss. Update the oracle's regex WITH the "
-        f"source change if the declaration legitimately changed."
-    )
+        if src is not None and key != src:
+            continue
+        if function:
+            bodies = re.findall(
+                rf"(?ms)^(?:pub\(super\) )?fn {re.escape(function)}\(.*?^\}}", text
+            )
+            if len(bodies) != 1:
+                raise SourceDriftError(f"expected one function {key}::{function}")
+            text = bodies[0]
+        for m in rx.finditer(re.sub(r"//[^\n]*", "", text)):
+            matches.append((m.group(1).strip(), key))
+    if len(matches) != 1:
+        reason = "ambiguous" if matches else "not found"
+        raise SourceDriftError(
+            f"const {name!r} {reason} in {src or 'sources'} "
+            f"(matches: {[key for _, key in matches]})"
+        )
+    return matches[0]
 
 
-def eval_const(name, texts, structs, _stack=None):
-    """DEMAND-DRIVEN: resolve only `name` and its transitive dependencies, never
-    sweeping every const in the file (the sources contain consts whose RHS uses
-    `&`/`|`/`<<`/octal/calls -- e.g. signal_frame.rs RFLAGS_SANITIZE_AND -- which
-    are intentionally OUTSIDE this evaluator's arithmetic grammar and must not
-    force a spurious failure)."""
+def eval_const(name, texts, structs, _stack=None, *, src=None, function=None):
+    """Resolve just the requested constant and its module-local dependencies."""
     _stack = _stack or []
     if name in _stack:
         raise SourceDriftError(f"const cycle: {' -> '.join(_stack + [name])}")
-    rhs, _ = _find_const_rhs(texts, name)
+    rhs, module = _find_const_rhs(texts, name, src, function)
 
     # Resolve offset_of! / size_of via the layout engine.
     def _sub_offsetof(m):
@@ -304,7 +313,7 @@ def eval_const(name, texts, structs, _stack=None):
 
     # Any bare identifier remaining must be another const (transitive closure).
     for ident in sorted(set(re.findall(r"[A-Za-z_]\w*", expr))):
-        val = eval_const(ident, texts, structs, _stack + [name])
+        val = eval_const(ident, texts, structs, _stack + [name], src=module)
         expr = re.sub(r"\b" + re.escape(ident) + r"\b", str(val), expr)
 
     if not _ARITH_CHARSET_RE.match(expr):
@@ -639,66 +648,68 @@ STRUCT_REFS = {
     ),
 }
 
-# Const reference entries: rust-const-name -> dict(expected, layer, cite)
+# Const reference entries: rust-const-name -> dict(src, expected, layer, cite)
 CONST_REFS = {
     # rt_sigframe / ucontext / sigcontext / siginfo -- Linux-pinned components.
-    "OFF_PRETCODE": dict(expected=0, layer=LINUX_UAPI,
+    "OFF_PRETCODE": dict(src="signal_frame", expected=0, layer=LINUX_UAPI,
                          cite="arch/x86 rt_sigframe: pretcode@0"),
-    "OFF_UC": dict(expected=8, layer=LINUX_UAPI,
+    "OFF_UC": dict(src="signal_frame", expected=8, layer=LINUX_UAPI,
                    cite="arch/x86 rt_sigframe: uc@8"),
-    "OFF_UC_STACK_FLAGS": dict(expected=32, layer=LINUX_UAPI,
+    "OFF_UC_STACK_FLAGS": dict(src="signal_frame", expected=32, layer=LINUX_UAPI,
                                cite="uapi ucontext: uc_stack.ss_flags = uc+16+8"),
-    "OFF_MCONTEXT": dict(expected=48, layer=LINUX_UAPI,
+    "OFF_MCONTEXT": dict(src="signal_frame", expected=48, layer=LINUX_UAPI,
                          cite="uapi ucontext: uc_mcontext = uc+40"),
-    "OFF_SIGINFO": dict(expected=312, layer=LINUX_UAPI,
+    "OFF_SIGINFO": dict(src="signal_frame", expected=312, layer=LINUX_UAPI,
                         cite="rt_sigframe: siginfo = uc(8)+UC_SIZE(304)"),
-    "UC_SIZE": dict(expected=304, layer=LINUX_UAPI,
+    "UC_SIZE": dict(src="signal_frame", expected=304, layer=LINUX_UAPI,
                     cite="uapi ucontext: 8+8+24+256+8 (kernel 8-byte sigset)"),
-    "SIGINFO_SIZE": dict(expected=128, layer=LINUX_UAPI,
+    "SIGINFO_SIZE": dict(src="signal_frame", expected=128, layer=LINUX_UAPI,
                          cite="uapi/asm-generic/siginfo.h"),
-    "FXSAVE_SIZE": dict(expected=832, layer=LINUX_UAPI,
+    "FXSAVE_SIZE": dict(src="signal_frame", expected=832, layer=LINUX_UAPI,
                         cite="Intel SDM XSAVE image (512B FXSAVE + 64B XSAVE header + 256B AVX YMM_Hi128)"),
-    "MC_R8": dict(expected=48, layer=LINUX_UAPI, cite="sigcontext greg r8 (mcontext+0)"),
-    "MC_R9": dict(expected=56, layer=LINUX_UAPI, cite="sigcontext greg r9"),
-    "MC_R10": dict(expected=64, layer=LINUX_UAPI, cite="sigcontext greg r10"),
-    "MC_R11": dict(expected=72, layer=LINUX_UAPI, cite="sigcontext greg r11"),
-    "MC_R12": dict(expected=80, layer=LINUX_UAPI, cite="sigcontext greg r12"),
-    "MC_R13": dict(expected=88, layer=LINUX_UAPI, cite="sigcontext greg r13"),
-    "MC_R14": dict(expected=96, layer=LINUX_UAPI, cite="sigcontext greg r14"),
-    "MC_R15": dict(expected=104, layer=LINUX_UAPI, cite="sigcontext greg r15"),
-    "MC_RDI": dict(expected=112, layer=LINUX_UAPI, cite="sigcontext greg rdi"),
-    "MC_RSI": dict(expected=120, layer=LINUX_UAPI, cite="sigcontext greg rsi"),
-    "MC_RBP": dict(expected=128, layer=LINUX_UAPI, cite="sigcontext greg rbp"),
-    "MC_RBX": dict(expected=136, layer=LINUX_UAPI, cite="sigcontext greg rbx"),
-    "MC_RDX": dict(expected=144, layer=LINUX_UAPI, cite="sigcontext greg rdx"),
-    "MC_RAX": dict(expected=152, layer=LINUX_UAPI, cite="sigcontext greg rax"),
-    "MC_RCX": dict(expected=160, layer=LINUX_UAPI, cite="sigcontext greg rcx"),
-    "MC_RSP": dict(expected=168, layer=LINUX_UAPI, cite="sigcontext greg rsp"),
-    "MC_RIP": dict(expected=176, layer=LINUX_UAPI, cite="sigcontext greg rip"),
-    "MC_EFLAGS": dict(expected=184, layer=LINUX_UAPI, cite="sigcontext eflags"),
-    "MC_FPSTATE_PTR": dict(expected=232, layer=LINUX_UAPI,
+    "MC_R8": dict(src="signal_frame", expected=48, layer=LINUX_UAPI, cite="sigcontext greg r8 (mcontext+0)"),
+    "MC_R9": dict(src="signal_frame", expected=56, layer=LINUX_UAPI, cite="sigcontext greg r9"),
+    "MC_R10": dict(src="signal_frame", expected=64, layer=LINUX_UAPI, cite="sigcontext greg r10"),
+    "MC_R11": dict(src="signal_frame", expected=72, layer=LINUX_UAPI, cite="sigcontext greg r11"),
+    "MC_R12": dict(src="signal_frame", expected=80, layer=LINUX_UAPI, cite="sigcontext greg r12"),
+    "MC_R13": dict(src="signal_frame", expected=88, layer=LINUX_UAPI, cite="sigcontext greg r13"),
+    "MC_R14": dict(src="signal_frame", expected=96, layer=LINUX_UAPI, cite="sigcontext greg r14"),
+    "MC_R15": dict(src="signal_frame", expected=104, layer=LINUX_UAPI, cite="sigcontext greg r15"),
+    "MC_RDI": dict(src="signal_frame", expected=112, layer=LINUX_UAPI, cite="sigcontext greg rdi"),
+    "MC_RSI": dict(src="signal_frame", expected=120, layer=LINUX_UAPI, cite="sigcontext greg rsi"),
+    "MC_RBP": dict(src="signal_frame", expected=128, layer=LINUX_UAPI, cite="sigcontext greg rbp"),
+    "MC_RBX": dict(src="signal_frame", expected=136, layer=LINUX_UAPI, cite="sigcontext greg rbx"),
+    "MC_RDX": dict(src="signal_frame", expected=144, layer=LINUX_UAPI, cite="sigcontext greg rdx"),
+    "MC_RAX": dict(src="signal_frame", expected=152, layer=LINUX_UAPI, cite="sigcontext greg rax"),
+    "MC_RCX": dict(src="signal_frame", expected=160, layer=LINUX_UAPI, cite="sigcontext greg rcx"),
+    "MC_RSP": dict(src="signal_frame", expected=168, layer=LINUX_UAPI, cite="sigcontext greg rsp"),
+    "MC_RIP": dict(src="signal_frame", expected=176, layer=LINUX_UAPI, cite="sigcontext greg rip"),
+    "MC_EFLAGS": dict(src="signal_frame", expected=184, layer=LINUX_UAPI, cite="sigcontext eflags"),
+    "MC_FPSTATE_PTR": dict(src="signal_frame", expected=232, layer=LINUX_UAPI,
                            cite="sigcontext fpstate ptr (mcontext+184)"),
-    "SI_SIGNO": dict(expected=312, layer=LINUX_UAPI, cite="siginfo si_signo (frame-abs)"),
-    "SI_ERRNO": dict(expected=316, layer=LINUX_UAPI, cite="siginfo si_errno"),
-    "SI_CODE": dict(expected=320, layer=LINUX_UAPI, cite="siginfo si_code"),
-    "SIGRETURN_MCONTEXT_FROM_UC": dict(expected=40, layer=LINUX_UAPI,
+    "SI_SIGNO": dict(src="signal_frame", expected=312, layer=LINUX_UAPI, cite="siginfo si_signo (frame-abs)"),
+    "SI_ERRNO": dict(src="signal_frame", expected=316, layer=LINUX_UAPI, cite="siginfo si_errno"),
+    "SI_CODE": dict(src="signal_frame", expected=320, layer=LINUX_UAPI, cite="siginfo si_code"),
+    "SIGRETURN_MCONTEXT_FROM_UC": dict(src="signal_frame", expected=40, layer=LINUX_UAPI,
                                        cite="uc+40 = uc_mcontext (Linux)"),
     # Zero-OS contiguous-fpstate contract: DERIVED from Linux components, not a
     # Linux-fixed offset (Linux locates fpstate via the mc.fpstate pointer). Pinned
     # because rt_sigreturn re-derives fpstate from RSP at this fixed offset (SROP
     # gate) -- the exact contract D1RES-R1's buffer conversion must NOT disturb.
-    "OFF_FPSTATE": dict(expected=440, layer=ZEROOS_FRAME_CONTRACT,
+    "OFF_FPSTATE": dict(src="signal_frame", expected=440, layer=ZEROOS_FRAME_CONTRACT,
                         cite="Zero-OS contiguous placement: OFF_UC+UC_SIZE+SIGINFO_SIZE = 8+304+128"),
-    "FRAME_SIZE": dict(expected=1272, layer=ZEROOS_FRAME_CONTRACT,
+    "FRAME_SIZE": dict(src="signal_frame", expected=1272, layer=ZEROOS_FRAME_CONTRACT,
                        cite="Zero-OS: OFF_FPSTATE(440)+FXSAVE_SIZE(832)"),
-    "SIGRETURN_FPSTATE_FROM_UC": dict(expected=432, layer=ZEROOS_FRAME_CONTRACT,
+    "SIGRETURN_FPSTATE_FROM_UC": dict(src="signal_frame", expected=432, layer=ZEROOS_FRAME_CONTRACT,
                                       cite="Zero-OS SROP gate: OFF_FPSTATE-OFF_UC = 440-8"),
     # dirent64 wire name offset + kernel sigset size + rt_sigaction wire size.
-    "LINUX_DIRENT64_NAME_OFFSET": dict(expected=19, layer=LINUX_UAPI,
+    "LINUX_DIRENT64_NAME_OFFSET": dict(src="syscall_abi", expected=19, layer=LINUX_UAPI,
                                        cite="dirent64 wire: d_type(18)+1"),
-    "LINUX_KERNEL_SIGSET_SIZE": dict(expected=8, layer=LINUX_UAPI,
+    "LINUX_KERNEL_SIGSET_SIZE": dict(src="syscall_signal", expected=8, layer=LINUX_UAPI,
                                      cite="kernel sigset _NSIG(64)/8"),
-    "SIGACTION_BYTES": dict(expected=32, layer=LINUX_UAPI,
+    "SIGACTION_BYTES": dict(src="syscall_signal",
+                            functions=("sys_rt_sigaction_query_fast_on_cpu", "sys_rt_sigaction"),
+                            expected=32, layer=LINUX_UAPI,
                             cite="kernel rt_sigaction wire size"),
 }
 
@@ -894,12 +905,14 @@ def run_check(cc="gcc", work_dir=None, skip_cc=False):
 
     # --- Leg A vs Leg B: constants (demand-driven) ---
     for cname, ref in reference["consts"].items():
-        val = eval_const(cname, texts, structs)
-        checked_vals += 1
-        if val != ref["expected"]:
-            print(f"ABI-FAIL: const {cname} expected {ref['expected']} got {val} "
-                  f"[{ref['cite']}]", file=sys.stderr)
-            mismatches += 1
+        for function in ref.get("functions", (None,)):
+            val = eval_const(cname, texts, structs, src=ref["src"], function=function)
+            checked_vals += 1
+            if val != ref["expected"]:
+                scope = function or ref["src"]
+                print(f"ABI-FAIL: const {scope}::{cname} expected {ref['expected']} got {val} "
+                      f"[{ref['cite']}]", file=sys.stderr)
+                mismatches += 1
 
     # --- source drift tripwires ---
     tripwires_ok = 0

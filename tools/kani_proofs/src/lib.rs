@@ -31,6 +31,7 @@ mod ebpf {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum SyscallError {
         ENOENT = -2,
+        ENOMEM = -12,
         E2BIG = -7,
         EACCES = -13,
         EINVAL = -22,
@@ -49,23 +50,45 @@ mod ebpf {
     }
 
     /// The call stack of the verifier, for a program inside one call.
+    #[derive(Clone)]
     struct VerifierState {
         frames: Frames,
         acquired_refs: u32,
+        // One helper instruction can schedule at most one callback for DFS.
+        subprog_table: Option<CallFrame>,
     }
 
-    struct Frames([CallFrame; 2]);
+    impl VerifierState {
+        fn try_clone(&self) -> Result<Self, SyscallError> {
+            Ok(self.clone())
+        }
+    }
+
+    enum DfsEntry {
+        Enter(VerifierState),
+    }
+
+    #[derive(Clone)]
+    struct Frames([CallFrame; 3], usize);
+
+    impl Frames {
+        fn try_push(&mut self, frame: CallFrame) -> Result<(), ()> {
+            self.0[self.1] = frame;
+            self.1 += 1;
+            Ok(())
+        }
+    }
 
     impl core::ops::Deref for Frames {
         type Target = [CallFrame];
         fn deref(&self) -> &[CallFrame] {
-            &self.0
+            &self.0[..self.1]
         }
     }
 
     impl core::ops::DerefMut for Frames {
         fn deref_mut(&mut self) -> &mut [CallFrame] {
-            &mut self.0
+            &mut self.0[..self.1]
         }
     }
 
@@ -73,7 +96,7 @@ mod ebpf {
         type Item = &'a mut CallFrame;
         type IntoIter = core::slice::IterMut<'a, CallFrame>;
         fn into_iter(self) -> Self::IntoIter {
-            self.0.iter_mut()
+            self.0[..self.1].iter_mut()
         }
     }
 
@@ -152,10 +175,13 @@ mod ebpf {
 #[cfg(kani)]
 #[allow(clippy::all)]
 mod seccomp {
-    use crate::model::arith;
+    use crate::model::agreed;
     use core::mem::size_of;
 
     include!(concat!(env!("OUT_DIR"), "/seccomp.rs"));
 
     mod proofs;
 }
+
+#[cfg(all(test, not(kani)))]
+mod tests;
