@@ -2322,6 +2322,9 @@ impl Drop for VsockSocketFile {
         if let Some(peer) = peer_strong {
             notify_peer_closed(&peer);
         }
+        crate::epoll::detach_watches_for_wait_key(crate::wait_key::WaitKey::Vsock(
+            self.endpoint.id,
+        ));
         self.endpoint.wait_q.close();
         self.endpoint.wait_q.wake_all();
         crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::Vsock(self.endpoint.id));
@@ -2420,18 +2423,36 @@ impl crate::process::FileOps for VsockSocketFile {
 
     fn poll_arm(&self) -> crate::poll::PollArm {
         unsafe fn probe_vsock(ptr: *const ()) -> crate::poll::PollStatus {
-            let ep = &*(ptr as *const VsockEndpoint);
-            let _ = expire_endpoint_if_overdue(ep, false, false);
-            ep.state.lock().poll_status()
+            // SAFETY: borrow the weak count owned by the probe without consuming it.
+            let weak = core::mem::ManuallyDrop::new(Weak::from_raw(ptr.cast::<VsockEndpoint>()));
+            let Some(ep) = weak.upgrade() else {
+                return crate::poll::PollStatus {
+                    hup: true,
+                    ..Default::default()
+                };
+            };
+            let _ = expire_endpoint_if_overdue(&ep, false, false);
+            let st = ep.state.lock();
+            if st.closed {
+                return crate::poll::PollStatus {
+                    hup: true,
+                    ..Default::default()
+                };
+            }
+            st.poll_status()
         }
         unsafe fn clone_vsock(ptr: *const ()) -> *const () {
-            Arc::increment_strong_count(ptr as *const VsockEndpoint);
-            ptr
+            // SAFETY: each cloned probe owns exactly one additional weak count.
+            let weak = core::mem::ManuallyDrop::new(Weak::from_raw(ptr.cast::<VsockEndpoint>()));
+            Weak::into_raw(Weak::clone(&weak)).cast()
         }
         unsafe fn drop_vsock(ptr: *const ()) {
-            drop(Arc::from_raw(ptr as *const VsockEndpoint));
+            // SAFETY: consume this probe's weak count exactly once.
+            drop(Weak::from_raw(ptr.cast::<VsockEndpoint>()));
         }
-        let ptr = Arc::into_raw(Arc::clone(&self.endpoint)) as *const ();
+        let ptr = Weak::into_raw(Arc::downgrade(&self.endpoint)).cast();
+        // SAFETY: the callbacks above use the same endpoint allocation and
+        // only access its state after successfully upgrading the weak handle.
         let probe = unsafe {
             crate::poll::OwnedPollProbe::from_raw_owned(
                 ptr,
@@ -4939,6 +4960,20 @@ pub(super) fn sys_vsock_shutdown(resolved: &ResolvedVsockFd, how: i32) -> Syscal
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn issue_908_vsock_watch_is_weak_and_ends_at_final_close() {
+        let _serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let ep = VsockEndpoint::try_new(cap::NamespaceId(908), VsockSocketState::new()).unwrap();
+        let key = crate::wait_key::WaitKey::Vsock(ep.id);
+        let file = VsockSocketFile::new(cap::CapId(1), ep, false);
+        let count = Arc::strong_count(&file.endpoint);
+        let probe = crate::process::FileOps::poll_arm(&file);
+        assert_eq!(Arc::strong_count(&file.endpoint), count);
+        crate::epoll::assert_dynamic_watch_lifetime(file, key);
+        drop(probe);
+    }
 
     #[test]
     fn sockaddr_vm_codec_roundtrip() {

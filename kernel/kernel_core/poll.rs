@@ -81,14 +81,13 @@ pub trait PollProbeOps: Send + Sync {
     fn poll_status_write(&self) -> PollStatus;
 }
 
-/// Allocation-free, allocator-erased strong owner for a dynamic poll probe.
+/// Allocation-free, allocator-erased owner for a dynamic poll probe.
 ///
 /// A normal `Arc<dyn PollProbeOps>` fixes the allocator parameter to `Global`,
 /// which prevents a pipe from retaining its exact-lifetime charged Arc
-/// allocator. This handle owns one raw strong reference plus type-specific
-/// probe/drop callbacks. Construction is only an Arc refcount bump; `Drop`
-/// reconstructs that exact Arc with its original allocator in the producer
-/// crate.
+/// allocator. A probe owns one raw reference with type-specific callbacks.
+/// Pipes retain a strong count. Probes for objects such as io_uring and
+/// vsock retain a weak count so a watch cannot delay final close.
 pub struct OwnedPollProbe {
     ptr: *const (),
     read: unsafe fn(*const ()) -> PollStatus,
@@ -109,20 +108,21 @@ pub struct OwnedPollProbe {
     lockfree: bool,
 }
 
-// Safety: `ptr` points to a thread-safe (`Send + Sync`) kernel object (`Pipe`)
-// with atomic refcounting cloned/dropped by `clone_owner`/`drop_owner`.
+// Safety: the constructor requires a thread-safe allocation with atomic
+// refcounting and matching clone/drop callbacks.
 unsafe impl Send for OwnedPollProbe {}
 unsafe impl Sync for OwnedPollProbe {}
 
 impl OwnedPollProbe {
-    /// Build a type-erased owner from exactly one raw strong reference.
+    /// Build a type-erased owner from one raw strong or weak reference.
     ///
     /// # Safety
     ///
-    /// `ptr` must remain valid until `drop_owner(ptr)` consumes that one strong
-    /// reference. `read`, `write`, and `clone_owner` must only operate on the
-    /// same live allocation, and `drop_owner` must be callable once per owned
-    /// reference.
+    /// The allocation must be thread-safe (`Send + Sync`) and remain allocated
+    /// until `drop_owner(ptr)` consumes the reference. Each `clone_owner` must
+    /// acquire one matching count. All callbacks must use the same reference
+    /// kind and allocator. Weak probes must upgrade before accessing the value
+    /// and handle a failed upgrade without dereferencing the pointer.
     pub unsafe fn from_raw_owned(
         ptr: *const (),
         read: unsafe fn(*const ()) -> PollStatus,
@@ -1470,7 +1470,7 @@ pub enum PollArm {
         target_tgid: crate::process::ProcessId,
     },
     /// A PTY master or slave fd; resolved to `Arc<PtyPair>` in the probe pass.
-    Pty { pty_gen: u64, is_master: bool },
+    Pty(crate::pty::PtyEndpointRef),
     /// A `/dev/fuse` descriptor (Copy-only connection ID).
     FuseDev { conn_id: u64 },
     /// A `/dev/input/event0` descriptor (Copy-only client ID).
@@ -1507,11 +1507,7 @@ impl PollArm {
             Self::TimerFd { timerfd_id, .. } => Some(WaitKey::TimerFd(*timerfd_id)),
             Self::SignalFd { signalfd_id, .. } => Some(WaitKey::SignalFd(*signalfd_id)),
             Self::PidFd { target_tgid, .. } => Some(WaitKey::PidFd(*target_tgid as u64)),
-            Self::Pty { pty_gen, is_master } => Some(if *is_master {
-                WaitKey::PtyMaster(*pty_gen)
-            } else {
-                WaitKey::PtySlave(*pty_gen)
-            }),
+            Self::Pty(ep) => Some(ep.wait_key()),
             Self::FuseDev { conn_id } => Some(WaitKey::FuseDev(*conn_id)),
             Self::Evdev { .. } => Some(WaitKey::Evdev(0)),
             Self::CgroupPsi { trigger_id, .. } => {

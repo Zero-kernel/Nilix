@@ -196,10 +196,7 @@ pub enum EpollTarget {
     PidFd {
         pidfd_id: u64,
     },
-    Pty {
-        pty_gen: u64,
-        is_master: bool,
-    },
+    Pty(crate::pty::PtyEndpointRef),
 }
 
 impl EpollTarget {
@@ -221,14 +218,14 @@ impl EpollTarget {
     }
 
     /// Return the per-open-file-description instance ID for targets that share
-    /// a `WaitKey` across distinct open file descriptions (`Evdev` clients share
-    /// `WaitKey::Evdev(0)`; independent `PidFd`s for the same process share
-    /// `WaitKey::PidFd(target_tgid)`).
+    /// a `WaitKey` across distinct open file descriptions. This includes evdev
+    /// clients, pidfds for one process, and slave opens on one PTY pair.
     #[inline]
     pub const fn watch_instance_id(&self) -> Option<u64> {
         match self {
             Self::Evdev { client_id } => Some(*client_id),
             Self::PidFd { pidfd_id } => Some(*pidfd_id),
+            Self::Pty(ep) => Some(ep.open_id),
             _ => None,
         }
     }
@@ -555,9 +552,7 @@ fn probe_epoll_target_visited(
                 Some(None) => default_mask,
             }
         }
-        EpollTarget::Pty { pty_gen, is_master } => {
-            poll_status_to_epoll_bits(&crate::pty::poll_status_by_generation(*pty_gen, *is_master))
-        }
+        EpollTarget::Pty(ep) => poll_status_to_epoll_bits(&ep.poll_status()),
         EpollTarget::Epoll { epoll_id } => {
             if depth_remaining == 0 {
                 return 0;
@@ -4291,6 +4286,16 @@ pub fn detach_watches_for_evdev_client(client_id: u64) {
     );
 }
 
+/// PTY opens share side-specific wakeups but have independent lifetimes.
+pub(crate) fn detach_watches_for_pty(ep: crate::pty::PtyEndpointRef) {
+    if has_active_watches() {
+        detach_watches_for_key_matching(
+            ep.wait_key(),
+            &mut |w| matches!(w.target, EpollTarget::Pty(target) if target == ep),
+        );
+    }
+}
+
 /// Detach all epoll watches bound to a specific `pidfd` open file description
 /// (`pidfd_id`) when its final handle closes (#442 `kc-events-tty-11`).
 ///
@@ -4310,24 +4315,12 @@ pub fn detach_watches_for_pidfd(pidfd_id: u64, target_tgid: ProcessId) {
     );
 }
 
-/// Detach all epoll watches registered by `owner_tgid` for `(wait_key, write_end)`
-/// once that process closes its last FD referencing that open file description
-/// (handles `dup` -> close original -> close dup, and isolates pipe read vs
-/// write ends).
-///
-/// MUST be called strictly outside `Process` lock.
+/// Only stateless console descriptors lack an open-description destructor.
+/// A process-local last close (including CLOEXEC) says nothing about handles
+/// inherited by another process or queued in SCM_RIGHTS. Those watches are
+/// detached by the object's final close hook, outside the Process lock.
 pub fn detach_watches_for_closed_fd(owner_tgid: ProcessId, wait_key: WaitKey, write_end: bool) {
-    // Evdev clients share `WaitKey::Evdev(0)` across independent opens and
-    // detach in `EvdevClientInner::drop`; pidfds targeting the same process
-    // share `WaitKey::PidFd(target_tgid)` and detach by `pidfd_id` in
-    // `close_pidfd`; cgroup PSI and perf_event open file descriptions can
-    // outlive one process's local FD across `fork`/`dup`/`CLOEXEC` and detach
-    // globally in `CgroupPsiOpenInode::drop` / `PerfEventFdOwner::drop`.
-    if matches!(
-        wait_key,
-        WaitKey::Evdev(_) | WaitKey::PidFd(_) | WaitKey::CgroupPsi(_) | WaitKey::PerfEvent(_)
-    ) || !has_active_watches()
-    {
+    if !matches!(wait_key, WaitKey::ConsoleStdin | WaitKey::ConsoleOut) || !has_active_watches() {
         return;
     }
 
@@ -4671,6 +4664,41 @@ pub(crate) fn try_notify_retired_perf_watches_with_flag(
 // ============================================================================
 // Hosted Unit Tests
 // ============================================================================
+
+/// Exercise a dynamic watch across the registering process's last close
+/// and a different owner's final release. Caller holds the hosted epoll lock.
+#[cfg(test)]
+pub(crate) fn assert_dynamic_watch_lifetime(file: impl crate::process::FileOps, key: WaitKey) {
+    let ep = create_epoll_instance().unwrap();
+    let inherited = file.try_clone_box().unwrap();
+    let crate::poll::PollArm::Dyn {
+        probe,
+        write_end,
+        wait_key,
+    } = file.poll_arm()
+    else {
+        panic!("expected a dynamic poll arm");
+    };
+    assert_eq!(wait_key, Some(key));
+    let snapshot = probe.clone();
+    epoll_ctl_add(
+        &ep,
+        5,
+        key,
+        908,
+        EpollTarget::Dyn { probe, write_end },
+        EPOLLIN,
+        1,
+    )
+    .unwrap();
+    detach_watches_for_closed_fd(908, key, write_end);
+    drop(file);
+    assert_eq!(ep.inner.lock().watches.len(), 1);
+    drop(inherited);
+    assert!(ep.inner.lock().watches.is_empty());
+    assert!(snapshot.poll_status_read().hup);
+    close_epoll_instance(ep.id);
+}
 
 #[cfg(test)]
 mod tests {
@@ -5343,10 +5371,11 @@ mod tests {
         let ep_guard = CloseEpollGuard(ep.id);
         let active = TOTAL_EPOLL_WATCHES.load(Ordering::Acquire);
         let subs = wait_key::active_epoll_subs_for_test();
-        let evdev = WaitKey::Evdev(0);
+        // Real evdev clients can close concurrently and detach their own watches.
         // Use high synthetic Evdev client IDs so concurrent `evdev` tests
         // dropping real low-numbered clients (1, 2, ...) cannot detach these
         // watches via `EvdevClientInner::drop -> detach_watches_for_evdev_client`.
+        let evdev = WaitKey::Evdev(0);
         const SYNTH_EVDEV_CLIENT_1: u64 = 0x1000_0001;
         const SYNTH_EVDEV_CLIENT_2: u64 = 0x1000_0002;
         let add_client = |client_id| {
@@ -5443,6 +5472,33 @@ mod tests {
     }
 
     #[test]
+    fn issue_908_console_close_remains_process_local() {
+        let _serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let ep = create_epoll_instance().unwrap();
+        for (fd, key) in [(0, WaitKey::ConsoleStdin), (1, WaitKey::ConsoleOut)] {
+            epoll_ctl_add(
+                &ep,
+                fd,
+                key,
+                908,
+                EpollTarget::Console {
+                    readable: fd == 0,
+                    writable: fd == 1,
+                },
+                EPOLLIN,
+                1,
+            )
+            .unwrap();
+            detach_watches_for_closed_fd(909, key, false);
+            assert_eq!(ep.inner.lock().watches.len(), 1);
+            detach_watches_for_closed_fd(908, key, false);
+            assert!(ep.inner.lock().watches.is_empty());
+        }
+        close_epoll_instance(ep.id);
+    }
+
+    #[test]
     fn epoll_indexed_claim_rollback_and_targeted_close_detach() {
         let _serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
         mm::publish_heap_budgets();
@@ -5520,6 +5576,9 @@ mod tests {
             let _unrelated_held = ep_unrelated.inner.lock();
             detach_watches_for_closed_fd(42, unwatched_key, false);
             detach_watches_for_closed_fd(42, watched_key, false);
+            assert_eq!(ep_watched.inner.lock().watches.len(), 44);
+            detach_watches_for_wait_key(unwatched_key);
+            detach_watches_for_wait_key(watched_key);
         }
 
         // Only the 4 keeper watches remain on `ep_watched`, still strictly sorted
