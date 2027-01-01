@@ -9,9 +9,10 @@
 //!    position-independent x86-64 machine code copied into the allocated
 //!    identity-mapped 4 KiB control page. Switches `RSP` to the top of the
 //!    control page, clears `CR4.{PGE, PCIDE, SMEP, SMAP, CET}`, reloads `CR3`
-//!    to flush global TLB entries, walks the Linux-compatible indirection list
+//!    to flush global TLB entries, installs a null IDT and Linux boot GDT,
+//!    walks the Linux-compatible indirection list
 //!    (`IND_DESTINATION`, `IND_INDIRECTION`, `IND_SOURCE`, `IND_ZERO`,
-//!    `IND_DONE`), zeroes general-purpose registers, and jumps to the target
+//!    `IND_DONE`), sanitizes registers and flags, and jumps to the target
 //!    kernel's physical entry point.
 
 #[cfg(target_arch = "x86_64")]
@@ -51,6 +52,9 @@ core::arch::global_asm!(
     //   r9  = boot_params_phys (delivered in rsi on target entry)
     "cli",
     "mov rsp, r8",
+    // The first two reserved GDT entries also provide a 10-byte null IDTR.
+    // No high-half table (including the old IST stacks) survives the switch.
+    "lidt [rip + .Lkexec_gdt]",
     // Preserve Linux x86-64 boot_params physical pointer across relocation.
     "mov r12, r9",
     // Clear CR4.PGE (bit 7), CR4.PCIDE (bit 17), CR4.SMEP (bit 20),
@@ -62,6 +66,27 @@ core::arch::global_asm!(
     "mov cr4, rax",
     // Reload CR3 with CR4.PGE=0 to guarantee all global TLB entries are flushed.
     "mov cr3, rdi",
+    // Form the 10-byte GDTR on the identity stack. Both LEAs resolve inside
+    // the copied blob, without any link-time or KASLR address fixups.
+    "lea rax, [rip + .Lkexec_gdt]",
+    "sub rsp, 16",
+    "mov word ptr [rsp], 31",
+    "mov qword ptr [rsp + 2], rax",
+    "lgdt [rsp]",
+    "add rsp, 16",
+    // CET is now off. Reload CS via a 64-bit far return, then DS/ES/SS.
+    "push 0x10",
+    "lea rax, [rip + .Lkexec_boot_cs]",
+    "push rax",
+    "retfq",
+    ".Lkexec_boot_cs:",
+    "mov eax, 0x18",
+    "mov ds, ax",
+    "mov es, ax",
+    "mov ss, ax",
+    "xor eax, eax",
+    "mov fs, ax",
+    "mov gs, ax",
     // Relocation state:
     //   r9  = indirection list pointer (physical == identity VA)
     //   r10 = current destination physical write cursor
@@ -128,7 +153,15 @@ core::arch::global_asm!(
     "xor r13d, r13d",
     "xor r14d, r14d",
     "xor r15d, r15d",
+    // Restore only the architectural fixed bit, after the last flag writer.
+    "push 0x2",
+    "popfq",
     "jmp r11",
+    ".balign 8",
+    ".Lkexec_gdt:",
+    ".quad 0, 0",
+    ".quad 0x00af9b000000ffff", // __BOOT_CS = 0x10, long-mode code, accessed
+    ".quad 0x00cf93000000ffff", // __BOOT_DS = 0x18, writable data, accessed
     ".globl kexec_relocate_kernel_end",
     "kexec_relocate_kernel_end:",
     ".previous",
@@ -260,112 +293,26 @@ fn stop_other_cpus_and_wait() -> Result<(), ()> {
     Err(())
 }
 
-/// Read a 32-bit PCI Configuration Space Mechanism #1 register (`0xCF8`/`0xCFC`).
-#[cfg(all(target_arch = "x86_64", target_os = "none"))]
-#[inline]
-unsafe fn pci_cfg_read32(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
-    let addr: u32 = 0x8000_0000
-        | ((bus as u32) << 16)
-        | (((dev as u32) & 0x1f) << 11)
-        | (((func as u32) & 0x07) << 8)
-        | ((offset as u32) & 0xfc);
-    let val: u32;
-    core::arch::asm!(
-        "out dx, eax",
-        in("dx") 0x0cf8u16,
-        in("eax") addr,
-        options(nomem, nostack, preserves_flags)
-    );
-    core::arch::asm!(
-        "in eax, dx",
-        in("dx") 0x0cfcu16,
-        out("eax") val,
-        options(nomem, nostack, preserves_flags)
-    );
-    val
+/// Installed before exposing machine_kexec. A missing or still-initializing
+/// hook cannot prove DMA has stopped, even if legacy PCI reads all ones.
+static PCI_QUIESCE: spin::Once<unsafe fn() -> bool> = spin::Once::new();
+
+/// Register the boot-time PCI owner. The callback must be allocation-free and
+/// lock-free even if a halted peer was interrupted inside a config transaction.
+pub fn register_pci_quiesce_hook(hook: unsafe fn() -> bool) {
+    PCI_QUIESCE.call_once(|| hook);
 }
 
-/// Write a 32-bit PCI Configuration Space Mechanism #1 register (`0xCF8`/`0xCFC`).
-#[cfg(all(target_arch = "x86_64", target_os = "none"))]
-#[inline]
-unsafe fn pci_cfg_write32(bus: u8, dev: u8, func: u8, offset: u8, val: u32) {
-    let addr: u32 = 0x8000_0000
-        | ((bus as u32) << 16)
-        | (((dev as u32) & 0x1f) << 11)
-        | (((func as u32) & 0x07) << 8)
-        | ((offset as u32) & 0xfc);
-    core::arch::asm!(
-        "out dx, eax",
-        in("dx") 0x0cf8u16,
-        in("eax") addr,
-        options(nomem, nostack, preserves_flags)
-    );
-    core::arch::asm!(
-        "out dx, eax",
-        in("dx") 0x0cfcu16,
-        in("eax") val,
-        options(nomem, nostack, preserves_flags)
-    );
-}
-
-/// Clear `PCI_COMMAND_BUS_MASTER` (bit 2) and verify via config read-back on
-/// every present non-bridge PCI endpoint so no active DMA engine (e.g. e1000
-/// RX rings, virtio/NVMe queues) can write into physical RAM while the
-/// relocation trampoline overwrites memory.
-///
-/// Host bridges (`06:00`) and PCI-to-PCI bridges (`06:04`) are left untouched
-/// so CPU-to-PCI config space and downstream forwarding remain intact for the
-/// receiving kernel, consistent with `iommu::vtd::VtdUnit::take_over`.
-///
-/// Returns `true` iff every discovered endpoint on segment 0 verified
-/// `PCI_COMMAND_BUS_MASTER == 0` on read-back.
-///
-/// Called with interrupts disabled and all peer CPUs already halted so no
-/// driver or peer CPU can concurrently touch `0xCF8`/`0xCFC` or re-enable DMA.
-#[cfg(all(target_arch = "x86_64", target_os = "none"))]
-unsafe fn quiesce_pci_bus_masters() -> bool {
-    const PCI_COMMAND_BUS_MASTER: u32 = 1 << 2;
-    let mut all_quiesced = true;
-    for bus in 0..=255u8 {
-        for dev in 0..32u8 {
-            let id0 = pci_cfg_read32(bus, dev, 0, 0x00);
-            if (id0 & 0xffff) == 0xffff {
-                continue;
-            }
-            let hdr0 = pci_cfg_read32(bus, dev, 0, 0x0c);
-            let max_func = if ((hdr0 >> 16) & 0x80) != 0 { 8 } else { 1 };
-            for func in 0..max_func {
-                if func != 0 {
-                    let id = pci_cfg_read32(bus, dev, func, 0x00);
-                    if (id & 0xffff) == 0xffff {
-                        continue;
-                    }
-                }
-                let class_reg = pci_cfg_read32(bus, dev, func, 0x08);
-                let base_class = (class_reg >> 24) & 0xff;
-                let sub_class = (class_reg >> 16) & 0xff;
-                // Leave Host Bridges (06:00) and PCI-to-PCI Bridges (06:04)
-                // untouched so config space and upstream forwarding remain
-                // usable in the next kernel while quiescing all DMA endpoints.
-                if base_class == 0x06 && (sub_class == 0x00 || sub_class == 0x04) {
-                    continue;
-                }
-                let cmd_status = pci_cfg_read32(bus, dev, func, 0x04);
-                if (cmd_status & PCI_COMMAND_BUS_MASTER) != 0 {
-                    // Preserve low 16-bit Command without Bus Master; write 0
-                    // to high 16-bit Status (RW1C) so status bits stay intact.
-                    let new_cmd = (cmd_status & 0xffff) & !PCI_COMMAND_BUS_MASTER;
-                    pci_cfg_write32(bus, dev, func, 0x04, new_cmd);
-                    // Read-back verifies the device observed Bus Master=0.
-                    let readback = pci_cfg_read32(bus, dev, func, 0x04);
-                    if (readback & PCI_COMMAND_BUS_MASTER) != 0 {
-                        all_quiesced = false;
-                    }
-                }
-            }
-        }
-    }
-    all_quiesced
+/// # Safety
+/// Peers must be stopped and local interrupts disabled. The hook must have
+/// been registered by the PCI owner for this terminal handoff.
+unsafe fn quiesce_dma(
+    pci: Option<unsafe fn() -> bool>,
+    shutdown_iommu: impl FnOnce() -> bool,
+) -> bool {
+    // SAFETY: the coordinator has exclusive PCI config access. Keep VT-d
+    // translating unless every bus master has been verified stopped.
+    pci.is_some_and(|quiesce| unsafe { quiesce() }) && shutdown_iommu()
 }
 
 /// Shared single-coordinator claim across BOTH normal kexec and panic
@@ -438,26 +385,13 @@ pub unsafe fn execute_machine_kexec(
             }
         }
 
-        // 5. Quiesce all PCI DMA bus-mastering endpoints so active RX/TX rings
-        //    (e.g. e1000, virtio, NVMe) cannot corrupt RAM during relocation.
-        //    If any endpoint refuses to clear BME, preserve IOMMU translation
-        //    and fail-stop rather than opening a DMA bypass window.
-        if !quiesce_pci_bus_masters() {
-            if on_crash {
-                return kernel_core::syscall::SyscallError::EBUSY;
-            }
-            loop {
-                x86_64::instructions::hlt();
-            }
-        }
-
-        // The kernel links iommu::shutdown under this C symbol. Keep DMA
-        // translation active until all bus masters and peer CPUs are stopped,
-        // and refuse relocation if any IOMMU unit fails to quiesce.
+        // 5. The kernel links iommu::shutdown under this C symbol. Invoke
+        // it only after PCI quiescence, and refuse relocation on either error.
         extern "C" {
             fn nilix_iommu_shutdown() -> bool;
         }
-        if !nilix_iommu_shutdown() {
+        // SAFETY: all peers have acknowledged halt and local IRQs are off.
+        if !unsafe { quiesce_dma(PCI_QUIESCE.get().copied(), || nilix_iommu_shutdown()) } {
             if on_crash {
                 return kernel_core::syscall::SyscallError::EBUSY;
             }
@@ -466,10 +400,26 @@ pub unsafe fn execute_machine_kexec(
             }
         }
 
-        // 6. Disarm local LAPIC timer and mask legacy 8259 PIC IMRs.
-        if crate::apic::lapic_initialized() {
-            crate::apic::stop_lapic_timer();
+        // 6. Stop local debug traps and PMIs before losing the kernel IDT.
+        // SAFETY: final ring-0 handoff, IF=0, on the owning CPU. No peer
+        // can reprogram these registers. LINT1 retains its NMI routing.
+        unsafe {
+            core::arch::asm!("mov dr7, {}", in(reg) 0u64, options(nostack, preserves_flags));
+            crate::pmu::disarm_current_cpu_pmu();
+            if crate::apic::lapic_initialized() {
+                use crate::apic::{lapic, lapic_write, lvt_bits, stop_lapic_timer};
+                stop_lapic_timer();
+                for reg in [
+                    lapic::LVT_PERF,
+                    lapic::LVT_THERMAL,
+                    lapic::LVT_ERROR,
+                    lapic::LVT_LINT0,
+                ] {
+                    lapic_write(reg, lvt_bits::MASKED);
+                }
+            }
         }
+        // Mask legacy 8259 PIC IMRs.
         core::arch::asm!(
             "mov al, 0xFF",
             "out 0x21, al",
@@ -519,6 +469,64 @@ pub fn machine_kexec_hooks() -> kernel_core::kexec::MachineKexecHooks {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kexec_keeps_translation_until_pci_quiescence_is_verified() {
+        // SAFETY: no hardware access, only local test doubles.
+        unsafe {
+            assert!(!quiesce_dma(None, || panic!("missing PCI hook")));
+            assert!(!quiesce_dma(Some(|| false), || panic!("active bus master")));
+            assert!(!quiesce_dma(Some(|| true), || false));
+            assert!(quiesce_dma(Some(|| true), || true));
+        }
+    }
+
+    #[test]
+    fn kexec_identity_descriptors_selectors_and_final_flags() {
+        let code = relocate_kernel_code();
+        // Resolve the actual RIP-relative operands as if copied to VA 0.
+        let target = |opcode: &[u8]| {
+            let disp = code
+                .windows(opcode.len())
+                .position(|w| w == opcode)
+                .unwrap()
+                + opcode.len();
+            let delta = i32::from_le_bytes(code[disp..disp + 4].try_into().unwrap());
+            (disp + 4).checked_add_signed(delta as isize).unwrap()
+        };
+        let idtr = target(&[0x0f, 0x01, 0x1d]); // lidt [rip + disp32]
+        let gdt = target(&[0x48, 0x8d, 0x05]); // lea rax, [rip + disp32]
+        assert_eq!(&code[idtr..idtr + 10], &[0; 10]);
+        assert_eq!(gdt % 8, 0);
+        assert_eq!(&code[gdt..gdt + 16], &[0; 16]);
+        assert_eq!(
+            &code[gdt + 16..gdt + 24],
+            &0x00af9b000000ffffu64.to_le_bytes()
+        );
+        assert_eq!(
+            &code[gdt + 24..gdt + 32],
+            &0x00cf93000000ffffu64.to_le_bytes()
+        );
+
+        let gdtr = [
+            0x66, 0xc7, 0x04, 0x24, 31, 0, // limit
+            0x48, 0x89, 0x44, 0x24, 2, // base
+            0x0f, 0x01, 0x14, 0x24, // lgdt [rsp]
+            0x48, 0x83, 0xc4, 16, // restore stack
+            0x6a, 0x10, // push __BOOT_CS
+        ];
+        let cs = target(&[&gdtr[..], &[0x48, 0x8d, 0x05]].concat());
+        assert_eq!(&code[cs - 3..cs], &[0x50, 0x48, 0xcb]); // push rax; retfq
+        let reload = [
+            0xb8, 0x18, 0, 0, 0, // __BOOT_DS
+            0x66, 0x8e, 0xd8, // mov ds, ax
+            0x66, 0x8e, 0xc0, // mov es, ax
+            0x66, 0x8e, 0xd0, // mov ss, ax
+        ];
+        assert_eq!(&code[cs..cs + reload.len()], &reload);
+        let handoff = [0x6a, 0x02, 0x9d, 0x41, 0xff, 0xe3]; // push 2; popfq; jmp r11
+        assert!(code[cs..gdt].windows(handoff.len()).any(|w| w == handoff));
+    }
 
     #[test]
     fn kexec_trampoline_code_fits_control_page_and_switch_stub_is_compact() {

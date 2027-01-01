@@ -2,8 +2,8 @@
 //! and PCI MSI / MSI-X Interrupt Configuration.
 //!
 //! Parses ACPI `MCFG` tables to discover memory-mapped PCIe configuration
-//! spaces (4 KiB per function), maps active bus windows on demand into the
-//! block high-MMIO region, falls back to legacy I/O port `0xCF8`/`0xCFC`
+//! spaces (4 KiB per function), maps permanent segment windows at boot for
+//! kexec, falls back to legacy I/O port `0xCF8`/`0xCFC`
 //! configuration access when `MCFG` is absent, walks standard and PCIe
 //! extended capability lists with cycle protection, and configures MSI-X / MSI
 //! interrupt delivery (including Intel VT-d interrupt remapping when active).
@@ -22,9 +22,8 @@
 
 use core::arch::asm;
 use core::ptr::{read_volatile, write_volatile};
-use core::sync::atomic::{AtomicBool, Ordering};
 use iommu::{IrteHandle, PciDeviceId};
-use spin::Mutex;
+use spin::{Mutex, Once};
 
 use crate::MappedMmioWindow;
 
@@ -35,7 +34,7 @@ use crate::MappedMmioWindow;
 /// Maximum number of ACPI `MCFG` segment entries retained.
 pub const MAX_ECAM_SEGMENTS: usize = 8;
 
-/// Maximum number of ECAM bus windows (1 MiB each) mapped simultaneously.
+/// On-demand fallback for regular probes if a full segment could not be mapped.
 const MAX_MAPPED_ECAM_BUSES: usize = 16;
 
 /// Size of one PCIe ECAM bus window: 32 devices * 8 functions * 4 KiB = 1 MiB.
@@ -321,14 +320,13 @@ pub fn parse_mcfg_table(
         return Err(PcieError::InvalidLength);
     }
     let entry_count = entries_bytes / MCFG_ENTRY_BYTES;
-    if entry_count == 0 {
+    // Never declare a partially retained PCI topology safe for VT-d teardown.
+    if entry_count == 0 || entry_count > MAX_ECAM_SEGMENTS {
         return Err(PcieError::InvalidLength);
     }
 
     let mut out = [EcamSegment::default(); MAX_ECAM_SEGMENTS];
-    let mut stored = 0usize;
-
-    for i in 0..entry_count {
+    for (i, slot) in out[..entry_count].iter_mut().enumerate() {
         let off = MCFG_HEADER_BYTES + i * MCFG_ENTRY_BYTES;
         let base_address = u64::from_le_bytes([
             table[off],
@@ -363,18 +361,15 @@ pub fn parse_mcfg_table(
             .checked_add(span_bytes)
             .ok_or(PcieError::AddressOverflow)?;
 
-        if stored < MAX_ECAM_SEGMENTS {
-            out[stored] = EcamSegment {
-                base_address,
-                segment_group,
-                start_bus,
-                end_bus,
-            };
-            stored += 1;
-        }
+        *slot = EcamSegment {
+            base_address,
+            segment_group,
+            start_bus,
+            end_bus,
+        };
     }
 
-    Ok((out, stored))
+    Ok((out, entry_count))
 }
 
 // ============================================================================
@@ -457,8 +452,57 @@ pub fn walk_extended_capabilities(
 }
 
 // ============================================================================
-// Global ECAM Registry & On-Demand Bus Mapping
+// Permanent ECAM windows and on-demand probe fallback
 // ============================================================================
+
+// PML4[511], PDPT[503..=504], below the JIT and kernel stacks. One 256 MiB
+// slot per MCFG entry keeps even a full 256-bus segment out of the shared
+// block BAR allocator. Only the advertised bus range gets page tables.
+const ECAM_VIRT_BASE: u64 = 0xffff_fffd_c000_0000;
+const ECAM_SLOT_BYTES: u64 = 256 * ECAM_BYTES_PER_BUS;
+const _: () = assert!(mm::PHYSICAL_MEMORY_OFFSET + mm::MAX_DIRECT_MAP_LIMIT <= ECAM_VIRT_BASE);
+const _: () =
+    assert!(ECAM_VIRT_BASE + MAX_ECAM_SEGMENTS as u64 * ECAM_SLOT_BYTES <= mm::BPF_JIT_REGION_BASE);
+
+struct EcamRegistry {
+    segments: [EcamSegment; MAX_ECAM_SEGMENTS],
+    count: usize,
+    // First advertised bus, not necessarily bus zero. A failed mapping
+    // must remain distinguishable from an absent segment at handoff.
+    bases: [Option<u64>; MAX_ECAM_SEGMENTS],
+}
+
+fn validate_ecam_bus(phys: u64) -> Option<()> {
+    let size = ECAM_BYTES_PER_BUS;
+    mm::memory::checked_device_mmio_window(phys, size, 0, size, size, size)?;
+    Some(())
+}
+
+fn map_ecam_segment(index: usize, segment: EcamSegment) -> Option<u64> {
+    let first = segment.bus_phys_base(segment.start_bus)?;
+    // MCFG spans need not be powers of two. Validate each aligned 1 MiB
+    // aperture against MAXPHYADDR and the complete usable-RAM inventory.
+    for bus in segment.start_bus..=segment.end_bus {
+        validate_ecam_bus(segment.bus_phys_base(bus)?)?;
+    }
+    let len = (u64::from(segment.end_bus - segment.start_bus) + 1) * ECAM_BYTES_PER_BUS;
+    let phys = mm::checked_physical_range(first, len)?;
+    let virt = ECAM_VIRT_BASE + index as u64 * ECAM_SLOT_BYTES;
+    // SAFETY: boot assigns each entry its own supervisor-only slot once.
+    // The validated device span is mapped uncached and never unmapped.
+    unsafe {
+        mm::map_mmio(
+            x86_64::VirtAddr::new(virt),
+            phys,
+            len as usize,
+            &mut mm::FrameAllocator::new(),
+        )
+        .ok()?;
+    }
+    Some(virt)
+}
+
+static ECAM: Once<EcamRegistry> = Once::new();
 
 struct MappedEcamBus {
     segment: u16,
@@ -469,43 +513,23 @@ struct MappedEcamBus {
 }
 
 struct EcamState {
-    segments: [EcamSegment; MAX_ECAM_SEGMENTS],
-    segment_count: usize,
     mapped_buses: [Option<MappedEcamBus>; MAX_MAPPED_ECAM_BUSES],
 }
 
 impl EcamState {
     const fn new() -> Self {
         Self {
-            segments: [EcamSegment {
-                base_address: 0,
-                segment_group: 0,
-                start_bus: 0,
-                end_bus: 0,
-            }; MAX_ECAM_SEGMENTS],
-            segment_count: 0,
             mapped_buses: [const { None }; MAX_MAPPED_ECAM_BUSES],
         }
     }
 
-    fn find_bus_phys(&self, segment: u16, bus: u8) -> Option<u64> {
-        for seg in &self.segments[..self.segment_count] {
-            if seg.segment_group == segment {
-                if let Some(phys) = seg.bus_phys_base(bus) {
-                    return Some(phys);
-                }
-            }
-        }
-        None
-    }
-
-    fn get_or_map_bus_virt(&mut self, segment: u16, bus: u8) -> Option<u64> {
+    fn get_or_map_bus_virt(&mut self, segment: u16, bus: u8, phys: u64) -> Option<u64> {
         for entry in self.mapped_buses.iter().flatten() {
             if entry.segment == segment && entry.bus == bus {
                 return Some(entry.virt_base);
             }
         }
-        let phys = self.find_bus_phys(segment, bus)?;
+        // Only ordinary device probes may retry a failed full-window map.
         let window = crate::checked_mmio_aperture(phys, ECAM_BYTES_PER_BUS)?;
         let free_slot = match self.mapped_buses.iter().position(Option::is_none) {
             Some(slot) => slot,
@@ -555,33 +579,46 @@ impl EcamState {
 }
 
 static ECAM_STATE: Mutex<EcamState> = Mutex::new(EcamState::new());
-static ECAM_AVAILABLE: AtomicBool = AtomicBool::new(false);
 
-/// Initialize PCIe ECAM configuration access from a raw ACPI `MCFG` table.
-/// Rejects repeat initialization once already configured so mapped bus windows
-/// can never become stale.
+/// Publish immutable segment ranges and mappings before enabling kexec.
+/// Drivers can still probe individual buses if a full window failed.
 pub fn init_ecam_from_mcfg(mcfg_bytes: &[u8]) -> Result<usize, PcieError> {
     let (segments, count) = parse_mcfg_table(mcfg_bytes)?;
-    let mut state = ECAM_STATE.lock();
-    if state.segment_count != 0 {
+    let _guard = ECAM_STATE.lock();
+    if ECAM.get().is_some() {
         return Err(PcieError::AlreadyInitialized);
     }
-    state.segments = segments;
-    state.segment_count = count;
-    ECAM_AVAILABLE.store(count > 0, Ordering::Release);
+    ECAM.call_once(|| {
+        let mut bases = [None; MAX_ECAM_SEGMENTS];
+        for (i, &segment) in segments[..count].iter().enumerate() {
+            bases[i] = map_ecam_segment(i, segment);
+        }
+        EcamRegistry {
+            segments,
+            count,
+            bases,
+        }
+    });
     Ok(count)
 }
 
 /// True if at least one ACPI `MCFG` ECAM segment has been registered.
 #[inline]
 pub fn ecam_is_available() -> bool {
-    ECAM_AVAILABLE.load(Ordering::Acquire)
+    ECAM.get().is_some()
+}
+
+/// Boot preflight: avoid starting an irreversible SMP stop if we already
+/// know that a registered segment cannot be scanned without mapping pages.
+pub fn ecam_windows_ready() -> bool {
+    ECAM.get()
+        .is_some_and(|r| r.bases[..r.count].iter().all(Option::is_some))
 }
 
 /// Return a snapshot of discovered ECAM segments (for diagnostics and scanning).
 pub fn ecam_segments() -> ([EcamSegment; MAX_ECAM_SEGMENTS], usize) {
-    let state = ECAM_STATE.lock();
-    (state.segments, state.segment_count)
+    ECAM.get()
+        .map_or_else(Default::default, |r| (r.segments, r.count))
 }
 
 /// Pin a mapped ECAM bus window permanently (called once a live driver binds a
@@ -664,18 +701,124 @@ fn legacy_write16_locked(bus: u8, dev: u8, func: u8, offset: u8, val: u16) {
     }
 }
 
+/// Visit every function, including sparse functions without a visible function
+/// zero. Match VT-d takeover's host and PCI-to-PCI bridge exemptions. A 16-bit
+/// Command write leaves the adjacent write-one-to-clear Status bits untouched.
+fn quiesce_bus(
+    mut read32: impl FnMut(u8, u8, u16) -> u32,
+    mut write_command: impl FnMut(u8, u8, u16),
+) -> bool {
+    let mut ok = true;
+    for dev in 0..32 {
+        for func in 0..8 {
+            if read32(dev, func, PCI_REG_VENDOR_ID) as u16 == u16::MAX
+                || matches!(read32(dev, func, PCI_REG_CLASS_REV) >> 16, 0x0600 | 0x0604)
+            {
+                continue;
+            }
+            let command = read32(dev, func, PCI_REG_COMMAND) as u16;
+            if command & PCI_CMD_BUS_MASTER != 0 {
+                write_command(dev, func, command & !PCI_CMD_BUS_MASTER);
+                let readback = read32(dev, func, PCI_REG_COMMAND) as u16;
+                ok &= readback & PCI_CMD_BUS_MASTER == 0;
+            }
+        }
+    }
+    ok
+}
+
+fn quiesce_buses(
+    registry: Option<&EcamRegistry>,
+    mut ecam_bus: impl FnMut(u64) -> bool,
+    mut legacy_bus: impl FnMut(u8) -> bool,
+) -> bool {
+    let mut ok = true;
+    let mut seg0_covered = [0u64; 4];
+    if let Some(r) = registry {
+        for (i, s) in r.segments[..r.count].iter().enumerate() {
+            let Some(base) = r.bases[i] else {
+                // Never substitute CF8/CFC for an inaccessible MCFG window.
+                return false;
+            };
+            for bus in s.start_bus..=s.end_bus {
+                if s.segment_group == 0 {
+                    seg0_covered[usize::from(bus >> 6)] |= 1u64 << (bus & 63);
+                }
+                ok &= ecam_bus(base + u64::from(bus - s.start_bus) * ECAM_BYTES_PER_BUS);
+            }
+        }
+    }
+    for bus in 0..=u8::MAX {
+        if (seg0_covered[usize::from(bus >> 6)] & (1u64 << (bus & 63))) == 0 {
+            ok &= legacy_bus(bus);
+        }
+    }
+    ok
+}
+
+/// # Safety
+/// `base` must name a permanent, exclusively accessed 1 MiB ECAM bus window.
+unsafe fn quiesce_ecam_bus(base: u64) -> bool {
+    let function = |dev: u8, func: u8| base + (u64::from(dev) << 15) + (u64::from(func) << 12);
+    // SAFETY: quiesce_bus bounds device/function to 5/3 bits and uses only
+    // naturally aligned standard config registers within the function.
+    unsafe {
+        quiesce_bus(
+            |dev, func, reg| read_volatile((function(dev, func) + u64::from(reg)) as *const u32),
+            |dev, func, cmd| {
+                write_volatile(
+                    (function(dev, func) + u64::from(PCI_REG_COMMAND)) as *mut u16,
+                    cmd,
+                )
+            },
+        )
+    }
+}
+
+/// Disable and verify bus mastering before kexec tears down DMA translation.
+/// Only the immutable boot registry is read. Never wait for a lock, allocate,
+/// map a bus or log here: the previous owner may be permanently halted.
+///
+/// # Safety
+/// The coordinator must have stopped all peers and disabled local interrupts,
+/// providing exclusive access to ECAM and the legacy address/data port pair.
+pub unsafe fn quiesce_pci_bus_masters() -> bool {
+    quiesce_buses(
+        ECAM.get(),
+        // SAFETY: the registry publishes only fully mapped, permanent windows.
+        |base| unsafe { quiesce_ecam_bus(base) },
+        |bus| {
+            quiesce_bus(
+                |dev, func, reg| legacy_read32_locked(bus, dev, func, reg as u8),
+                |dev, func, cmd| legacy_write16_locked(bus, dev, func, PCI_REG_COMMAND as u8, cmd),
+            )
+        },
+    )
+}
+
 /// Caller must hold `iommu::PCI_CONFIG_LOCK`.
 fn ecam_addr_locked(bdf: PciBdf, offset: u16, access_width: u16) -> Option<u64> {
-    if !ecam_is_available()
-        || bdf.device >= 32
+    if bdf.device >= 32
         || bdf.function >= 8
         || offset.checked_add(access_width)? > PCIE_CONFIG_SPACE_BYTES as u16
     {
         return None;
     }
-    let bus_virt = ECAM_STATE
-        .lock()
-        .get_or_map_bus_virt(bdf.segment, bdf.bus)?;
+    let registry = ECAM.get()?;
+    let (index, segment) = registry.segments[..registry.count]
+        .iter()
+        .enumerate()
+        .find(|(_, s)| {
+            s.segment_group == bdf.segment && (s.start_bus..=s.end_bus).contains(&bdf.bus)
+        })?;
+    let bus_virt = match registry.bases[index] {
+        Some(base) => base + u64::from(bdf.bus - segment.start_bus) * ECAM_BYTES_PER_BUS,
+        None => ECAM_STATE.lock().get_or_map_bus_virt(
+            bdf.segment,
+            bdf.bus,
+            segment.bus_phys_base(bdf.bus)?,
+        )?,
+    };
     let fn_off = ((bdf.device as u64) << 15) | ((bdf.function as u64) << 12) | (offset as u64);
     bus_virt.checked_add(fn_off)
 }
@@ -1444,6 +1587,138 @@ mod tests {
 
         let bad_range = build_mcfg(&[(0xB000_0000, 0, 10, 5)]);
         assert_eq!(parse_mcfg_table(&bad_range), Err(PcieError::InvalidEntry));
+    }
+
+    #[test]
+    fn kexec_quiesces_multiple_ecam_windows_including_sparse_functions() {
+        let raw = build_mcfg(&[(0xb000_0000, 0, 2, 3), (0xc000_0000, 7, 255, 255)]);
+        let (segments, count) = parse_mcfg_table(&raw).unwrap();
+        let bus_words = ECAM_BYTES_PER_BUS as usize / 4;
+        let fn_words = PCIE_CONFIG_SPACE_BYTES / 4;
+        let mut cfg = alloc::vec![u32::MAX; 3 * bus_words];
+        let endpoints = [0, bus_words + 7 * fn_words, 3 * bus_words - fn_words];
+        for offset in endpoints {
+            cfg[offset] = 0x1234;
+            cfg[offset + 1] = 0xabcd_0007; // Status + BME + memory + I/O
+            cfg[offset + 2] = 0x0108_0200;
+        }
+        for (index, class) in [(1, 0x0600), (2, 0x0604)] {
+            let offset = index * fn_words;
+            cfg[offset] = 0x1234;
+            cfg[offset + 1] = 7;
+            cfg[offset + 2] = class << 16;
+        }
+        let mut bases = [None; MAX_ECAM_SEGMENTS];
+        bases[0] = Some(cfg.as_mut_ptr() as u64);
+        bases[1] = Some(cfg[2 * bus_words..].as_mut_ptr() as u64);
+        let registry = EcamRegistry {
+            segments,
+            count,
+            bases,
+        };
+        let mut legacy_buses = alloc::vec::Vec::new();
+        assert!(quiesce_buses(
+            Some(&registry),
+            // SAFETY: the three aligned mock buses live until the walk ends.
+            |base| unsafe { quiesce_ecam_bus(base) },
+            |bus| {
+                legacy_buses.push(bus);
+                true
+            },
+        ));
+        // Partial segment 0 ECAM covers buses 2..=3; all other 254 segment 0
+        // buses must still be quiesced via legacy CF8/CFC without re-visiting 2..=3.
+        assert_eq!(legacy_buses.len(), 254);
+        assert!(!legacy_buses.contains(&2));
+        assert!(!legacy_buses.contains(&3));
+        assert!(legacy_buses.contains(&0));
+        assert!(legacy_buses.contains(&255));
+        for offset in endpoints {
+            assert_eq!(cfg[offset + 1], 0xabcd_0003);
+        }
+        assert_eq!(cfg[fn_words + 1], 7);
+        assert_eq!(cfg[2 * fn_words + 1], 7);
+        assert_eq!(cfg[3 * fn_words + 1], u32::MAX);
+
+        // Full segment 0 ECAM coverage (0..=255) skips legacy CF8/CFC entirely.
+        let full_raw = build_mcfg(&[(0xb000_0000, 0, 0, 255)]);
+        let (full_segments, full_count) = parse_mcfg_table(&full_raw).unwrap();
+        let mut full_bases = [None; MAX_ECAM_SEGMENTS];
+        full_bases[0] = Some(0x2000_0000);
+        let full_registry = EcamRegistry {
+            segments: full_segments,
+            count: full_count,
+            bases: full_bases,
+        };
+        let mut ecam_count = 0usize;
+        assert!(quiesce_buses(
+            Some(&full_registry),
+            |_| {
+                ecam_count += 1;
+                true
+            },
+            |_| panic!("full segment zero ECAM must not fall back to legacy CF8/CFC"),
+        ));
+        assert_eq!(ecam_count, 256);
+    }
+
+    #[test]
+    fn kexec_legacy_only_without_segment_zero_and_missing_mappings_fail_closed() {
+        let raw = build_mcfg(&[(0xb000_0000, 1, 64, 64)]);
+        let (segments, count) = parse_mcfg_table(&raw).unwrap();
+        let mut r = EcamRegistry {
+            segments,
+            count,
+            bases: [None; MAX_ECAM_SEGMENTS],
+        };
+        assert!(!quiesce_buses(Some(&r), |_| panic!(), |_| panic!()));
+        r.bases[0] = Some(0x100000);
+        let mut legacy_count = 0;
+        assert!(quiesce_buses(
+            Some(&r),
+            |base| base == 0x100000,
+            |bus| {
+                assert_eq!(usize::from(bus), legacy_count);
+                legacy_count += 1;
+                true
+            }
+        ));
+        assert_eq!(legacy_count, 256);
+        assert!(!quiesce_buses(Some(&r), |_| false, |_| true));
+        assert!(!quiesce_buses(None, |_| panic!(), |bus| bus != 255));
+        r.segments[0].segment_group = 0;
+        r.bases[0] = None;
+        assert!(!quiesce_buses(Some(&r), |_| panic!(), |_| panic!()));
+        let oversized = build_mcfg(&[(0xb000_0000, 1, 0, 0); MAX_ECAM_SEGMENTS + 1]);
+        assert_eq!(parse_mcfg_table(&oversized), Err(PcieError::InvalidLength));
+    }
+
+    #[test]
+    fn kexec_refuses_stuck_or_unreadable_bus_master() {
+        for readback in [7, u32::MAX] {
+            let mut reads = 0;
+            let mut writes = 0;
+            assert!(!quiesce_bus(
+                |dev, func, reg| match (dev, func, reg) {
+                    (1, 3, PCI_REG_VENDOR_ID) => 0x1234,
+                    (1, 3, PCI_REG_CLASS_REV) => 0x0200_0000,
+                    (1, 3, PCI_REG_COMMAND) => {
+                        reads += 1;
+                        if reads == 1 {
+                            7
+                        } else {
+                            readback
+                        }
+                    }
+                    _ => u32::MAX,
+                },
+                |dev, func, cmd| {
+                    assert_eq!((dev, func, cmd), (1, 3, 3));
+                    writes += 1;
+                },
+            ));
+            assert_eq!((reads, writes), (2, 1));
+        }
     }
 
     #[test]

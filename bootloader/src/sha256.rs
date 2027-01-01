@@ -247,9 +247,10 @@ fn hex_nibble(b: u8) -> Option<u8> {
 pub fn constant_time_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
     let mut diff = 0u8;
     for i in 0..32 {
-        diff |= a[i] ^ b[i];
+        // Keep every byte in the reduction even when a mismatch is known.
+        diff |= core::hint::black_box(a[i] ^ b[i]);
     }
-    diff == 0
+    core::hint::black_box(diff) == 0
 }
 
 /// Format the first `num_bytes` (clamped to 32) of a digest as lowercase hex.
@@ -267,6 +268,18 @@ pub fn format_hex_prefix(digest: &[u8; 32], num_bytes: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn constant_time_eq_checks_every_byte() {
+        let digest = [0xa5; 32];
+        assert!(constant_time_eq(&digest, &digest));
+        for i in 0..digest.len() {
+            let mut other = digest;
+            other[i] ^= 1 << (i % 8);
+            assert!(!constant_time_eq(&digest, &other));
+        }
+        assert!(!constant_time_eq(&digest, &[0x5a; 32]));
+    }
 
     #[test]
     fn fips_180_4_empty() {

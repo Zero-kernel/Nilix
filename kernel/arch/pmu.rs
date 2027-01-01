@@ -191,35 +191,93 @@ const fn encode_perfevtsel(
     evtsel
 }
 
-static PMU_CAPS: Once<PmuCapabilities> = Once::new();
+static PMU_CAPS: [Once<PmuCapabilities>; cpu_local::MAX_CPUS] =
+    [const { Once::new() }; cpu_local::MAX_CPUS];
 static PER_CPU_PMU: [PerCpuPmuState; cpu_local::MAX_CPUS] =
     [const { PerCpuPmuState::new() }; cpu_local::MAX_CPUS];
 
-/// Probe CPUID leaf `0x0A` once and return architectural PMU capabilities.
+#[cfg(target_arch = "x86_64")]
+fn probe_pmu(cpuid: impl Fn(u32) -> core::arch::x86_64::CpuidResult) -> PmuCapabilities {
+    let root = cpuid(0);
+    // Leaf 0Ah alone does not authorize Intel's architectural PMU MSRs.
+    if root.ebx != u32::from_le_bytes(*b"Genu")
+        || root.edx != u32::from_le_bytes(*b"ineI")
+        || root.ecx != u32::from_le_bytes(*b"ntel")
+        || root.eax < 0x0a
+    {
+        return PmuCapabilities::default();
+    }
+    let res = cpuid(0x0a);
+    PmuCapabilities {
+        version: res.eax as u8,
+        num_gp_counters: (res.eax >> 8) as u8,
+        bit_width: (res.eax >> 16) as u8,
+        event_mask_len: (res.eax >> 24) as u8,
+        num_fixed_counters: (res.edx & 0x1f) as u8,
+        event_unavailable_mask: (res.ebx & 0x7f) as u8,
+    }
+}
+
+fn probe_current_cpu() -> PmuCapabilities {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: CPUID is always available on x86-64.
+        probe_pmu(|leaf| unsafe { core::arch::x86_64::__cpuid(leaf) })
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    PmuCapabilities::default()
+}
+
+fn cached_capabilities(
+    cache: &[Once<PmuCapabilities>],
+    cpu: usize,
+    probe: impl FnOnce() -> PmuCapabilities,
+) -> PmuCapabilities {
+    *cache[cpu].call_once(probe)
+}
+
+/// Keep discovery and publication on the same logical CPU. Hybrid cores may
+/// expose different counter counts, widths and architectural event masks.
 pub fn pmu_capabilities() -> PmuCapabilities {
-    *PMU_CAPS.call_once(|| {
-        #[cfg(target_arch = "x86_64")]
-        {
-            // SAFETY: CPUID is always supported on x86_64.
-            let max_leaf = unsafe { core::arch::x86_64::__cpuid(0) }.eax;
-            if max_leaf < 0x0A {
-                return PmuCapabilities::default();
-            }
-            let res = unsafe { core::arch::x86_64::__cpuid(0x0A) };
-            PmuCapabilities {
-                version: (res.eax & 0xFF) as u8,
-                num_gp_counters: ((res.eax >> 8) & 0xFF) as u8,
-                bit_width: ((res.eax >> 16) & 0xFF) as u8,
-                event_mask_len: ((res.eax >> 24) & 0xFF) as u8,
-                num_fixed_counters: (res.edx & 0x1F) as u8,
-                event_unavailable_mask: (res.ebx & 0x7F) as u8,
-            }
+    let get = || cached_capabilities(&PMU_CAPS, cpu_local::current_cpu_id(), probe_current_cpu);
+    #[cfg(target_os = "none")]
+    return interrupts::without_interrupts(get);
+    #[cfg(not(target_os = "none"))]
+    get()
+}
+
+#[inline]
+const fn pmc0_global_ctrl(current: u64, enable: bool) -> u64 {
+    if enable {
+        current | 1
+    } else {
+        current & !1
+    }
+}
+
+/// # Safety
+/// Requires Intel architectural PMU v2+ with PMC0 and local interrupts off.
+unsafe fn set_pmc0_enabled(enable: bool) {
+    let mut ctrl = Msr::new(MSR_IA32_PERF_GLOBAL_CTRL);
+    // SAFETY: the caller owns PMC0. Preserve all other GP and fixed counters.
+    unsafe { ctrl.write(pmc0_global_ctrl(ctrl.read(), enable)) };
+}
+
+/// # Safety
+/// Final kexec handoff only, with local IRQs off. Stop *all* counters on
+/// this CPU, even if clients still own references. A panic may interrupt
+/// slot locking or Once initialization, so probe directly without waiting.
+pub(crate) unsafe fn disarm_current_cpu_pmu() {
+    let caps = probe_current_cpu();
+    // SAFETY: only the Intel probe can return a nonzero PMU version.
+    unsafe {
+        if caps.version >= 2 {
+            Msr::new(MSR_IA32_PERF_GLOBAL_CTRL).write(0);
         }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            PmuCapabilities::default()
+        if caps.version >= 1 && caps.num_gp_counters != 0 {
+            Msr::new(MSR_IA32_PERFEVTSEL0).write(0);
         }
-    })
+    }
 }
 
 /// Map Linux `PERF_COUNT_HW_*` config to Intel architectural `(event_sel, umask, cpuid_ebx_bit)`.
@@ -244,30 +302,31 @@ pub fn arm_pmu_overflow_irq(
     exclude_user: bool,
     exclude_kernel: bool,
 ) -> Option<usize> {
-    let caps = pmu_capabilities();
-    if !caps.supports_overflow_irq() || period == 0 {
+    if (exclude_user && exclude_kernel) || period == 0 {
         return None;
     }
     let (event_sel, umask, ebx_bit) = hw_event_encoding(hw_config)?;
-    if !caps.is_event_available(ebx_bit) {
-        return None;
-    }
     let clamped = period.clamp(PMC0_MIN_PERIOD, PMC0_MAX_PERIOD);
     let initial = encode_pmc0_reload(clamped);
     let evtsel = encode_perfevtsel(event_sel, umask, exclude_user, exclude_kernel);
 
     interrupts::without_interrupts(|| {
-        let cpu = cpu_local::current_cpu_id().min(cpu_local::MAX_CPUS - 1);
+        let cpu = cpu_local::current_cpu_id();
+        let caps = cached_capabilities(&PMU_CAPS, cpu, probe_current_cpu);
+        if !caps.supports_overflow_irq() || !caps.is_event_available(ebx_bit) {
+            return None;
+        }
         let slot = &PER_CPU_PMU[cpu];
         match slot.try_arm(evtsel, clamped) {
             PmuArmAction::ProgramHardware => {
+                // SAFETY: local capabilities checked under IF=0, slot claimed.
                 unsafe {
                     apic::lapic_write(apic::lapic::LVT_PERF, PMU_OVERFLOW_VECTOR as u32);
                     Msr::new(MSR_IA32_PERFEVTSEL0).write(0);
                     Msr::new(MSR_IA32_PERF_GLOBAL_OVF_CTRL).write(1u64);
                     Msr::new(MSR_IA32_PMC0).write(initial);
                     Msr::new(MSR_IA32_PERFEVTSEL0).write(evtsel);
-                    Msr::new(MSR_IA32_PERF_GLOBAL_CTRL).write(1);
+                    set_pmc0_enabled(true);
                 }
                 Some(cpu)
             }
@@ -282,17 +341,19 @@ pub fn arm_pmu_overflow_irq(
 /// different CPU, the reference count on `armed_cpu` drops to 0 and `acknowledge_pmu_overflow()`
 /// lazily self-disarms `armed_cpu`'s MSRs and `LVT_PERF` on the next overflow (zero cross-CPU IPI).
 pub fn disarm_pmu_overflow_irq(armed_cpu: usize) {
-    let caps = pmu_capabilities();
-    if !caps.supports_overflow_irq() || armed_cpu >= cpu_local::MAX_CPUS {
+    // A migrated caller may now run on a core without a usable PMU.
+    // It must still release the original core's reference.
+    if armed_cpu >= cpu_local::MAX_CPUS {
         return;
     }
     interrupts::without_interrupts(|| {
-        let current_cpu = cpu_local::current_cpu_id().min(cpu_local::MAX_CPUS - 1);
+        let current_cpu = cpu_local::current_cpu_id();
         let slot = &PER_CPU_PMU[armed_cpu];
         if slot.disarm() && current_cpu == armed_cpu {
+            // SAFETY: a local final reference implies a verified PMU and IF=0.
             unsafe {
                 Msr::new(MSR_IA32_PERFEVTSEL0).write(0);
-                Msr::new(MSR_IA32_PERF_GLOBAL_CTRL).write(0);
+                set_pmc0_enabled(false);
                 Msr::new(MSR_IA32_PERF_GLOBAL_OVF_CTRL).write(1u64);
                 apic::lapic_write(apic::lapic::LVT_PERF, apic::lvt_bits::MASKED);
             }
@@ -308,14 +369,15 @@ pub fn acknowledge_pmu_overflow() -> bool {
     if !caps.supports_overflow_irq() {
         return false;
     }
-    let cpu = cpu_local::current_cpu_id().min(cpu_local::MAX_CPUS - 1);
+    let cpu = cpu_local::current_cpu_id();
     let slot = &PER_CPU_PMU[cpu];
     if slot.active_count.load(Ordering::Acquire) == 0 {
         // Lazy self-disarm after a cross-CPU `disarm_pmu_overflow_irq(cpu)` call
         // decremented this CPU's active count to 0.
+        // SAFETY: local PMU capabilities checked above in hard IRQ context.
         unsafe {
             Msr::new(MSR_IA32_PERFEVTSEL0).write(0);
-            Msr::new(MSR_IA32_PERF_GLOBAL_CTRL).write(0);
+            set_pmc0_enabled(false);
             Msr::new(MSR_IA32_PERF_GLOBAL_OVF_CTRL).write(1u64);
             apic::lapic_write(apic::lapic::LVT_PERF, apic::lvt_bits::MASKED);
         }
@@ -344,6 +406,92 @@ pub fn acknowledge_pmu_overflow() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn pmu_probes_leaf_a_only_on_intel_with_sufficient_max_leaf() {
+        use core::arch::x86_64::CpuidResult;
+        let root = CpuidResult {
+            eax: 0x1f,
+            ebx: u32::from_le_bytes(*b"Genu"),
+            edx: u32::from_le_bytes(*b"ineI"),
+            ecx: u32::from_le_bytes(*b"ntel"),
+        };
+        for rejected in [
+            CpuidResult { eax: 9, ..root },
+            CpuidResult {
+                ebx: u32::from_le_bytes(*b"Auth"),
+                edx: u32::from_le_bytes(*b"enti"),
+                ecx: u32::from_le_bytes(*b"cAMD"),
+                ..root
+            },
+            CpuidResult { edx: 0, ..root },
+            CpuidResult { ecx: 0, ..root },
+            CpuidResult { ebx: 0, ..root },
+        ] {
+            assert_eq!(
+                probe_pmu(|leaf| {
+                    assert_eq!(leaf, 0);
+                    rejected
+                }),
+                PmuCapabilities::default()
+            );
+        }
+        let caps = probe_pmu(|leaf| match leaf {
+            0 => root,
+            0x0a => CpuidResult {
+                eax: 0x0730_0805,
+                ebx: 2,
+                ecx: 0,
+                edx: 3,
+            },
+            _ => panic!("unexpected CPUID leaf"),
+        });
+        assert!(caps.supports_overflow_irq());
+        assert_eq!(
+            (
+                caps.num_gp_counters,
+                caps.bit_width,
+                caps.num_fixed_counters
+            ),
+            (8, 48, 3)
+        );
+        assert!(!caps.is_event_available(1));
+    }
+
+    #[test]
+    fn pmu_hybrid_capabilities_are_cached_by_logical_cpu() {
+        let cache = [Once::new(), Once::new()];
+        let big = PmuCapabilities {
+            version: 5,
+            num_gp_counters: 8,
+            bit_width: 48,
+            ..Default::default()
+        };
+        let small = PmuCapabilities {
+            num_gp_counters: 4,
+            bit_width: 40,
+            ..big
+        };
+        assert_eq!(cached_capabilities(&cache, 0, || big), big);
+        assert_eq!(cached_capabilities(&cache, 1, || small), small);
+        assert_eq!(cached_capabilities(&cache, 1, || panic!("reprobed")), small);
+        assert_eq!(cached_capabilities(&cache, 0, || panic!("reprobed")), big);
+    }
+
+    #[test]
+    fn pmc0_toggle_preserves_other_general_and_fixed_counters() {
+        let others = (7u64 << 32) | 0xfe;
+        for current in [others, others | 1] {
+            assert_eq!(pmc0_global_ctrl(current, true), others | 1);
+            assert_eq!(pmc0_global_ctrl(current, false), others);
+        }
+    }
+
+    #[test]
+    fn pmu_rejects_inert_filter_before_claiming_a_slot() {
+        assert_eq!(arm_pmu_overflow_irq(0, PMC0_MIN_PERIOD, true, true), None);
+    }
 
     #[test]
     fn pmu_event_encodings_and_masks() {
