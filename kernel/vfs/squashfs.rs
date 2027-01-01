@@ -1340,29 +1340,95 @@ struct ParsedInode {
     kind: SquashFsInodeKind,
 }
 
-/// Globally unique mount-ID counter for SquashFS Page Cache inode IDs.
+/// Globally unique Page Cache inode-ID counter for SquashFS regular files.
 /// Top two bits are `11` (`3 << 62`), strictly disjoint from Ext2 (`00`),
 /// DRM (`01`), and RamFS (`10`).
-static NEXT_SQUASHFS_CACHE_MOUNT_ID: AtomicU64 = AtomicU64::new(1);
+const SQUASHFS_CACHE_ID_TAG: u64 = 3u64 << 62;
+const SQUASHFS_CACHE_ID_MASK: u64 = (1u64 << 62) - 1;
+static NEXT_SQUASHFS_CACHE_ID: AtomicU64 = AtomicU64::new(1);
 
 #[inline]
-fn alloc_squashfs_cache_mount_id() -> Result<u64, FsError> {
-    NEXT_SQUASHFS_CACHE_MOUNT_ID
+fn alloc_squashfs_cache_id() -> Result<u64, FsError> {
+    let raw = NEXT_SQUASHFS_CACHE_ID
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
-            let next = id.checked_add(1)?;
-            if next <= 0x3FFF_FFFF {
-                Some(next)
+            if id <= SQUASHFS_CACHE_ID_MASK {
+                id.checked_add(1)
             } else {
                 None
             }
         })
-        .map_err(|_| FsError::NoSpace)
+        .map_err(|_| FsError::NoSpace)?;
+    Ok(SQUASHFS_CACHE_ID_TAG | raw)
+}
+
+#[cfg(not(any(test, feature = "host_harness")))]
+#[inline]
+fn alloc_squashfs_page_cache_pfn() -> Option<u64> {
+    mm::page_cache::alloc_page_cache_pfn()
+}
+
+#[cfg(any(test, feature = "host_harness"))]
+static NEXT_HOSTED_SQUASHFS_PFN: AtomicU64 = AtomicU64::new(0x51F5_0000);
+
+#[cfg(any(test, feature = "host_harness"))]
+static HOSTED_SQUASHFS_FRAMES: Mutex<
+    alloc::vec::Vec<(u64, u64, alloc::boxed::Box<[u8; mm::PAGE_SIZE]>)>,
+> = Mutex::new(alloc::vec::Vec::new());
+
+#[cfg(any(test, feature = "host_harness"))]
+#[inline]
+fn alloc_squashfs_page_cache_pfn() -> Option<u64> {
+    mm::page_cache::alloc_page_cache_pfn().or_else(|| {
+        NEXT_HOSTED_SQUASHFS_PFN
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                cur.checked_add(1)
+            })
+            .ok()
+    })
+}
+
+#[cfg(any(test, feature = "host_harness"))]
+fn write_hosted_squashfs_frame(
+    cache_id: u64,
+    pfn: u64,
+    frame: alloc::boxed::Box<[u8; mm::PAGE_SIZE]>,
+) -> Result<(), ()> {
+    let mut frames = HOSTED_SQUASHFS_FRAMES.lock();
+    match frames.binary_search_by_key(&pfn, |&(_, k, _)| k) {
+        Ok(idx) => {
+            frames[idx].0 = cache_id;
+            frames[idx].2 = frame;
+            Ok(())
+        }
+        Err(pos) => {
+            frames.try_reserve(1).map_err(|_| ())?;
+            frames.insert(pos, (cache_id, pfn, frame));
+            Ok(())
+        }
+    }
+}
+
+#[cfg(any(test, feature = "host_harness"))]
+fn clear_hosted_squashfs_frames_for_inode(cache_id: u64) {
+    HOSTED_SQUASHFS_FRAMES
+        .lock()
+        .retain(|&(cid, _, _)| cid != cache_id);
+}
+
+#[cfg(test)]
+fn read_hosted_squashfs_frame(pfn: u64, dst: &mut [u8; mm::PAGE_SIZE]) -> bool {
+    let frames = HOSTED_SQUASHFS_FRAMES.lock();
+    if let Ok(idx) = frames.binary_search_by_key(&pfn, |&(_, k, _)| k) {
+        dst.copy_from_slice(&*frames[idx].2);
+        true
+    } else {
+        false
+    }
 }
 
 /// Mounted SquashFS v4.0 read-only filesystem instance.
 pub struct SquashFs {
     fs_id: u64,
-    cache_mount_id: u64,
     dev: Arc<dyn BlockDevice>,
     sector_size: u64,
     dev_capacity: u64,
@@ -1370,7 +1436,8 @@ pub struct SquashFs {
     caches: Arc<SquashFsCaches>,
     #[cfg(test)]
     parsed_records: AtomicU64,
-    cached_inodes: Mutex<AdmittedMap<u64, ()>>,
+    /// Maps mount-unique 48-bit `inode_ref` to its disjoint `(3 << 62)` `PAGE_CACHE` ID.
+    cached_inodes: Mutex<AdmittedMap<u64, u64>>,
     self_ref: Mutex<Option<Weak<SquashFs>>>,
     root_inode: Mutex<Option<Arc<SquashFsInode>>>,
     _mount_lease: BlockMountLease,
@@ -1379,9 +1446,11 @@ pub struct SquashFs {
 impl Drop for SquashFs {
     fn drop(&mut self) {
         unregister_squashfs_mount(Arc::as_ptr(&self.caches));
-        let mut guard = self.cached_inodes.lock();
-        for (&cache_id, ()) in guard.iter() {
+        let guard = self.cached_inodes.get_mut();
+        for (_, &cache_id) in guard.iter() {
             mm::PAGE_CACHE.retire_inode(cache_id);
+            #[cfg(any(test, feature = "host_harness"))]
+            clear_hosted_squashfs_frames_for_inode(cache_id);
         }
         guard.clear();
     }
@@ -1427,7 +1496,6 @@ impl SquashFs {
         let sb = SquashFsSuper::parse(&sb_raw, dev_capacity)?;
 
         let fs_id = crate::identity::allocate_fs_id()?;
-        let cache_mount_id = alloc_squashfs_cache_mount_id()?;
         let caches_bytes = arc_charge_bytes::<SquashFsCaches>().map_err(|_| FsError::NoMem)?;
         let caches_res =
             try_reserve_heap(HeapClass::Vfs, caches_bytes).map_err(|_| FsError::NoMem)?;
@@ -1440,7 +1508,6 @@ impl SquashFs {
         .map_err(|_| FsError::NoMem)?;
         let fs = Arc::try_new(Self {
             fs_id,
-            cache_mount_id,
             dev,
             sector_size,
             dev_capacity,
@@ -1869,8 +1936,30 @@ impl SquashFs {
         read_u32_le(blk.as_slice(), in_blk_off)
     }
 
-    /// Parse an inode from its 64-bit SquashFS inode reference `(block_off << 16 | byte_off)`.
+    /// Resolve (or allocate) the unique `PAGE_CACHE` inode ID for `inode_ref`.
+    ///
+    /// SquashFS v4.0 on-disk `hdr.inode_number` (`meta.ino`) is untrusted and
+    /// not guaranteed unique across distinct records in a crafted image, whereas
+    /// `inode_ref` (`(block_rel << 16) | byte_off`) uniquely addresses the
+    /// exact inode metadata record within this mount (and is shared by true
+    /// SquashFS hard links).
+    fn page_cache_id_for_inode_ref(&self, inode_ref: u64) -> Result<u64, FsError> {
+        let mut cached = self.cached_inodes.lock();
+        if let Some(&cache_id) = cached.get(&inode_ref) {
+            return Ok(cache_id);
+        }
+        let cache_id = alloc_squashfs_cache_id()?;
+        cached
+            .try_insert(inode_ref, cache_id)
+            .map_err(|_| FsError::NoMem)?;
+        Ok(cache_id)
+    }
+
+    /// Parse an inode from its 48-bit SquashFS inode reference `(block_off << 16 | byte_off)`.
     fn parse_inode_ref(&self, inode_ref: u64) -> Result<ParsedInode, FsError> {
+        if (inode_ref >> 48) != 0 {
+            return Err(FsError::Invalid);
+        }
         let blk_rel = (inode_ref >> 16) & 0xffff_ffff;
         let byte_off = (inode_ref & 0xffff) as usize;
         if byte_off >= SQUASHFS_METADATA_SIZE {
@@ -2567,7 +2656,7 @@ impl FileSystem for SquashFs {
         })
         .map_err(|_| FsError::NoMem)?;
         Ok(Some(crate::traits::ExportHandleToken {
-            inode_gen: 1,
+            inode_gen: sq.inode_ref,
             payload,
         }))
     }
@@ -3117,19 +3206,9 @@ impl Inode for SquashFsInode {
             }
         }
         let fs = self.fs.upgrade().ok_or(FsError::Io)?;
-        let cache_id = (3u64 << 62)
-            | ((fs.cache_mount_id & 0x3FFF_FFFF) << 32)
-            | (self.meta.ino & 0xFFFF_FFFF);
-        {
-            let mut cached = fs.cached_inodes.lock();
-            if !cached.contains_key(&cache_id) {
-                cached
-                    .try_insert(cache_id, ())
-                    .map_err(|_| FsError::NoMem)?;
-            }
-        }
+        let cache_id = fs.page_cache_id_for_inode_ref(self.inode_ref)?;
         let page_cache_owner = kernel_core::process::current_authoritative_io_cgroup_id();
-        let alloc_pfn = mm::page_cache::alloc_page_cache_pfn;
+        let alloc_pfn = alloc_squashfs_page_cache_pfn;
         let fill = |page_entry: &mm::PageCacheEntry| -> Result<(), ()> {
             #[cfg(not(any(test, feature = "host_harness")))]
             {
@@ -3150,7 +3229,17 @@ impl Inode for SquashFsInode {
             }
             #[cfg(any(test, feature = "host_harness"))]
             {
-                let _ = (page_entry, page_index);
+                let mut dst = alloc::boxed::Box::try_new([0u8; mm::PAGE_SIZE]).map_err(|_| ())?;
+                let offset = page_index.checked_mul(mm::PAGE_SIZE as u64).ok_or(())?;
+                let mut done = 0usize;
+                while done < mm::PAGE_SIZE {
+                    match self.read_at(offset + done as u64, &mut dst[done..]) {
+                        Ok(0) => break,
+                        Ok(n) => done += n,
+                        Err(_) => return Err(()),
+                    }
+                }
+                write_hosted_squashfs_frame(cache_id, page_entry.pfn(), dst)?;
             }
             Ok(())
         };
@@ -4259,26 +4348,307 @@ mod tests {
         assert_eq!(sub.try_mmap_shared_attach(false), Err(FsError::IsDir));
         assert_eq!(sub.mmap_get_page(0).err(), Some(FsError::IsDir));
 
-        // mmap_get_page enters the Page Cache path (never FsError::NotSupported) and
-        // registers the inode under the disjoint (3 << 62) SquashFS cache ID namespace.
-        // In hosted test mode without bare-metal buddy frames, allocation returns NoMem
-        // after registering the cache ID, which Drop then cleanly retires.
-        let res = hello.mmap_get_page(0);
-        assert_ne!(res.as_ref().err(), Some(&FsError::NotSupported));
-        if let Ok(page) = res {
-            assert_eq!(page.inode_id >> 62, 3);
-            assert_eq!(page.index, 0);
-        }
-        {
+        // mmap_get_page enters the Page Cache path (never FsError::NotSupported),
+        // keys the cache by mount-unique `inode_ref` under the disjoint `(3 << 62)`
+        // SquashFS namespace, populates exact page contents, and retires on Drop.
+        let page = hello.mmap_get_page(0).expect("mmap_get_page page 0");
+        assert_eq!(page.inode_id >> 62, 3);
+        assert_eq!(page.index, 0);
+        let cid = {
             let cached = fs.cached_inodes.lock();
             assert_eq!(cached.len(), 1);
-            let (&cid, ()) = cached.iter().next().expect("recorded squashfs cache_id");
+            let (&iref, &cid) = cached.iter().next().expect("recorded squashfs cache_id");
+            let hello_sq = hello.as_any().downcast_ref::<SquashFsInode>().unwrap();
+            assert_eq!(iref, hello_sq.inode_ref);
             assert_eq!(cid >> 62, 3);
-        }
+            assert_eq!(page.inode_id, cid);
+            cid
+        };
+        assert!(mm::PAGE_CACHE.contains_page(cid, 0));
+        drop(page);
         drop(hello);
         drop(sub);
         drop(root);
         drop(fs);
+        assert!(!mm::PAGE_CACHE.contains_page(cid, 0));
+    }
+
+    #[test]
+    fn squashfs_mmap_get_page_isolates_colliding_inode_numbers_by_inode_ref() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        const BLOCK_SIZE: u32 = 4096;
+        const COLLIDING_INO: u32 = 2;
+        const FILE_LEN: usize = 5000;
+
+        let mut img = vec![0u8; SQUASHFS_SUPER_LEN];
+
+        // File A (`/secret.bin`): 5000 bytes (4096B compressed block 0 + 904B compressed block 1).
+        let mut secret_bytes = vec![0u8; FILE_LEN];
+        for (i, b) in secret_bytes.iter_mut().enumerate() {
+            *b = ((i * 5 + 0xA5) & 0xff) as u8;
+        }
+        let secret_b0_z = zlib_compress_stored(&secret_bytes[..4096]);
+        let secret_b1_z = zlib_compress_stored(&secret_bytes[4096..]);
+        let secret_blocks_start = img.len() as u32;
+        img.extend_from_slice(&secret_b0_z);
+        img.extend_from_slice(&secret_b1_z);
+
+        // File B (`/public.bin`): 5000 bytes with completely distinct contents.
+        let mut public_bytes = vec![0u8; FILE_LEN];
+        for (i, b) in public_bytes.iter_mut().enumerate() {
+            *b = ((i * 11 + 0x3C) & 0xff) as u8;
+        }
+        let public_b0_z = zlib_compress_stored(&public_bytes[..4096]);
+        let public_b1_z = zlib_compress_stored(&public_bytes[4096..]);
+        let public_blocks_start = img.len() as u32;
+        img.extend_from_slice(&public_b0_z);
+        img.extend_from_slice(&public_b1_z);
+
+        let push_hdr = |v: &mut Vec<u8>, ty: u16, perm: u16, uid_i: u16, gid_i: u16, ino: u32| {
+            v.extend_from_slice(&ty.to_le_bytes());
+            v.extend_from_slice(&perm.to_le_bytes());
+            v.extend_from_slice(&uid_i.to_le_bytes());
+            v.extend_from_slice(&gid_i.to_le_bytes());
+            v.extend_from_slice(&1_700_000_000u32.to_le_bytes());
+            v.extend_from_slice(&ino.to_le_bytes());
+        };
+
+        // Place `/secret.bin` in inode metadata block 0 and `/public.bin` + `/` in
+        // inode metadata block 1 so their 48-bit `inode_ref`s differ in `(blk_rel << 16) | off`
+        // while BOTH regular files carry the exact same on-disk `hdr.inode_number = 2`.
+        let mut inode_blk0 = Vec::new();
+        let secret_off = inode_blk0.len() as u16;
+        push_hdr(
+            &mut inode_blk0,
+            SQUASHFS_REG_TYPE,
+            0o400,
+            0,
+            0,
+            COLLIDING_INO,
+        );
+        inode_blk0.extend_from_slice(&secret_blocks_start.to_le_bytes());
+        inode_blk0.extend_from_slice(&SQUASHFS_INVALID_FRAG.to_le_bytes());
+        inode_blk0.extend_from_slice(&0u32.to_le_bytes());
+        inode_blk0.extend_from_slice(&(FILE_LEN as u32).to_le_bytes());
+        inode_blk0.extend_from_slice(&(secret_b0_z.len() as u32).to_le_bytes());
+        inode_blk0.extend_from_slice(&(secret_b1_z.len() as u32).to_le_bytes());
+
+        let mut inode_blk1 = Vec::new();
+        let public_off = inode_blk1.len() as u16;
+        push_hdr(
+            &mut inode_blk1,
+            SQUASHFS_REG_TYPE,
+            0o644,
+            1,
+            1,
+            COLLIDING_INO,
+        );
+        inode_blk1.extend_from_slice(&public_blocks_start.to_le_bytes());
+        inode_blk1.extend_from_slice(&SQUASHFS_INVALID_FRAG.to_le_bytes());
+        inode_blk1.extend_from_slice(&0u32.to_le_bytes());
+        inode_blk1.extend_from_slice(&(FILE_LEN as u32).to_le_bytes());
+        inode_blk1.extend_from_slice(&(public_b0_z.len() as u32).to_le_bytes());
+        inode_blk1.extend_from_slice(&(public_b1_z.len() as u32).to_le_bytes());
+
+        let inode_table_start = emit_meta_block(&mut img, &inode_blk0, true);
+        let inode_blk1_rel = (img.len() as u64 - inode_table_start) as u32;
+
+        // Root directory contains:
+        // - `secret.bin` -> `(blk 0, secret_off)`, ino = 2
+        // - `public.bin` -> `(inode_blk1_rel, public_off)`, ino = 2
+        // - `public_link.bin` -> `(inode_blk1_rel, public_off)`, ino = 2 (true hard link)
+        let mut dir_stream = Vec::new();
+        // Header group 0: `secret.bin` in metadata block 0
+        dir_stream.extend_from_slice(&0u32.to_le_bytes()); // count - 1 = 0 (1 entry)
+        dir_stream.extend_from_slice(&0u32.to_le_bytes()); // inode_block = 0
+        dir_stream.extend_from_slice(&COLLIDING_INO.to_le_bytes());
+        dir_stream.extend_from_slice(&secret_off.to_le_bytes());
+        dir_stream.extend_from_slice(&0i16.to_le_bytes());
+        dir_stream.extend_from_slice(&SQUASHFS_REG_TYPE.to_le_bytes());
+        dir_stream.extend_from_slice(&((b"secret.bin".len() - 1) as u16).to_le_bytes());
+        dir_stream.extend_from_slice(b"secret.bin");
+
+        // Header group 1: `public.bin` and `public_link.bin` in metadata block 1
+        dir_stream.extend_from_slice(&1u32.to_le_bytes()); // count - 1 = 1 (2 entries)
+        dir_stream.extend_from_slice(&inode_blk1_rel.to_le_bytes());
+        dir_stream.extend_from_slice(&COLLIDING_INO.to_le_bytes());
+        dir_stream.extend_from_slice(&public_off.to_le_bytes());
+        dir_stream.extend_from_slice(&0i16.to_le_bytes());
+        dir_stream.extend_from_slice(&SQUASHFS_REG_TYPE.to_le_bytes());
+        dir_stream.extend_from_slice(&((b"public.bin".len() - 1) as u16).to_le_bytes());
+        dir_stream.extend_from_slice(b"public.bin");
+
+        dir_stream.extend_from_slice(&public_off.to_le_bytes());
+        dir_stream.extend_from_slice(&0i16.to_le_bytes());
+        dir_stream.extend_from_slice(&SQUASHFS_REG_TYPE.to_le_bytes());
+        dir_stream.extend_from_slice(&((b"public_link.bin".len() - 1) as u16).to_le_bytes());
+        dir_stream.extend_from_slice(b"public_link.bin");
+
+        let root_dir_bytes = dir_stream.len() as u16;
+        let root_off = inode_blk1.len() as u16;
+        push_hdr(&mut inode_blk1, SQUASHFS_DIR_TYPE, 0o755, 0, 0, 1);
+        inode_blk1.extend_from_slice(&0u32.to_le_bytes()); // start_block = 0
+        inode_blk1.extend_from_slice(&2u32.to_le_bytes()); // nlink
+        inode_blk1.extend_from_slice(&(root_dir_bytes + 3).to_le_bytes());
+        inode_blk1.extend_from_slice(&0u16.to_le_bytes()); // dir offset = 0
+        inode_blk1.extend_from_slice(&1u32.to_le_bytes()); // parent_inode = 1
+
+        let emitted_blk1_off = emit_meta_block(&mut img, &inode_blk1, false);
+        assert_eq!(
+            emitted_blk1_off - inode_table_start,
+            u64::from(inode_blk1_rel)
+        );
+        let directory_table_start = emit_meta_block(&mut img, &dir_stream, false);
+
+        let mut id_meta = Vec::new();
+        id_meta.extend_from_slice(&0u32.to_le_bytes());
+        id_meta.extend_from_slice(&1000u32.to_le_bytes());
+        let id_meta_off = emit_meta_block(&mut img, &id_meta, false);
+        let id_table_start = img.len() as u64;
+        img.extend_from_slice(&id_meta_off.to_le_bytes());
+
+        let bytes_used = img.len() as u64;
+        let root_inode_ref = (u64::from(inode_blk1_rel) << 16) | u64::from(root_off);
+
+        let sb = &mut img[..SQUASHFS_SUPER_LEN];
+        sb[0..4].copy_from_slice(&SQUASHFS_MAGIC.to_le_bytes());
+        sb[4..8].copy_from_slice(&3u32.to_le_bytes()); // inodes >= COLLIDING_INO
+        sb[8..12].copy_from_slice(&1_700_000_000u32.to_le_bytes());
+        sb[12..16].copy_from_slice(&BLOCK_SIZE.to_le_bytes());
+        sb[16..20].copy_from_slice(&0u32.to_le_bytes()); // fragments
+        sb[20..22].copy_from_slice(&SQUASHFS_COMP_GZIP.to_le_bytes());
+        sb[22..24].copy_from_slice(&(BLOCK_SIZE.trailing_zeros() as u16).to_le_bytes());
+        sb[24..26].copy_from_slice(&0u16.to_le_bytes());
+        sb[26..28].copy_from_slice(&2u16.to_le_bytes()); // no_ids
+        sb[28..30].copy_from_slice(&SQUASHFS_MAJOR.to_le_bytes());
+        sb[30..32].copy_from_slice(&SQUASHFS_MINOR.to_le_bytes());
+        sb[32..40].copy_from_slice(&root_inode_ref.to_le_bytes());
+        sb[40..48].copy_from_slice(&bytes_used.to_le_bytes());
+        sb[48..56].copy_from_slice(&id_table_start.to_le_bytes());
+        sb[56..64].copy_from_slice(&SQUASHFS_INVALID_BLK.to_le_bytes());
+        sb[64..72].copy_from_slice(&inode_table_start.to_le_bytes());
+        sb[72..80].copy_from_slice(&directory_table_start.to_le_bytes());
+        sb[80..88].copy_from_slice(&SQUASHFS_INVALID_BLK.to_le_bytes());
+        sb[88..96].copy_from_slice(&SQUASHFS_INVALID_BLK.to_le_bytes());
+
+        let fs = SquashFs::mount(MemBlockDev::new("sqcollide892", img))
+            .expect("mount colliding-ino squashfs");
+        let root = fs.root_inode();
+        let secret = fs.lookup(&root, "secret.bin").expect("lookup secret.bin");
+        let public = fs.lookup(&root, "public.bin").expect("lookup public.bin");
+        let public_link = fs
+            .lookup(&root, "public_link.bin")
+            .expect("lookup public_link.bin");
+
+        // Both distinct files carry the exact same on-disk inode number.
+        assert_eq!(secret.ino(), u64::from(COLLIDING_INO));
+        assert_eq!(public.ino(), u64::from(COLLIDING_INO));
+        assert_eq!(secret.stat().unwrap().ino, public.stat().unwrap().ino);
+        assert_eq!(secret.stat().unwrap().mode.perm, 0o400);
+        assert_eq!(public.stat().unwrap().mode.perm, 0o644);
+
+        // 1. Populate page 0 on `public` first (attacker-controlled cache-poison attempt),
+        //    then fault page 0 on `secret`: `secret` MUST get its own distinct page & bytes.
+        let pub_p0 = public.mmap_get_page(0).expect("public page 0");
+        let sec_p0 = secret.mmap_get_page(0).expect("secret page 0");
+        assert_eq!(pub_p0.inode_id >> 62, 3);
+        assert_eq!(sec_p0.inode_id >> 62, 3);
+        assert_ne!(pub_p0.inode_id, sec_p0.inode_id);
+        assert_ne!(pub_p0.pfn(), sec_p0.pfn());
+        assert!(!Arc::ptr_eq(&pub_p0, &sec_p0));
+
+        let mut frame_buf = [0u8; mm::PAGE_SIZE];
+        assert!(read_hosted_squashfs_frame(pub_p0.pfn(), &mut frame_buf));
+        assert_eq!(&frame_buf[..], &public_bytes[..4096]);
+        assert!(read_hosted_squashfs_frame(sec_p0.pfn(), &mut frame_buf));
+        assert_eq!(&frame_buf[..], &secret_bytes[..4096]);
+
+        // 2. Populate page 1 on `secret` first (privileged-read confidentiality test),
+        //    then fault page 1 on `public`: `public` MUST NOT receive `secret`'s frame/bytes.
+        let sec_p1 = secret.mmap_get_page(1).expect("secret page 1");
+        let pub_p1 = public.mmap_get_page(1).expect("public page 1");
+        assert_ne!(sec_p1.inode_id, pub_p1.inode_id);
+        assert_ne!(sec_p1.pfn(), pub_p1.pfn());
+
+        let tail_len = FILE_LEN - 4096;
+        assert!(read_hosted_squashfs_frame(sec_p1.pfn(), &mut frame_buf));
+        assert_eq!(&frame_buf[..tail_len], &secret_bytes[4096..]);
+        assert!(frame_buf[tail_len..].iter().all(|&b| b == 0));
+
+        assert!(read_hosted_squashfs_frame(pub_p1.pfn(), &mut frame_buf));
+        assert_eq!(&frame_buf[..tail_len], &public_bytes[4096..]);
+        assert!(frame_buf[tail_len..].iter().all(|&b| b == 0));
+
+        // 3. True hard links / re-lookups sharing the exact `inode_ref` still hit the
+        //    same `PAGE_CACHE` entry rather than duplicating frames.
+        let link_p0 = public_link
+            .mmap_get_page(0)
+            .expect("hardlink page 0 cache hit");
+        assert_eq!(link_p0.inode_id, pub_p0.inode_id);
+        assert!(Arc::ptr_eq(&link_p0, &pub_p0));
+
+        // 4. Exported file handles for colliding `ino` values mint distinct generations
+        //    so `public`'s handle generation cannot reconstruct `secret`.
+        let retirement = crate::topology::Retirement::<crate::path::Mount>::try_new(HeapClass::Vfs)
+            .expect("retirement");
+        let mount =
+            crate::path::Mount::try_new(fs.clone() as Arc<dyn FileSystem>, None, &retirement)
+                .expect("mount");
+        let pub_tok = fs.encode_file_handle(&public).unwrap().unwrap();
+        let sec_tok = fs.encode_file_handle(&secret).unwrap().unwrap();
+        let root_tok = fs.encode_file_handle(&root).unwrap().unwrap();
+        let gen_pub = crate::manager::register_exported_file_handle(
+            fs.fs_id(),
+            public.ino(),
+            Arc::clone(&public),
+            Some(pub_tok),
+            Arc::clone(&mount),
+            Some(Arc::clone(&root)),
+            Some(root_tok.clone()),
+        )
+        .expect("register public handle");
+        let gen_sec = crate::manager::register_exported_file_handle(
+            fs.fs_id(),
+            secret.ino(),
+            Arc::clone(&secret),
+            Some(sec_tok),
+            Arc::clone(&mount),
+            Some(Arc::clone(&root)),
+            Some(root_tok),
+        )
+        .expect("register secret handle");
+        assert_ne!(
+            gen_pub, gen_sec,
+            "colliding ino at different inode_ref must not reuse handle_gen"
+        );
+        assert!(
+            crate::manager::lookup_exported_file_handle(fs.fs_id(), public.ino(), gen_pub)
+                .is_none(),
+            "stale public handle_gen must not resolve to secret"
+        );
+        crate::manager::evict_exported_file_handle_unlinked(fs.fs_id(), secret.ino());
+
+        let pub_cid = pub_p0.inode_id;
+        let sec_cid = sec_p0.inode_id;
+        drop(link_p0);
+        drop(pub_p1);
+        drop(sec_p1);
+        drop(sec_p0);
+        drop(pub_p0);
+        drop(public_link);
+        drop(public);
+        drop(secret);
+        drop(root);
+        drop(mount);
+        drop(retirement);
+        drop(fs);
+
+        assert!(!mm::PAGE_CACHE.contains_page(pub_cid, 0));
+        assert!(!mm::PAGE_CACHE.contains_page(pub_cid, 1));
+        assert!(!mm::PAGE_CACHE.contains_page(sec_cid, 0));
+        assert!(!mm::PAGE_CACHE.contains_page(sec_cid, 1));
     }
 
     #[cfg(feature = "host_harness")]
