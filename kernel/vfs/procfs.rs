@@ -13125,7 +13125,9 @@ fn generate_status(
             seccomp_mode,
             spec_ssb,
             allowed_cpus,
-            sigq_limit: process.rlimits[process::RLIMIT_SIGPENDING].rlim_cur,
+            sigq_limit: process
+                .effective_rlimit(process::RLIMIT_SIGPENDING)
+                .rlim_cur,
             memory,
             signals,
         };
@@ -13363,7 +13365,6 @@ fn generate_stat(
             && is_thread_group_leader(process.pid, process.tgid);
         let task_cpu_ms = (!whole_group).then(|| add_task_cpu_ms((0, 0), &process));
         let (cu_ms, cs_ms, _) = process.thread_group.children_rusage();
-        const RLIMIT_RSS: usize = 5;
         let mem = task_memory(&process);
         (
             AdmittedString::try_from_str(HeapClass::Procfs, process.name.as_str())
@@ -13377,7 +13378,7 @@ fn generate_stat(
             process.created_at / MS_PER_USER_TICK,
             mem.as_ref().map_or(0, |m| m.vsize_bytes),
             mem.as_ref().map_or(0, |m| m.vm_rss_kb / 4),
-            process.rlimits[RLIMIT_RSS].rlim_cur,
+            process.effective_rlimit(process::RLIMIT_RSS).rlim_cur,
             startcode,
             endcode,
             startstack,
@@ -19673,7 +19674,9 @@ mod thread_listing_tests {
             let mut p = proc_arc.lock();
             p.state = ProcessState::Ready;
             p.memory_space = 0x1000;
-            p.rlimits[5].rlim_cur = rsslim_val; // RLIMIT_RSS
+            let mut rss_lim = p.effective_rlimit(kernel_core::process::RLIMIT_RSS);
+            rss_lim.rlim_cur = rsslim_val;
+            p.set_rlimit(kernel_core::process::RLIMIT_RSS, rss_lim);
             p.pending_signals.set(kernel_core::signal::Signal::SIGUSR1);
 
             let file_exec = MmapEntry::from_len_flags(
@@ -19722,7 +19725,8 @@ mod thread_listing_tests {
                 mm.locked_vm_bytes = 8 * 1024; // VmLck = 8 KiB
                 mm.hiwater_rss_kb = 200; // VmHWM = max(200, 116) = 200 KiB
             }
-            p.rlimits[kernel_core::process::RLIMIT_SIGPENDING].rlim_cur
+            p.effective_rlimit(kernel_core::process::RLIMIT_SIGPENDING)
+                .rlim_cur
         };
 
         // 1. Direct task_memory() exact numeric assertions.
