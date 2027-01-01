@@ -479,6 +479,38 @@ pub fn cpuset_destroy(admin: &CpusetAdmin, id: CpusetId) -> Result<(), CpusetErr
     Ok(())
 }
 
+/// Legacy cpusets track counts, not member PIDs. On a narrowing with
+/// active CBS reservations, check each admitted task's bounded ancestry.
+/// Admission takes the configuration lock under the PCB, so never wait on
+/// a task here.
+fn check_deadline_members<'a>(
+    registry: &CpusetRegistry,
+    id: CpusetId,
+    members: impl Iterator<Item = &'a kernel_core::process::ProcessArc>,
+) -> Result<(), CpusetError> {
+    for pcb in members {
+        let task = pcb.try_lock().ok_or(CpusetError::NotEmpty)?;
+        if !kernel_core::sched_policy::dl_requires_root_domain(&task) {
+            continue;
+        }
+        let mut node = registry
+            .sets
+            .get(&CpusetId(task.cpuset_id))
+            .ok_or(CpusetError::InvalidParent)?
+            .clone();
+        for _ in 0..=node.depth {
+            if node.id == id {
+                return Err(CpusetError::NotEmpty);
+            }
+            let Some(parent) = node.parent.as_ref() else {
+                break;
+            };
+            node = parent.upgrade().ok_or(CpusetError::InvalidParent)?;
+        }
+    }
+    Ok(())
+}
+
 /// Update the CPU mask of a cpuset.
 ///
 /// # Arguments
@@ -493,6 +525,7 @@ pub fn cpuset_set_cpus(admin: &CpusetAdmin, id: CpusetId, cpus: u64) -> Result<(
 
     let online = online_cpu_mask();
     let removed = {
+        let _config = kernel_core::cgroup::lock_cpuset_config();
         let registry_guard = CPUSET_REGISTRY.write();
         let registry = registry_guard.as_ref().ok_or(CpusetError::NotInitialized)?;
 
@@ -531,6 +564,12 @@ pub fn cpuset_set_cpus(admin: &CpusetAdmin, id: CpusetId, cpus: u64) -> Result<(
 
         let old_mask = cpuset.cpus();
         let removed = old_mask & !cpus;
+        if removed & online != 0 && kernel_core::sched_policy::dl_total_bw_units() != 0 {
+            let table = kernel_core::process::PROCESS_TABLE
+                .try_read()
+                .ok_or(CpusetError::NotEmpty)?;
+            check_deadline_members(registry, id, table.iter().flatten())?;
+        }
 
         // Narrowing a parent must never strand a descendant with an empty effective mask.
         if removed != 0 {
@@ -759,6 +798,38 @@ impl CpusetError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_narrowing_checks_deadline_members_in_descendants() {
+        use kernel_core::process::{Process, ProcessNameSnapshot};
+        let mut registry = CpusetRegistry::new();
+        let root = Arc::new(CpusetNode::new(CpusetId::ROOT, 3, None, 0));
+        let child = Arc::new(CpusetNode::new(
+            CpusetId(1),
+            3,
+            Some(Arc::downgrade(&root)),
+            1,
+        ));
+        registry.sets.insert(root.id, root);
+        registry.sets.insert(child.id, child);
+        let pcb = Process::try_new_pcb(
+            30_100,
+            0,
+            ProcessNameSnapshot::from_parts("legacy-dl", ""),
+            120,
+        )
+        .unwrap();
+        {
+            let mut task = pcb.lock();
+            task.cpuset_id = 1;
+            task.sched_policy = kernel_core::sched_policy::SCHED_DEADLINE;
+        }
+        let narrow = |id| check_deadline_members(&registry, id, core::iter::once(&pcb));
+        assert_eq!(narrow(CpusetId::ROOT), Err(CpusetError::NotEmpty));
+        assert_eq!(narrow(CpusetId(1)), Err(CpusetError::NotEmpty));
+        pcb.lock().cpuset_id = 0;
+        assert_eq!(narrow(CpusetId(1)), Ok(()));
+    }
 
     #[test]
     fn test_effective_cpus() {

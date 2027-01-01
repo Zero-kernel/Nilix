@@ -1109,7 +1109,7 @@ pub(crate) const fn should_cond_resched(
 ///   work and invokes the scheduler via [`reschedule_if_needed`].
 /// Per-CPU persistent mandatory descheduling obligation set when an active
 /// task commits budget exhaustion (CBS/quota/RT), deferred quota contention,
-/// voluntary DL surrender, affinity disallow, or terminal exit.
+/// voluntary DL surrender, affinity disallow, job-control stop, or terminal exit.
 ///
 /// Cleared ONLY when `prepare_switch` commits a context switch / idle handoff
 /// OR re-locks `old` and verifies it is genuinely eligible to continue (or
@@ -1190,14 +1190,26 @@ pub fn restore_need_resched(pending: bool) {
     current_cpu().need_resched.store(pending, Ordering::Release);
 }
 
+/// Arm before releasing a stopped task's PCB. The first IPI may find a
+/// contended queue or PCB before the owner can observe the stop. Pair this
+/// with a reschedule request after releasing the locks.
+#[inline]
+pub(crate) fn arm_mandatory_desched(cpu: usize) {
+    if let Some(pending) = MANDATORY_DESCHED_RETRY.get(cpu) {
+        pending.store(true, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn take_mandatory_desched_for_test(cpu: usize) -> bool {
+    MANDATORY_DESCHED_RETRY[cpu].swap(false, Ordering::AcqRel)
+}
+
 /// Assert the persistent mandatory-descheduling obligation on the current CPU
 /// along with `need_resched`.
 #[inline]
 pub fn mark_mandatory_desched_retry() {
-    let cpu = current_cpu_id();
-    if cpu < MAX_CPUS {
-        MANDATORY_DESCHED_RETRY[cpu].store(true, Ordering::Release);
-    }
+    arm_mandatory_desched(current_cpu_id());
     current_cpu().set_need_resched();
 }
 

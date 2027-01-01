@@ -564,9 +564,7 @@ where
         );
 
     let task_is_runnable = proc.reconcile_runnable_for_migration_locked(crate::get_ticks());
-    if let Err(error) =
-        cgroup::migrate_task_with_runnable(pid as u64, from_id, cgroup_id, Some(task_is_runnable))
-    {
+    if let Err(error) = cgroup::migrate_locked_task(&proc, cgroup_id, task_is_runnable) {
         cgroup::uncharge_memory(cgroup_id, total_charged_bytes);
         cgroup::uncharge_fds(cgroup_id, fd_count);
         drop(proc);

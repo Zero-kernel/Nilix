@@ -205,6 +205,9 @@ const fn encode_zero_rt_handle(slot_idx: usize, id: u64) -> u64 {
 struct RtBandwidthConfig {
     seq: AtomicU64,
     period_us: AtomicU64,
+    // Sampled with period_us. Only read under a window lock when its
+    // duration still differs from the newly published configuration.
+    period_since_ns: AtomicU64,
     runtime_us: AtomicI64,
     cfg_epoch: AtomicU64,
     cfg_epoch_since_ns: AtomicU64,
@@ -224,6 +227,7 @@ impl RtBandwidthConfig {
         Self {
             seq: AtomicU64::new(0),
             period_us: AtomicU64::new(DEFAULT_RT_PERIOD_US),
+            period_since_ns: AtomicU64::new(0),
             runtime_us: AtomicI64::new(DEFAULT_RT_RUNTIME_US),
             cfg_epoch: AtomicU64::new(0),
             cfg_epoch_since_ns: AtomicU64::new(0),
@@ -774,6 +778,20 @@ impl RtBandwidthInner {
 /// never acquired from IRQ context — A10-MAJOR-04 / A10-MAJOR-05 / B10-07 / C10-M4).
 static SYSCTL_RT_CFG_LOCK: spin::Mutex<()> = spin::Mutex::new(());
 
+/// Global monotonic counter bumped strictly when a sysctl RT bandwidth update
+/// can restore RT eligibility (leaving zero runtime, raising positive runtime,
+/// switching to unlimited, or shrinking a finite period). Ordinary RT execution
+/// charges never advance this counter.
+static RT_GLOBAL_UNTHROTTLE_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn bump_global_rt_unthrottle_epoch_locked() {
+    let next = RT_GLOBAL_UNTHROTTLE_EPOCH
+        .load(AtomicOrdering::Relaxed)
+        .wrapping_add(1);
+    RT_GLOBAL_UNTHROTTLE_EPOCH.store(next, AtomicOrdering::Release);
+}
+
 #[repr(align(64))]
 struct RtBandwidthWindow {
     inner: spin::Mutex<RtBandwidthInner>,
@@ -792,6 +810,9 @@ struct RtBandwidthWindow {
     /// `RtReplenishOnExit` even though the finite deadline was cleared
     /// (A10-MAJOR-05).
     unthrottle_notify_pending: AtomicBool,
+    /// Monotonic per-CPU counter bumped ONLY when an active RT throttle episode
+    /// ends or replenishes (never on ordinary unthrottled RT execution charges).
+    unthrottle_epoch: AtomicU64,
 }
 
 impl RtBandwidthWindow {
@@ -805,7 +826,86 @@ impl RtBandwidthWindow {
             throttle_hist: [const { RtThrottleHistSlot::new() }; RT_THROTTLE_HIST_CAP],
             reset_pending: AtomicBool::new(false),
             unthrottle_notify_pending: AtomicBool::new(false),
+            unthrottle_epoch: AtomicU64::new(0),
         }
+    }
+
+    #[inline]
+    fn bump_unthrottle_epoch_locked(&self) {
+        let next = self
+            .unthrottle_epoch
+            .load(AtomicOrdering::Relaxed)
+            .wrapping_add(1);
+        self.unthrottle_epoch.store(next, AtomicOrdering::Release);
+    }
+
+    /// Apply a period change exactly once, even when a charge or poll
+    /// reaches this CPU ahead of the sysctl sweep. The setter cannot publish
+    /// another change until it has taken this window's lock.
+    fn rebase_period_locked(&self, inner: &mut RtBandwidthInner, period_ns: u64) {
+        if inner.period_end_ns == 0
+            || inner.period_end_ns == inner.period_start_ns.saturating_add(period_ns)
+        {
+            return;
+        }
+        let change_ns = RT_BW_CFG.period_since_ns.load(AtomicOrdering::Relaxed);
+        let old_until = inner.throttled_until_ns;
+        let old_handle = inner.active_throttle_handle;
+        // Never revive an already expired budget when lengthening a period.
+        if change_ns >= inner.period_end_ns {
+            let old_period = inner
+                .period_end_ns
+                .saturating_sub(inner.period_start_ns)
+                .max(1);
+            inner.advance_aligned_period(change_ns, old_period);
+        }
+        inner.period_end_ns = inner.period_start_ns.saturating_add(period_ns);
+        if change_ns >= inner.period_end_ns {
+            inner.advance_aligned_period(change_ns, period_ns);
+        }
+        if old_until != 0 && inner.throttled_until_ns == 0 {
+            // A shrink past the new boundary restores eligibility at the
+            // write, never retroactively before it.
+            self.mark_throttle_ended_early_and_clear_live_locked(
+                old_handle,
+                change_ns.min(old_until),
+                0,
+            );
+            self.unthrottle_notify_pending
+                .store(true, AtomicOrdering::Release);
+        } else {
+            if inner.throttled_until_ns != 0 {
+                inner.throttled_until_ns = inner.period_end_ns;
+            }
+            self.publish_live_throttle_locked(
+                inner.throttled_until_ns,
+                inner.active_throttle_handle,
+                inner.consumed_ns,
+            );
+        }
+    }
+
+    /// Start a throttle episode or continue the current one without
+    /// disturbing history handles pinned by deferred PI settlement.
+    fn throttle_locked(&self, cpu: usize, inner: &mut RtBandwidthInner) {
+        if inner.throttled_until_ns == 0 || inner.active_throttle_handle == 0 {
+            let id = inner.alloc_throttle_id();
+            inner.active_throttle_handle = self.record_new_throttle_locked(
+                cpu,
+                id,
+                inner.cfg_epoch,
+                inner.period_end_ns,
+                inner.period_end_ns,
+                inner.consumed_ns,
+            );
+        } else {
+            self.publish_live_throttle_locked(
+                inner.period_end_ns,
+                inner.active_throttle_handle,
+                inner.consumed_ns,
+            );
+        }
+        inner.throttled_until_ns = inner.period_end_ns;
     }
 
     /// Publish `(until_ns, handle, consumed_ns)` without marking any prior
@@ -813,16 +913,33 @@ impl RtBandwidthWindow {
     /// existing episode). Caller holds `inner.lock()` under `without_irqs`.
     #[inline]
     fn publish_live_throttle_locked(&self, until_ns: u64, handle: u64, consumed_ns: u64) {
+        let prev_until = self
+            .published_throttled_until_ns
+            .load(AtomicOrdering::Relaxed);
         let s = self.hist_seq.load(AtomicOrdering::Acquire);
         self.hist_seq
             .store(s.wrapping_add(1), AtomicOrdering::Release);
         core::sync::atomic::fence(AtomicOrdering::Release);
+        // A live episode can be shortened or extended in place. Its
+        // pinned history and the NO_HZ mirror must change in one seqlock write.
+        if handle != 0 && until_ns != prev_until {
+            let idx = ((handle >> PI_FB_SLOT_SHIFT) & PI_FB_SLOT_MASK) as usize;
+            let slot = &self.throttle_hist[idx];
+            debug_assert_eq!(
+                slot.id.load(AtomicOrdering::Relaxed),
+                handle & PI_FB_ID_MASK
+            );
+            slot.orig_until_ns.store(until_ns, AtomicOrdering::Relaxed);
+        }
         self.published_throttled_until_ns
             .store(until_ns, AtomicOrdering::Release);
         self.published_throttle_handle
             .store(handle, AtomicOrdering::Relaxed);
         self.published_consumed_ns
             .store(consumed_ns, AtomicOrdering::Relaxed);
+        if prev_until != 0 && until_ns == 0 {
+            self.bump_unthrottle_epoch_locked();
+        }
         self.hist_seq
             .store(s.wrapping_add(2), AtomicOrdering::Release);
     }
@@ -965,6 +1082,7 @@ impl RtBandwidthWindow {
             .store(0, AtomicOrdering::Relaxed);
         self.published_consumed_ns
             .store(consumed_ns, AtomicOrdering::Relaxed);
+        self.bump_unthrottle_epoch_locked();
         self.hist_seq
             .store(s.wrapping_add(2), AtomicOrdering::Release);
     }
@@ -1001,6 +1119,7 @@ impl RtBandwidthWindow {
         self.published_throttle_handle
             .store(0, AtomicOrdering::Relaxed);
         self.published_consumed_ns.store(0, AtomicOrdering::Relaxed);
+        self.bump_unthrottle_epoch_locked();
         self.hist_seq
             .store(s.wrapping_add(2), AtomicOrdering::Release);
     }
@@ -1024,6 +1143,7 @@ impl RtBandwidthWindow {
         self.published_throttle_handle
             .store(0, AtomicOrdering::Relaxed);
         self.published_consumed_ns.store(0, AtomicOrdering::Relaxed);
+        self.bump_unthrottle_epoch_locked();
         self.hist_seq
             .store(s.wrapping_add(2), AtomicOrdering::Release);
     }
@@ -1313,9 +1433,9 @@ fn resolve_pi_fallback_until_with_zero_slot(
         if slot_id != expected_id {
             return 0;
         }
-        // `base_until` incorporates any continuous `finite -> zero` extension
-        // (`slot_orig_until == u64::MAX` — A16-4 / B16-03 / C16-M2).
-        let base_until = slot_orig_until.max(prev_until);
+        // The matching slot is authoritative after a live period resize
+        // and after continuous finite -> zero extension to u64::MAX.
+        let base_until = slot_orig_until;
         // Check `ended_early` BEFORE `cfg.runtime_us == 0` so a previously
         // early-terminated episode followed by a later zero-runtime activation
         // preserves the intervening eligible RT window (A17-4).
@@ -1338,7 +1458,7 @@ fn resolve_pi_fallback_until_with_zero_slot(
             {
                 return u64::MAX;
             }
-            return prev_until;
+            return base_until;
         }
         if rt_cfg_epoch_is_older(slot_epoch, cfg.cfg_epoch) {
             return if cfg.cfg_epoch_since_ns != 0 {
@@ -1358,7 +1478,7 @@ fn resolve_pi_fallback_until_with_zero_slot(
         {
             return base_until.min(cfg.pending_raise_since_ns);
         }
-        return prev_until;
+        return base_until;
     }
     if cfg.runtime_us == 0 {
         return u64::MAX;
@@ -1402,17 +1522,96 @@ pub fn get_rt_runtime_us() -> i64 {
     read_rt_cfg_snapshot().runtime_us
 }
 
+/// Caller holds SYSCTL_RT_CFG_LOCK. A change between positive budgets
+/// preserves the current period's charges. Only a crossed boundary refills it.
+fn sweep_finite_rt_windows_locked(period_us: u64, runtime_us: i64, now_ns: u64) -> u64 {
+    let period_ns = period_us * 1_000;
+    let runtime_ns = runtime_us as u64 * 1_000;
+    let mut mask = 0;
+    for (cpu, window) in RT_BW_WINDOWS.iter().enumerate() {
+        let kick = without_irqs(|| {
+            let mut inner = window.inner.lock();
+            if inner.period_end_ns == 0 {
+                return false;
+            }
+            window.rebase_period_locked(&mut inner, period_ns);
+            if now_ns >= inner.period_end_ns {
+                let was_throttled = inner.throttled_until_ns != 0;
+                inner.advance_aligned_period(now_ns, period_ns);
+                window.publish_live_throttle_locked(0, 0, 0);
+                if was_throttled {
+                    window
+                        .unthrottle_notify_pending
+                        .store(true, AtomicOrdering::Release);
+                }
+            } else if inner.consumed_ns >= runtime_ns && inner.throttled_until_ns == 0 {
+                window.throttle_locked(cpu, &mut inner);
+            }
+            // Include a concurrent charger that applied the new budget first.
+            inner.throttled_until_ns != 0
+                || window
+                    .unthrottle_notify_pending
+                    .load(AtomicOrdering::Acquire)
+        });
+        if kick && cpu < 64 {
+            mask |= 1u64 << cpu;
+        }
+    }
+    mask
+}
+
+/// Recheck timed tasks and reprogram idle deadlines after dropping both
+/// configuration and per-CPU locks, including a newly shortened live throttle.
+fn kick_rt_windows(mask: u64) {
+    let mut pending = mask;
+    while pending != 0 {
+        crate::steal_hint::hint().mark_timed_reconcile(pending.trailing_zeros() as usize);
+        pending &= pending - 1;
+    }
+    crate::process::notify_cpuset_kick_cpus(mask);
+}
+
 pub fn set_rt_period_us(period_us: u64) -> Result<(), ()> {
+    set_rt_period_us_inner(period_us, sample_rt_cfg_clock, || {})
+}
+
+fn set_rt_period_us_inner(
+    period_us: u64,
+    sample_cfg_clock: impl FnMut() -> (u64, u64),
+    on_after_cfg_publish_before_windows: impl FnOnce(),
+) -> Result<(), ()> {
     if period_us == 0 || period_us > MAX_RT_PERIOD_US {
         return Err(());
     }
-    let _cfg_guard = SYSCTL_RT_CFG_LOCK.lock();
-    let mut snap = read_rt_cfg_snapshot();
-    if snap.runtime_us >= 0 && (snap.runtime_us as u64) > period_us {
-        return Err(());
-    }
-    snap.period_us = period_us;
-    write_rt_cfg_locked(snap);
+    let mask = {
+        let _cfg_guard = SYSCTL_RT_CFG_LOCK.lock();
+        let mut snap = read_rt_cfg_snapshot();
+        if snap.runtime_us >= 0 && (snap.runtime_us as u64) > period_us {
+            return Err(());
+        }
+        if period_us == snap.period_us {
+            return Ok(());
+        }
+        let period_shrunk = period_us < snap.period_us;
+        snap.period_us = period_us;
+        if snap.runtime_us <= 0 {
+            write_rt_cfg_locked(snap);
+            return Ok(());
+        }
+        let (now_ns, _) =
+            publish_rt_cfg_and_zero_rt_locked(0, false, sample_cfg_clock, |now, _| {
+                RT_BW_CFG
+                    .period_since_ns
+                    .store(now, AtomicOrdering::Relaxed);
+                snap
+            })?;
+        if period_shrunk {
+            bump_global_rt_unthrottle_epoch_locked();
+        }
+        on_after_cfg_publish_before_windows();
+        sweep_finite_rt_windows_locked(period_us, snap.runtime_us, now_ns)
+    };
+    kick_rt_windows(mask);
     Ok(())
 }
 
@@ -1465,7 +1664,7 @@ fn set_rt_runtime_us_inner(
     mut sample_cfg_clock: impl FnMut() -> (u64, u64),
     on_after_cfg_publish_before_windows: impl FnOnce(),
 ) -> Result<(), ()> {
-    let (kick_mask, publish_failed) = {
+    let (kick_mask, publish_failed, is_decrease) = {
         let _cfg_guard = SYSCTL_RT_CFG_LOCK.lock();
         let old = read_rt_cfg_snapshot();
         let period_us = old.period_us;
@@ -1501,15 +1700,14 @@ fn set_rt_runtime_us_inner(
         }
         let resets_windows = runtime_us <= 0 || old_runtime_us <= 0;
         let is_pos_raise = old_runtime_us > 0 && runtime_us > old_runtime_us;
-        let restores_eligibility =
-            runtime_us < 0 || (old_runtime_us == 0 && runtime_us > 0) || is_pos_raise;
+        let is_decrease = runtime_us > 0 && runtime_us < old_runtime_us;
         let new_epoch = if resets_windows {
             old.cfg_epoch.wrapping_add(1)
         } else {
             old.cfg_epoch
         };
         let mut failed = false;
-        let (since_ns, new_zero_rt_handle) = if resets_windows || restores_eligibility {
+        let (since_ns, new_zero_rt_handle) = {
             let close_h = if old_runtime_us == 0 {
                 old.zero_rt_handle
             } else {
@@ -1543,21 +1741,18 @@ fn set_rt_runtime_us_inner(
                     (0, 0)
                 }
             }
-        } else {
-            write_rt_cfg_locked(RtCfgSnapshot {
-                period_us,
-                runtime_us,
-                cfg_epoch: new_epoch,
-                cfg_epoch_since_ns: old.cfg_epoch_since_ns,
-                zero_rt_handle: 0,
-                pending_raise_since_ns: 0,
-            });
-            (0, 0)
         };
         if !failed {
+            if old_runtime_us == 0 || runtime_us < 0 || is_pos_raise {
+                bump_global_rt_unthrottle_epoch_locked();
+            }
             on_after_cfg_publish_before_windows();
         }
-        if !failed && (resets_windows || restores_eligibility) {
+        if !failed && is_decrease {
+            // A positive runtime reduction can exhaust a running CPU's
+            // budget without another charge or tick.
+            mask |= sweep_finite_rt_windows_locked(period_us, runtime_us, since_ns);
+        } else if !failed {
             for (cpu, window) in RT_BW_WINDOWS.iter().enumerate() {
                 let notify = without_irqs(|| {
                     let mut inner = window.inner.lock();
@@ -1670,11 +1865,13 @@ fn set_rt_runtime_us_inner(
                 });
             }
         }
-        (mask, failed)
+        (mask, failed, is_decrease)
     };
     if kick_mask != 0 {
-        crate::process::notify_cpuset_kick_cpus(kick_mask);
-        let _ = crate::signal::kernel_kick_reschedule();
+        kick_rt_windows(kick_mask);
+        if !is_decrease {
+            let _ = crate::signal::kernel_kick_reschedule();
+        }
     }
     if publish_failed {
         return Err(());
@@ -1967,6 +2164,9 @@ fn rt_bandwidth_account_inner(
         let period_ns = period_us.saturating_mul(1_000).max(1_000);
         let runtime_ns = (runtime_us as u64).saturating_mul(1_000);
         let reset = window.reset_pending.swap(false, AtomicOrdering::AcqRel);
+        if !reset {
+            window.rebase_period_locked(&mut inner, period_ns);
+        }
         // If a positive runtime increase (`5 -> 8 ms`) is currently mid-sweep
         // and this CPU's pre-charge consumption is already below `runtime_ns`,
         // complete lifting the obsolete throttle episode BEFORE adding
@@ -2016,26 +2216,7 @@ fn rt_bandwidth_account_inner(
         };
         inner.consumed_ns = inner.consumed_ns.saturating_add(charge_ns);
         if inner.consumed_ns >= runtime_ns {
-            if inner.throttled_until_ns == 0 || inner.active_throttle_handle == 0 {
-                let id = inner.alloc_throttle_id();
-                inner.throttled_until_ns = inner.period_end_ns;
-                let handle = window.record_new_throttle_locked(
-                    cpu,
-                    id,
-                    cfg_epoch,
-                    inner.period_end_ns,
-                    inner.period_end_ns,
-                    inner.consumed_ns,
-                );
-                inner.active_throttle_handle = handle;
-            } else {
-                inner.throttled_until_ns = inner.period_end_ns;
-                window.publish_live_throttle_locked(
-                    inner.throttled_until_ns,
-                    inner.active_throttle_handle,
-                    inner.consumed_ns,
-                );
-            }
+            window.throttle_locked(cpu, &mut inner);
             true
         } else {
             if inner.throttled_until_ns == 0 {
@@ -2044,6 +2225,19 @@ fn rt_bandwidth_account_inner(
             false
         }
     })
+}
+
+/// Monotonic eligibility-restoration epoch for `cpu`'s RT bandwidth window.
+/// Advances ONLY on RT unthrottle / replenish transitions (never on ordinary
+/// unthrottled RT execution charges).
+#[inline]
+pub fn rt_bandwidth_eligibility_epoch(cpu: usize) -> u64 {
+    let global = RT_GLOBAL_UNTHROTTLE_EPOCH.load(AtomicOrdering::Acquire);
+    let per_cpu = RT_BW_WINDOWS
+        .get(cpu)
+        .map(|w| w.unthrottle_epoch.load(AtomicOrdering::Acquire))
+        .unwrap_or(0);
+    per_cpu.wrapping_add(global.rotate_left(17))
 }
 
 /// The owning CPU's tick consumes the transition and rearms local selection.
@@ -2103,6 +2297,9 @@ fn rt_bandwidth_poll_replenish_inner(
                 cfg.cfg_epoch_since_ns,
             );
             window.reset_pending.store(false, AtomicOrdering::Release);
+        }
+        if runtime_us > 0 {
+            window.rebase_period_locked(&mut inner, period_us.saturating_mul(1_000));
         }
         let notify_unthrottle = window
             .unthrottle_notify_pending
@@ -2213,6 +2410,25 @@ pub const fn dl_max_bw_units(online_cpus: usize) -> u64 {
     } else {
         max as u64
     }
+}
+
+/// Called with the PCB locked, including during policy transitions.
+pub fn dl_requires_root_domain(task: &crate::process::Process) -> bool {
+    task.sched_policy == SCHED_DEADLINE || task.dl.reserved_bw_units != 0
+}
+
+/// A single global CBS ledger requires access to the entire root domain.
+/// Check explicit affinity separately because the scheduler may fall back
+/// to the cpuset when the requested affinity has no eligible CPUs.
+pub(crate) fn dl_covers_root_domain(
+    task: &crate::process::Process,
+    affinity: u64,
+    online: u64,
+) -> bool {
+    online != 0
+        && affinity & online == online
+        && crate::process::try_task_cpu_mask_for(task, affinity)
+            .is_some_and(|mask| mask & online == online)
 }
 
 /// Atomically adjust the global `SCHED_DEADLINE` admission ledger from `old_bw`
@@ -3121,6 +3337,18 @@ impl EevdfRunqueueState {
     }
 }
 
+/// Result of polling a [`PerCpuDeadlineTracker`] on a timer tick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeadlinePollOutcome {
+    /// Neither any tracked deadline elapsed nor overflow polling is active.
+    None,
+    /// No tracked slot elapsed on this tick, but `overflow` is latched because
+    /// more than 4 distinct deadlines were recorded.
+    OverflowPoll,
+    /// At least one tracked deadline slot actually elapsed and was cleared.
+    Fired,
+}
+
 /// Lock-free, IRQ-safe per-CPU multi-deadline tracker for timed sleeps and
 /// cgroup CPU-quota replenishment wakeups.
 ///
@@ -3219,10 +3447,11 @@ impl PerCpuDeadlineTracker {
         }
     }
 
-    /// Poll whether any tracked deadline has elapsed at `now` (or overflow
-    /// fallback requires a rescan). Clears all elapsed slots.
+    /// Poll whether any tracked deadline has elapsed at `now`, distinguishing
+    /// an actual elapsed slot (`Fired`) from overflow fallback polling
+    /// (`OverflowPoll`). Clears all elapsed slots.
     #[inline]
-    pub fn poll(&self, now: u64) -> bool {
+    pub fn poll_status(&self, now: u64) -> DeadlinePollOutcome {
         let mut fired = false;
         for slot in &self.slots {
             let v = slot.load(AtomicOrdering::Acquire);
@@ -3235,7 +3464,20 @@ impl PerCpuDeadlineTracker {
                 }
             }
         }
-        fired || self.overflow.load(AtomicOrdering::Acquire)
+        if fired {
+            DeadlinePollOutcome::Fired
+        } else if self.overflow.load(AtomicOrdering::Acquire) {
+            DeadlinePollOutcome::OverflowPoll
+        } else {
+            DeadlinePollOutcome::None
+        }
+    }
+
+    /// Poll whether any tracked deadline has elapsed at `now` (or overflow
+    /// fallback requires a rescan). Clears all elapsed slots.
+    #[inline]
+    pub fn poll(&self, now: u64) -> bool {
+        self.poll_status(now) != DeadlinePollOutcome::None
     }
 
     /// Return the earliest pending non-zero deadline on this CPU, `Some(0)` if
@@ -15437,6 +15679,7 @@ mod tests {
 
         // CBS bandwidth admission: single-task >95% fails even on SMP, and
         // 60% + 40% > 95% on 1 CPU must fail; releasing restores capacity.
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         let bw96 = dl_task_bw_units(96_000_000, 100_000_000);
         assert!(dl_admission_update(0, bw96, 4).is_err());
         let bw60 = dl_task_bw_units(60_000_000, 100_000_000);
@@ -17525,6 +17768,94 @@ mod tests {
         assert!(!dl4.throttled);
         assert_eq!(dl4.remaining_runtime_ns, 2_000_000);
         assert_eq!(dl4.abs_deadline_ns, 30_000_000);
+    }
+
+    #[test]
+    fn live_rt_period_rebases_idle_expiry_and_preserves_crossing_charges() {
+        let _guard = RT_BW_TEST_LOCK.lock();
+        reset_rt_bandwidth_for_test();
+        const MS: u64 = 1_000_000;
+        let set_period = |ms: u64, now: u64| {
+            set_rt_period_us_inner(ms * 1_000, || (now * MS, 0), || {}).unwrap()
+        };
+        set_rt_runtime_us_at_with_hook(5_000, 0, || {}).unwrap();
+        set_period(10_000, 0);
+        for cpu in 0..2 {
+            assert!(rt_bandwidth_account_remote(cpu, 5 * MS, 5 * MS));
+        }
+        let (until, handle, _) = rt_bandwidth_live_throttle(0);
+        assert_eq!(until, 10_000 * MS);
+        assert!(try_pin_pi_fallback_handle(handle));
+        let resolved = || resolve_pi_fallback_until(0, until, handle, &read_rt_cfg_snapshot());
+        let hints = crate::steal_hint::hint();
+        let before = hints.reconcile_timed_epoch(0);
+        set_period(100, 20);
+        assert_eq!(rt_bandwidth_live_throttle(0), (100 * MS, handle, 5 * MS));
+        assert_eq!(resolved(), 100 * MS);
+        assert!(hints.reconcile_timed_epoch(0) > before);
+        assert!(!rt_bandwidth_replenish_due(0, 99 * MS));
+        set_period(200, 30);
+        assert_eq!(rt_bandwidth_throttled_until_ns(0), Some(200 * MS));
+        assert_eq!(resolved(), 200 * MS);
+
+        // Shrinking past the new boundary restores eligibility immediately.
+        // A concurrent charge on CPU 1 crosses 40 ms, leaving a 2 ms suffix.
+        set_rt_period_us_inner(
+            20_000,
+            || (42 * MS, 0),
+            || {
+                assert!(!rt_bandwidth_account_remote(1, 42 * MS, 4 * MS));
+            },
+        )
+        .unwrap();
+        assert_eq!(rt_bandwidth_live_throttle(1), (0, 0, 2 * MS));
+        assert_eq!(resolved(), 42 * MS);
+        release_pi_fallback_handle(handle);
+        assert_eq!(rt_bandwidth_throttled_until_ns(0), None);
+        assert!(rt_bandwidth_poll_replenish(0, 42 * MS));
+        assert!(!rt_bandwidth_poll_replenish(0, 42 * MS));
+        let inner = RT_BW_WINDOWS[0].inner.lock();
+        assert_eq!(
+            (
+                inner.period_start_ns,
+                inner.period_end_ns,
+                inner.consumed_ns
+            ),
+            (40 * MS, 60 * MS, 0)
+        );
+        drop(inner);
+        reset_rt_bandwidth_for_test();
+    }
+
+    #[test]
+    fn live_rt_runtime_decrease_throttles_at_budget_without_another_tick() {
+        let _guard = RT_BW_TEST_LOCK.lock();
+        reset_rt_bandwidth_for_test();
+        const MS: u64 = 1_000_000;
+        set_rt_runtime_us_at_with_hook(10_000, 0, || {}).unwrap();
+        set_rt_period_us_inner(100_000, || (0, 0), || {}).unwrap();
+        for (cpu, ms) in [8, 5, 4].into_iter().enumerate() {
+            assert!(!rt_bandwidth_account_remote(cpu, ms * MS, ms * MS));
+        }
+        set_rt_runtime_us_at_with_hook(5_000, 9 * MS, || {}).unwrap();
+        for cpu in 0..2 {
+            assert!(rt_bandwidth_is_throttled(cpu, 9 * MS));
+            assert_eq!(rt_bandwidth_throttled_until_ns(cpu), Some(100 * MS));
+        }
+        assert_eq!(rt_bandwidth_live_throttle(2), (0, 0, 4 * MS));
+        let episode = rt_bandwidth_live_throttle(0);
+        set_rt_runtime_us_at_with_hook(4_000, 10 * MS, || {
+            assert!(rt_bandwidth_account_remote(2, 11 * MS, MS));
+        })
+        .unwrap();
+        assert_eq!(rt_bandwidth_live_throttle(0), episode);
+        assert_eq!(rt_bandwidth_live_throttle(2).2, 5 * MS);
+        assert_eq!(rt_bandwidth_throttled_until_ns(2), Some(100 * MS));
+        // Do not carry an expired charge into an enlarged window.
+        set_rt_period_us_inner(200_000, || (110 * MS, 0), || {}).unwrap();
+        assert!(rt_bandwidth_poll_replenish(0, 110 * MS));
+        assert_eq!(rt_bandwidth_live_throttle(0), (0, 0, 0));
+        reset_rt_bandwidth_for_test();
     }
 
     #[test]
