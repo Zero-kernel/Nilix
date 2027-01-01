@@ -1806,7 +1806,18 @@ pub trait MmapFileBacking: Send + Sync {
 /// mappings) whose underlying objects must stay pinned for the exact lifetime of
 /// a populated `SharedFilePages` instance and release immediately on rollback.
 pub trait SharedFilePinSet: Send + Sync {
-    fn get_or_load_page(&self, page_index: u64) -> Result<Arc<mm::PageCacheEntry>, SyscallError>;
+    /// A device fd can cover objects with different permissions. Check the
+    /// grant for each page before returning a frame for a writable mapping.
+    fn get_or_load_page(
+        &self,
+        page_index: u64,
+        writable: bool,
+    ) -> Result<Arc<mm::PageCacheEntry>, SyscallError>;
+
+    /// Check the grants retained by this mapping, even after handle close.
+    fn check_writable(&self) -> Result<(), SyscallError> {
+        Ok(())
+    }
 
     fn sync_page(
         &self,
@@ -1976,7 +1987,7 @@ impl SharedFilePages {
         page_index: u64,
     ) -> Result<Arc<mm::PageCacheEntry>, SyscallError> {
         if let Some(ref pin_set) = self.pin_set {
-            return pin_set.get_or_load_page(page_index);
+            return pin_set.get_or_load_page(page_index, self.is_writable());
         }
         self.backing.get_or_load_page(page_index)
     }
@@ -2001,6 +2012,9 @@ impl SharedFilePages {
     ) -> Result<(), SyscallError> {
         if let (Some(dst), Some(src)) = (self.pin_set.as_deref(), source.pin_set.as_deref()) {
             dst.inherit_pins_for_range(src, start_page, end_page)?;
+            if self.is_writable() {
+                dst.check_writable()?;
+            }
         }
         Ok(())
     }
@@ -2164,6 +2178,9 @@ impl SharedFilePages {
             return Err(SyscallError::ENOMEM);
         }
         if state.pending_claims == 0 {
+            if let Some(pins) = &self.pin_set {
+                pins.check_writable()?;
+            }
             self.backing.try_on_shared_mmap_upgrade_writable()?;
             self.writable.store(true, Ordering::Release);
         }

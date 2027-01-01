@@ -1794,6 +1794,10 @@ fn write_drm_prime_coherent(
     rel_off: u64,
     data: &[u8],
 ) -> Result<usize, FsError> {
+    // Check before copying even one byte into the shared page cache.
+    if !prime.is_writable() {
+        return Err(FsError::PermDenied);
+    }
     let _backing_io = prime.lock_io();
     let size = prime.size();
     if rel_off >= size || data.is_empty() {
@@ -2059,11 +2063,17 @@ impl Drop for CachedPrime {
 fn load_drm_prime_page(
     prime: &DrmPrimeBuffer,
     rel_off: u64,
-    abs_page_index: u64,
 ) -> Result<Arc<mm::PageCacheEntry>, FsError> {
     if rel_off >= prime.size() {
         return Err(FsError::Invalid);
     }
+    // The device offset selects the grant. All grants and DMA-BUF fds
+    // populate exactly the same page under the backing's canonical index.
+    let abs_page_index = prime
+        .mmap_base_offset()
+        .checked_add(rel_off)
+        .ok_or(FsError::Invalid)?
+        / mm::PAGE_SIZE as u64;
     let page_cache_owner = kernel_core::process::current_cgroup_id().unwrap_or(0);
     let alloc_pfn = mm::page_cache::alloc_page_cache_pfn;
     let page = mm::page_cache::read_page(
@@ -2087,7 +2097,12 @@ fn load_drm_prime_page(
 /// `page.lock_io()`, skipping non-uptodate pages so uninitialized frames never
 /// overwrite valid backing pixels.
 fn sync_drm_prime_page(prime: &DrmPrimeBuffer, rel_off: u64, page: &mm::PageCacheEntry) {
-    if rel_off >= prime.size() {
+    // Writeback is allowed for stores by other holders of this backing,
+    // but only from the very same canonical page, even through an RO alias.
+    if rel_off >= prime.size()
+        || page.inode_id != DRM_CARD_PAGE_CACHE_ID
+        || page.index != (prime.mmap_base_offset() + rel_off) / mm::PAGE_SIZE as u64
+    {
         return;
     }
     let _io = page.lock_io();
@@ -2096,7 +2111,7 @@ fn sync_drm_prime_page(prime: &DrmPrimeBuffer, rel_off: u64, page: &mm::PageCach
     }
     let mut tmp = [0u8; mm::PAGE_SIZE];
     drm_copy_from_page_frame(page, 0, &mut tmp);
-    let _ = prime.write_at(rel_off as usize, &tmp);
+    prime.sync_cache_page(rel_off as usize, &tmp);
 }
 
 /// Linux `dma-buf` anonymous file descriptor backing `DRM_IOCTL_PRIME_HANDLE_TO_FD`
@@ -2119,20 +2134,20 @@ impl Inode for DmaBufInode {
     fn is_mmap_capable(&self) -> bool {
         true
     }
+    fn try_mmap_shared_attach(&self, writable: bool) -> Result<(), FsError> {
+        if writable && !self.prime.is_writable() {
+            return Err(FsError::PermDenied);
+        }
+        Ok(())
+    }
+    fn try_mmap_shared_upgrade_writable(&self) -> Result<(), FsError> {
+        self.try_mmap_shared_attach(true)
+    }
     fn mmap_get_page(&self, rel_page_index: u64) -> Result<Arc<mm::PageCacheEntry>, FsError> {
         let rel_off = rel_page_index
             .checked_mul(mm::PAGE_SIZE as u64)
             .ok_or(FsError::Invalid)?;
-        if rel_off >= self.prime.size() {
-            return Err(FsError::Invalid);
-        }
-        let abs_off = self
-            .prime
-            .mmap_base_offset()
-            .checked_add(rel_off)
-            .ok_or(FsError::Invalid)?;
-        let abs_page_index = abs_off / mm::PAGE_SIZE as u64;
-        load_drm_prime_page(&self.prime, rel_off, abs_page_index)
+        load_drm_prime_page(&self.prime, rel_off)
     }
     fn mmap_sync_page(
         &self,
@@ -2151,7 +2166,11 @@ impl Inode for DmaBufInode {
         Ok(Stat {
             dev: DRM_CARD_PAGE_CACHE_ID,
             ino: self.ino,
-            mode: FileMode::regular(0o600),
+            mode: FileMode::regular(if self.prime.is_writable() {
+                0o600
+            } else {
+                0o400
+            }),
             nlink: 1,
             uid: 0,
             gid: 0,
@@ -2169,6 +2188,9 @@ impl Inode for DmaBufInode {
         flags: OpenFlags,
         prepared: PreparedFileHandle,
     ) -> Result<FileDescriptor, FsError> {
+        if flags.is_writable() && !self.prime.is_writable() {
+            return Err(FsError::PermDenied);
+        }
         let inode: Arc<dyn Inode> = self;
         Ok(prepared.finalize(inode, flags, true))
     }
@@ -2187,12 +2209,16 @@ impl Inode for DmaBufInode {
 }
 
 pub(crate) fn create_dmabuf_file_descriptor(
+    vfs: &crate::manager::Vfs,
     prime: DrmPrimeBuffer,
     rdwr: bool,
-    _cloexec: bool,
 ) -> Result<FileDescriptor, FsError> {
-    let prime = CachedPrime(Some(prime));
-    let devfs = crate::manager::VFS.devfs_arc().ok_or(FsError::NoDevice)?;
+    // Arm final-release cleanup before any failure, including access denial.
+    let prime = CachedPrime::new(if rdwr { prime } else { prime.into_read_only() });
+    if rdwr && !prime.is_writable() {
+        return Err(FsError::PermDenied);
+    }
+    let devfs = vfs.devfs_arc().ok_or(FsError::NoDevice)?;
     let fs_id = devfs.fs_id();
     let ino = NEXT_DMABUF_INO
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
@@ -2201,7 +2227,7 @@ pub(crate) fn create_dmabuf_file_descriptor(
         .map_err(|_| FsError::NoSpace)?;
     let dmabuf = Arc::try_new(DmaBufInode { fs_id, ino, prime }).map_err(|_| FsError::NoMem)?;
     let prepared = PreparedFileHandle::try_new()?.bind_filesystem(devfs);
-    let raw_flags = if rdwr {
+    let raw_flags = if dmabuf.prime.is_writable() {
         OpenFlags::O_RDWR
     } else {
         OpenFlags::O_RDONLY
@@ -2218,47 +2244,46 @@ pub(crate) fn is_drm_shared_backing(inode: &dyn Inode) -> bool {
     inode.as_any().is::<DrmClientInode>() || inode.as_any().is::<DmaBufInode>()
 }
 
-pub(crate) fn extract_dmabuf_prime(inode: &dyn Inode) -> Option<CachedPrime> {
-    inode
-        .as_any()
-        .downcast_ref::<DmaBufInode>()
-        .map(|d| d.prime.clone_ref())
+pub(crate) fn extract_dmabuf_prime(fh: &crate::traits::FileHandle) -> Option<CachedPrime> {
+    let dmabuf = fh.inode().as_any().downcast_ref::<DmaBufInode>()?;
+    // A reopened descriptor can be less privileged than its inode.
+    let prime = (*dmabuf.prime).clone();
+    Some(CachedPrime::new(if fh.flags().is_writable() {
+        prime
+    } else {
+        prime.into_read_only()
+    }))
 }
 
 /// Synchronize any resident uptodate `MAP_SHARED` page-cache pages for a PRIME
 /// dma-buf back into its shared pixel backing store (`DMA_BUF_IOCTL_SYNC`).
 pub(crate) fn flush_drm_prime_pages(prime: &DrmPrimeBuffer) {
-    let base = prime.mmap_base_offset();
-    let size = prime.size();
+    flush_drm_prime_range(prime, 0, prime.size());
+}
+
+/// Both DMA-BUF sync and scanout flush the backing's canonical cache pages,
+/// even when the caller reached them through a read-only device offset.
+fn flush_drm_prime_range(prime: &DrmPrimeBuffer, rel_off: u64, size: u64) {
+    let size = size.min(prime.size().saturating_sub(rel_off));
     if size == 0 {
         return;
     }
-    let first_page = base / mm::PAGE_SIZE as u64;
-    let last_page = base.saturating_add(size).saturating_sub(1) / mm::PAGE_SIZE as u64;
-    let mut next = first_page;
+    let base = prime.mmap_base_offset();
+    let start = base + rel_off;
+    let last_page = (start + size - 1) / mm::PAGE_SIZE as u64;
+    let mut next = start / mm::PAGE_SIZE as u64;
     while let Some(page) = mm::PAGE_CACHE.next_inode_page(DRM_CARD_PAGE_CACHE_ID, next, last_page) {
-        let page_index = page.index;
-        {
-            let _io = page.lock_io();
-            if page.is_uptodate() {
-                let dirty_gen = page.dirty_generation();
-                let off = page_index.saturating_mul(mm::PAGE_SIZE as u64);
-                if let Some(rel_off) = off.checked_sub(base) {
-                    if rel_off < size {
-                        let mut tmp = [0u8; mm::PAGE_SIZE];
-                        drm_copy_from_page_frame(&page, 0, &mut tmp);
-                        let _ = prime.write_at(rel_off as usize, &tmp);
-                    }
-                }
-                if let Some(gen) = dirty_gen {
-                    let _ = mm::PAGE_CACHE.clear_dirty_if_gen(&page, gen);
-                }
+        next = page.index + 1;
+        let _io = page.lock_io();
+        if page.is_uptodate() {
+            let dirty_gen = page.dirty_generation();
+            let rel = page.index * mm::PAGE_SIZE as u64 - base;
+            let mut tmp = [0u8; mm::PAGE_SIZE];
+            drm_copy_from_page_frame(&page, 0, &mut tmp);
+            prime.sync_cache_page(rel as usize, &tmp);
+            if let Some(gen) = dirty_gen {
+                let _ = mm::PAGE_CACHE.clear_dirty_if_gen(&page, gen);
             }
-        }
-        drop(page);
-        match page_index.checked_add(1) {
-            Some(n) if n <= last_page => next = n,
-            _ => break,
         }
     }
 }
@@ -2460,9 +2485,17 @@ impl Drop for DrmClientMmapPinSet {
 }
 
 impl kernel_core::process::SharedFilePinSet for DrmClientMmapPinSet {
+    fn check_writable(&self) -> Result<(), kernel_core::SyscallError> {
+        if self.pins.lock().iter().any(|pin| !pin.is_writable()) {
+            return Err(kernel_core::SyscallError::EACCES);
+        }
+        Ok(())
+    }
+
     fn get_or_load_page(
         &self,
         page_index: u64,
+        writable: bool,
     ) -> Result<Arc<mm::PageCacheEntry>, kernel_core::SyscallError> {
         let off = page_index
             .checked_mul(mm::PAGE_SIZE as u64)
@@ -2471,35 +2504,37 @@ impl kernel_core::process::SharedFilePinSet for DrmClientMmapPinSet {
             let guard = self.pins.lock();
             guard
                 .iter()
-                .find(|p| {
-                    let base = p.mmap_base_offset();
-                    off >= base && off - base < p.size()
-                })
+                .find(|p| p.contains_device_offset(off))
                 .map(CachedPrime::clone_ref)
         };
-        if let Some(prime) = existing {
-            let rel_off = off
-                .checked_sub(prime.mmap_base_offset())
-                .ok_or(kernel_core::SyscallError::EINVAL)?;
-            return load_drm_prime_page(&prime, rel_off, page_index)
-                .map_err(kernel_core::SyscallError::from);
+        let already_pinned = existing.is_some();
+        let prime = existing
+            .or_else(|| {
+                drivers::drm_virtio_gpu::with_drm_device(|drm| {
+                    drm.clone_mmap_prime_owned(self.owner_id, off)
+                })
+                .map(CachedPrime::new)
+            })
+            .ok_or(kernel_core::SyscallError::EACCES)?;
+        if writable && !prime.is_writable() {
+            return Err(kernel_core::SyscallError::EACCES);
         }
-        let raw = drivers::drm_virtio_gpu::with_drm_device(|drm| {
-            drm.clone_mmap_prime_owned(self.owner_id, off)
-        })
-        .ok_or(kernel_core::SyscallError::EACCES)?;
-        let prime = CachedPrime::new(raw);
         let rel_off = off
-            .checked_sub(prime.mmap_base_offset())
+            .checked_sub(prime.device_offset())
             .ok_or(kernel_core::SyscallError::EINVAL)?;
         // Load before committing the pin so failed loads never publish a pin.
-        let page = load_drm_prime_page(&prime, rel_off, page_index)
-            .map_err(kernel_core::SyscallError::from)?;
+        let page = load_drm_prime_page(&prime, rel_off).map_err(kernel_core::SyscallError::from)?;
+        if already_pinned {
+            return Ok(page);
+        }
         let mut redundant: Option<CachedPrime> = None;
         let mut failed_prime: Option<CachedPrime> = None;
         let pin_res = {
             let mut guard = self.pins.lock();
-            if guard.iter().any(|p| p.backing_id() == prime.backing_id()) {
+            if guard
+                .iter()
+                .any(|p| p.device_offset() == prime.device_offset())
+            {
                 redundant = Some(prime);
                 Ok(())
             } else {
@@ -2535,10 +2570,7 @@ impl kernel_core::process::SharedFilePinSet for DrmClientMmapPinSet {
             let guard = self.pins.lock();
             guard
                 .iter()
-                .find(|p| {
-                    let base = p.mmap_base_offset();
-                    off >= base && off - base < p.size()
-                })
+                .find(|p| p.contains_device_offset(off))
                 .map(CachedPrime::clone_ref)
         };
         let prime = match pinned {
@@ -2552,7 +2584,7 @@ impl kernel_core::process::SharedFilePinSet for DrmClientMmapPinSet {
                 CachedPrime::new(raw)
             }
         };
-        let Some(rel_off) = off.checked_sub(prime.mmap_base_offset()) else {
+        let Some(rel_off) = off.checked_sub(prime.device_offset()) else {
             return Ok(());
         };
         sync_drm_prime_page(&prime, rel_off, page);
@@ -2579,7 +2611,7 @@ impl kernel_core::process::SharedFilePinSet for DrmClientMmapPinSet {
         {
             let guard = src.pins.lock();
             for pin in guard.iter() {
-                let base_page = pin.mmap_base_offset() / mm::PAGE_SIZE as u64;
+                let base_page = pin.device_offset() / mm::PAGE_SIZE as u64;
                 let size_pages = pin.size().div_ceil(mm::PAGE_SIZE as u64);
                 let prime_end = base_page.saturating_add(size_pages);
                 if prime_end > start_page && base_page < end_page {
@@ -2602,7 +2634,10 @@ impl kernel_core::process::SharedFilePinSet for DrmClientMmapPinSet {
             let mut guard = self.pins.lock();
             let mut err = Ok(());
             while let Some(pin) = staged.pop() {
-                if guard.iter().any(|p| p.backing_id() == pin.backing_id()) {
+                if guard
+                    .iter()
+                    .any(|p| p.device_offset() == pin.device_offset())
+                {
                     let _ = redundant.push_reserved(pin);
                 } else if let Err((_, pin)) = guard.try_push(pin) {
                     let _ = redundant.push_reserved(pin);
@@ -2635,8 +2670,11 @@ impl kernel_core::process::SharedFilePinSet for DrmClientMmapPinSet {
         let mut staged: mm::AdmittedVec<CachedPrime> = mm::AdmittedVec::new(mm::HeapClass::Device);
         let collect_res = drivers::drm_virtio_gpu::with_drm_device(|drm| {
             drm.try_for_each_mmap_prime_in_range_owned(self.owner_id, start_off, end_off, |raw| {
-                if staged.iter().any(|p| p.backing_id() == raw.backing_id()) {
-                    // `drm.buffers` still owns a strong reference to `slot.backing`,
+                if staged
+                    .iter()
+                    .any(|p| p.device_offset() == raw.device_offset())
+                {
+                    // `drm.buffers` still owns a strong reference to this backing,
                     // so dropping this duplicate handle cannot run final teardown.
                     return Ok(());
                 }
@@ -2664,7 +2702,10 @@ impl kernel_core::process::SharedFilePinSet for DrmClientMmapPinSet {
             let mut guard = self.pins.lock();
             let mut err = Ok(());
             while let Some(pin) = staged.pop() {
-                if guard.iter().any(|p| p.backing_id() == pin.backing_id()) {
+                if guard
+                    .iter()
+                    .any(|p| p.device_offset() == pin.device_offset())
+                {
                     let _ = redundant.push_reserved(pin);
                 } else if let Err((_, pin)) = guard.try_push(pin) {
                     let _ = redundant.push_reserved(pin);
@@ -2733,7 +2774,7 @@ impl Inode for DrmClientInode {
             return Ok(());
         };
         let prime = CachedPrime::new(raw);
-        let Some(rel_off) = off.checked_sub(prime.mmap_base_offset()) else {
+        let Some(rel_off) = off.checked_sub(prime.device_offset()) else {
             return Ok(());
         };
         sync_drm_prime_page(&prime, rel_off, page);
@@ -2776,7 +2817,7 @@ impl Inode for DrmClientInode {
         })
         .ok_or(FsError::PermDenied)?;
         let prime = CachedPrime::new(raw);
-        let rel = offset.saturating_sub(prime.mmap_base_offset());
+        let rel = offset.saturating_sub(prime.device_offset());
         Ok(read_drm_prime_coherent(&prime, rel, buf))
     }
     fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize, FsError> {
@@ -2785,7 +2826,7 @@ impl Inode for DrmClientInode {
         })
         .ok_or(FsError::PermDenied)?;
         let prime = CachedPrime::new(raw);
-        let rel = offset.saturating_sub(prime.mmap_base_offset());
+        let rel = offset.saturating_sub(prime.device_offset());
         write_drm_prime_coherent(&prime, rel, data)
     }
     fn as_any(&self) -> &dyn Any {
@@ -2809,36 +2850,7 @@ pub(crate) fn flush_drm_dumb_pages(owner_id: u64, offset: u64, size: u64) {
         return;
     };
     let prime = CachedPrime::new(prime);
-    let base_off = prime.mmap_base_offset();
-    let prime_size = prime.size();
-    let first_page = offset / mm::PAGE_SIZE as u64;
-    let last_page = offset.saturating_add(size).saturating_sub(1) / mm::PAGE_SIZE as u64;
-    let mut next = first_page;
-    while let Some(page) = mm::PAGE_CACHE.next_inode_page(DRM_CARD_PAGE_CACHE_ID, next, last_page) {
-        let page_index = page.index;
-        {
-            let _io = page.lock_io();
-            if page.is_uptodate() {
-                let dirty_gen = page.dirty_generation();
-                let off = page_index.saturating_mul(mm::PAGE_SIZE as u64);
-                if let Some(rel) = off.checked_sub(base_off) {
-                    if rel < prime_size {
-                        let mut tmp = [0u8; mm::PAGE_SIZE];
-                        drm_copy_from_page_frame(&page, 0, &mut tmp);
-                        let _ = prime.write_at(rel as usize, &tmp);
-                    }
-                }
-                if let Some(gen) = dirty_gen {
-                    let _ = mm::PAGE_CACHE.clear_dirty_if_gen(&page, gen);
-                }
-            }
-        }
-        drop(page);
-        match page_index.checked_add(1) {
-            Some(n) if n <= last_page => next = n,
-            _ => break,
-        }
-    }
+    flush_drm_prime_range(&prime, offset - prime.device_offset(), size);
 }
 
 /// Retire cached pages covering a destroyed DRM dumb buffer so reused handles

@@ -543,6 +543,109 @@ fn card_direct_io_keeps_backing_and_cache_frame_coherent() {
 }
 
 #[test]
+fn prime_read_only_device_mappings_keep_their_grant_across_close_and_mprotect() {
+    let _serial = crate::HEAP_TEST_LOCK.lock();
+    mm::publish_heap_budgets();
+    let probe = InvalidationProbeGuard::start();
+    const EXPORTER: u64 = 57;
+    const OWNER: u64 = 58;
+
+    let buf = drm::create_dumb_owned_global(EXPORTER, 64, 16, 32).unwrap();
+    let writer = CachedPrime::new(drm::with_drm_device(|dev| {
+        dev.export_prime_backing_owned(EXPORTER, buf.handle)
+            .unwrap()
+    }));
+    let ro = writer.clone().into_read_only();
+    let handle = drm::with_drm_device(|dev| dev.import_prime_backing_owned(OWNER, &ro).unwrap());
+    let offset = drm::with_drm_device(|dev| dev.map_dumb_offset_owned(OWNER, handle).unwrap());
+    let index = offset / mm::PAGE_SIZE as u64;
+    let cache_offset = writer.mmap_base_offset();
+    let cache_index = cache_offset / mm::PAGE_SIZE as u64;
+    assert_ne!(index, cache_index);
+    let client = new_test_client(OWNER, 16);
+    let backing: Arc<dyn MmapFileBacking> =
+        VfsMmapBacking::new_for_test(client.clone(), DevFs::new(), true);
+
+    // An O_RDWR card fd cannot turn this offset into a writable mapping.
+    let denied = SharedFilePages::try_new(backing.clone(), true, index, 1).unwrap();
+    assert_eq!(
+        denied.get_or_load_page(index).err(),
+        Some(SyscallError::EACCES)
+    );
+    assert!(!mm::PAGE_CACHE.contains_page(DRM_CARD_PAGE_CACHE_ID, cache_index));
+    let reservation = SharedFilePages::try_new_pinned_reservation(backing.clone(), index, 1)
+        .unwrap()
+        .unwrap();
+    seed_card_pages(cache_index, 1, 0x6E00, false, true);
+    let mapped = SharedFilePages::try_new(backing.clone(), false, index, 1).unwrap();
+    let page = mapped.get_or_load_page(index).unwrap();
+    write_drm_prime_coherent(&writer, 0, &[0x45]).unwrap();
+    assert_eq!(client.write_at(offset, &[0x99]), Err(FsError::PermDenied));
+    let mut pixel = [0];
+    drm_copy_from_page_frame(&page, 0, &mut pixel);
+    assert_eq!(pixel, [0x45]);
+    // Mixed grants on the same device fd share the physical page, but a
+    // writable grant must never change the permissions of the RO offset.
+    let rw_handle =
+        drm::with_drm_device(|dev| dev.import_prime_backing_owned(OWNER, &writer).unwrap());
+    let rw = SharedFilePages::try_new(backing.clone(), true, cache_index, 1).unwrap();
+    assert!(Arc::ptr_eq(
+        &page,
+        &rw.get_or_load_page(cache_index).unwrap()
+    ));
+    assert_eq!(
+        denied.get_or_load_page(index).err(),
+        Some(SyscallError::EACCES)
+    );
+    drop(denied);
+    assert_eq!(client.write_at(offset, &[0x99]), Err(FsError::PermDenied));
+    assert_eq!(client.read_at(offset, &mut pixel), Ok(1));
+    assert_eq!(pixel, [0x45]);
+
+    // PROT_NONE can cover both offsets. A split must retain just the
+    // permissions of the subrange, even though both pins share one backing.
+    let span = (index - cache_index + 1) as usize;
+    let both = SharedFilePages::try_new_pinned_reservation(backing.clone(), cache_index, span)
+        .unwrap()
+        .unwrap();
+    assert_eq!(both.try_mark_writable(), Err(SyscallError::EACCES));
+    let writable = both.try_clone_subrange(cache_index, 1).unwrap();
+    assert_eq!(writable.try_mark_writable(), Ok(true));
+    writable.rollback_writable();
+    let reader = both.try_clone_subrange(index, 1).unwrap();
+    assert_eq!(reader.try_mark_writable(), Err(SyscallError::EACCES));
+    drop((both, writable, reader));
+
+    write_hosted_frame(page.pfn(), 0, &[0x62]).unwrap();
+    flush_drm_dumb_pages(OWNER, offset, buf.size);
+    assert_eq!(writer.read_at(0, &mut pixel), 1);
+    assert_eq!(pixel, [0x62]);
+    drop(page);
+    assert_eq!(drm::destroy_dumb_owned_global(OWNER, handle), Ok(None));
+    for pins in [&mapped, &reservation] {
+        assert_eq!(pins.try_mark_writable(), Err(SyscallError::EACCES));
+        assert!(!pins.is_writable());
+        assert!(!pins.has_pending_writable_upgrade());
+        let upgraded = SharedFilePages::try_new(backing.clone(), true, index, 1).unwrap();
+        assert_eq!(
+            upgraded.inherit_pins_from(pins, index, index + 1),
+            Err(SyscallError::EACCES)
+        );
+    }
+    assert_eq!(drm::destroy_dumb_owned_global(OWNER, rw_handle), Ok(None));
+    assert_eq!(
+        drm::destroy_dumb_owned_global(EXPORTER, buf.handle),
+        Ok(None)
+    );
+    drop(rw);
+    drop(ro);
+    drop(writer);
+    drop(mapped);
+    drop(reservation);
+    assert_eq!(probe.take(), alloc::vec![(cache_offset, buf.size)]);
+}
+
+#[test]
 fn card_mmap_rejects_unowned_or_closed_offset_without_seeding_cache() {
     let _serial = crate::HEAP_TEST_LOCK.lock();
     mm::publish_heap_budgets();

@@ -196,7 +196,7 @@ pub fn try_handle_dev_ioctl(handle: &FileHandle, cmd: u32, arg: u64) -> Option<S
         return Some(dispatch_vt_ioctl(cmd, arg));
     }
     if crate::devfs::is_dmabuf_inode(inode) {
-        return Some(dispatch_dmabuf_ioctl(inode, cmd, arg));
+        return Some(dispatch_dmabuf_ioctl(handle, cmd, arg));
     }
     if let Some((owner_id, opener_tgid, was_master)) = crate::devfs::drm_card_client_info(inode) {
         let res = dispatch_drm_ioctl_inner(
@@ -713,6 +713,36 @@ fn encode_drm_modeinfo(mode: drivers::drm_virtio_gpu::DrmModeInfo) -> [u8; 68] {
     m
 }
 
+fn drm_prime_handle_to_fd(
+    vfs: &crate::manager::Vfs,
+    owner_id: u64,
+    handle: u32,
+    flags: u32,
+) -> Result<kernel_core::FileDescriptor, SyscallError> {
+    if (flags & !(DRM_CLOEXEC | DRM_RDWR)) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    let prime = drivers::drm_virtio_gpu::with_drm_device(|drm| {
+        drm.export_prime_backing_owned(owner_id, handle)
+    })
+    .ok_or(SyscallError::ENOENT)?;
+    crate::devfs::create_dmabuf_file_descriptor(vfs, prime, flags & DRM_RDWR != 0).map_err(|err| {
+        match err {
+            crate::types::FsError::PermDenied => SyscallError::EACCES,
+            _ => SyscallError::ENOMEM,
+        }
+    })
+}
+
+fn drm_prime_fd_to_handle(owner_id: u64, fh: &FileHandle) -> Result<u32, SyscallError> {
+    if !fh.flags().is_readable() {
+        return Err(SyscallError::EBADF);
+    }
+    let prime = crate::devfs::extract_dmabuf_prime(fh).ok_or(SyscallError::EINVAL)?;
+    drivers::drm_virtio_gpu::with_drm_device(|drm| drm.import_prime_backing_owned(owner_id, &prime))
+        .map_err(|_| SyscallError::ENOMEM)
+}
+
 pub fn dispatch_drm_ioctl(
     cmd: u32,
     arg: u64,
@@ -869,19 +899,13 @@ fn dispatch_drm_ioctl_inner(
             copy_from_user_safe(&mut raw, arg as *const u8).map_err(|_| SyscallError::EFAULT)?;
             let handle = get_u32(&raw, 0);
             let flags = get_u32(&raw, 4);
-            if (flags & !(DRM_CLOEXEC | DRM_RDWR)) != 0 {
-                return Err(SyscallError::EINVAL);
-            }
-            let prime = drivers::drm_virtio_gpu::with_drm_device(|drm| {
-                drm.export_prime_backing_owned(owner_id, handle)
-            })
-            .ok_or(SyscallError::ENOENT)?;
             let cloexec = (flags & DRM_CLOEXEC) != 0;
-            let rdwr = (flags & DRM_RDWR) != 0;
-            let mut desc = Some(
-                crate::devfs::create_dmabuf_file_descriptor(prime, rdwr, cloexec)
-                    .map_err(|_| SyscallError::ENOMEM)?,
-            );
+            let mut desc = Some(drm_prime_handle_to_fd(
+                &crate::manager::VFS,
+                owner_id,
+                handle,
+                flags,
+            )?);
             let pid = kernel_core::current_pid().ok_or(SyscallError::ESRCH)?;
             let new_fd = kernel_core::process::with_process_ref(pid, |p| {
                 let mut proc = p.lock();
@@ -933,12 +957,7 @@ fn dispatch_drm_ioctl_inner(
                     .ok_or(SyscallError::EINVAL)
             })
             .ok_or(SyscallError::ESRCH)??;
-            let prime = crate::devfs::extract_dmabuf_prime(fh.inode().as_ref())
-                .ok_or(SyscallError::EINVAL)?;
-            let handle = drivers::drm_virtio_gpu::with_drm_device(|drm| {
-                drm.import_prime_backing_owned(owner_id, &prime)
-            })
-            .map_err(|_| SyscallError::ENOMEM)?;
+            let handle = drm_prime_fd_to_handle(owner_id, &fh)?;
             put_u32(&mut raw, 0, handle);
             if copy_to_user_safe(arg as *mut u8, &raw).is_err() {
                 if let Ok(Some((off, size))) =
@@ -2151,7 +2170,7 @@ fn encode_in_formats_blob() -> [u8; 56] {
 }
 
 /// Handle `DMA_BUF_IOCTL_SYNC` on an exported PRIME dma-buf fd.
-fn dispatch_dmabuf_ioctl(inode: &dyn crate::traits::Inode, cmd: u32, arg: u64) -> SyscallResult {
+fn dispatch_dmabuf_ioctl(fh: &FileHandle, cmd: u32, arg: u64) -> SyscallResult {
     if cmd != DMA_BUF_IOCTL_SYNC {
         return Err(SyscallError::ENOTTY);
     }
@@ -2165,8 +2184,12 @@ fn dispatch_dmabuf_ioctl(inode: &dyn crate::traits::Inode, cmd: u32, arg: u64) -
     if (flags & !0x7) != 0 {
         return Err(SyscallError::EINVAL);
     }
-    if (flags & 0x6) == 0x6 {
-        if let Some(prime) = crate::devfs::extract_dmabuf_prime(inode) {
+    if flags & 0x2 != 0 {
+        let prime = crate::devfs::extract_dmabuf_prime(fh).ok_or(SyscallError::EINVAL)?;
+        if !prime.is_writable() {
+            return Err(SyscallError::EACCES);
+        }
+        if flags & 0x4 != 0 {
             crate::devfs::flush_drm_prime_pages(&prime);
         }
     }
@@ -3937,6 +3960,99 @@ mod tests {
             assert_eq!(
                 try_handle_dev_ioctl(handle, cmd, 0),
                 Some(Err(SyscallError::EFAULT))
+            );
+        }
+    }
+
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn prime_read_only_import_cannot_reexport_writable_on_card_or_render_node() {
+        use crate::traits::{FileSystem, PreparedFileHandle};
+        use crate::types::{FsError, OpenFlags};
+        use drivers::drm_virtio_gpu as drm;
+
+        let _guard = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let vfs = crate::manager::Vfs::new();
+        let fs = vfs.install_test_devfs();
+        let dri = fs.lookup(&fs.root_inode(), "dri").unwrap();
+        let prepared = || {
+            PreparedFileHandle::try_new()
+                .unwrap()
+                .bind_filesystem(fs.clone())
+        };
+        let open = |node: &str| {
+            let fd = fs
+                .lookup(&dri, node)
+                .unwrap()
+                .open(OpenFlags::new(OpenFlags::O_RDWR), prepared())
+                .unwrap();
+            let fh = fd.as_any().downcast_ref::<FileHandle>().unwrap();
+            let (owner, _, _) = crate::devfs::drm_card_client_info(fh.inode().as_ref()).unwrap();
+            (fd, owner)
+        };
+        let (_creator, exporter) = open("card0");
+        let buf = drm::create_dumb_owned_global(exporter, 64, 16, 32).unwrap();
+        let ro = drm_prime_handle_to_fd(&vfs, exporter, buf.handle, DRM_CLOEXEC).unwrap();
+        let rw = drm_prime_handle_to_fd(&vfs, exporter, buf.handle, DRM_RDWR).unwrap();
+        let ro_fh = ro.as_any().downcast_ref::<FileHandle>().unwrap();
+        let rw_fh = rw.as_any().downcast_ref::<FileHandle>().unwrap();
+        assert!(!ro_fh.flags().is_writable());
+        assert!(rw_fh.flags().is_writable());
+        assert_eq!(ro_fh.inode().write_at(0, &[1]), Err(FsError::PermDenied));
+        assert_eq!(
+            ro_fh
+                .inode()
+                .clone()
+                .open(OpenFlags::new(OpenFlags::O_RDWR), prepared())
+                .err(),
+            Some(FsError::PermDenied)
+        );
+        // The open file description can be weaker than the DMA-BUF inode.
+        let reopened = rw_fh
+            .inode()
+            .clone()
+            .open(OpenFlags::new(OpenFlags::O_RDONLY), prepared())
+            .unwrap();
+        let reopened = reopened.as_any().downcast_ref::<FileHandle>().unwrap();
+
+        for node in ["renderD128", "card0"] {
+            let (_client, owner) = open(node);
+            let handle = drm_prime_fd_to_handle(owner, ro_fh).unwrap();
+            assert_eq!(drm_prime_fd_to_handle(owner, reopened), Ok(handle));
+            assert_eq!(
+                drm_prime_handle_to_fd(&vfs, owner, handle, DRM_RDWR | DRM_CLOEXEC).err(),
+                Some(SyscallError::EACCES)
+            );
+            let reexport = drm_prime_handle_to_fd(&vfs, owner, handle, 0).unwrap();
+            let reexport_fh = reexport.as_any().downcast_ref::<FileHandle>().unwrap();
+            assert!(!reexport_fh.flags().is_writable());
+            assert_eq!(
+                reexport.pwrite_file(0, &[1]),
+                Some(Err(SyscallError::EBADF))
+            );
+            assert_eq!(
+                reexport.mmap_backing(true).err(),
+                Some(SyscallError::EACCES)
+            );
+            let mapping = reexport.mmap_backing(false).unwrap();
+            assert!(!mapping.is_writable());
+            assert_eq!(
+                mapping.try_on_shared_mmap_upgrade_writable(),
+                Err(SyscallError::EACCES)
+            );
+
+            let writer = drm_prime_fd_to_handle(owner, rw_fh).unwrap();
+            assert_ne!(writer, handle);
+            let writable = drm_prime_handle_to_fd(&vfs, owner, writer, DRM_RDWR).unwrap();
+            assert!(writable.mmap_backing(true).unwrap().is_writable());
+            assert_eq!(writable.pwrite_file(0, &[0x73]), Some(Ok(1)));
+            let mut pixel = [0];
+            assert_eq!(reexport_fh.inode().read_at(0, &mut pixel), Ok(1));
+            assert_eq!(pixel, [0x73]);
+            assert_eq!(
+                drm_prime_handle_to_fd(&vfs, owner, handle, DRM_RDWR).err(),
+                Some(SyscallError::EACCES)
             );
         }
     }
