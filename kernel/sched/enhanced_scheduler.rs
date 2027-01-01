@@ -8336,9 +8336,8 @@ impl Scheduler {
             )
         } else {
             use x86_64::registers::model_specific::Msr;
-            // Capture the original CPU stack/TLS before execute_switch installs
-            // a task's TSS RSP0 and user TLS. default_kernel_stack_top reads the
-            // current TSS value, so it must be captured on this departure.
+            // Save the CPU-owned stack and bootstrap TLS before execute_switch
+            // installs the incoming task's stack and TLS.
             let kernel_stack_top = default_kernel_stack_top();
             let (fs_base, gs_base) =
                 unsafe { (Msr::new(0xC000_0100).read(), Msr::new(0xC000_0102).read()) };

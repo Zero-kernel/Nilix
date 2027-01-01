@@ -222,13 +222,14 @@ def check_syscall_paths(body, writes):
 
     # Noncanonical or high-half saved RIP/RSP must leave the normal path while
     # kernel GS/root/stack are still owned, into the named no-return handler.
+    # The SysV caller aligns RSP to 16 before CALL pushes the return address.
     bad = normal + 1
     fatal = body[bad:nested]
     require(len(fatal) == 5 and fatal[0].mnemonic == "mov" and fatal[0].op() in
             ("rdi,[r12+8]", "rdi,[r12+0x8]") and fatal[1].mnemonic == "mov" and fatal[1].op() in
             ("rsi,[r12+32]", "rsi,[r12+0x20]") and fatal[2].mnemonic == "mov" and fatal[2].op() in
-            ("r12,[r12+96]", "r12,[r12+0x60]") and fatal[3].mnemonic == "sub" and
-            immediate_is(fatal[3], "rsp", 8) and fatal[4].mnemonic.startswith("call") and
+            ("r12,[r12+96]", "r12,[r12+0x60]") and fatal[3].mnemonic == "and" and
+            immediate_is(fatal[3], "rsp", -16) and fatal[4].mnemonic.startswith("call") and
             re.search(r"<syscall_bad_return>$", fatal[4].operands),
             "bad user return is not routed to the owned-root no-return handler")
     guards = []

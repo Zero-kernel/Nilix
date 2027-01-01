@@ -303,8 +303,9 @@ pub unsafe fn install() -> Result<(), GuardPageError> {
             Err(e) => return Err(e),
         };
 
-        // 立即更新 RSP0，保护 BSP 内核栈
-        arch::set_kernel_stack(kernel_stack_top.as_u64());
+        // SAFETY: the permanent BSP privilege stack is mapped and aligned.
+        // Install it as both the active RSP0 and the fallback before scheduling.
+        unsafe { arch::gdt::set_default_kernel_stack_top(kernel_stack_top.as_u64()) };
 
         // 2. 保持 BSP IST0 指向 `.kpti.bss` 中的静态 `BSP_DOUBLE_FAULT_STACK`：
         //    `arch::gdt::install_ist_guard_pages_before_smp()` 会取消映射其底部 4 KiB
