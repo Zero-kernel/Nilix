@@ -1135,7 +1135,7 @@ pub fn test_cgroup_port_budget() {
         "    ✓ PortBinding single-source + ptr-eq uncharge-once + displaced-charge refund"
     );
     klog_always!("    ✓ dead-Weak reaper (+ port-availability prune) + netns backstop + deferred-drain idempotency");
-    klog_always!("    ✓ R169-6 s2 choke-point: charged Explicit pure-skip / charged Ephemeral remove+refund / uncharged-Explicit not held / privileged identical");
+    klog_always!("    ✓ R169-6 s2 retains explicit binds including root and releases implicit binds with any charges");
     klog_always!("    ✓ R169-6 s2 lifecycle: terminal remove (not hold-forever) + dead-Explicit displacement refund + netns-drain-then-repair net-once");
 }
 

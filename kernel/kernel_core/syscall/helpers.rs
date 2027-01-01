@@ -3640,6 +3640,7 @@ pub(super) fn socket_error_to_syscall(err: net::SocketError) -> SyscallError {
             SyscallError::EACCES
         }
         net::SocketError::PortInUse => SyscallError::EADDRINUSE,
+        net::SocketError::AddrNotAvailable => SyscallError::EADDRNOTAVAIL,
         net::SocketError::NoPorts => SyscallError::EAGAIN,
         net::SocketError::NotBound => SyscallError::EDESTADDRREQ,
         net::SocketError::Closed | net::SocketError::NotFound => SyscallError::EBADF,

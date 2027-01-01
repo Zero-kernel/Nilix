@@ -257,17 +257,8 @@ pub const TCP_MAX_RTO_MS: u64 = 120_000;
 /// TIME-WAIT duration (2*MSL = 2*60 seconds per RFC 793)
 pub const TCP_TIME_WAIT_MS: u64 = 120_000;
 
-/// FIN_WAIT_2 idle timeout (60 seconds).
-///
-/// RFC 793 does not specify a timeout for FIN_WAIT_2, but without one, connections
-/// can remain in this state indefinitely if the peer never sends FIN. This creates
-/// a resource exhaustion vulnerability where an attacker can:
-/// 1. Establish many connections
-/// 2. Send FIN and receive our FIN-ACK (we move to FIN_WAIT_2)
-/// 3. Never send their FIN, leaking our TCB resources forever
-///
-/// Linux uses tcp_fin_timeout sysctl (default 60 seconds) to bound this state.
-/// We follow the same approach for consistency and security.
+/// Orphaned FIN_WAIT_2 idle timeout. An open descriptor after SHUT_WR
+/// retains its receive half until peer FIN or another terminal event.
 pub const TCP_FIN_WAIT_2_TIMEOUT_MS: u64 = 60_000;
 
 /// SYN timeout for half-open connections in SYN queue.
@@ -1449,7 +1440,7 @@ pub struct TcpControlBlock {
     pub last_activity: u64,
     /// TIME_WAIT start timestamp (for 2MSL timer)
     pub time_wait_start: u64,
-    /// FIN_WAIT_2 start timestamp (for idle timeout)
+    /// FIN_WAIT_2 idle timer origin (enforced only after the last close).
     pub fin_wait2_start: u64,
     /// Timestamp (ms) of the most recent ACK emitted for an out-of-window,
     /// PAWS-failing, or unacceptable-ACK segment (`None` before the first).
@@ -5124,6 +5115,9 @@ pub(crate) fn try_build_tcp_segment_admitted_csum(
     payload: &[u8],
     compute_checksum: bool,
 ) -> TcpResult<WirePacket> {
+    if src_ip.is_unspecified() {
+        return Err(TcpError::NoRoute);
+    }
     let header = TcpHeader::new(src_port, dst_port, seq_num, ack_num, flags, window);
     // Use checked_add to guard against theoretical usize overflow
     // (e.g. payload near usize::MAX). The checked API preserves allocation and
@@ -5259,6 +5253,9 @@ pub(crate) fn try_build_tcp_segment_with_options_csum(
     payload: &[u8],
     compute_checksum: bool,
 ) -> TcpResult<WirePacket> {
+    if src_ip.is_unspecified() {
+        return Err(TcpError::NoRoute);
+    }
     // Serialize bounded options into stack storage so final-packet admission
     // does not temporarily coexist with a second heap-backed wire buffer.
     let mut option_scratch = [0u8; TCP_HEADER_MAX_LEN - TCP_HEADER_MIN_LEN];

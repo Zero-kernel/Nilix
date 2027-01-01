@@ -807,7 +807,13 @@ impl NetBuf {
 
     #[cfg(test)]
     pub(crate) fn new_host_for_test(fake_phys: u64) -> Self {
-        let total_len = DEFAULT_HEADROOM + DEFAULT_MTU + DEFAULT_TAILROOM;
+        Self::new_host_with_mtu_for_test(fake_phys, DEFAULT_MTU)
+    }
+
+    #[cfg(test)]
+    fn new_host_with_mtu_for_test(fake_phys: u64, mtu: usize) -> Self {
+        let total_len = DEFAULT_HEADROOM + mtu + DEFAULT_TAILROOM;
+        assert!(total_len <= DMA_PAGE_SIZE);
         NetBuf {
             dma: NetBufBacking::Host {
                 page: alloc::boxed::Box::new([0u8; DMA_PAGE_SIZE]),
@@ -968,11 +974,16 @@ impl BufPool {
     /// `NetBuf::reset` without bare-metal physical memory mappings.
     #[cfg(test)]
     pub(crate) fn new_host_for_test(pool_size: usize) -> Self {
+        Self::new_host_with_mtu_for_test(pool_size, DEFAULT_MTU)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_host_with_mtu_for_test(pool_size: usize, mtu: usize) -> Self {
         let mut buffers = Vec::with_capacity(pool_size);
         let mut home = Vec::with_capacity(pool_size);
         for i in 0..pool_size {
             let fake_phys = 0x1000_0000u64 + (i as u64) * (DMA_PAGE_SIZE as u64);
-            buffers.push(NetBuf::new_host_for_test(fake_phys));
+            buffers.push(NetBuf::new_host_with_mtu_for_test(fake_phys, mtu));
             home.push(fake_phys);
         }
         home.sort_unstable();
@@ -980,7 +991,7 @@ impl BufPool {
             buffers: Mutex::new(buffers),
             home,
             pool_empty_allocs: AtomicU64::new(0),
-            mtu: DEFAULT_MTU,
+            mtu,
             headroom: DEFAULT_HEADROOM,
             tailroom: DEFAULT_TAILROOM,
             total_allocated: pool_size,
