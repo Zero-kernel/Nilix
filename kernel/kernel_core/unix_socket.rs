@@ -5184,6 +5184,7 @@ mod tests {
 
     #[test]
     fn closing_a_deep_scm_rights_chain_uses_constant_stack() {
+        let _wait_serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
         let _serial = RIGHTS_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let before = global_inflight_fd_count();
@@ -5240,6 +5241,7 @@ mod tests {
 
     #[test]
     fn scm_rights_close_drains_nested_socket_files_and_preserves_other_owners() {
+        let _wait_serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
         let _serial = RIGHTS_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let before = global_inflight_fd_count();
@@ -5931,19 +5933,43 @@ mod tests {
 
     #[test]
     fn audit_449_scm_rights_cycle_check_o_v_plus_e_fast_skip_and_wrap() {
+        let _wait_serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
         let _serial = RIGHTS_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let before_inflight = global_inflight_fd_count();
         let ns = cap::NamespaceId::new(44_913);
         let cred = test_cred(449, 0, 0);
 
+        struct SocketCleanup(alloc::vec::Vec<u64>);
+        impl SocketCleanup {
+            fn new() -> Self {
+                Self(alloc::vec::Vec::new())
+            }
+            fn track(&mut self, id: u64) {
+                self.0.push(id);
+            }
+            fn drain_now(&mut self) {
+                for id in self.0.drain(..) {
+                    close_unix_socket(id);
+                }
+            }
+        }
+        impl Drop for SocketCleanup {
+            fn drop(&mut self) {
+                self.drain_now();
+            }
+        }
+        let mut cleanup = SocketCleanup::new();
+
         // 1. Fast-skip: single socket with empty rx_queue/accept_queue/staged_unix_ids
         //    must skip the DFS completely (0 pops, walk_gen untouched), while still
         //    catching a direct self-cycle (`seed == target`).
         let s_empty =
             create_unix_socket(UnixSockType::Dgram, ns, test_ctx(449), cred).expect("s_empty");
+        cleanup.track(s_empty.id);
         let s_target =
             create_unix_socket(UnixSockType::Dgram, ns, test_ctx(449), cred).expect("s_target");
+        cleanup.track(s_target.id);
         {
             let mut scratch = SCM_RIGHTS_GRAPH_LOCK.lock();
             let gen_before = scratch.walk_gen;
@@ -5978,19 +6004,24 @@ mod tests {
             assert_eq!(scratch.last_dfs_pops, 0);
             assert_eq!(scratch.fast_skip_count, skips_before2 + 1);
         }
-        close_unix_socket(s_empty.id);
-        close_unix_socket(s_target.id);
+        cleanup.drain_now();
+        drop(s_empty);
+        drop(s_target);
 
         // 2. O(V+E) diamond DAG traversal: every node in a multi-path diamond
         //    chain is visited at most once via `rights_dfs_gen`, and a cycle to
         //    `target` at the tail is rejected with ELOOP.
-        const LAYERS: usize = 32;
+        //    Keep LAYERS bounded (12 layers = 24 vertices, 2^11 = 2,048 paths)
+        //    so peak `HeapClass::SocketObject` usage leaves headroom for
+        //    parallel hosted tests sharing the 256 KiB class ceiling.
+        const LAYERS: usize = 12;
         let mut nodes: alloc::vec::Vec<Arc<UnixSocketState>> =
             alloc::vec::Vec::with_capacity(LAYERS * 2);
         for _ in 0..(LAYERS * 2) {
-            nodes.push(
-                create_unix_socket(UnixSockType::Dgram, ns, test_ctx(449), cred).expect("dag node"),
-            );
+            let sock =
+                create_unix_socket(UnixSockType::Dgram, ns, test_ctx(449), cred).expect("dag node");
+            cleanup.track(sock.id);
+            nodes.push(sock);
         }
         let make_inflight = |uid: u64| {
             let desc =
@@ -5999,7 +6030,7 @@ mod tests {
             InFlightFd::try_new(desc, None, Some(uid)).expect("inflight")
         };
         // Connect each layer i -> layer i+1 as a complete 2x2 bipartite diamond
-        // (exponential paths = 2^31, but only 64 vertices!).
+        // (exponential paths = 2^11 = 2,048, but only 24 vertices).
         for l in 0..(LAYERS - 1) {
             let a = &nodes[l * 2];
             let b = &nodes[l * 2 + 1];
@@ -6023,10 +6054,11 @@ mod tests {
         let tail_id = nodes[LAYERS * 2 - 1].id;
         let unrelated =
             create_unix_socket(UnixSockType::Dgram, ns, test_ctx(449), cred).expect("unrelated");
+        cleanup.track(unrelated.id);
         {
             let mut scratch = SCM_RIGHTS_GRAPH_LOCK.lock();
-            // Acyclic walk across 2^31 diamond paths visits each reachable node
-            // at most once (< 2*LAYERS pops, O(V+E))!
+            // Acyclic walk across 2^11 diamond paths visits each reachable node
+            // at most once (<= 2*LAYERS pops, O(V+E))!
             assert_eq!(
                 check_rights_acyclic_seeds(&mut scratch, unrelated.id, &[head_id]),
                 Ok(())
@@ -6059,10 +6091,9 @@ mod tests {
             scratch.walk_gen = saved_gen.max(2);
         }
 
-        close_unix_socket(unrelated.id);
-        for n in nodes {
-            close_unix_socket(n.id);
-        }
+        cleanup.drain_now();
+        drop(nodes);
+        drop(unrelated);
         assert_eq!(global_inflight_fd_count(), before_inflight);
     }
 
