@@ -5333,7 +5333,14 @@ mod tests {
     fn epoll_ctl_index_failure_identity_and_long_common_prefix() {
         let _serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
         mm::publish_heap_budgets();
+        struct CloseEpollGuard(u64);
+        impl Drop for CloseEpollGuard {
+            fn drop(&mut self) {
+                close_epoll_instance(self.0);
+            }
+        }
         let ep = create_epoll_instance().unwrap();
+        let ep_guard = CloseEpollGuard(ep.id);
         let active = TOTAL_EPOLL_WATCHES.load(Ordering::Acquire);
         let subs = wait_key::active_epoll_subs_for_test();
         let evdev = WaitKey::Evdev(0);
@@ -5370,15 +5377,19 @@ mod tests {
         assert_eq!(wait_key::active_epoll_subs_for_test(), subs);
 
         // The fd cancels the rotated object ID in the first routing word.
+        // Use a high synthetic EventFd ID base so concurrent `event_fd` tests
+        // closing real low-numbered EventFds cannot detach our watches.
         // Cross the word boundary, promote internal nodes in a permutation,
         // and reuse every vacated slot without conflating any identities.
+        const SYNTH_EVENTFD_BASE: u64 = 0x1000_0000;
         let add = |i: u64| {
+            let eid = SYNTH_EVENTFD_BASE + i;
             epoll_ctl_add(
                 &ep,
-                (i * 2) as i32,
-                WaitKey::EventFd(i),
+                (eid * 2) as i32,
+                WaitKey::EventFd(eid),
                 42,
-                EpollTarget::EventFd { eventfd_id: i },
+                EpollTarget::EventFd { eventfd_id: eid },
                 EPOLLIN,
                 i,
             )
@@ -5388,15 +5399,17 @@ mod tests {
         }
         for j in 0..96 {
             let i = j * 37 % 96;
-            epoll_ctl_del(&ep, (i * 2) as i32, WaitKey::EventFd(i), false).unwrap();
+            let eid = SYNTH_EVENTFD_BASE + i;
+            epoll_ctl_del(&ep, (eid * 2) as i32, WaitKey::EventFd(eid), false).unwrap();
             add(i).unwrap();
         }
         for i in 0..96 {
+            let eid = SYNTH_EVENTFD_BASE + i;
             assert_eq!(add(i), Err(SyscallError::EEXIST));
             epoll_ctl_mod(
                 &ep,
-                (i * 2) as i32,
-                WaitKey::EventFd(i),
+                (eid * 2) as i32,
+                WaitKey::EventFd(eid),
                 false,
                 EPOLLOUT,
                 i + 1,
@@ -5410,7 +5423,7 @@ mod tests {
             .iter()
             .enumerate()
             .all(|(j, w)| w.data == (j * 37 % 96 + 1) as u64));
-        close_epoll_instance(ep.id);
+        drop(ep_guard);
         assert_eq!(TOTAL_EPOLL_WATCHES.load(Ordering::Acquire), active);
         assert_eq!(wait_key::active_epoll_subs_for_test(), subs);
     }

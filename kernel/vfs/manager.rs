@@ -3216,7 +3216,7 @@ mod open_tests {
         assert_eq!(mm::reclaim::swappiness(), before);
         let create = redirect | OpenFlags::O_CREAT;
         for readonly in ["/proc/meminfo", "/proc/sys/kernel/pid_max"] {
-            assert_eq!(open(readonly, create).err(), Some(FsError::NotSupported));
+            assert_eq!(open(readonly, create).err(), Some(FsError::PermDenied));
         }
         assert_eq!(
             open("/proc/sys/vm/swappiness", create | OpenFlags::O_EXCL).err(),

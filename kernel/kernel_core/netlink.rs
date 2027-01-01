@@ -6325,6 +6325,8 @@ mod tests {
 
     #[test]
     fn netlink_sock_diag_dumps_inet_unix_and_netlink() {
+        let _wait_serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
         let ns = NetNamespace::new_child(Arc::clone(&crate::net_namespace::ROOT_NET_NAMESPACE))
             .expect("ns");
         let ns_id = ns.id();
