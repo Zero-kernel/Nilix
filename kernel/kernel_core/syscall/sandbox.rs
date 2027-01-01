@@ -32,7 +32,8 @@ pub(super) fn decode_user_action(
         SECCOMP_USER_ACTION_ALLOW => Ok(seccomp::SeccompAction::Allow),
         SECCOMP_USER_ACTION_LOG => Ok(seccomp::SeccompAction::Log),
         SECCOMP_USER_ACTION_ERRNO => {
-            if aux > i32::MAX as u64 {
+            const MAX_ERRNO: u64 = 4095;
+            if aux == 0 || aux > MAX_ERRNO {
                 return Err(SyscallError::EINVAL);
             }
             Ok(seccomp::SeccompAction::Errno(aux as i32))
@@ -116,7 +117,8 @@ pub(super) fn translate_user_insn(
         )),
         SECCOMP_USER_OP_JMP => Ok(seccomp::SeccompInsn::Jmp(to_u8_checked(insn.arg0)?)),
         SECCOMP_USER_OP_RET => {
-            let action = decode_user_action(insn.arg0 as u32, insn.arg1)?;
+            let code = u32::try_from(insn.arg0).map_err(|_| SyscallError::EINVAL)?;
+            let action = decode_user_action(code, insn.arg1)?;
             Ok(seccomp::SeccompInsn::Ret(action))
         }
         _ => Err(SyscallError::EINVAL),
@@ -903,8 +905,8 @@ pub(super) fn sys_prctl(
     option: i32,
     arg2: u64,
     arg3: u64,
-    _arg4: u64,
-    _arg5: u64,
+    arg4: u64,
+    arg5: u64,
     entry_proc: Option<&ProcessArc>,
 ) -> SyscallResult {
     // Invoke the dedicated task-level LSM hook for prctl. It was
@@ -956,9 +958,9 @@ pub(super) fn sys_prctl(
                     .ok_or(SyscallError::EINVAL)?;
                 crate::fork::shared_release_test::arm(region, pid, generation, root)
             } else if (11..=16).contains(&arg2) {
-                crate::fork::shared_release_test::command(arg2, arg3, _arg4, pid, generation, root)
+                crate::fork::shared_release_test::command(arg2, arg3, arg4, pid, generation, root)
             } else {
-                crate::fork::shared_fault_test::command(arg2, arg3, _arg4, pid, root)
+                crate::fork::shared_fault_test::command(arg2, arg3, arg4, pid, root)
             };
             result
                 .map(|value| value as usize)
@@ -1002,7 +1004,7 @@ pub(super) fn sys_prctl(
             Ok(0)
         }
         PR_GET_KEEPCAPS => {
-            if arg2 != 0 || arg3 != 0 || _arg4 != 0 || _arg5 != 0 {
+            if arg2 != 0 || arg3 != 0 || arg4 != 0 || arg5 != 0 {
                 return Err(SyscallError::EINVAL);
             }
             let pid = current_pid().ok_or(SyscallError::ESRCH)?;
@@ -1012,7 +1014,7 @@ pub(super) fn sys_prctl(
             Ok(usize::from(guard.keepcaps))
         }
         PR_SET_KEEPCAPS => {
-            if arg2 > 1 || arg3 != 0 || _arg4 != 0 || _arg5 != 0 {
+            if arg2 > 1 || arg3 != 0 || arg4 != 0 || arg5 != 0 {
                 return Err(SyscallError::EINVAL);
             }
             let pid = current_pid().ok_or(SyscallError::ESRCH)?;
@@ -1098,7 +1100,7 @@ pub(super) fn sys_prctl(
             Ok(0)
         }
         PR_CAP_AMBIENT => {
-            if _arg4 != 0 || _arg5 != 0 {
+            if arg4 != 0 || arg5 != 0 {
                 return Err(SyscallError::EINVAL);
             }
             let pid = current_pid().ok_or(SyscallError::ESRCH)?;
@@ -1140,16 +1142,16 @@ pub(super) fn sys_prctl(
                 return Err(SyscallError::EINVAL);
             }
             // Validate page alignment, non-zero length, and user address bounds.
-            if (arg3 & 0xfff) != 0 || _arg4 == 0 {
+            if (arg3 & 0xfff) != 0 || arg4 == 0 {
                 return Err(SyscallError::EINVAL);
             }
-            let end = arg3.checked_add(_arg4).ok_or(SyscallError::EINVAL)?;
+            let end = arg3.checked_add(arg4).ok_or(SyscallError::EINVAL)?;
             if end > USER_SPACE_TOP as u64 {
                 return Err(SyscallError::EINVAL);
             }
             // If a name pointer is supplied, validate user pointer and Linux anon-VMA name rules.
-            if _arg5 != 0 {
-                let name = crate::usercopy::copy_user_cstring(_arg5 as *const u8)
+            if arg5 != 0 {
+                let name = crate::usercopy::copy_user_cstring(arg5 as *const u8)
                     .map_err(|_| SyscallError::EFAULT)?;
                 if name.len() >= 80
                     || name.iter().any(|&b| {
@@ -1163,7 +1165,7 @@ pub(super) fn sys_prctl(
             Ok(0)
         }
         PR_GET_DUMPABLE => {
-            if arg2 != 0 || arg3 != 0 || _arg4 != 0 || _arg5 != 0 {
+            if arg2 != 0 || arg3 != 0 || arg4 != 0 || arg5 != 0 {
                 return Err(SyscallError::EINVAL);
             }
             let pid = current_pid().ok_or(SyscallError::ESRCH)?;
@@ -1173,7 +1175,7 @@ pub(super) fn sys_prctl(
             Ok(usize::from(mm.dumpable))
         }
         PR_SET_DUMPABLE => {
-            if arg3 != 0 || _arg4 != 0 || _arg5 != 0 {
+            if arg3 != 0 || arg4 != 0 || arg5 != 0 {
                 return Err(SyscallError::EINVAL);
             }
             let next = match arg2 {
@@ -1244,8 +1246,8 @@ pub(super) fn sys_prctl(
             Ok(0)
         }
         PR_SET_NO_NEW_PRIVS => {
-            // arg2 must be 1 to set, 0 is invalid (can't unset)
-            if arg2 != 1 {
+            // arg2 must be 1 to set (0 is invalid; can't unset), and arg3..arg5 must be 0.
+            if arg2 != 1 || arg3 != 0 || arg4 != 0 || arg5 != 0 {
                 return Err(SyscallError::EINVAL);
             }
 
@@ -1258,6 +1260,9 @@ pub(super) fn sys_prctl(
             Ok(0)
         }
         PR_GET_NO_NEW_PRIVS => {
+            if arg2 != 0 || arg3 != 0 || arg4 != 0 || arg5 != 0 {
+                return Err(SyscallError::EINVAL);
+            }
             if let Some(proc_arc) = entry_proc {
                 Ok(proc_arc.lock().seccomp_state.no_new_privs as usize)
             } else {
@@ -1292,7 +1297,7 @@ pub(super) fn sys_prctl(
             }
         }
         PR_GET_SPECULATION_CTRL => {
-            if arg3 != 0 || _arg4 != 0 || _arg5 != 0 {
+            if arg3 != 0 || arg4 != 0 || arg5 != 0 {
                 return Err(SyscallError::EINVAL);
             }
             let pid = current_pid().ok_or(SyscallError::ESRCH)?;
@@ -1354,7 +1359,7 @@ pub(super) fn sys_prctl(
             }
         }
         PR_SET_SPECULATION_CTRL => {
-            if _arg4 != 0 || _arg5 != 0 {
+            if arg4 != 0 || arg5 != 0 {
                 return Err(SyscallError::EINVAL);
             }
             let pid = current_pid().ok_or(SyscallError::ESRCH)?;
@@ -1427,7 +1432,7 @@ pub(super) fn sys_prctl(
         }
         PR_SET_MDWE => {
             // Linux 6.3+/6.6+ prctl(PR_SET_MDWE, flags, 0, 0, 0)
-            if arg3 != 0 || _arg4 != 0 || _arg5 != 0 {
+            if arg3 != 0 || arg4 != 0 || arg5 != 0 {
                 return Err(SyscallError::EINVAL);
             }
             let pid = current_pid().ok_or(SyscallError::ESRCH)?;
@@ -1439,7 +1444,7 @@ pub(super) fn sys_prctl(
         }
         PR_GET_MDWE => {
             // Linux 6.3+/6.6+ prctl(PR_GET_MDWE, 0, 0, 0, 0)
-            if arg2 != 0 || arg3 != 0 || _arg4 != 0 || _arg5 != 0 {
+            if arg2 != 0 || arg3 != 0 || arg4 != 0 || arg5 != 0 {
                 return Err(SyscallError::EINVAL);
             }
             if let Some(proc_arc) = entry_proc {
@@ -1759,6 +1764,61 @@ pub(super) fn apply_mdwe_flags(current: u64, requested: u64) -> Result<u64, Sysc
         return Err(SyscallError::EPERM);
     }
     Ok(requested)
+}
+
+#[cfg(test)]
+mod seccomp_abi_tests {
+    use super::*;
+    use seccomp::{SeccompAction, SeccompFilter, SeccompFlags};
+
+    #[test]
+    fn legacy_errno_and_return_code_must_fit_the_abi() {
+        for aux in [0, 4096, i32::MAX as u64, u64::MAX] {
+            assert_eq!(
+                decode_user_action(SECCOMP_USER_ACTION_ERRNO, aux),
+                Err(SyscallError::EINVAL)
+            );
+        }
+        for aux in [1, 4095] {
+            assert_eq!(
+                decode_user_action(SECCOMP_USER_ACTION_ERRNO, aux),
+                Ok(SeccompAction::Errno(aux as i32))
+            );
+        }
+        let invalid = UserSeccompInsn {
+            op: SECCOMP_USER_OP_RET,
+            arg0: (1 << 32) | u64::from(SECCOMP_USER_ACTION_ALLOW),
+            ..Default::default()
+        };
+        assert_eq!(translate_user_insn(&invalid), Err(SyscallError::EINVAL));
+    }
+
+    #[test]
+    fn legacy_filter_distinguishes_arg0_high_bits() {
+        mm::publish_heap_budgets();
+        let value = 0x1234_5678_0000_0042;
+        let insn = |op, arg0, arg2| {
+            translate_user_insn(&UserSeccompInsn {
+                op,
+                arg0,
+                arg2,
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        let program = [
+            insn(SECCOMP_USER_OP_LD_ARG, 0, 0),
+            insn(SECCOMP_USER_OP_JMP_EQ, value, 1),
+            insn(SECCOMP_USER_OP_RET, SECCOMP_USER_ACTION_ALLOW.into(), 0),
+            insn(SECCOMP_USER_OP_RET, SECCOMP_USER_ACTION_KILL.into(), 0),
+        ];
+        let filter =
+            SeccompFilter::new_from_slice(&program, SeccompAction::Kill, SeccompFlags::empty())
+                .unwrap();
+        let eval = |arg0| filter.evaluate(1, &[arg0, 0, 0, 0, 0, 0]);
+        assert_eq!(eval(value), SeccompAction::Allow);
+        assert_eq!(eval(0x42), SeccompAction::Kill);
+    }
 }
 
 #[cfg(test)]

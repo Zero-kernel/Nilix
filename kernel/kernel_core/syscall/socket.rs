@@ -2490,6 +2490,10 @@ pub(super) fn read_sockaddr_in(
     user: *const SockAddrIn,
     len: u32,
 ) -> Result<SockAddrIn, SyscallError> {
+    const SOCKADDR_STORAGE_MAX: u32 = 128;
+    if (len as i32) < 0 || len > SOCKADDR_STORAGE_MAX {
+        return Err(SyscallError::EINVAL);
+    }
     if user.is_null() {
         return Err(SyscallError::EFAULT);
     }
@@ -2562,6 +2566,10 @@ pub(super) fn write_sockaddr_in(
 
 /// Read `struct sockaddr_in6` (28 bytes) from user space with length validation.
 pub(super) fn read_sockaddr_in6(user: *const u8, len: u32) -> Result<SockAddrIn6, SyscallError> {
+    const SOCKADDR_STORAGE_MAX: u32 = 128;
+    if (len as i32) < 0 || len > SOCKADDR_STORAGE_MAX {
+        return Err(SyscallError::EINVAL);
+    }
     if user.is_null() {
         return Err(SyscallError::EFAULT);
     }
@@ -12923,6 +12931,28 @@ pub(super) fn encode_zerocopy_errqueue_cmsg(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sockaddr_input_lengths_checked_before_user_pointers() {
+        for len in [129, i32::MAX as u32, i32::MIN as u32, u32::MAX] {
+            assert_eq!(
+                read_sockaddr_in(core::ptr::null(), len).err(),
+                Some(SyscallError::EINVAL)
+            );
+            assert_eq!(
+                read_sockaddr_in6(core::ptr::null(), len).err(),
+                Some(SyscallError::EINVAL)
+            );
+        }
+        assert_eq!(
+            read_sockaddr_in(core::ptr::null(), 128).err(),
+            Some(SyscallError::EFAULT)
+        );
+        assert_eq!(
+            read_sockaddr_in6(core::ptr::null(), 128).err(),
+            Some(SyscallError::EFAULT)
+        );
+    }
 
     #[test]
     fn so_sndlowat_read_only_int_contract() {

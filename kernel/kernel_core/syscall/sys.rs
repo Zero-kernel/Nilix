@@ -115,7 +115,7 @@ fn prlimit64_pid_matches_self_locked(
 /// prlimit64(pid, resource, *new, *old) — the modern interface musl/glibc route
 /// get/setrlimit through. SELF-ONLY (never locks a foreign PCB).
 pub(super) fn sys_prlimit64(
-    pid: ProcessId,
+    raw_pid: i32,
     resource: u32,
     new_ptr: *const u8,
     old_ptr: *mut u8,
@@ -125,6 +125,10 @@ pub(super) fn sys_prlimit64(
     if resource as usize >= crate::process::RLIMIT_NLIMITS {
         return Err(SyscallError::EINVAL);
     }
+    if raw_pid < 0 {
+        return Err(SyscallError::ESRCH);
+    }
+    let pid = raw_pid as ProcessId;
 
     // Zero-lock fast path for read-only self `prlimit64(0, RLIMIT_NOFILE, NULL, old_ptr)`.
     if pid == 0 && new_ptr.is_null() && resource as usize == crate::process::RLIMIT_NOFILE {

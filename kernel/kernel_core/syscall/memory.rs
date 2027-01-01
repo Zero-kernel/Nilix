@@ -1941,10 +1941,10 @@ pub fn run_mmap_flags_self_test() {
     // What each placement arm does with a range it cannot use.
     use MmapRangeError::{BelowMin, Corrupt, Occupied, PastTop, Unaligned};
     for (arm, error, expected) in [
-        (MmapArm::Auto, PastTop, Some(SyscallError::EFAULT)),
+        (MmapArm::Auto, PastTop, Some(SyscallError::ENOMEM)),
         (MmapArm::Auto, Unaligned, Some(SyscallError::EINVAL)),
         (MmapArm::Auto, BelowMin, Some(SyscallError::EPERM)),
-        (MmapArm::Auto, Occupied, Some(SyscallError::EINVAL)),
+        (MmapArm::Auto, Occupied, Some(SyscallError::ENOMEM)),
         (MmapArm::Auto, Corrupt, Some(SyscallError::EFAULT)),
         (MmapArm::Hint, PastTop, None),
         (MmapArm::Hint, Unaligned, None),
@@ -5302,10 +5302,9 @@ pub(super) fn mmap_range_errno(arm: MmapArm, error: MmapRangeError) -> Option<Sy
         (_, Corrupt) => SyscallError::EFAULT,
         (MmapArm::Hint, _) => return None,
         (MmapArm::Low32, _) => SyscallError::ENOMEM,
-        // The automatic arm's errors predate R192-RES-3 (Linux: ENOMEM for no room).
-        (MmapArm::Auto, PastTop) => SyscallError::EFAULT,
+        (MmapArm::Auto, PastTop | Occupied) => SyscallError::ENOMEM,
         (MmapArm::Auto, BelowMin) => SyscallError::EPERM,
-        (MmapArm::Auto, Unaligned | Occupied) => SyscallError::EINVAL,
+        (MmapArm::Auto, Unaligned) => SyscallError::EINVAL,
         (MmapArm::Exact, PastTop) => SyscallError::ENOMEM,
         (MmapArm::Exact, Unaligned) => SyscallError::EINVAL,
         (MmapArm::Exact, BelowMin) => SyscallError::EPERM,
@@ -6419,6 +6418,9 @@ pub(super) fn sys_mmap(
 
     // 验证参数
     if length == 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    if (prot & !(PROT_READ | PROT_WRITE | PROT_EXEC)) != 0 {
         return Err(SyscallError::EINVAL);
     }
 
@@ -10329,103 +10331,11 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
             return Err(SyscallError::EBUSY);
         }
 
-        // First validate every overlapping shared VMA (O(log N + K))
-        // and the MAX_MAP_COUNT ceiling BEFORE mutating any SharedFilePages
-        // writability state; then upgrade shared file VMAs with rollback if a
-        // later VMA is write-sealed (EPERM).
         let mdwe_flags = u64::from(mm.mdwe_flags);
-        mm.for_each_overlapping_vma(addr, end, |base, entry| {
-            check_mprotect_wx_policy(
-                strict_wx,
-                mdwe_flags,
-                prot,
-                entry.prot_exec(),
-                !entry.is_shared() && !entry.is_file(),
-            )?;
-            if entry.is_file() && (prot & PROT_EXEC) != 0 {
-                let Some(fr) = mm.file_regions.get(&base) else {
-                    return Err(SyscallError::EACCES);
-                };
-                if !appraisals.permits_region(fr, entry) {
-                    return Err(SyscallError::EACCES);
-                }
-            }
-            if entry.is_shared() {
-                if entry.is_file() {
-                    if (prot & PROT_WRITE) != 0 {
-                        let Some(fr) = mm.file_regions.get(&base) else {
-                            return Err(SyscallError::EACCES);
-                        };
-                        if !fr.backing.is_writable() {
-                            return Err(SyscallError::EACCES);
-                        }
-                    }
-                } else {
-                    let Some(sr) = mm.shared_regions.get(&base) else {
-                        return Err(SyscallError::EFAULT);
-                    };
-                    if sr.shm_id.is_some()
-                        && (base < addr || base.saturating_add(entry.len()) > end)
-                    {
-                        return Err(SyscallError::EOPNOTSUPP);
-                    }
-                    check_shared_anon_mprotect(sr, prot)?;
-                }
-            }
-            Ok(())
-        })?;
 
-        // Split regions that partially overlap [addr, end) at the
-        // boundary points. This ensures the classification loop below only sees
-        // entries fully contained within the mprotect range, so Path A/B process
-        // exactly the correct pages and bookkeeping updates find entries by key.
-        // Check MAX_MAP_COUNT before splitting to prevent unbounded
-        // region growth via repeated partial-range mprotect calls.
-        if mm.mmap_regions.len().saturating_add(2) >= runtime_max_map_count() {
-            return Err(SyscallError::ENOMEM);
-        }
-
-        // Pre-split writable upgrades for ordinary (non-pinned) shared file
-        // mappings so memfd `F_SEAL_FUTURE_WRITE` rejections fail BEFORE
-        // fragmenting the VMA; pinned DRM mappings upgrade right after split
-        // so prepared range-scoped clones match source writability.
-        if (prot & PROT_WRITE) != 0 {
-            mm.for_each_overlapping_vma(addr, end, |base, entry| {
-                if !entry.is_prot_none() && entry.is_shared() && entry.is_file() {
-                    if let Some(fr) = mm.file_regions.get(&base) {
-                        if let Some(ref sp) = fr.shared_pages {
-                            if !sp.has_pin_set()
-                                && !writable_upgrade_guard
-                                    .upgraded
-                                    .last()
-                                    .is_some_and(|u| Arc::ptr_eq(u, sp))
-                            {
-                                match sp.try_mark_writable() {
-                                    Ok(true) => {
-                                        if writable_upgrade_guard.upgraded.try_reserve(1).is_err() {
-                                            sp.rollback_writable();
-                                            return Err(SyscallError::ENOMEM);
-                                        }
-                                        writable_upgrade_guard.upgraded.push(Arc::clone(sp));
-                                    }
-                                    Ok(false) => {}
-                                    Err(err) => {
-                                        return Err(err);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                Ok(())
-            })?;
-        }
-
-        // Classification metadata is fallible, so reserve it before
-        // the first boundary insertion. Count every VMA keyed in [addr, end) plus
-        // a preceding VMA whose tail overlaps `addr`; two extra slots cover the
-        // maximum boundary-split headroom. Either vector may receive every entry,
-        // so each gets the full upper bound.
+        // Count every VMA keyed in [addr, end) plus a preceding VMA whose tail
+        // overlaps `addr`. Handle in-place ELF / `brk` / `[stack]` permission
+        // updates first when no `mmap_regions` entry overlaps `[addr, end)`.
         let preceding = mm
             .mmap_regions
             .range(..addr)
@@ -10668,6 +10578,108 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                 return Ok(0);
             }
         }
+
+        // Read-only pre-scan BEFORE `split_mmap_boundaries_with_sfps` or any
+        // `SharedFilePages` writability mutation so failed `mprotect` calls
+        // (unmapped gaps -> ENOMEM, transient VMAs -> EBUSY, max_map_count ->
+        // ENOMEM, RLIMIT_AS -> ENOMEM, W^X/backing checks) never leave behind
+        // permanently split VMAs.
+        let mut pre_coverage = addr;
+        let mut split_additions = 0usize;
+        let mut has_prot_none = false;
+        if preceding_overlaps {
+            let (prev_base, prev_lf) = preceding.expect("preceding_overlaps implies preceding");
+            let prev_len = mmap_region_len(prev_lf);
+            let prev_end = prev_base.saturating_add(prev_len);
+            if prev_lf.has_transient() {
+                return Err(SyscallError::EBUSY);
+            }
+            if prev_lf.is_prot_none() {
+                has_prot_none = true;
+            }
+            split_additions += 1 + usize::from(prev_end > end);
+            pre_coverage = prev_end.min(end);
+        }
+        for (&region_base, &len_with_flags) in mm.mmap_regions.range(addr..end) {
+            let region_len = mmap_region_len(len_with_flags);
+            if region_len > 0 && region_base > pre_coverage {
+                return Err(SyscallError::ENOMEM);
+            }
+            if len_with_flags.has_transient() {
+                return Err(SyscallError::EBUSY);
+            }
+            if region_len == 0 {
+                continue;
+            }
+            if len_with_flags.is_prot_none() {
+                has_prot_none = true;
+            }
+            let region_end = region_base.saturating_add(region_len);
+            if region_end > end {
+                split_additions += 1;
+            }
+            if region_end > pre_coverage {
+                pre_coverage = region_end.min(end);
+            }
+        }
+        if pre_coverage < end {
+            return Err(SyscallError::ENOMEM);
+        }
+
+        mm.for_each_overlapping_vma(addr, end, |base, entry| {
+            check_mprotect_wx_policy(
+                strict_wx,
+                mdwe_flags,
+                prot,
+                entry.prot_exec(),
+                !entry.is_shared() && !entry.is_file(),
+            )?;
+            if entry.is_file() && (prot & PROT_EXEC) != 0 {
+                let Some(fr) = mm.file_regions.get(&base) else {
+                    return Err(SyscallError::EACCES);
+                };
+                if !appraisals.permits_region(fr, entry) {
+                    return Err(SyscallError::EACCES);
+                }
+            }
+            if entry.is_shared() {
+                if entry.is_file() {
+                    if (prot & PROT_WRITE) != 0 {
+                        let Some(fr) = mm.file_regions.get(&base) else {
+                            return Err(SyscallError::EACCES);
+                        };
+                        if !fr.backing.is_writable() {
+                            return Err(SyscallError::EACCES);
+                        }
+                    }
+                } else {
+                    let Some(sr) = mm.shared_regions.get(&base) else {
+                        return Err(SyscallError::EFAULT);
+                    };
+                    if sr.shm_id.is_some()
+                        && (base < addr || base.saturating_add(entry.len()) > end)
+                    {
+                        return Err(SyscallError::EOPNOTSUPP);
+                    }
+                    check_shared_anon_mprotect(sr, prot)?;
+                }
+            }
+            Ok(())
+        })?;
+
+        // Check MAX_MAP_COUNT accounting for up to 2 boundary splits (matching
+        // `split_mmap_boundaries_with_sfps`) and RLIMIT_AS on PROT_NONE -> real
+        // upgrades before mutating any state.
+        let max_maps = runtime_max_map_count();
+        if mm.mmap_regions.len().saturating_add(split_additions) > max_maps
+            || (split_additions > 0 && mm.mmap_regions.len().saturating_add(2) >= max_maps)
+        {
+            return Err(SyscallError::ENOMEM);
+        }
+        if !is_target_prot_none && has_prot_none && !may_expand_as(&proc, &mm, 0, 0) {
+            return Err(SyscallError::ENOMEM);
+        }
+
         let classification_capacity = overlapping_region_count
             .checked_add(2)
             .ok_or(SyscallError::ENOMEM)?;
@@ -10679,6 +10691,42 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
         real_regions
             .try_reserve(classification_capacity)
             .map_err(|_| SyscallError::ENOMEM)?;
+
+        // Pre-split writable upgrades for ordinary (non-pinned) shared file
+        // mappings so memfd `F_SEAL_FUTURE_WRITE` rejections fail BEFORE
+        // fragmenting the VMA; pinned DRM mappings upgrade right after split
+        // so prepared range-scoped clones match source writability.
+        if (prot & PROT_WRITE) != 0 {
+            mm.for_each_overlapping_vma(addr, end, |base, entry| {
+                if !entry.is_prot_none() && entry.is_shared() && entry.is_file() {
+                    if let Some(fr) = mm.file_regions.get(&base) {
+                        if let Some(ref sp) = fr.shared_pages {
+                            if !sp.has_pin_set()
+                                && !writable_upgrade_guard
+                                    .upgraded
+                                    .last()
+                                    .is_some_and(|u| Arc::ptr_eq(u, sp))
+                            {
+                                match sp.try_mark_writable() {
+                                    Ok(true) => {
+                                        if writable_upgrade_guard.upgraded.try_reserve(1).is_err() {
+                                            sp.rollback_writable();
+                                            return Err(SyscallError::ENOMEM);
+                                        }
+                                        writable_upgrade_guard.upgraded.push(Arc::clone(sp));
+                                    }
+                                    Ok(false) => {}
+                                    Err(err) => {
+                                        return Err(err);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+        }
 
         // Reuse the unified boundary splitter so `mmap_regions`, `file_regions`,
         // and non-SHM `shared_regions` stay strictly synchronized across partial `mprotect`.

@@ -368,6 +368,28 @@ pub(super) fn sys_futex(
     sys_futex_inner(uaddr, op, val, timeout_ptr, uaddr2, val3, None)
 }
 
+#[inline]
+pub(super) const fn futex_op_second_word_written(request: LinuxFutexOp) -> Option<bool> {
+    match request {
+        LinuxFutexOp::Requeue { .. } => Some(false),
+        LinuxFutexOp::WakeOp { .. }
+        | LinuxFutexOp::WaitRequeuePi { .. }
+        | LinuxFutexOp::CmpRequeuePi { .. } => Some(true),
+        _ => None,
+    }
+}
+
+#[inline]
+pub(super) const fn futex_op_reads_word(request: LinuxFutexOp) -> bool {
+    matches!(
+        request,
+        LinuxFutexOp::Wait { .. }
+            | LinuxFutexOp::Requeue { compare: true, .. }
+            | LinuxFutexOp::WaitRequeuePi { .. }
+            | LinuxFutexOp::CmpRequeuePi { .. }
+    )
+}
+
 fn sys_futex_inner(
     uaddr: usize,
     op: i32,
@@ -391,16 +413,20 @@ fn sys_futex_inner(
     }
 
     // The second word must be a well-formed user futex address, as for a
-    // Linux private futex. A requeue never touches it (the moved waiters are
-    // woken from it later); FUTEX_WAKE_OP updates it, and so may
-    // FUTEX_CMP_REQUEUE_PI (it takes the PI lock there for a waiter), so it
-    // must also be writable (or copy-on-write, which the atomic update
-    // breaks). FUTEX_WAIT_REQUEUE_PI only names it.
-    let second_word_written = match request {
-        LinuxFutexOp::Requeue { .. } | LinuxFutexOp::WaitRequeuePi { .. } => Some(false),
-        LinuxFutexOp::WakeOp { .. } | LinuxFutexOp::CmpRequeuePi { .. } => Some(true),
-        _ => None,
-    };
+    // Linux private futex. A non-PI requeue never writes it (moved waiters
+    // are woken from it later); FUTEX_WAKE_OP updates it, and both
+    // FUTEX_WAIT_REQUEUE_PI and FUTEX_CMP_REQUEUE_PI target a PI futex whose
+    // owner/waiter bits the kernel updates, so `uaddr2` must be writable
+    // (or copy-on-write, which the atomic probe breaks).
+    // Requeue-PI also requires two distinct words (Linux: EINVAL before key lookup).
+    if matches!(
+        request,
+        LinuxFutexOp::WaitRequeuePi { .. } | LinuxFutexOp::CmpRequeuePi { .. }
+    ) && uaddr == uaddr2
+    {
+        return Err(SyscallError::EINVAL);
+    }
+    let second_word_written = futex_op_second_word_written(request);
     if let Some(written) = second_word_written {
         if uaddr2 == 0 {
             return Err(SyscallError::EFAULT);
@@ -413,24 +439,17 @@ fn sys_futex_inner(
             verify_user_memory(uaddr2 as *const u8, core::mem::size_of::<u32>(), true)?;
         }
     }
-    // Requeue-PI works on two distinct words (Linux: EINVAL).
-    if matches!(
-        request,
-        LinuxFutexOp::WaitRequeuePi { .. } | LinuxFutexOp::CmpRequeuePi { .. }
-    ) && uaddr == uaddr2
-    {
-        return Err(SyscallError::EINVAL);
-    }
 
     // 验证用户内存可访问
-    // PI: only the PI operations write `uaddr` under the bucket lock;
-    // WAIT/WAKE/REQUEUE/WAIT_REQUEUE_PI only read `uaddr` (or key on it), so
-    // probing them with read intent avoids unnecessary RFO cache-line bouncing
-    // and avoids breaking CoW on read-only futex waits.
+    // PI lock/unlock operations write `uaddr`; WAIT / CMP_REQUEUE / REQUEUE_PI
+    // operations read `*uaddr`; WAKE / non-comparing REQUEUE / WAKE_OP never
+    // read `*uaddr` (only keying on `uaddr`, so an unlock-and-munmap race on
+    // a private futex never faults with EFAULT).
     let writes_word = matches!(
         request,
         LinuxFutexOp::LockPi { .. } | LinuxFutexOp::TryLockPi | LinuxFutexOp::UnlockPi
     );
+    let reads_word = futex_op_reads_word(request);
     let compares_word = matches!(
         request,
         LinuxFutexOp::Requeue { compare: true, .. } | LinuxFutexOp::CmpRequeuePi { .. }
@@ -438,14 +457,13 @@ fn sys_futex_inner(
     let mut current_value = 0u32;
     if writes_word {
         verify_user_memory(uaddr as *const u8, core::mem::size_of::<u32>(), true)?;
-    } else {
-        // Hardware TLB + SMAP exception-table probe via 4-byte `copy_from_user`
-        // validates readability (catching unmapped/kernel pointers as EFAULT)
-        // AND loads `current_value` in a single ~3-cycle access without a
-        // 4-level software page-table walk.
+    } else if reads_word {
+        validate_user_ptr(uaddr as *const u8, core::mem::size_of::<u32>())?;
         let mut value_bytes = [0u8; 4];
         copy_from_user(&mut value_bytes, uaddr as *const u8)?;
         current_value = u32::from_ne_bytes(value_bytes);
+    } else {
+        validate_user_ptr(uaddr as *const u8, core::mem::size_of::<u32>())?;
     }
 
     // MAC-mediate the futex operation (raw Linux op word) after
@@ -562,16 +580,14 @@ fn sys_futex_inner(
         return Err(SyscallError::EAGAIN);
     }
 
-    // 获取回调函数（无锁原子读取）
-    let futex_fn = get_futex_callback().ok_or(SyscallError::ENOSYS)?;
-
     // Fast empty-table return for FUTEX_WAKE_PRIVATE / FUTEX_WAKE_BITSET_PRIVATE
-    // (after pointer, alignment, hardware-TLB readability probe, and LSM
-    // mediation). Non-private wakes enter IPC so `resolve_futex_key` enforces
-    // mapping validation consistently regardless of whether any bucket is active.
-    // The `SeqCst` fence orders the caller's prior userspace futex-word store
-    // strictly before observing `FUTEX_ACTIVE_BUCKETS == 0` (matching Linux's
-    // `smp_mb()` in `hb_waiters_pending()`), preventing store-buffer missed wakes.
+    // and private-to-private FUTEX_REQUEUE (non-comparing), after pointer,
+    // alignment, bounds validation, and LSM mediation. Non-private operations
+    // enter IPC so `resolve_futex_key` enforces mapping validation consistently
+    // regardless of whether any bucket is active. The `SeqCst` fence orders the
+    // caller's prior userspace futex-word store strictly before observing
+    // `FUTEX_ACTIVE_BUCKETS == 0` (matching Linux's `smp_mb()` in
+    // `hb_waiters_pending()`), preventing store-buffer missed wakes.
     if let LinuxFutexOp::Wake { bitset } = request {
         if bitset == 0 {
             return Err(SyscallError::EINVAL);
@@ -582,7 +598,18 @@ fn sys_futex_inner(
                 return Ok(0);
             }
         }
+    } else if matches!(request, LinuxFutexOp::Requeue { compare: false, .. })
+        && src_private
+        && uaddr2_is_private
+    {
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        if !futex_has_active_buckets() {
+            return Ok(0);
+        }
     }
+
+    // 获取回调函数（无锁原子读取）
+    let futex_fn = get_futex_callback().ok_or(SyscallError::ENOSYS)?;
 
     let is_private = (linux_op & 128) != 0;
     let is_blocking_wait = matches!(
@@ -647,7 +674,7 @@ fn sys_futex_inner(
                         && !wait_should_abort(pid)
                         && !crate::signal::has_deliverable_signal(pid)
                     {
-                        if !writes_word {
+                        if reads_word {
                             let mut value_bytes = [0u8; 4];
                             copy_from_user(&mut value_bytes, uaddr as *const u8)?;
                             current_value = u32::from_ne_bytes(value_bytes);
@@ -1275,5 +1302,40 @@ mod futex_abi_tests {
             validate_futex2_clockid(0x1000 as *const u8, 7),
             Err(SyscallError::EINVAL)
         );
+    }
+
+    #[test]
+    fn futex_word_access_contract_skips_uaddr_read_on_wake_requeue_and_marks_wait_requeue_pi_uaddr2_writable(
+    ) {
+        let wake = decode_linux_futex_op(1, 1, 0, 0).unwrap();
+        let wake_bitset = decode_linux_futex_op(10, 1, 0, 1).unwrap();
+        let requeue = decode_linux_futex_op(3, 1, 1, 0).unwrap();
+        let cmp_requeue = decode_linux_futex_op(4, 1, 1, 0).unwrap();
+        let wake_op = decode_linux_futex_op(5, 1, 1, futex_op(0, 0, 0, 0)).unwrap();
+        let wait = decode_linux_futex_op(0, 0, 0, 0).unwrap();
+        let wait_bitset = decode_linux_futex_op(9, 0, 0, 1).unwrap();
+        let wait_requeue_pi = decode_linux_futex_op(11, 0, 0, 0).unwrap();
+        let cmp_requeue_pi = decode_linux_futex_op(12, 1, 1, 0).unwrap();
+
+        for non_reading in [wake, wake_bitset, requeue, wake_op] {
+            assert!(!futex_op_reads_word(non_reading), "{non_reading:?}");
+        }
+        for reading in [
+            wait,
+            wait_bitset,
+            cmp_requeue,
+            wait_requeue_pi,
+            cmp_requeue_pi,
+        ] {
+            assert!(futex_op_reads_word(reading), "{reading:?}");
+        }
+
+        assert_eq!(futex_op_second_word_written(requeue), Some(false));
+        assert_eq!(futex_op_second_word_written(cmp_requeue), Some(false));
+        for writes_uaddr2 in [wake_op, wait_requeue_pi, cmp_requeue_pi] {
+            assert_eq!(futex_op_second_word_written(writes_uaddr2), Some(true));
+        }
+        assert_eq!(futex_op_second_word_written(wake), None);
+        assert_eq!(futex_op_second_word_written(wait), None);
     }
 }
