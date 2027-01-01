@@ -1423,8 +1423,13 @@ impl<B: PoolDmaBuf> VirtioBlkCore<B> {
                 if self.queue.is_fatal() || self.device_failed.load(Ordering::Acquire) {
                     return None;
                 }
+                if !wait.spend_sleep_quantum(IO_SLEEP_QUANTUM_NS) {
+                    return None;
+                }
                 let _ = wait_io_since(self.wait_channel, epoch, IO_SLEEP_QUANTUM_NS);
-                let _ = wait.check_clock_now();
+                if !wait.check_clock_now() {
+                    return None;
+                }
             } else {
                 core::hint::spin_loop();
             }
@@ -1837,7 +1842,8 @@ impl<B: PoolDmaBuf> VirtioBlkCore<B> {
                                 || (self.queue.available_descs() >= 3
                                     && self.req_buffers.lock().iter().any(|b| !b.in_use))
                         };
-                        if !ready_or_failed {
+                        if !ready_or_failed && submit_wait.spend_sleep_quantum(IO_SLEEP_QUANTUM_NS)
+                        {
                             let _ = wait_io_since(self.wait_channel, epoch, IO_SLEEP_QUANTUM_NS);
                         }
                         if !submit_wait.check_clock_now() {
@@ -2332,7 +2338,8 @@ impl<B: PoolDmaBuf> VirtioBlkCore<B> {
                                         .count()
                                         >= 2)
                         };
-                        if !ready_or_failed {
+                        if !ready_or_failed && submit_wait.spend_sleep_quantum(IO_SLEEP_QUANTUM_NS)
+                        {
                             let _ = wait_io_since(self.wait_channel, epoch, IO_SLEEP_QUANTUM_NS);
                         }
                         if !submit_wait.check_clock_now() {
@@ -2677,7 +2684,8 @@ impl<B: PoolDmaBuf> VirtioBlkCore<B> {
                                 || (self.queue.available_descs() >= 2
                                     && self.req_buffers.lock().iter().any(|b| !b.in_use))
                         };
-                        if !ready_or_failed {
+                        if !ready_or_failed && submit_wait.spend_sleep_quantum(IO_SLEEP_QUANTUM_NS)
+                        {
                             let _ = wait_io_since(self.wait_channel, epoch, IO_SLEEP_QUANTUM_NS);
                         }
                         if !submit_wait.check_clock_now() {
@@ -5393,6 +5401,25 @@ mod tests {
             0,
             "interrupts must be re-suppressed once no sleepable waiters remain"
         );
+    }
+
+    #[test]
+    fn virtio_slot_sleep_budget_expires_with_a_frozen_clock() {
+        let (core, _backing) = build_host_virtio_core(16);
+        core.slot_states[0].store(SLOT_IN_FLIGHT, Ordering::Release);
+        crate::request_wait::check_frozen_sleep_budget(16, || {
+            let mut wait = RequestWait::with_deadline(16 * IO_SLEEP_QUANTUM_NS, 10_000);
+            assert!(core
+                .wait_for_slot(
+                    0,
+                    1,
+                    IoWaitMode::SleepIfPreemptible,
+                    DmaPoolMode::IommuActive,
+                    &mut wait
+                )
+                .is_none());
+            assert!(wait.expired());
+        });
     }
 
     #[test]

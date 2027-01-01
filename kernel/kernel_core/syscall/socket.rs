@@ -54,6 +54,10 @@ const SLOT_OCCUPIED: u8 = 1 << 0;
 const SLOT_HAS_DEADLINE: u8 = 1 << 1;
 const SLOT_HAS_DEADLINE_MONO: u8 = 1 << 2;
 const SLOT_IS_ROOT: u8 = 1 << 3;
+/// High-resolution wait that ALSO accepts timer-tick expiry as a stalled-clock
+/// backstop (used by sleepable block-I/O waits so a frozen `CLOCK_MONOTONIC`
+/// source cannot stall the first wait quantum indefinitely).
+const SLOT_TICK_FALLBACK: u8 = 1 << 4;
 
 #[derive(Clone, Copy)]
 pub(super) struct SocketWaiterSlot {
@@ -119,8 +123,18 @@ impl SocketWaiterSlot {
     }
 
     #[inline]
-    fn set_deadlines(&mut self, deadline: Option<u64>, deadline_mono: Option<u64>) {
-        self.flags &= !(SLOT_HAS_DEADLINE | SLOT_HAS_DEADLINE_MONO);
+    fn has_tick_fallback(&self) -> bool {
+        (self.flags & SLOT_TICK_FALLBACK) != 0
+    }
+
+    #[inline]
+    fn set_deadlines_with_policy(
+        &mut self,
+        deadline: Option<u64>,
+        deadline_mono: Option<u64>,
+        tick_fallback: bool,
+    ) {
+        self.flags &= !(SLOT_HAS_DEADLINE | SLOT_HAS_DEADLINE_MONO | SLOT_TICK_FALLBACK);
         if let Some(d) = deadline {
             self.flags |= SLOT_HAS_DEADLINE;
             self.deadline = d;
@@ -133,7 +147,40 @@ impl SocketWaiterSlot {
         } else {
             self.deadline_mono = 0;
         }
+        if tick_fallback {
+            self.flags |= SLOT_TICK_FALLBACK;
+        }
     }
+}
+
+#[inline]
+fn wait_deadline_expired_at(
+    deadline: Option<u64>,
+    deadline_mono: Option<u64>,
+    tick_fallback: bool,
+    current_ticks: u64,
+    now_mono: u64,
+) -> bool {
+    if let Some(dl_mono) = deadline_mono {
+        now_mono >= dl_mono || (tick_fallback && deadline.is_some_and(|dl| current_ticks >= dl))
+    } else {
+        deadline.is_some_and(|dl| current_ticks >= dl)
+    }
+}
+
+#[inline]
+fn wait_deadline_expired(
+    deadline: Option<u64>,
+    deadline_mono: Option<u64>,
+    tick_fallback: bool,
+) -> bool {
+    wait_deadline_expired_at(
+        deadline,
+        deadline_mono,
+        tick_fallback,
+        crate::get_ticks(),
+        crate::time::monotonic_ns(),
+    )
 }
 
 /// One hash shard of the socket waiter registry (flat `.bss` slot array).
@@ -188,14 +235,28 @@ impl SocketWaiterShard {
     }
 
     #[inline]
-    fn note_deadlines(&mut self, deadline: Option<u64>, deadline_mono: Option<u64>) {
-        // High-res timed slots expire exclusively via `deadline_mono`; tick-only
-        // timed slots expire via `deadline`. Track each min separately so
-        // `check_socket_timeouts` never wakes a shard on a mismatched clock.
+    fn note_deadlines_with_policy(
+        &mut self,
+        deadline: Option<u64>,
+        deadline_mono: Option<u64>,
+        tick_fallback: bool,
+    ) {
+        // High-res timed slots normally expire exclusively via `deadline_mono`;
+        // tick-only slots expire via `deadline`. Slots with `tick_fallback`
+        // (block I/O waits) arm BOTH hints so periodic timer ticks still wake a
+        // waiter if `CLOCK_MONOTONIC` stalls.
         if let Some(dm) = deadline_mono {
             let clamped = dm.max(1);
             if self.min_deadline_mono == 0 || clamped < self.min_deadline_mono {
                 self.min_deadline_mono = clamped;
+            }
+            if tick_fallback {
+                if let Some(d) = deadline {
+                    let clamped_tick = d.max(1);
+                    if self.min_deadline_tick == 0 || clamped_tick < self.min_deadline_tick {
+                        self.min_deadline_tick = clamped_tick;
+                    }
+                }
             }
         } else if let Some(d) = deadline {
             let clamped = d.max(1);
@@ -254,6 +315,30 @@ impl SocketWaiterShard {
         deadline: Option<u64>,
         deadline_mono: Option<u64>,
     ) -> bool {
+        self.add_or_refresh_waiter_with_policy(
+            queue_addr,
+            pid,
+            generation,
+            owner_uid,
+            is_root,
+            deadline,
+            deadline_mono,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn add_or_refresh_waiter_with_policy(
+        &mut self,
+        queue_addr: usize,
+        pid: ProcessId,
+        generation: u64,
+        owner_uid: u32,
+        is_root: bool,
+        deadline: Option<u64>,
+        deadline_mono: Option<u64>,
+        tick_fallback: bool,
+    ) -> bool {
         let now_timed = deadline.is_some() || deadline_mono.is_some();
         // REFRESH arm: an existing (queue,pid) slot keeps its FIFO seq; only gen +
         // deadline are updated. Never consumes a new slot. Simultaneously track
@@ -265,11 +350,11 @@ impl SocketWaiterShard {
                 if slot.queue_addr == queue_addr && slot.pid == pid {
                     let was_timed = slot.has_deadline();
                     slot.generation = generation;
-                    slot.set_deadlines(deadline, deadline_mono);
+                    slot.set_deadlines_with_policy(deadline, deadline_mono, tick_fallback);
                     match (was_timed, now_timed) {
                         (false, true) => {
                             self.timed_count += 1;
-                            self.note_deadlines(deadline, deadline_mono);
+                            self.note_deadlines_with_policy(deadline, deadline_mono, tick_fallback);
                         }
                         (true, false) => {
                             self.timed_count = self.timed_count.saturating_sub(1);
@@ -279,7 +364,7 @@ impl SocketWaiterShard {
                             }
                         }
                         (true, true) => {
-                            self.note_deadlines(deadline, deadline_mono);
+                            self.note_deadlines_with_policy(deadline, deadline_mono, tick_fallback);
                         }
                         (false, false) => {}
                     }
@@ -321,12 +406,12 @@ impl SocketWaiterShard {
             deadline_mono: 0,
             seq,
         };
-        slot.set_deadlines(deadline, deadline_mono);
+        slot.set_deadlines_with_policy(deadline, deadline_mono, tick_fallback);
         self.slots[idx] = slot;
         self.active_count += 1;
         if now_timed {
             self.timed_count += 1;
-            self.note_deadlines(deadline, deadline_mono);
+            self.note_deadlines_with_policy(deadline, deadline_mono, tick_fallback);
         }
         true
     }
@@ -478,14 +563,17 @@ impl SocketWaiterShard {
             }
             let deadline = self.slots[i].deadline();
             let deadline_mono = self.slots[i].deadline_mono();
+            let tick_fallback = self.slots[i].has_tick_fallback();
             if deadline.is_none() && deadline_mono.is_none() {
                 continue;
             }
-            let is_timeout = if let Some(dl_mono) = deadline_mono {
-                now_mono >= dl_mono
-            } else {
-                deadline.is_some_and(|dl| current_ticks >= dl)
-            };
+            let is_timeout = wait_deadline_expired_at(
+                deadline,
+                deadline_mono,
+                tick_fallback,
+                current_ticks,
+                now_mono,
+            );
             if !is_timeout {
                 // Unexpired slot: skip `try_get_process` completely and fold
                 // into the exact recomputed lower bound for this shard.
@@ -493,6 +581,14 @@ impl SocketWaiterShard {
                     let dm = dl_mono.max(1);
                     if next_min_mono == 0 || dm < next_min_mono {
                         next_min_mono = dm;
+                    }
+                    if tick_fallback {
+                        if let Some(dl) = deadline {
+                            let d = dl.max(1);
+                            if next_min_tick == 0 || d < next_min_tick {
+                                next_min_tick = d;
+                            }
+                        }
                     }
                 } else if let Some(dl) = deadline {
                     let d = dl.max(1);
@@ -544,6 +640,14 @@ impl SocketWaiterShard {
                 let dm = dl_mono.max(1);
                 if next_min_mono == 0 || dm < next_min_mono {
                     next_min_mono = dm;
+                }
+                if tick_fallback {
+                    if let Some(dl) = deadline {
+                        let d = dl.max(1);
+                        if next_min_tick == 0 || d < next_min_tick {
+                            next_min_tick = d;
+                        }
+                    }
                 }
             } else if let Some(dl) = deadline {
                 let d = dl.max(1);
@@ -718,6 +822,17 @@ impl KernelSocketWaitHooks {
         expected_epoch: Option<u64>,
         timeout_ns: Option<u64>,
         mode: SocketWaitMode,
+    ) -> net::WaitOutcome {
+        self.wait_impl_with_policy(queue, expected_epoch, timeout_ns, mode, false)
+    }
+
+    fn wait_impl_with_policy(
+        &self,
+        queue: &net::WaitQueue,
+        expected_epoch: Option<u64>,
+        timeout_ns: Option<u64>,
+        mode: SocketWaitMode,
+        tick_fallback: bool,
     ) -> net::WaitOutcome {
         if let Some(epoch) = expected_epoch {
             if queue.wake_epoch() != epoch {
@@ -894,7 +1009,7 @@ impl KernelSocketWaitHooks {
             let (shard_idx, cell) = socket_waiter_shard_cell(queue_addr);
             socket_without_interrupts(|| {
                 let mut shard = cell.lock.lock();
-                if !shard.add_or_refresh_waiter_mono(
+                if !shard.add_or_refresh_waiter_with_policy(
                     queue_addr,
                     pid,
                     my_gen,
@@ -902,6 +1017,7 @@ impl KernelSocketWaitHooks {
                     is_root,
                     deadline,
                     deadline_mono,
+                    tick_fallback,
                 ) {
                     let woken = match expected_epoch {
                         Some(epoch) => queue.wake_epoch() != epoch,
@@ -939,13 +1055,14 @@ impl KernelSocketWaitHooks {
                     .store(0, core::sync::atomic::Ordering::Release);
             }
             if registry_full {
-                return sleep_current_bounded_step(
+                return sleep_current_bounded_step_with_policy(
                     pid,
                     queue,
                     expected_epoch,
                     deadline,
                     deadline_mono,
                     mode,
+                    tick_fallback,
                 );
             }
             return net::WaitOutcome::Woken;
@@ -1068,11 +1185,8 @@ impl KernelSocketWaitHooks {
                     aborted_by_kill = true;
                     WaitStep::Break
                 } else if proc.state != ProcessState::Blocked {
-                    let timed_out_now = if let Some(dl_mono) = deadline_mono {
-                        crate::time::monotonic_ns() >= dl_mono
-                    } else {
-                        deadline.is_some_and(|dl| crate::get_ticks() >= dl)
-                    };
+                    let timed_out_now =
+                        wait_deadline_expired(deadline, deadline_mono, tick_fallback);
                     let genuine_wake = queue.is_closed()
                         || expected_epoch.is_some_and(|epoch| queue.wake_epoch() != epoch)
                         || timed_out_now
@@ -1168,7 +1282,7 @@ impl KernelSocketWaitHooks {
                             let (shard_idx, cell) = socket_waiter_shard_cell(queue_addr);
                             socket_without_interrupts(|| {
                                 let mut shard = cell.lock.lock();
-                                let inserted = shard.add_or_refresh_waiter_mono(
+                                let inserted = shard.add_or_refresh_waiter_with_policy(
                                     queue_addr,
                                     pid,
                                     my_gen,
@@ -1176,12 +1290,10 @@ impl KernelSocketWaitHooks {
                                     is_root,
                                     deadline,
                                     deadline_mono,
+                                    tick_fallback,
                                 );
-                                let reblock_expired = if let Some(dl_mono) = deadline_mono {
-                                    crate::time::monotonic_ns() >= dl_mono
-                                } else {
-                                    deadline.is_some_and(|dl| crate::get_ticks() >= dl)
-                                };
+                                let reblock_expired =
+                                    wait_deadline_expired(deadline, deadline_mono, tick_fallback);
                                 let closed = queue.is_closed();
                                 let epoch_moved =
                                     expected_epoch.is_some_and(|epoch| queue.wake_epoch() != epoch);
@@ -1251,11 +1363,8 @@ impl KernelSocketWaitHooks {
                         }
                         false
                     } else {
-                        let expired_now = if let Some(dl_mono) = deadline_mono {
-                            crate::time::monotonic_ns() >= dl_mono
-                        } else {
-                            deadline.is_some_and(|dl| crate::get_ticks() >= dl)
-                        };
+                        let expired_now =
+                            wait_deadline_expired(deadline, deadline_mono, tick_fallback);
                         if expired_now {
                             let we_timed_out =
                                 remove_socket_waiter_irqsafe(queue_addr, pid, Some(my_gen));
@@ -1326,13 +1435,14 @@ impl KernelSocketWaitHooks {
 
         if reblock_registry_full {
             crate::process::consume_socket_timeout(pid, my_gen);
-            return sleep_current_bounded_step(
+            return sleep_current_bounded_step_with_policy(
                 pid,
                 queue,
                 expected_epoch,
                 deadline,
                 deadline_mono,
                 mode,
+                tick_fallback,
             );
         }
 
@@ -1655,6 +1765,26 @@ fn sleep_current_bounded_step(
     deadline_mono: Option<u64>,
     mode: SocketWaitMode,
 ) -> net::WaitOutcome {
+    sleep_current_bounded_step_with_policy(
+        pid,
+        queue,
+        expected_epoch,
+        deadline,
+        deadline_mono,
+        mode,
+        false,
+    )
+}
+
+fn sleep_current_bounded_step_with_policy(
+    pid: ProcessId,
+    queue: &net::WaitQueue,
+    expected_epoch: Option<u64>,
+    deadline: Option<u64>,
+    deadline_mono: Option<u64>,
+    mode: SocketWaitMode,
+    tick_fallback: bool,
+) -> net::WaitOutcome {
     struct BoundedSleepGuard {
         pid: ProcessId,
         mode: SocketWaitMode,
@@ -1729,11 +1859,13 @@ fn sleep_current_bounded_step(
         }
     };
     let is_expired = |now_ticks: u64| -> bool {
-        if let Some(dl_mono) = deadline_mono {
-            crate::time::monotonic_ns() >= dl_mono
-        } else {
-            deadline.is_some_and(|dl| now_ticks >= dl)
-        }
+        wait_deadline_expired_at(
+            deadline,
+            deadline_mono,
+            tick_fallback,
+            now_ticks,
+            crate::time::monotonic_ns(),
+        )
     };
     if is_expired(crate::get_ticks()) {
         return net::WaitOutcome::TimedOut;
@@ -2160,6 +2292,42 @@ pub(crate) fn wait_queue_killable_since(
     #[cfg(not(all(target_arch = "x86_64", not(feature = "host_harness"))))]
     {
         queue.wait_since(expected_epoch, timeout_ns)
+    }
+}
+
+/// Perform an epoch-aware timed wait on a [`net::WaitQueue`] whose high-res
+/// monotonic deadline is paired with an independent timer-tick fallback.
+///
+/// Used by sleepable block-I/O waits so a frozen `CLOCK_MONOTONIC` source
+/// cannot hang the first wait quantum indefinitely before the block driver's
+/// sleep budget can expire the request.
+pub fn wait_queue_since_with_tick_fallback(
+    queue: &net::WaitQueue,
+    expected_epoch: u64,
+    timeout_ns: u64,
+) -> net::WaitOutcome {
+    if queue.is_closed() {
+        return net::WaitOutcome::Closed;
+    }
+    if timeout_ns == 0 {
+        return net::WaitOutcome::TimedOut;
+    }
+    if queue.wake_epoch() != expected_epoch {
+        return net::WaitOutcome::Woken;
+    }
+    #[cfg(all(target_arch = "x86_64", not(feature = "host_harness")))]
+    {
+        KERNEL_SOCKET_WAIT_HOOKS.wait_impl_with_policy(
+            queue,
+            Some(expected_epoch),
+            Some(timeout_ns),
+            SocketWaitMode::Interruptible,
+            true,
+        )
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(feature = "host_harness"))))]
+    {
+        queue.wait_since(expected_epoch, Some(timeout_ns))
     }
 }
 
@@ -15351,6 +15519,78 @@ mod tests {
                 SocketWaitMode::Interruptible,
             ),
             net::WaitOutcome::Closed
+        );
+    }
+
+    #[test]
+    fn block_wait_tick_fallback_expires_under_stalled_monotonic_clock() {
+        let mut shard = SocketWaiterShard::new_boxed();
+        let q_block: usize = 0xDEAD_B10C_0000;
+        let q_posix: usize = 0xDEAD_B10C_0100;
+
+        // Register a block wait (tick_fallback = true) and a normal high-res
+        // POSIX wait (tick_fallback = false), both with an unreachable
+        // monotonic deadline simulating a stalled CLOCK_MONOTONIC.
+        assert!(shard.add_or_refresh_waiter_with_policy(
+            q_block,
+            30_001,
+            1,
+            0,
+            true,
+            Some(150),
+            Some(u64::MAX),
+            true,
+        ));
+        assert!(shard.add_or_refresh_waiter_with_policy(
+            q_posix,
+            30_002,
+            1,
+            0,
+            true,
+            Some(120),
+            Some(u64::MAX),
+            false,
+        ));
+        // Only the tick-fallback slot arms `min_deadline_tick`; the normal
+        // high-res POSIX slot must NOT lower `min_deadline_tick`.
+        assert_eq!(shard.min_deadline_tick, 150);
+        assert_eq!(shard.min_deadline_mono, u64::MAX);
+
+        // Before tick 150 with stalled mono=10: neither slot expires and hints stay intact.
+        let mut budget = 32usize;
+        let woke = shard.check_timeouts_with_lookup(149, 10, &mut budget, |_| Some(None));
+        assert_eq!(woke, 0);
+        assert_eq!(shard.min_deadline_tick, 150);
+        assert_eq!(shard.min_deadline_mono, u64::MAX);
+
+        // At tick 150 with stalled mono=10: ONLY the tick-fallback block slot
+        // expires; the POSIX high-res slot remains queued without early expiry.
+        let mut expired_pids = alloc::vec::Vec::new();
+        let mut budget = 32usize;
+        let woke = shard.check_timeouts_with_lookup(150, 10, &mut budget, |pid| {
+            expired_pids.push(pid);
+            Some(None)
+        });
+        assert_eq!(woke, 1);
+        assert_eq!(expired_pids.as_slice(), &[30_001]);
+        assert_eq!(shard.min_deadline_tick, 0);
+        assert_eq!(shard.min_deadline_mono, u64::MAX);
+
+        // Waiter-side expiry in bounded fallback honors tick_fallback even when
+        // `deadline_mono` is stalled at `u64::MAX`.
+        let wq = net::WaitQueue::new(mm::HeapClass::SocketObject);
+        let ep0 = wq.wake_epoch();
+        assert_eq!(
+            sleep_current_bounded_step_with_policy(
+                999_999,
+                &wq,
+                Some(ep0),
+                Some(crate::get_ticks()),
+                Some(u64::MAX),
+                SocketWaitMode::Interruptible,
+                true,
+            ),
+            net::WaitOutcome::TimedOut
         );
     }
 

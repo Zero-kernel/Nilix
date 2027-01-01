@@ -9159,11 +9159,13 @@ impl BlockMountLease {
         let _rescan_guard = crate::loopdev::lock_block_rescan();
         if dev.as_dm_device().is_none() {
             let dm_reg = block::dm::GLOBAL_DM_REGISTRY.lock();
-            if dm_reg.is_device_referenced(dev.name())
-                || dev
-                    .parent_name()
-                    .is_some_and(|p| dm_reg.is_device_referenced(p))
-            {
+            let referenced = match dev.parent_name() {
+                Some(parent) => {
+                    dm_reg.is_device_referenced(dev.name()) || dm_reg.is_device_referenced(parent)
+                }
+                None => dm_reg.is_disk_tree_referenced(dev.name()),
+            };
+            if referenced {
                 return Err(FsError::Busy);
             }
         }

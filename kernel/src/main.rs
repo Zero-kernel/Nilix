@@ -136,8 +136,11 @@ fn block_io_wait_since(channel: u64, expected_epoch: u64, timeout_ns: u64) -> bl
     if !block_io_can_sleep() {
         return block::BlockWaitStep::NotSleepable;
     }
-    match BLOCK_IO_WAIT_QUEUES[(channel as usize) & 15].wait_since(expected_epoch, Some(timeout_ns))
-    {
+    match kernel_core::syscall::wait_queue_since_with_tick_fallback(
+        &BLOCK_IO_WAIT_QUEUES[(channel as usize) & 15],
+        expected_epoch,
+        timeout_ns,
+    ) {
         net::WaitOutcome::Woken => block::BlockWaitStep::Woken,
         net::WaitOutcome::TimedOut => block::BlockWaitStep::TimedOut,
         net::WaitOutcome::Interrupted | net::WaitOutcome::NoProcess | net::WaitOutcome::Closed => {

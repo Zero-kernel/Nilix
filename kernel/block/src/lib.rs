@@ -63,6 +63,42 @@ pub const LOOP_DEV_MAJOR: u32 = 7;
 /// Linux SCSI/ATAPI CD-ROM block device major number (`/dev/srN`).
 pub const SR_DEV_MAJOR: u32 = 11;
 
+/// SCSI Sense Key: UNIT ATTENTION (e.g. power-on reset or medium changed).
+const SCSI_SENSE_UNIT_ATTENTION: u8 = 0x06;
+/// SCSI ASC: POWER ON, RESET, OR BUS DEVICE RESET OCCURRED (safe to retry once).
+const SCSI_ASC_POWER_ON_OR_RESET: u8 = 0x29;
+/// SCSI ASC: NOT READY TO READY CHANGE, MEDIUM MAY HAVE CHANGED (never silently retry).
+const SCSI_ASC_MEDIUM_MAY_HAVE_CHANGED: u8 = 0x28;
+
+/// Decoded SCSI sense key and optional Additional Sense Code (ASC).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ScsiSenseInfo {
+    key: u8,
+    asc: Option<u8>,
+}
+
+/// Extract the 4-bit SCSI Sense Key and optional ASC from a `REQUEST SENSE`
+/// response buffer (supports both fixed format `0x70`/`0x71` honoring byte 7
+/// `Additional Sense Length`, and descriptor format `0x72`/`0x73`).
+fn parse_scsi_sense(sense: &[u8]) -> Option<ScsiSenseInfo> {
+    let response_code = *sense.first()? & 0x7F;
+    match response_code {
+        0x70 | 0x71 => {
+            let key = *sense.get(2)? & 0x0F;
+            let additional_len = sense.get(7).copied().unwrap_or(0) as usize;
+            let valid_end = 8usize.saturating_add(additional_len).min(sense.len());
+            let asc = (valid_end > 12).then(|| sense[12]);
+            Some(ScsiSenseInfo { key, asc })
+        }
+        0x72 | 0x73 => {
+            let key = *sense.get(1)? & 0x0F;
+            let asc = sense.get(2).copied();
+            Some(ScsiSenseInfo { key, asc })
+        }
+        _ => None,
+    }
+}
+
 /// Linux extended block device major number (used for loop partitions `/dev/loopNpM`).
 pub const BLOCK_EXT_MAJOR: u32 = 259;
 

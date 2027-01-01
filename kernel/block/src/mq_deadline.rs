@@ -8,9 +8,11 @@
 //! - Bounded sequential batching (`FIFO_BATCH = 16`)
 //! - Front and back adjacent-LBA request merging (`try_merge`)
 
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
 use spin::Mutex;
+
+use crate::BlockError;
 
 /// Default read request expiration deadline in milliseconds (Linux `read_expire = 500`).
 pub const READ_EXPIRE_MS: u64 = 500;
@@ -76,7 +78,8 @@ impl Default for MqDeadlineConfig {
 
 #[derive(Default)]
 struct DirectionQueue {
-    /// Sorted by `(sector, tag)` for C-LOOK elevator scan.
+    /// Sorted by (sector, insertion sequence). A recycled hardware tag must
+    /// never make a lazily pruned FIFO entry refer to a different request.
     by_lba: BTreeMap<(u64, u64), DeadlineRequest>,
     /// FIFO arrival order for O(1) expiration checks.
     fifo: VecDeque<(u64, u64)>,
@@ -116,8 +119,8 @@ impl DirectionQueue {
         }
     }
 
-    fn insert(&mut self, req: DeadlineRequest) {
-        let key = (req.sector, req.tag);
+    fn insert(&mut self, req: DeadlineRequest, seq: u64) {
+        let key = (req.sector, seq);
         self.by_lba.insert(key, req);
         self.fifo.push_back(key);
     }
@@ -171,7 +174,7 @@ impl DirectionQueue {
                                 merged.nr_sectors = combined;
                                 merged.expire_ms = merged.expire_ms.min(req.expire_ms);
                                 self.by_lba.remove(&next_key);
-                                let new_key = (merged.sector, merged.tag);
+                                let new_key = (merged.sector, next_key.1);
                                 self.by_lba.insert(new_key, merged);
                                 // Update the existing FIFO entry in-place to preserve
                                 // deadline ordering and avoid leaving a zombie FIFO entry.
@@ -195,11 +198,23 @@ struct MqDeadlineInner {
     cfg: MqDeadlineConfig,
     reads: DirectionQueue,
     writes: DirectionQueue,
+    seq: u64,
+    // Hardware tags are unique across both directions within one hctx.
+    active_tags: BTreeSet<u64>,
     last_dir: IoDirection,
     batching: u32,
     starved: u32,
     merged_count: u64,
     dispatched_count: u64,
+}
+
+impl MqDeadlineInner {
+    fn record_dispatch(&mut self, req: DeadlineRequest) -> DeadlineRequest {
+        let removed = self.active_tags.remove(&req.tag);
+        debug_assert!(removed);
+        self.dispatched_count = self.dispatched_count.saturating_add(1);
+        req
+    }
 }
 
 /// Single hardware-context `mq-deadline` scheduler queue.
@@ -216,6 +231,8 @@ impl MqDeadlineQueue {
                 cfg,
                 reads: DirectionQueue::default(),
                 writes: DirectionQueue::default(),
+                seq: 0,
+                active_tags: BTreeSet::new(),
                 last_dir: IoDirection::Read,
                 batching: 0,
                 starved: 0,
@@ -226,7 +243,8 @@ impl MqDeadlineQueue {
     }
 
     /// Enqueue a request at `now_ms`, merging with an adjacent queued request if possible.
-    /// Returns `true` if merged into an existing request, `false` if inserted separately.
+    /// Returns `true` only for a merge. Zero-length requests and duplicate active
+    /// tags are rejected. Use [`Self::try_enqueue`] to distinguish rejection from insertion.
     pub fn enqueue(
         &self,
         tag: u64,
@@ -235,7 +253,28 @@ impl MqDeadlineQueue {
         nr_sectors: u32,
         now_ms: u64,
     ) -> bool {
+        self.try_enqueue(tag, direction, sector, nr_sectors, now_ms)
+            .unwrap_or(false)
+    }
+
+    /// On a merge the original request retains its tag and FIFO position.
+    /// The caller can immediately reuse the incoming tag. Separate insertions
+    /// own their tag until dispatch, even if their LBAs coincide.
+    pub fn try_enqueue(
+        &self,
+        tag: u64,
+        direction: IoDirection,
+        sector: u64,
+        nr_sectors: u32,
+        now_ms: u64,
+    ) -> Result<bool, BlockError> {
+        if nr_sectors == 0 {
+            return Err(BlockError::Invalid);
+        }
         let mut st = self.inner.lock();
+        if st.active_tags.contains(&tag) {
+            return Err(BlockError::Busy);
+        }
         let expire_ms = match direction {
             IoDirection::Read => now_ms.saturating_add(st.cfg.read_expire_ms),
             IoDirection::Write => now_ms.saturating_add(st.cfg.write_expire_ms),
@@ -248,17 +287,20 @@ impl MqDeadlineQueue {
             expire_ms,
         };
         let allow_front = st.cfg.front_merges;
+        let st = &mut *st;
         let q = match direction {
             IoDirection::Read => &mut st.reads,
             IoDirection::Write => &mut st.writes,
         };
         if q.try_merge(req, allow_front) {
             st.merged_count = st.merged_count.saturating_add(1);
-            true
-        } else {
-            q.insert(req);
-            false
+            return Ok(true);
         }
+        // Never wrap a sequence onto a live or stale FIFO key.
+        st.seq = st.seq.checked_add(1).ok_or(BlockError::TooLarge)?;
+        q.insert(req, st.seq);
+        st.active_tags.insert(tag);
+        Ok(false)
     }
 
     /// Select and remove the next request to dispatch to the hardware driver at `now_ms`.
@@ -288,8 +330,7 @@ impl MqDeadlineQueue {
                 };
                 if let Some(r) = req {
                     st.batching += 1;
-                    st.dispatched_count = st.dispatched_count.saturating_add(1);
-                    return Some(r);
+                    return Some(st.record_dispatch(r));
                 }
             }
         }
@@ -339,8 +380,7 @@ impl MqDeadlineQueue {
 
         st.last_dir = chosen_dir;
         st.batching = 1;
-        st.dispatched_count = st.dispatched_count.saturating_add(1);
-        Some(req)
+        Some(st.record_dispatch(req))
     }
 
     /// Snapshot `(pending_reads, pending_writes, merged_count, dispatched_count)`.
@@ -384,6 +424,62 @@ impl MqDeadlineScheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recycled_tag_at_same_lba_does_not_hide_expired_fifo_head() {
+        let q = MqDeadlineQueue::new(MqDeadlineConfig {
+            fifo_batch: 1,
+            ..Default::default()
+        });
+        assert!(!q.enqueue(0, IoDirection::Write, 100, 8, 0));
+        assert!(!q.enqueue(1, IoDirection::Write, 500, 8, 1));
+        assert_eq!(q.dispatch_next(10).unwrap().tag, 0);
+        // The stale (100, first sequence) is still at the FIFO head.
+        assert!(!q.enqueue(0, IoDirection::Write, 100, 8, 4900));
+        assert!(!q.enqueue(2, IoDirection::Read, 50, 8, 4900));
+        assert_eq!(q.dispatch_next(5001).unwrap().tag, 1);
+        assert_eq!(q.dispatch_next(5001).unwrap().tag, 2);
+        assert_eq!(q.dispatch_next(5001).unwrap().tag, 0);
+        assert_eq!(q.stats(), (0, 0, 0, 4));
+    }
+
+    #[test]
+    fn active_tag_and_merge_checks_preserve_queued_requests() {
+        let q = MqDeadlineQueue::new(MqDeadlineConfig::default());
+        assert!(!q.enqueue(0, IoDirection::Read, 10, 0, 0));
+        assert_eq!(q.stats(), (0, 0, 0, 0));
+        assert_eq!(q.try_enqueue(0, IoDirection::Read, 10, 2, 0), Ok(false));
+        assert_eq!(
+            q.try_enqueue(0, IoDirection::Read, 10, 1, 1),
+            Err(BlockError::Busy)
+        );
+        assert_eq!(
+            q.try_enqueue(0, IoDirection::Write, 20, 1, 1),
+            Err(BlockError::Busy)
+        );
+        assert!(!q.enqueue(1, IoDirection::Read, 8, 1, 2));
+        // A front merge must preserve both live requests now starting at 8.
+        assert!(q.enqueue(2, IoDirection::Read, 8, 2, 3));
+        assert_eq!(
+            q.try_enqueue(1, IoDirection::Read, 12, 2, 4),
+            Err(BlockError::Busy)
+        );
+        assert_eq!(q.try_enqueue(2, IoDirection::Read, 50, 2, 4), Ok(false));
+        let merged = q.dispatch_next(501).unwrap();
+        assert_eq!((merged.tag, merged.sector, merged.nr_sectors), (0, 8, 4));
+        assert_eq!(q.dispatch_next(501).unwrap().tag, 2);
+        assert_eq!(q.dispatch_next(501).unwrap().tag, 1);
+        assert_eq!(q.stats(), (0, 0, 1, 3));
+        // A tag dispatched by the batch path can be reused as well.
+        assert_eq!(q.try_enqueue(2, IoDirection::Read, 50, 1, 502), Ok(false));
+        q.inner.lock().seq = u64::MAX;
+        assert_eq!(
+            q.try_enqueue(3, IoDirection::Read, 60, 1, 502),
+            Err(BlockError::TooLarge)
+        );
+        assert_eq!(q.dispatch_next(502).unwrap().tag, 2);
+        assert!(q.dispatch_next(502).is_none());
+    }
 
     #[test]
     fn mq_deadline_merges_sorts_and_prevents_write_starvation() {

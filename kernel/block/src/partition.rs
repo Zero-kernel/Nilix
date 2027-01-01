@@ -266,6 +266,16 @@ fn overlaps_existing(existing: &[PartitionDescriptor], start_lba: u64, sector_co
     })
 }
 
+/// Never parse a partial sector. In particular, the GPT and EBR loops
+/// reuse buffers whose unread suffix still belongs to the previous LBA.
+#[inline]
+fn read_exact_sector(device: &dyn BlockDevice, lba: u64, buf: &mut [u8]) -> Result<(), BlockError> {
+    if device.read_sync(lba, buf)? != buf.len() {
+        return Err(BlockError::Io);
+    }
+    Ok(())
+}
+
 /// Try parsing a GPT partition table from LBA 1 of `device`.
 ///
 /// Returns `Ok(Some(descriptors))` if a valid GPT header and entry array are
@@ -282,7 +292,7 @@ fn try_parse_gpt(
     }
 
     let mut hdr_buf = try_alloc_zeroed_buf(sector_size)?;
-    if let Err(err) = device.read_sync(1, &mut hdr_buf) {
+    if let Err(err) = read_exact_sector(device, 1, &mut hdr_buf) {
         return if strict_io { Err(err) } else { Ok(None) };
     }
 
@@ -361,7 +371,7 @@ fn try_parse_gpt(
         .map_err(|_| BlockError::NoMem)?;
 
     for s in 0..table_sectors {
-        if let Err(err) = device.read_sync(entries_lba + s, &mut sector_buf) {
+        if let Err(err) = read_exact_sector(device, entries_lba + s, &mut sector_buf) {
             return if strict_io { Err(err) } else { Ok(None) };
         }
         let usable = remaining_table_bytes.min(sector_size);
@@ -508,7 +518,7 @@ fn parse_mbr(
             visited[visited_len] = cur_ebr;
             visited_len += 1;
 
-            if let Err(err) = device.read_sync(cur_ebr, &mut ebr_buf) {
+            if let Err(err) = read_exact_sector(device, cur_ebr, &mut ebr_buf) {
                 if strict_io {
                     return Err(err);
                 }
@@ -585,11 +595,11 @@ fn has_gpt_signature_strict(
         return Ok(false);
     }
     let mut buf = try_alloc_zeroed_buf(sector_size)?;
-    device.read_sync(1, &mut buf)?;
+    read_exact_sector(device, 1, &mut buf)?;
     if buf.len() >= GPT_SIGNATURE.len() && buf[..GPT_SIGNATURE.len()] == GPT_SIGNATURE {
         return Ok(true);
     }
-    device.read_sync(total_sectors - 1, &mut buf)?;
+    read_exact_sector(device, total_sectors - 1, &mut buf)?;
     Ok(buf.len() >= GPT_SIGNATURE.len() && buf[..GPT_SIGNATURE.len()] == GPT_SIGNATURE)
 }
 
@@ -620,7 +630,7 @@ fn scan_partitions_inner(
     }
 
     let mut mbr_buf = try_alloc_zeroed_buf(sector_size)?;
-    if let Err(err) = device.read_sync(0, &mut mbr_buf) {
+    if let Err(err) = read_exact_sector(device, 0, &mut mbr_buf) {
         return if strict { Err(err) } else { Ok(Vec::new()) };
     }
 
@@ -677,7 +687,7 @@ pub fn is_unpartitioned_disk_strict(device: &dyn BlockDevice) -> Result<bool, Bl
     }
 
     let mut mbr_buf = try_alloc_zeroed_buf(sector_size)?;
-    device.read_sync(0, &mut mbr_buf)?;
+    read_exact_sector(device, 0, &mut mbr_buf)?;
 
     if has_protective_mbr(&mbr_buf) || mbr_buf[MBR_TABLE_OFFSET..512].iter().any(|&b| b != 0) {
         return Ok(false);
@@ -1427,6 +1437,7 @@ mod tests {
 
     struct MemBlockDevice {
         name: String,
+        short_lba: Mutex<Option<u64>>,
         sector_size: u32,
         data: Mutex<Vec<u8>>,
         read_only: bool,
@@ -1436,6 +1447,7 @@ mod tests {
         fn new(name: &str, sectors: u64) -> Arc<Self> {
             Arc::new(Self {
                 name: String::from(name),
+                short_lba: Mutex::new(None),
                 sector_size: 512,
                 data: Mutex::new(alloc::vec![0u8; (sectors as usize) * 512]),
                 read_only: false,
@@ -1481,8 +1493,13 @@ mod tests {
             if off + buf.len() > data.len() {
                 return Err(BlockError::Invalid);
             }
-            buf.copy_from_slice(&data[off..off + buf.len()]);
-            Ok(buf.len())
+            let n = if *self.short_lba.lock() == Some(sector) {
+                buf.len() / 2
+            } else {
+                buf.len()
+            };
+            buf[..n].copy_from_slice(&data[off..off + n]);
+            Ok(n)
         }
 
         fn write_sync(&self, sector: u64, buf: &[u8]) -> Result<usize, BlockError> {
@@ -1497,6 +1514,19 @@ mod tests {
 
         fn flush(&self) -> Result<(), BlockError> {
             Ok(())
+        }
+    }
+
+    #[test]
+    fn short_sector_reads_cannot_authorize_a_blank_disk_or_rescan() {
+        let dev = MemBlockDevice::new("short", 16);
+        for lba in [0, 1, 15] {
+            *dev.short_lba.lock() = Some(lba);
+            assert_eq!(
+                is_unpartitioned_disk_strict(dev.as_ref()),
+                Err(BlockError::Io)
+            );
+            assert_eq!(scan_partitions_strict(dev.as_ref()), Err(BlockError::Io));
         }
     }
 
@@ -1553,6 +1583,13 @@ mod tests {
         ebr2[462 + 4] = 0x05;
         ebr2[462 + 8..462 + 12].copy_from_slice(&200u32.to_le_bytes()); // self-cycle back to LBA 600
         dev.write_sector_raw(600, &ebr2);
+
+        // A short second EBR leaves the first EBR's signature and entries in
+        // the reused tail. Best-effort discovery must not publish a phantom #6.
+        *dev.short_lba.lock() = Some(600);
+        assert_eq!(scan_partitions_strict(dev.as_ref()), Err(BlockError::Io));
+        assert_eq!(scan_partitions(dev.as_ref()).unwrap().len(), 2);
+        *dev.short_lba.lock() = None;
 
         let parts = scan_partitions(dev.as_ref()).expect("scan mbr");
         assert_eq!(parts.len(), 3);
@@ -1640,6 +1677,12 @@ mod tests {
         hdr[16..20].copy_from_slice(&hdr_crc.to_le_bytes());
         dev.write_sector_raw(1, &hdr);
 
+        for lba in [1, 2] {
+            *dev.short_lba.lock() = Some(lba);
+            assert_eq!(scan_partitions_strict(dev.as_ref()), Err(BlockError::Io));
+            assert!(scan_partitions(dev.as_ref()).unwrap().is_empty());
+        }
+        *dev.short_lba.lock() = None;
         let parts = scan_partitions(dev.as_ref()).expect("scan valid gpt");
         assert_eq!(parts.len(), 2);
         assert_eq!(parts[0].scheme, PartitionScheme::Gpt);

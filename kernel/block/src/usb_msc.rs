@@ -7,7 +7,8 @@
 //! - Probe sequence: `INQUIRY (0x12)`, `TEST UNIT READY (0x00)` with
 //!   `REQUEST SENSE (0x03)` unit-attention clearing, and `READ CAPACITY (10) (0x25)`
 //! - Runtime I/O: chunked `READ (10) (0x28)`, `WRITE (10) (0x2A)`, and
-//!   `SYNCHRONIZE CACHE (10) (0x35)`
+//!   `SYNCHRONIZE CACHE (10) (0x35)` with serialized `REQUEST SENSE`,
+//!   one reset retry, and an offline latch for changed or absent media.
 //! - Fail-closed CSW signature, tag, residue, and status validation with
 //!   Bulk-Only Mass Storage Reset Recovery on phase/protocol errors.
 
@@ -17,8 +18,9 @@ use spin::Mutex;
 use drivers::usb_xhci::{decode_msc_csw, encode_msc_cbw};
 
 use crate::{
-    Bio, BioOp, BlockDevice, BlockError, BlockGeometry, DurabilityGuarantee, BLOCK_DEV_MAJOR,
-    SR_DEV_MAJOR,
+    parse_scsi_sense, Bio, BioOp, BlockDevice, BlockError, BlockGeometry, DurabilityGuarantee,
+    ScsiSenseInfo, BLOCK_DEV_MAJOR, SCSI_ASC_MEDIUM_MAY_HAVE_CHANGED, SCSI_ASC_POWER_ON_OR_RESET,
+    SCSI_SENSE_UNIT_ATTENTION, SR_DEV_MAJOR,
 };
 
 /// USB Mass Storage BOT Command Block Wrapper length (bytes).
@@ -39,6 +41,10 @@ const SCSI_READ_CAPACITY_10: u8 = 0x25;
 const SCSI_READ_10: u8 = 0x28;
 const SCSI_WRITE_10: u8 = 0x2A;
 const SCSI_SYNCHRONIZE_CACHE_10: u8 = 0x35;
+
+/// NOT READY with MEDIUM NOT PRESENT invalidates the cached geometry.
+const SCSI_SENSE_NOT_READY: u8 = 0x02;
+const SCSI_ASC_MEDIUM_NOT_PRESENT: u8 = 0x3A;
 
 /// SCSI INQUIRY peripheral device types supported as block devices.
 const SCSI_PDT_DIRECT_ACCESS: u8 = 0x00;
@@ -94,6 +100,8 @@ struct UsbMscState<T: UsbBulkTransport> {
     transport: T,
     next_tag: u32,
     needs_recovery: bool,
+    // The boot-time geometry and cached extents cannot follow a medium swap.
+    offline: bool,
 }
 
 impl<T: UsbBulkTransport> UsbMscState<T> {
@@ -113,13 +121,56 @@ impl<T: UsbBulkTransport> UsbMscState<T> {
         self.needs_recovery = self.transport.reset_recovery().is_err();
     }
 
+    fn request_sense(&mut self, lun: u8) -> Result<Option<ScsiSenseInfo>, BotError> {
+        let mut sense = [0u8; 18];
+        let cdb = [SCSI_REQUEST_SENSE, 0, 0, 0, sense.len() as u8, 0];
+        let n = self.execute_bot(lun, &cdb, BotDirection::In, Some(&mut sense), None, false)?;
+        Ok(parse_scsi_sense(&sense[..n]))
+    }
+
+    /// Keep CHECK CONDITION, REQUEST SENSE and any retry under the same
+    /// state lock. Another CBW could otherwise consume the pending sense.
+    fn execute_runtime(
+        &mut self,
+        lun: u8,
+        cdb: &[u8],
+        dir: BotDirection,
+        mut data: Option<&mut [u8]>,
+        data_out: Option<&[u8]>,
+    ) -> Result<(), BlockError> {
+        let mut retried = false;
+        loop {
+            match self.execute_bot(lun, cdb, dir, data.as_deref_mut(), data_out, true) {
+                Ok(_) => return Ok(()),
+                Err(BotError::Block(err)) => return Err(err),
+                Err(BotError::CommandFailed) => {}
+            }
+            let sense = match self.request_sense(lun) {
+                Ok(Some(info)) => info,
+                Ok(None) | Err(BotError::CommandFailed) => return Err(BlockError::Io),
+                Err(BotError::Block(err)) => return Err(err),
+            };
+            match (sense.key, sense.asc) {
+                (SCSI_SENSE_UNIT_ATTENTION, Some(SCSI_ASC_POWER_ON_OR_RESET)) if !retried => {
+                    retried = true;
+                }
+                (SCSI_SENSE_UNIT_ATTENTION, Some(SCSI_ASC_MEDIUM_MAY_HAVE_CHANGED))
+                | (SCSI_SENSE_NOT_READY, Some(SCSI_ASC_MEDIUM_NOT_PRESENT)) => {
+                    self.offline = true;
+                    return Err(BlockError::Offline);
+                }
+                _ => return Err(BlockError::Io),
+            }
+        }
+    }
+
     /// Execute one complete BOT CBW -> optional Data -> CSW transaction.
     fn execute_bot(
         &mut self,
         lun: u8,
         cdb: &[u8],
         dir: BotDirection,
-        mut data: Option<&mut [u8]>,
+        data: Option<&mut [u8]>,
         data_out: Option<&[u8]>,
         require_exact_data: bool,
     ) -> Result<usize, BotError> {
@@ -152,7 +203,7 @@ impl<T: UsbBulkTransport> UsbMscState<T> {
         match dir {
             BotDirection::None => {}
             BotDirection::In => {
-                if let Some(buf) = data.as_deref_mut() {
+                if let Some(buf) = data {
                     if !buf.is_empty() {
                         match self.transport.bulk_in(buf) {
                             Ok(n) if n <= buf.len() => {
@@ -175,10 +226,11 @@ impl<T: UsbBulkTransport> UsbMscState<T> {
             }
             BotDirection::Out => {
                 if let Some(src) = data_out {
-                    if !src.is_empty() {
-                        match self.transport.bulk_out(src) {
-                            Ok(n) if n <= src.len() => {
-                                transferred = n;
+                    while transferred < src.len() {
+                        let remaining = &src[transferred..];
+                        match self.transport.bulk_out(remaining) {
+                            Ok(n) if n != 0 && n <= remaining.len() => {
+                                transferred += n;
                             }
                             Err(UsbBulkError::Stalled) => {
                                 // USB BOT §6.7.3: clear Bulk-OUT halt and proceed to read CSW.
@@ -186,6 +238,7 @@ impl<T: UsbBulkTransport> UsbMscState<T> {
                                     self.trigger_reset_recovery();
                                     return Err(BotError::Block(BlockError::Io));
                                 }
+                                break;
                             }
                             _ => {
                                 self.trigger_reset_recovery();
@@ -238,11 +291,8 @@ impl<T: UsbBulkTransport> UsbMscState<T> {
                     return Err(BotError::Block(BlockError::Io));
                 }
                 let expected = transfer_len - residue;
-                if require_exact_data && (residue != 0 || transferred != transfer_len) {
-                    self.trigger_reset_recovery();
-                    return Err(BotError::Block(BlockError::Io));
-                }
-                if transferred < expected {
+                // Even a variable-length response must agree with the CSW.
+                if transferred != expected || (require_exact_data && residue != 0) {
                     self.trigger_reset_recovery();
                     return Err(BotError::Block(BlockError::Io));
                 }
@@ -339,6 +389,7 @@ impl<T: UsbBulkTransport> UsbMscBlockDevice<T> {
             transport,
             next_tag: 1,
             needs_recovery: false,
+            offline: false,
         };
 
         // 1. SCSI INQUIRY (36 bytes) to verify supported peripheral device type.
@@ -367,7 +418,6 @@ impl<T: UsbBulkTransport> UsbMscBlockDevice<T> {
 
         // 2. TEST UNIT READY with REQUEST SENSE retries to clear UNIT ATTENTION.
         let tur_cdb = [SCSI_TEST_UNIT_READY, 0, 0, 0, 0, 0];
-        let sense_cdb = [SCSI_REQUEST_SENSE, 0, 0, 0, 18, 0];
         let mut ready = false;
         for _ in 0..4 {
             match st.execute_bot(lun, &tur_cdb, BotDirection::None, None, None, true) {
@@ -376,17 +426,8 @@ impl<T: UsbBulkTransport> UsbMscBlockDevice<T> {
                     break;
                 }
                 Err(BotError::CommandFailed) => {
-                    let mut sense = [0u8; 18];
-                    match st.execute_bot(
-                        lun,
-                        &sense_cdb,
-                        BotDirection::In,
-                        Some(&mut sense),
-                        None,
-                        false,
-                    ) {
-                        Ok(_) | Err(BotError::CommandFailed) => {}
-                        Err(BotError::Block(err)) => return Err(err),
+                    if let Err(BotError::Block(err)) = st.request_sense(lun) {
+                        return Err(err);
                     }
                 }
                 Err(BotError::Block(err)) => return Err(err),
@@ -427,6 +468,14 @@ impl<T: UsbBulkTransport> UsbMscBlockDevice<T> {
             published: AtomicBool::new(false),
             state: Mutex::new(st),
         })
+    }
+
+    fn lock_online(&self) -> Result<spin::MutexGuard<'_, UsbMscState<T>>, BlockError> {
+        let st = self.state.lock();
+        if st.offline {
+            return Err(BlockError::Offline);
+        }
+        Ok(st)
     }
 
     fn check_range(&self, sector: u64, byte_len: usize) -> Result<u64, BlockError> {
@@ -598,12 +647,12 @@ impl<T: UsbBulkTransport + 'static> BlockDevice for UsbMscBlockDevice<T> {
     }
 
     fn read_sync(&self, sector: u64, buf: &mut [u8]) -> Result<usize, BlockError> {
+        let mut st = self.lock_online()?;
         let total_sectors = self.check_range(sector, buf.len())?;
         if total_sectors == 0 {
             return Ok(0);
         }
         let ss = self.geometry.sector_size() as usize;
-        let mut st = self.state.lock();
         let mut done_sectors = 0u64;
         while done_sectors < total_sectors {
             let chunk_sectors =
@@ -612,24 +661,20 @@ impl<T: UsbBulkTransport + 'static> BlockDevice for UsbMscBlockDevice<T> {
             let byte_off = (done_sectors as usize) * ss;
             let byte_len = (chunk_sectors as usize) * ss;
             let cdb = build_scsi_read10(lba32, chunk_sectors);
-            st.execute_bot(
+            st.execute_runtime(
                 self.lun,
                 &cdb,
                 BotDirection::In,
                 Some(&mut buf[byte_off..byte_off + byte_len]),
                 None,
-                true,
-            )
-            .map_err(|e| match e {
-                BotError::CommandFailed => BlockError::Io,
-                BotError::Block(b) => b,
-            })?;
+            )?;
             done_sectors += chunk_sectors as u64;
         }
         Ok(buf.len())
     }
 
     fn write_sync(&self, sector: u64, buf: &[u8]) -> Result<usize, BlockError> {
+        let mut st = self.lock_online()?;
         if self.read_only {
             return Err(BlockError::ReadOnly);
         }
@@ -638,7 +683,6 @@ impl<T: UsbBulkTransport + 'static> BlockDevice for UsbMscBlockDevice<T> {
             return Ok(0);
         }
         let ss = self.geometry.sector_size() as usize;
-        let mut st = self.state.lock();
         let mut done_sectors = 0u64;
         while done_sectors < total_sectors {
             let chunk_sectors =
@@ -647,35 +691,25 @@ impl<T: UsbBulkTransport + 'static> BlockDevice for UsbMscBlockDevice<T> {
             let byte_off = (done_sectors as usize) * ss;
             let byte_len = (chunk_sectors as usize) * ss;
             let cdb = build_scsi_write10(lba32, chunk_sectors);
-            st.execute_bot(
+            st.execute_runtime(
                 self.lun,
                 &cdb,
                 BotDirection::Out,
                 None,
                 Some(&buf[byte_off..byte_off + byte_len]),
-                true,
-            )
-            .map_err(|e| match e {
-                BotError::CommandFailed => BlockError::Io,
-                BotError::Block(b) => b,
-            })?;
+            )?;
             done_sectors += chunk_sectors as u64;
         }
         Ok(buf.len())
     }
 
     fn flush(&self) -> Result<(), BlockError> {
+        let mut st = self.lock_online()?;
         if self.read_only {
             return Ok(());
         }
-        let mut st = self.state.lock();
         let cdb = build_scsi_sync_cache10();
-        st.execute_bot(self.lun, &cdb, BotDirection::None, None, None, true)
-            .map(|_| ())
-            .map_err(|e| match e {
-                BotError::CommandFailed => BlockError::Io,
-                BotError::Block(b) => b,
-            })
+        st.execute_runtime(self.lun, &cdb, BotDirection::None, None, None)
     }
 
     fn commit_published(&self) {
@@ -716,7 +750,14 @@ mod tests {
         fail_reset: bool,
         cbw_count: usize,
         fault: FaultMode,
-        pending_write: Option<(u32, u16, u32)>,
+        // Byte offset, remaining length and CBW tag for the data-out phase.
+        pending_write: Option<(usize, usize, u32)>,
+        max_out: usize,
+        out_error: Option<UsbBulkError>,
+        out_calls: usize,
+        sense_queue: Vec<(u8, u8)>,
+        sense_count: usize,
+        descriptor_sense: bool,
         in_queue: Vec<Vec<u8>>,
     }
 
@@ -751,6 +792,12 @@ mod tests {
                     cbw_count: 0,
                     fault: FaultMode::None,
                     pending_write: None,
+                    max_out: usize::MAX,
+                    out_error: None,
+                    out_calls: 0,
+                    sense_queue: Vec::new(),
+                    sense_count: 0,
+                    descriptor_sense: false,
                     in_queue: Vec::new(),
                 })),
             }
@@ -761,18 +808,29 @@ mod tests {
         // lint-fallible-fn: INFALLIBLE-OK(hosted unit test mock transport)
         fn bulk_out(&self, data: &[u8]) -> Result<usize, UsbBulkError> {
             let mut st = self.inner.lock();
-            if let Some((lba, cnt, tag)) = st.pending_write.take() {
-                let off = (lba as usize) * (st.sector_size as usize);
-                let len = (cnt as usize) * (st.sector_size as usize);
-                if data.len() != len || off + len > st.storage.len() {
-                    st.in_queue
-                        .push(make_csw(USB_MSC_CSW_SIGNATURE, tag, 0, CSW_STATUS_FAILED));
-                } else {
-                    st.storage[off..off + len].copy_from_slice(data);
-                    st.in_queue
-                        .push(make_csw(USB_MSC_CSW_SIGNATURE, tag, 0, CSW_STATUS_PASSED));
+            if let Some((off, len, tag)) = st.pending_write.take() {
+                st.out_calls += 1;
+                if let Some(err) = st.out_error.take() {
+                    return Err(err);
                 }
-                return Ok(data.len());
+                assert_eq!(data.len(), len);
+                let n = len.min(st.max_out);
+                let failed = !st.sense_queue.is_empty() || off + len > st.storage.len();
+                if !failed {
+                    st.storage[off..off + n].copy_from_slice(&data[..n]);
+                }
+                if n < len {
+                    st.pending_write = Some((off + n, len - n, tag));
+                } else {
+                    let status = if failed {
+                        CSW_STATUS_FAILED
+                    } else {
+                        CSW_STATUS_PASSED
+                    };
+                    st.in_queue
+                        .push(make_csw(USB_MSC_CSW_SIGNATURE, tag, 0, status));
+                }
+                return Ok(n);
             }
 
             assert_eq!(data.len(), USB_MSC_CBW_LEN);
@@ -793,7 +851,7 @@ mod tests {
                         make_csw(USB_MSC_CSW_SIGNATURE, tag ^ 0x55, residue, status)
                     }
                     FaultMode::NonZeroResidue => {
-                        make_csw(USB_MSC_CSW_SIGNATURE, tag, 512, CSW_STATUS_PASSED)
+                        make_csw(USB_MSC_CSW_SIGNATURE, tag, 1, CSW_STATUS_PASSED)
                     }
                     FaultMode::PhaseError => {
                         make_csw(USB_MSC_CSW_SIGNATURE, tag, 0, CSW_STATUS_PHASE_ERROR)
@@ -819,12 +877,22 @@ mod tests {
                     }
                 }
                 SCSI_REQUEST_SENSE => {
-                    let mut sense = vec![0u8; 18];
-                    sense[0] = 0x70;
-                    sense[2] = if st.unit_attention { 0x06 } else { 0x00 };
+                    st.sense_count += 1;
+                    let (key, asc) = st.sense_queue.pop().unwrap_or((0x06, 0x29));
                     st.unit_attention = false;
+                    let sense = if st.descriptor_sense {
+                        vec![0x72, key, asc, 0, 0, 0, 0, 0]
+                    } else {
+                        let mut sense = vec![0u8; 18];
+                        sense[0] = 0x70;
+                        sense[2] = key;
+                        sense[7] = 10;
+                        sense[12] = asc;
+                        sense
+                    };
+                    let residue = 18 - sense.len() as u32;
                     st.in_queue.push(sense);
-                    push_csw(&mut st, 0, CSW_STATUS_PASSED);
+                    push_csw(&mut st, residue, CSW_STATUS_PASSED);
                 }
                 SCSI_READ_CAPACITY_10 => {
                     let total_sectors = (st.storage.len() / st.sector_size as usize) as u32;
@@ -839,18 +907,29 @@ mod tests {
                     let cnt = u16::from_be_bytes([cdb[7], cdb[8]]) as usize;
                     let off = lba * (st.sector_size as usize);
                     let len = cnt * (st.sector_size as usize);
-                    let payload = st.storage[off..off + len].to_vec();
-                    st.in_queue.push(payload);
-                    push_csw(&mut st, 0, CSW_STATUS_PASSED);
+                    if st.sense_queue.is_empty() {
+                        let payload = st.storage[off..off + len].to_vec();
+                        st.in_queue.push(payload);
+                        push_csw(&mut st, 0, CSW_STATUS_PASSED);
+                    } else {
+                        st.in_queue.push(Vec::new());
+                        push_csw(&mut st, len as u32, CSW_STATUS_FAILED);
+                    }
                 }
                 SCSI_WRITE_10 => {
                     let lba = u32::from_be_bytes([cdb[2], cdb[3], cdb[4], cdb[5]]);
                     let cnt = u16::from_be_bytes([cdb[7], cdb[8]]);
-                    st.pending_write = Some((lba, cnt, tag));
+                    let ss = st.sector_size as usize;
+                    st.pending_write = Some((lba as usize * ss, cnt as usize * ss, tag));
                 }
                 SCSI_SYNCHRONIZE_CACHE_10 => {
                     st.sync_count += 1;
-                    push_csw(&mut st, 0, CSW_STATUS_PASSED);
+                    let status = if st.sense_queue.is_empty() {
+                        CSW_STATUS_PASSED
+                    } else {
+                        CSW_STATUS_FAILED
+                    };
+                    push_csw(&mut st, 0, status);
                 }
                 _ => {
                     push_csw(&mut st, 0, CSW_STATUS_FAILED);
@@ -889,6 +968,103 @@ mod tests {
             st.in_queue.clear();
             st.pending_write = None;
             Ok(())
+        }
+    }
+
+    #[test]
+    fn usb_msc_short_out_continues_at_the_unsent_suffix_and_rejects_no_progress() {
+        let transport = MockUsbBotTransport::new(SCSI_PDT_DIRECT_ACCESS, 512, 4, false);
+        let state = transport.inner.clone();
+        let dev = UsbMscBlockDevice::probe(transport, "sdx", 0, false).unwrap();
+        let data = core::array::from_fn::<_, 512, _>(|i| i as u8);
+        state.lock().max_out = 127;
+        assert_eq!(dev.write_sync(1, &data), Ok(512));
+        {
+            let st = state.lock();
+            assert_eq!(st.out_calls, 5);
+            assert_eq!(st.reset_count, 0);
+            assert_eq!(&st.storage[512..1024], &data);
+        }
+        state.lock().max_out = 0;
+        assert_eq!(dev.write_sync(1, &data), Err(BlockError::Io));
+        assert_eq!(state.lock().reset_count, 1);
+        state.lock().out_error = Some(UsbBulkError::Stalled);
+        // No CSW follows the stall in this fixture. Clear the halt then reset.
+        assert_eq!(dev.write_sync(1, &data), Err(BlockError::Io));
+        assert_eq!(state.lock().clear_halt_count, 1);
+        assert_eq!(state.lock().reset_count, 2);
+        state.lock().out_error = Some(UsbBulkError::Other(BlockError::Io));
+        assert_eq!(dev.write_sync(1, &data), Err(BlockError::Io));
+        assert_eq!(state.lock().reset_count, 3);
+    }
+
+    #[test]
+    fn usb_msc_case7_rejects_babble_on_variable_length_inquiry() {
+        let transport = MockUsbBotTransport::new(SCSI_PDT_DIRECT_ACCESS, 512, 4, false);
+        let state = transport.inner.clone();
+        // INQUIRY allows short data, but the CSW claims 35 of the 36 received bytes.
+        state.lock().fault = FaultMode::NonZeroResidue;
+        assert!(matches!(
+            UsbMscBlockDevice::probe(transport, "sdx", 0, false),
+            Err(BlockError::Io)
+        ));
+        assert_eq!(state.lock().reset_count, 1);
+        assert_eq!(state.lock().cbw_count, 1);
+    }
+
+    #[test]
+    fn usb_msc_runtime_reset_attention_retries_each_command_only_once() {
+        let transport = MockUsbBotTransport::new(SCSI_PDT_DIRECT_ACCESS, 512, 4, false);
+        let state = transport.inner.clone();
+        let dev = UsbMscBlockDevice::probe(transport, "sdx", 0, false).unwrap();
+        let data = [0x5a; 512];
+        let mut read = [0; 512];
+        state.lock().sense_queue.push((0x06, 0x29));
+        assert_eq!(dev.write_sync(1, &data), Ok(512));
+        state.lock().descriptor_sense = true;
+        state.lock().sense_queue.push((0x06, 0x29));
+        assert_eq!(dev.read_sync(1, &mut read), Ok(512));
+        assert_eq!(read, data);
+        state.lock().sense_queue.push((0x06, 0x29));
+        assert_eq!(dev.flush(), Ok(()));
+        assert_eq!(state.lock().sync_count, 2);
+        assert_eq!(state.lock().sense_count, 3);
+        state.lock().sense_queue = vec![(0x06, 0x29); 2];
+        assert_eq!(dev.flush(), Err(BlockError::Io));
+        assert_eq!(state.lock().sync_count, 4);
+        assert_eq!(state.lock().sense_count, 5);
+        state.lock().sense_queue.push((0x03, 0x11));
+        assert_eq!(dev.read_sync(0, &mut read), Err(BlockError::Io));
+        assert_eq!(dev.flush(), Ok(()));
+        assert_eq!(state.lock().reset_count, 0);
+    }
+
+    #[test]
+    fn usb_msc_runtime_changed_or_absent_medium_latches_offline() {
+        for (key, asc) in [(0x06, 0x28), (0x02, 0x3a)] {
+            for op in [BioOp::Read, BioOp::Write, BioOp::Flush] {
+                let transport = MockUsbBotTransport::new(SCSI_PDT_DIRECT_ACCESS, 512, 4, false);
+                let state = transport.inner.clone();
+                let dev = UsbMscBlockDevice::probe(transport, "sdx", 0, false).unwrap();
+                state.lock().descriptor_sense = key == 2;
+                state.lock().sense_queue.push((key, asc));
+                let mut sec = [0x11; 512];
+                let err = match op {
+                    BioOp::Read => dev.read_sync(0, &mut sec).map(|_| ()),
+                    BioOp::Write => dev.write_sync(0, &sec).map(|_| ()),
+                    BioOp::Flush => dev.flush(),
+                    BioOp::Discard => unreachable!(),
+                };
+                assert_eq!(err, Err(BlockError::Offline));
+                let cbws = state.lock().cbw_count;
+                assert_eq!(state.lock().sense_count, 1);
+                assert_eq!(dev.read_sync(0, &mut sec), Err(BlockError::Offline));
+                assert_eq!(dev.write_sync(0, &sec), Err(BlockError::Offline));
+                assert_eq!(dev.flush(), Err(BlockError::Offline));
+                assert_eq!(state.lock().cbw_count, cbws);
+                assert_eq!(state.lock().reset_count, 0);
+                assert!(state.lock().storage.iter().all(|&b| b == 0));
+            }
         }
     }
 

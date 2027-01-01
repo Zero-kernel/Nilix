@@ -19,6 +19,11 @@ use iommu::IommuError;
 use mm::dma::{alloc_dma_buffer_for_domain, DmaBuffer, DmaDirection, DomainId};
 
 use crate::pcie::{self, PciBdf};
+#[cfg(test)]
+use crate::SCSI_ASC_MEDIUM_MAY_HAVE_CHANGED;
+use crate::{
+    parse_scsi_sense, ScsiSenseInfo, SCSI_ASC_POWER_ON_OR_RESET, SCSI_SENSE_UNIT_ATTENTION,
+};
 use crate::{
     Bio, BioOp, BlockDevice, BlockError, BlockGeometry, DurabilityGuarantee, MappedMmioWindow,
     ProbedBlockDevice, BLOCK_DEV_MAJOR, SR_DEV_MAJOR,
@@ -111,14 +116,12 @@ const SCSI_CMD_INQUIRY: u8 = 0x12;
 const SCSI_CMD_READ_CAPACITY_10: u8 = 0x25;
 const SCSI_CMD_READ_10: u8 = 0x28;
 
-const AHCI_SECTOR_SIZE: u32 = 512;
 const ATAPI_SECTOR_SIZE: u32 = 2048;
 const AHCI_PAGE_SIZE: usize = 4096;
-/// Bounce buffer size (128 KiB = 256 SATA sectors or 64 ATAPI 2048-byte sectors).
+/// Bounce buffer size (128 KiB = 256 512-byte, 32 4Kn, or 64 ATAPI sectors).
 /// Fits inside a single AHCI PRDT entry (max 4 MiB) and cuts optical/SATA I/O
 /// command overhead by 8x during large offline ISO reads.
 const AHCI_IO_BOUNCE_BYTES: usize = 128 * 1024;
-const AHCI_MAX_SECTORS_PER_CMD: u32 = (AHCI_IO_BOUNCE_BYTES / AHCI_SECTOR_SIZE as usize) as u32;
 const ATAPI_MAX_SECTORS_PER_CMD: u32 = (AHCI_IO_BOUNCE_BYTES / ATAPI_SECTOR_SIZE as usize) as u32;
 
 const MAX_PORTS_PER_HBA: usize = 8;
@@ -215,7 +218,7 @@ impl FisRegH2D {
     }
 }
 
-/// Decode total addressable 512-byte sectors from a 512-byte ATA `IDENTIFY DEVICE` payload.
+/// Decode total addressable logical sectors from a 512-byte ATA `IDENTIFY DEVICE` payload.
 ///
 /// Requires LBA48 support (`word(83) & (1 << 10)`) because the driver issues
 /// 48-bit `READ/WRITE DMA EXT` commands, and rejects drives whose reported
@@ -246,6 +249,43 @@ pub fn parse_ata_identify_sectors(identify_bytes: &[u8]) -> Option<u64> {
     } else {
         Some(lba48)
     }
+}
+
+/// ATA IDENTIFY itself is always 512 bytes. Word 106 distinguishes longer
+/// logical sectors from 512e media with a larger physical sector only.
+fn parse_ata_identify_geometry(identify: &[u8]) -> Result<BlockGeometry, BlockError> {
+    let sectors = parse_ata_identify_sectors(identify).ok_or(BlockError::Invalid)?;
+    let word = |idx: usize| u16::from_le_bytes([identify[2 * idx], identify[2 * idx + 1]]);
+    let flags = word(106);
+    let sector_size = if flags & 0xc000 == 0x4000 && flags & (1 << 12) != 0 {
+        let logical_words = (u32::from(word(118)) << 16) | u32::from(word(117));
+        logical_words
+            .checked_mul(2)
+            .filter(|size| (512..=4096).contains(size) && size.is_power_of_two())
+            .ok_or(BlockError::NotSupported)?
+    } else {
+        512
+    };
+    BlockGeometry::from_logical(sector_size, sectors)
+}
+
+/// Split a range already checked against the disk geometry. FIS LBAs and
+/// counts are in logical sectors, while PRDT and buffer offsets are in bytes.
+fn ata_dma_chunks(
+    geometry: BlockGeometry,
+    command: u8,
+    sector: u64,
+    byte_len: usize,
+) -> impl Iterator<Item = (FisRegH2D, core::ops::Range<usize>)> {
+    let size = geometry.sector_size() as usize;
+    (0..byte_len)
+        .step_by(AHCI_IO_BOUNCE_BYTES)
+        .map(move |start| {
+            let len = (byte_len - start).min(AHCI_IO_BOUNCE_BYTES);
+            let lba = sector + (start / size) as u64;
+            let fis = FisRegH2D::build(command, lba, (len / size) as u16, true);
+            (fis, start..start + len)
+        })
 }
 
 /// Check whether ATA `IDENTIFY DEVICE` advertises `FLUSH CACHE EXT` support
@@ -714,43 +754,6 @@ fn execute_slot0_raw(
     }
 }
 
-/// SCSI Sense Key: UNIT ATTENTION (e.g. power-on reset or medium changed).
-const SCSI_SENSE_UNIT_ATTENTION: u8 = 0x06;
-/// SCSI ASC: POWER ON, RESET, OR BUS DEVICE RESET OCCURRED (safe to retry once).
-const SCSI_ASC_POWER_ON_OR_RESET: u8 = 0x29;
-/// SCSI ASC: NOT READY TO READY CHANGE, MEDIUM MAY HAVE CHANGED (never silently retry).
-#[cfg(test)]
-const SCSI_ASC_MEDIUM_MAY_HAVE_CHANGED: u8 = 0x28;
-
-/// Decoded SCSI sense key and optional Additional Sense Code (ASC).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ScsiSenseInfo {
-    key: u8,
-    asc: Option<u8>,
-}
-
-/// Extract the 4-bit SCSI Sense Key and optional ASC from a `REQUEST SENSE`
-/// response buffer (supports both fixed format `0x70`/`0x71` honoring byte 7
-/// `Additional Sense Length`, and descriptor format `0x72`/`0x73`).
-fn parse_scsi_sense(sense: &[u8]) -> Option<ScsiSenseInfo> {
-    let response_code = *sense.first()? & 0x7F;
-    match response_code {
-        0x70 | 0x71 => {
-            let key = *sense.get(2)? & 0x0F;
-            let additional_len = sense.get(7).copied().unwrap_or(0) as usize;
-            let valid_end = 8usize.saturating_add(additional_len).min(sense.len());
-            let asc = (valid_end > 12).then(|| sense[12]);
-            Some(ScsiSenseInfo { key, asc })
-        }
-        0x72 | 0x73 => {
-            let key = *sense.get(1)? & 0x0F;
-            let asc = sense.get(2).copied();
-            Some(ScsiSenseInfo { key, asc })
-        }
-        _ => None,
-    }
-}
-
 /// Only retry a `UNIT ATTENTION` caused by power-on/reset (`ASC=0x29`), never
 /// media-change (`ASC=0x28`) or unknown ASC so a read never silently mixes
 /// sectors from a newly inserted disc with the previous disc.
@@ -1095,42 +1098,22 @@ impl AhciBlockDevice {
         state.quiesce_or_quarantine(&self.hba, self.port)
     }
 
-    fn check_range(&self, sector: u64, byte_len: usize) -> Result<u64, BlockError> {
-        if byte_len == 0 {
-            return Ok(0);
-        }
-        if byte_len % (AHCI_SECTOR_SIZE as usize) != 0 {
-            return Err(BlockError::Invalid);
-        }
-        let sectors = (byte_len / (AHCI_SECTOR_SIZE as usize)) as u64;
-        let end = sector.checked_add(sectors).ok_or(BlockError::Invalid)?;
-        if end > self.geometry.capacity_sectors() {
-            return Err(BlockError::Invalid);
-        }
-        Ok(sectors)
+    fn check_range(&self, sector: u64, byte_len: usize) -> Result<(), BlockError> {
+        self.geometry.request_start(sector, byte_len).map(|_| ())
     }
 
     fn read_internal(&self, sector: u64, buf: &mut [u8]) -> Result<usize, BlockError> {
-        let total_sectors = self.check_range(sector, buf.len())?;
-        if total_sectors == 0 {
+        if buf.is_empty() {
             return Ok(0);
         }
+        self.check_range(sector, buf.len())?;
         let mut state = self.state.lock();
         if state.offline {
             return Err(BlockError::Offline);
         }
 
-        let mut done_sectors = 0u64;
-        while done_sectors < total_sectors {
-            let chunk_sectors =
-                (total_sectors - done_sectors).min(AHCI_MAX_SECTORS_PER_CMD as u64) as u16;
-            let chunk_bytes = (chunk_sectors as usize) * (AHCI_SECTOR_SIZE as usize);
-            let fis = FisRegH2D::build(
-                ATA_CMD_READ_DMA_EXT,
-                sector + done_sectors,
-                chunk_sectors,
-                true,
-            );
+        for (fis, range) in ata_dma_chunks(self.geometry, ATA_CMD_READ_DMA_EXT, sector, buf.len()) {
+            let chunk_bytes = range.len();
             let cmd_res = {
                 let clb = state.clb_dma.as_ref().ok_or(BlockError::Offline)?;
                 let ctba = state.ctba_dma.as_ref().ok_or(BlockError::Offline)?;
@@ -1171,51 +1154,40 @@ impl AhciBlockDevice {
                 return Err(ret);
             }
             let bounce = state.io_bounce_dma.as_ref().ok_or(BlockError::Offline)?;
-            let byte_off = (done_sectors as usize) * (AHCI_SECTOR_SIZE as usize);
-            // SAFETY: `chunk_bytes <= bounce.size()` and `byte_off + chunk_bytes <= buf.len()`.
+            // SAFETY: `chunk_bytes <= bounce.size()` and `range` covers exactly this chunk.
             unsafe {
                 core::ptr::copy_nonoverlapping(
                     bounce.virt_ptr(),
-                    buf.as_mut_ptr().add(byte_off),
+                    buf[range].as_mut_ptr(),
                     chunk_bytes,
                 );
                 core::ptr::write_bytes(bounce.virt_ptr(), 0, chunk_bytes);
             }
-            done_sectors += chunk_sectors as u64;
         }
         Ok(buf.len())
     }
 
     fn write_internal(&self, sector: u64, buf: &[u8]) -> Result<usize, BlockError> {
-        let total_sectors = self.check_range(sector, buf.len())?;
-        if total_sectors == 0 {
+        if buf.is_empty() {
             return Ok(0);
         }
+        self.check_range(sector, buf.len())?;
         let mut state = self.state.lock();
         if state.offline {
             return Err(BlockError::Offline);
         }
 
-        let mut done_sectors = 0u64;
-        while done_sectors < total_sectors {
-            let chunk_sectors =
-                (total_sectors - done_sectors).min(AHCI_MAX_SECTORS_PER_CMD as u64) as u16;
-            let chunk_bytes = (chunk_sectors as usize) * (AHCI_SECTOR_SIZE as usize);
-            let byte_off = (done_sectors as usize) * (AHCI_SECTOR_SIZE as usize);
-            let fis = FisRegH2D::build(
-                ATA_CMD_WRITE_DMA_EXT,
-                sector + done_sectors,
-                chunk_sectors,
-                true,
-            );
+        for (fis, range) in ata_dma_chunks(self.geometry, ATA_CMD_WRITE_DMA_EXT, sector, buf.len())
+        {
+            let chunk_bytes = range.len();
             let cmd_res = {
                 let clb = state.clb_dma.as_ref().ok_or(BlockError::Offline)?;
                 let ctba = state.ctba_dma.as_ref().ok_or(BlockError::Offline)?;
                 let bounce = state.io_bounce_dma.as_ref().ok_or(BlockError::Offline)?;
-                // SAFETY: `chunk_bytes <= bounce.size()` and `byte_off + chunk_bytes <= buf.len()`.
+                // SAFETY: `chunk_bytes <= bounce.size()` and `range` covers exactly this chunk.
                 unsafe {
                     core::ptr::copy_nonoverlapping(
-                        buf.as_ptr().add(byte_off),
+                        buf[range].as_ptr(),
                         bounce.virt_ptr(),
                         chunk_bytes,
                     );
@@ -1260,7 +1232,6 @@ impl AhciBlockDevice {
                 );
                 return Err(ret);
             }
-            done_sectors += chunk_sectors as u64;
         }
         Ok(buf.len())
     }
@@ -1327,7 +1298,7 @@ impl BlockDevice for AhciBlockDevice {
     }
 
     fn max_sectors_per_bio(&self) -> u32 {
-        AHCI_MAX_SECTORS_PER_CMD
+        AHCI_IO_BOUNCE_BYTES as u32 / self.geometry.sector_size()
     }
 
     fn capacity_sectors(&self) -> u64 {
@@ -2022,9 +1993,8 @@ fn probe_sata_port(
         core::ptr::copy_nonoverlapping(bounce.virt_ptr(), identify_buf.as_mut_ptr(), 512);
         core::ptr::write_bytes(bounce.virt_ptr(), 0, 512);
     }
-    let capacity_sectors = parse_ata_identify_sectors(&identify_buf).ok_or(BlockError::Invalid)?;
+    let geometry = parse_ata_identify_geometry(&identify_buf)?;
     let flush_ext_supported = parse_ata_identify_flush_ext(&identify_buf);
-    let geometry = BlockGeometry::from_logical(AHCI_SECTOR_SIZE, capacity_sectors)?;
     let (model_buf, model_len) = parse_ata_identify_model(&identify_buf);
     let model = core::str::from_utf8(&model_buf[..model_len]).unwrap_or("SATA");
 
@@ -2061,7 +2031,7 @@ fn probe_sata_port(
     }
 
     klog_always!(
-        "      ✓ AHCI {:04x}:{:02x}:{:02x}.{} v{}.{} port {} -> /dev/{} model=\"{}\" sectors={} ({} MiB)",
+        "      ✓ AHCI {:04x}:{:02x}:{:02x}.{} v{}.{} port {} -> /dev/{} model=\"{}\" sectors={} sector_size={} ({} MiB)",
         hba.bdf.segment,
         hba.bdf.bus,
         hba.bdf.device,
@@ -2071,8 +2041,9 @@ fn probe_sata_port(
         port,
         dev_name,
         model,
-        capacity_sectors,
-        (capacity_sectors * AHCI_SECTOR_SIZE as u64) / (1024 * 1024)
+        geometry.capacity_sectors(),
+        geometry.sector_size(),
+        geometry.capacity_bytes() / (1024 * 1024)
     );
 
     Ok(ProbedBlockDevice::new(
@@ -2586,6 +2557,44 @@ pub fn probe_ahci_devices(iommu_required: bool) -> Vec<ProbedBlockDevice> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ahci_identify_logical_sector_sizes_and_4kn_dma_chunks() {
+        let identify = |flags: u16, words: u32| {
+            let mut id = [0u8; 512];
+            id[83 * 2..84 * 2].copy_from_slice(&(1u16 << 10).to_le_bytes());
+            id[100 * 2..104 * 2].copy_from_slice(&256u64.to_le_bytes());
+            id[106 * 2..107 * 2].copy_from_slice(&flags.to_le_bytes());
+            id[117 * 2..119 * 2].copy_from_slice(&words.to_le_bytes());
+            parse_ata_identify_geometry(&id)
+        };
+        for flags in [0, 0x1000, 0x6003, 0x9000, 0xffff] {
+            assert_eq!(identify(flags, 2048).unwrap().sector_size(), 512);
+        }
+        for words in [256, 512, 1024, 2048] {
+            assert_eq!(identify(0x5000, words).unwrap().sector_size(), words * 2);
+        }
+        for words in [0, 128, 768, 4096, 0x1_0800, 0x8000_0800] {
+            assert_eq!(identify(0x5000, words), Err(BlockError::NotSupported));
+        }
+        let geom = identify(0x5000, 2048).unwrap();
+        assert_eq!(geom.capacity_bytes(), 256 * 4096);
+        assert_eq!(geom.request_start(255, 4096), Ok(255 * 4096));
+        assert_eq!(geom.request_start(255, 8192), Err(BlockError::Invalid));
+        assert_eq!(geom.request_start(1, 512), Err(BlockError::Invalid));
+        for cmd in [ATA_CMD_READ_DMA_EXT, ATA_CMD_WRITE_DMA_EXT] {
+            let mut chunks = ata_dma_chunks(geom, cmd, 7, 35 * 4096);
+            assert_eq!(
+                chunks.next(),
+                Some((FisRegH2D::build(cmd, 7, 32, true), 0..32 * 4096))
+            );
+            assert_eq!(
+                chunks.next(),
+                Some((FisRegH2D::build(cmd, 39, 3, true), 32 * 4096..35 * 4096))
+            );
+            assert!(chunks.next().is_none());
+        }
+    }
 
     #[test]
     fn ahci_fis_and_identify_parsing() {

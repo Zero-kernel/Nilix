@@ -53,6 +53,14 @@ const DM_MAX_STACK_DEPTH: usize = 32;
 /// expanded to one full logical sector when `sector_size > 16 KiB` (up to 64 KiB).
 const DM_CRYPT_SCRATCH_TARGET_BYTES: usize = 16 * 1024;
 
+/// Cycle checks and partition claims use exact names. A whole-disk claim
+/// also conflicts with mappings of any of that disk's partitions.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DependencyScope {
+    Exact,
+    DiskTree,
+}
+
 /// Bounded inline visited set for O(V + E) DM DAG traversals without heap
 /// allocation for graphs up to 64 unique devices (spilling fallibly if larger).
 struct PtrVisitedSet {
@@ -2926,7 +2934,12 @@ impl DmDevice {
                 return Ok(true);
             }
             if let Some(child_dm) = target.as_dm_device() {
-                if child_dm.depends_on_visited(forbidden_name, depth + 1, visited)? {
+                if child_dm.depends_on_visited(
+                    forbidden_name,
+                    DependencyScope::Exact,
+                    depth + 1,
+                    visited,
+                )? {
                     return Ok(true);
                 }
             }
@@ -2939,13 +2952,14 @@ impl DmDevice {
     /// Fails closed (`true`) if traversal cannot allocate.
     pub fn depends_on(&self, target_name: &str, depth: usize) -> bool {
         let mut visited = PtrVisitedSet::new();
-        self.depends_on_visited(target_name, depth, &mut visited)
+        self.depends_on_visited(target_name, DependencyScope::Exact, depth, &mut visited)
             .unwrap_or(true)
     }
 
     fn depends_on_visited(
         &self,
         target_name: &str,
+        scope: DependencyScope,
         depth: usize,
         visited: &mut PtrVisitedSet,
     ) -> Result<bool, BlockError> {
@@ -2967,7 +2981,10 @@ impl DmDevice {
                     if let DmTargetKind::Linear { target, .. }
                     | DmTargetKind::Crypt { target, .. } = &entry.kind
                     {
-                        if target.name() == target_name {
+                        if target.name() == target_name
+                            || (scope == DependencyScope::DiskTree
+                                && target.parent_name() == Some(target_name))
+                        {
                             return Ok(true);
                         }
                     }
@@ -2981,7 +2998,7 @@ impl DmDevice {
         }
         for child in &child_dms {
             if let Some(child_dm) = child.as_dm_device() {
-                if child_dm.depends_on_visited(target_name, depth + 1, visited)? {
+                if child_dm.depends_on_visited(target_name, scope, depth + 1, visited)? {
                     return Ok(true);
                 }
             }
@@ -4205,194 +4222,52 @@ impl BlockDevice for DmDevice {
             }
         }
 
-        // Execute BIO outside `state.lock()` via `DmInflightGuard`, releasing
-        // all guards and locks strictly before `bio.complete(result)`.
-        let result = match bio.op {
-            BioOp::Flush => match self.begin_io() {
-                Ok(guard) => guard.table.flush().map(|()| 0),
-                Err(e) => Err(e),
-            },
-            BioOp::Discard => match self.begin_io() {
-                Ok(_) => Err(BlockError::NotSupported),
-                Err(e) => Err(e),
-            },
-            BioOp::Read => match self.begin_io() {
-                Err(e) => Err(e),
-                Ok(guard) => {
-                    let table = &guard.table;
-                    let ssz = table.sector_size as usize;
-                    let precheck = (|| -> Result<(), BlockError> {
-                        if bio.vecs.is_empty() {
-                            return Err(BlockError::Invalid);
-                        }
-                        let mut check_sector = bio.sector;
-                        let mut total_bytes = 0usize;
-                        for v in bio.vecs.as_slice().iter() {
-                            let len = v.len();
-                            if len == 0 || (len % ssz) != 0 {
-                                return Err(BlockError::Invalid);
-                            }
-                            total_bytes =
-                                total_bytes.checked_add(len).ok_or(BlockError::TooLarge)?;
-                            let sectors = (len / ssz) as u64;
-                            let end_sector = check_sector
-                                .checked_add(sectors)
-                                .ok_or(BlockError::Invalid)?;
-                            if end_sector > table.total_sectors {
-                                return Err(BlockError::Invalid);
-                            }
-                            check_sector = end_sector;
-                        }
-                        let _ = total_bytes;
-                        Ok(())
-                    })();
-                    if let Err(e) = precheck {
-                        Err(e)
-                    } else {
-                        let mut cur_sector = bio.sector;
-                        let mut total = 0usize;
-                        let mut err = None;
-                        for vec in bio.vecs.as_mut_slice().iter_mut() {
-                            let len = vec.len();
-                            match table.read_sync(cur_sector, vec.as_mut_slice()) {
-                                Ok(n) if n == len => {
-                                    total = match total.checked_add(n) {
-                                        Some(v) => v,
-                                        None => {
-                                            err = Some(BlockError::TooLarge);
-                                            break;
-                                        }
-                                    };
-                                    cur_sector = match cur_sector.checked_add((len / ssz) as u64) {
-                                        Some(s) => s,
-                                        None => {
-                                            err = Some(BlockError::Invalid);
-                                            break;
-                                        }
-                                    };
-                                }
-                                Ok(_) => {
-                                    err = Some(BlockError::Io);
-                                    break;
-                                }
-                                Err(e) => {
-                                    err = Some(e);
-                                    break;
-                                }
-                            }
-                        }
-                        match err {
-                            Some(e) => Err(e),
-                            None => Ok(total),
-                        }
-                    }
+        // Pin one generation for validation and I/O. Both the in-flight
+        // reference and the write lock must be released before completion.
+        let result = self.begin_io().and_then(|guard| {
+            let table = &guard.table;
+            bio.validate(
+                table.sector_size,
+                self.max_sectors_per_bio(),
+                table.total_sectors,
+            )?;
+            let ssz = table.sector_size as usize;
+            match bio.op {
+                BioOp::Flush => return table.flush().map(|()| 0),
+                BioOp::Discard => return Err(BlockError::NotSupported),
+                BioOp::Write if table.read_only => return Err(BlockError::ReadOnly),
+                BioOp::Read | BioOp::Write => {}
+            }
+
+            // Encrypt all owned write vectors in place before taking rmw_lock
+            // or submitting any data. No additional BlockingIo scratch is needed.
+            let total = bio.total_len();
+            if bio.is_write() && table.range_has_crypt(bio.sector, (total / ssz) as u64)? {
+                let mut sector = bio.sector;
+                for vec in bio.vecs.as_mut_slice() {
+                    table.encrypt_slice_in_place(sector, vec.as_mut_slice())?;
+                    sector += (vec.len() / ssz) as u64;
                 }
-            },
-            BioOp::Write => match self.begin_io() {
-                Err(e) => Err(e),
-                Ok(guard) => {
-                    let table = &guard.table;
-                    let ssz = table.sector_size as usize;
-                    let preflight = (|| -> Result<bool, BlockError> {
-                        if bio.vecs.is_empty() {
-                            return Err(BlockError::Invalid);
-                        }
-                        if table.read_only {
-                            return Err(BlockError::ReadOnly);
-                        }
-                        let mut check_sector = bio.sector;
-                        let mut total_bytes = 0usize;
-                        let mut any_crypt = false;
-                        for v in bio.vecs.as_slice().iter() {
-                            let len = v.len();
-                            if len == 0 || (len % ssz) != 0 {
-                                return Err(BlockError::Invalid);
-                            }
-                            total_bytes =
-                                total_bytes.checked_add(len).ok_or(BlockError::TooLarge)?;
-                            let sectors = (len / ssz) as u64;
-                            let end_sector = check_sector
-                                .checked_add(sectors)
-                                .ok_or(BlockError::Invalid)?;
-                            if end_sector > table.total_sectors {
-                                return Err(BlockError::Invalid);
-                            }
-                            if !any_crypt && table.range_has_crypt(check_sector, sectors)? {
-                                any_crypt = true;
-                            }
-                            check_sector = end_sector;
-                        }
-                        let _ = total_bytes;
-                        Ok(any_crypt)
-                    })();
-                    match preflight {
-                        Err(e) => Err(e),
-                        Ok(any_crypt) => {
-                            // Owned `BioVec` payloads are encrypted IN PLACE completely
-                            // outside `rmw_lock` with ZERO extra `BlockingIo` scratch
-                            // allocation (so 64 KiB BIOs stay strictly within the 128 KiB
-                            // owner budget). Every vector is zeroized before completion.
-                            let mut enc_err = None;
-                            if any_crypt {
-                                let mut cur_sector = bio.sector;
-                                for vec in bio.vecs.as_mut_slice().iter_mut() {
-                                    let len = vec.len();
-                                    if let Err(e) =
-                                        table.encrypt_slice_in_place(cur_sector, vec.as_mut_slice())
-                                    {
-                                        enc_err = Some(e);
-                                        break;
-                                    }
-                                    cur_sector += (len / ssz) as u64;
-                                }
-                            }
-                            let res = if let Some(e) = enc_err {
-                                Err(e)
-                            } else {
-                                let _rmw = self.rmw_lock.lock();
-                                let mut cur_sector = bio.sector;
-                                let mut total = 0usize;
-                                let mut submitted_any = false;
-                                let mut err = None;
-                                for vec in bio.vecs.as_mut_slice().iter_mut() {
-                                    let slice = vec.as_mut_slice();
-                                    let len = slice.len();
-                                    match table.submit_write_in_place(
-                                        cur_sector,
-                                        slice,
-                                        &mut submitted_any,
-                                    ) {
-                                        Ok(n) if n == len => {
-                                            total = match total.checked_add(n) {
-                                                Some(v) => v,
-                                                None => {
-                                                    err = Some(BlockError::TooLarge);
-                                                    break;
-                                                }
-                                            };
-                                            cur_sector += (len / ssz) as u64;
-                                        }
-                                        Ok(_) => {
-                                            err = Some(BlockError::Io);
-                                            break;
-                                        }
-                                        Err(e) => {
-                                            err = Some(e);
-                                            break;
-                                        }
-                                    }
-                                }
-                                match err {
-                                    Some(e) => Err(e),
-                                    None => Ok(total),
-                                }
-                            };
-                            res
-                        }
-                    }
+            }
+
+            let _rmw = bio.is_write().then(|| self.rmw_lock.lock());
+            let mut submitted_any = false;
+            let mut sector = bio.sector;
+            for vec in bio.vecs.as_mut_slice() {
+                let slice = vec.as_mut_slice();
+                let n = if bio.op == BioOp::Read {
+                    table.read_sync(sector, slice)?
+                } else {
+                    table.submit_write_in_place(sector, slice, &mut submitted_any)?
+                };
+                if n != slice.len() {
+                    return Err(BlockError::Io);
                 }
-            },
-        };
+                // Bio::validate checked alignment and the entire sector range.
+                sector += (n / ssz) as u64;
+            }
+            Ok(total)
+        });
         // Zeroize every owned write BIO payload before completion on all paths
         // (including early admission/permission/preflight rejections).
         if bio.op == BioOp::Write {
@@ -4400,8 +4275,9 @@ impl BlockDevice for DmDevice {
                 zeroize_stack(vec.as_mut_slice());
             }
         }
+        let ret = result.map(|_| ());
         bio.complete(result);
-        Ok(())
+        ret
     }
 }
 
@@ -4573,7 +4449,7 @@ impl DmControlRegistry {
     }
 
     /// Return `true` iff any device-mapper active or staged table depends directly
-    /// or transitively on `dev_name` (whole disk or partition). Fails closed
+    /// or transitively on exactly `dev_name` (excluding child partitions). Fails closed
     /// (`true`) on traversal allocation failure.
     pub fn is_device_referenced(&self, dev_name: &str) -> bool {
         self.try_is_device_referenced(dev_name).unwrap_or(true)
@@ -4583,9 +4459,32 @@ impl DmControlRegistry {
     /// `Err(BlockError::NoMem)` during stacked-DM dependency traversal from a
     /// genuine reference so autoclear can schedule an independent OOM retry.
     pub fn try_is_device_referenced(&self, dev_name: &str) -> Result<bool, BlockError> {
+        self.try_is_referenced(dev_name, DependencyScope::Exact)
+    }
+
+    /// Check a whole disk and all its partitions across active and staged
+    /// mappings. Fail closed if the dependency walk cannot allocate.
+    pub fn is_disk_tree_referenced(&self, disk_name: &str) -> bool {
+        self.try_is_disk_tree_referenced(disk_name).unwrap_or(true)
+    }
+
+    /// Fallible disk-tree query for callers which can retry on allocation failure.
+    pub fn try_is_disk_tree_referenced(&self, disk_name: &str) -> Result<bool, BlockError> {
+        self.try_is_referenced(disk_name, DependencyScope::DiskTree)
+    }
+
+    fn try_is_referenced(
+        &self,
+        dev_name: &str,
+        scope: DependencyScope,
+    ) -> Result<bool, BlockError> {
         let mut visited = PtrVisitedSet::new();
         for slot in &self.slots {
-            if !slot.creating && slot.device.depends_on_visited(dev_name, 0, &mut visited)? {
+            if !slot.creating
+                && slot
+                    .device
+                    .depends_on_visited(dev_name, scope, 0, &mut visited)?
+            {
                 return Ok(true);
             }
         }
@@ -5068,6 +4967,135 @@ mod tests {
                 Ok(())
             }
         }
+    }
+
+    #[test]
+    fn disk_tree_query_follows_stacked_active_and_staged_partition_targets() {
+        let _serial = crate::tests::BIO_TEST_LOCK.lock();
+        let disk = MemBlockDev::new("vda", 32);
+        let part = crate::partition::PartitionBlockDevice::try_new(
+            disk,
+            crate::partition::PartitionDescriptor {
+                number: 1,
+                start_lba: 8,
+                sector_count: 8,
+                scheme: crate::partition::PartitionScheme::Mbr,
+                mbr_type: 0x83,
+                gpt_type_guid: [0; 16],
+                gpt_unique_guid: [0; 16],
+            },
+        )
+        .unwrap();
+        let linear = |target: Arc<dyn BlockDevice>| {
+            alloc::vec![DmTableEntry {
+                logical_start: 0,
+                sector_count: 8,
+                kind: DmTargetKind::Linear {
+                    target,
+                    start_sector: 0
+                },
+            }]
+        };
+        // Only the upper layer is registered, so a direct scan cannot find vda1.
+        let lower = DmDevice::try_new("lower", 512, false, linear(Arc::new(part))).unwrap();
+        let mut reg = DmControlRegistry::new();
+        let (_, upper) = reg.create("upper").unwrap();
+        upper
+            .stage_inactive_table(512, false, linear(lower))
+            .unwrap();
+        for active in [false, true] {
+            if active {
+                upper.set_suspended(false).unwrap();
+            }
+            assert_eq!(reg.try_is_disk_tree_referenced("vda"), Ok(true));
+            assert!(!reg.is_disk_tree_referenced("vdb"));
+            assert!(reg.is_device_referenced("vda1"));
+            assert!(!reg.is_device_referenced("vda"));
+            assert!(!reg.is_device_referenced("vda2"));
+        }
+    }
+
+    #[test]
+    fn dm_submit_bio_validates_before_io_and_reports_the_completion_error() {
+        let _serial = crate::tests::BIO_TEST_LOCK.lock();
+        let backing = MemBlockDev::new("bio-disk", 2048);
+        let linear = || {
+            alloc::vec![DmTableEntry {
+                logical_start: 0,
+                sector_count: 2048,
+                kind: DmTargetKind::Linear {
+                    target: backing.clone(),
+                    start_sector: 0
+                },
+            }]
+        };
+        let dm = DmDevice::try_new("bio-dm", 512, false, linear()).unwrap();
+        let payload = |op| {
+            let mut bio = Bio::new(op, 0).unwrap();
+            bio.push_vec(crate::BioVec::from_slice(&[0x5a; 512]).unwrap())
+                .unwrap();
+            bio
+        };
+        let check_error = |device: &DmDevice, bio: Bio, expected| {
+            let completed = Arc::new(Mutex::new(None));
+            let out = completed.clone();
+            let bio = bio.with_completion(alloc::boxed::Box::new(move |result, bio| {
+                if bio.is_write() {
+                    assert!(bio
+                        .vectors()
+                        .iter()
+                        .all(|v| v.as_slice().iter().all(|&b| b == 0)));
+                }
+                *out.lock() = Some(result);
+            }));
+            assert_eq!(device.submit_bio(bio), Err(expected));
+            assert_eq!(*completed.lock(), Some(Err(expected)));
+        };
+        for op in [BioOp::Read, BioOp::Write, BioOp::Flush] {
+            let mut bio = if op == BioOp::Flush {
+                Bio::new(op, 0).unwrap()
+            } else {
+                payload(op)
+            };
+            bio.num_sectors = 1;
+            check_error(&dm, bio, BlockError::Invalid);
+        }
+        check_error(&dm, payload(BioOp::Flush), BlockError::Invalid);
+        let mut discard = payload(BioOp::Discard);
+        discard.num_sectors = 1;
+        check_error(&dm, discard, BlockError::Invalid);
+        check_error(&dm, Bio::new_discard(0, 0).unwrap(), BlockError::Invalid);
+        check_error(
+            &dm,
+            Bio::new_discard(0, u64::from(dm.max_sectors_per_bio()) + 1).unwrap(),
+            BlockError::TooLarge,
+        );
+        check_error(
+            &dm,
+            Bio::new_discard(0, 1).unwrap(),
+            BlockError::NotSupported,
+        );
+        let mut past_end = payload(BioOp::Write);
+        past_end.sector = dm.capacity_sectors() - 1;
+        past_end
+            .push_vec(crate::BioVec::zeroed(512).unwrap())
+            .unwrap();
+        check_error(&dm, past_end, BlockError::Invalid);
+        assert!(backing.data.lock().iter().all(|&b| b == 0));
+
+        let read_only = DmDevice::try_new("bio-ro", 512, true, linear()).unwrap();
+        check_error(&read_only, payload(BioOp::Write), BlockError::ReadOnly);
+        let empty = DmDevice::try_new_empty("bio-empty").unwrap();
+        check_error(&empty, payload(BioOp::Read), BlockError::Offline);
+        dm.set_suspended(true).unwrap();
+        check_error(&dm, payload(BioOp::Write), BlockError::Suspended);
+        dm.set_suspended(false).unwrap();
+        backing.fail_flush.store(true, Ordering::Release);
+        check_error(&dm, Bio::new(BioOp::Flush, 0).unwrap(), BlockError::Io);
+        assert_eq!(
+            dm.submit_bio(Bio::new(BioOp::Flush, 0).unwrap()),
+            Err(BlockError::Io)
+        );
     }
 
     #[test]
