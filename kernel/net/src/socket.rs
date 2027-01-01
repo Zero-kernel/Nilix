@@ -6417,6 +6417,9 @@ pub enum TcpSendOutcome {
     Direct {
         bytes_sent: usize,
         segments: mm::AdmittedVec<WirePacket>,
+        /// Effective per-segment payload MSS (after peer MSS, TCP options such
+        /// as 12-byte RFC 7323 timestamps, and path MTU clamping).
+        mss: u16,
     },
 }
 
@@ -8079,7 +8082,62 @@ impl SocketTable {
 
     /// Pure serialization of a TCP segment without mutating ACK or advertised
     /// receive-window bookkeeping on `tcb` so callers can defer bookkeeping
-    /// until admission succeeds.
+    /// until admission succeeds. When `defer_csum` is true, TCP checksum
+    /// computation is deferred until the egress offload decision (`net-tcp-stack-11`).
+    #[allow(clippy::too_many_arguments)]
+    fn try_serialize_tcb_segment_csum(
+        tcb: &TcpControlBlock,
+        src_ip: Ipv4Addr,
+        dst_ip: Ipv4Addr,
+        src_port: u16,
+        dst_port: u16,
+        seq: u32,
+        ack: u32,
+        flags: u8,
+        window: u16,
+        payload: &[u8],
+        now_ms: u64,
+        defer_csum: bool,
+    ) -> Result<WirePacket, crate::tcp::TcpError> {
+        let compute_checksum = !defer_csum;
+        if tcb.ts_enabled && (flags & TCP_FLAG_RST) == 0 {
+            let opts = [
+                TcpOptionKind::Nop,
+                TcpOptionKind::Nop,
+                TcpOptionKind::Timestamps {
+                    ts_val: tcb.current_ts_val(now_ms),
+                    ts_ecr: tcb.ts_recent,
+                },
+            ];
+            crate::tcp::try_build_tcp_segment_with_options_csum(
+                src_ip,
+                dst_ip,
+                src_port,
+                dst_port,
+                seq,
+                ack,
+                flags,
+                window,
+                &opts,
+                payload,
+                compute_checksum,
+            )
+        } else {
+            crate::tcp::try_build_tcp_segment_admitted_csum(
+                src_ip,
+                dst_ip,
+                src_port,
+                dst_port,
+                seq,
+                ack,
+                flags,
+                window,
+                payload,
+                compute_checksum,
+            )
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn try_serialize_tcb_segment(
         tcb: &TcpControlBlock,
@@ -8094,23 +8152,10 @@ impl SocketTable {
         payload: &[u8],
         now_ms: u64,
     ) -> Result<WirePacket, crate::tcp::TcpError> {
-        if tcb.ts_enabled && (flags & TCP_FLAG_RST) == 0 {
-            let opts = [
-                TcpOptionKind::Nop,
-                TcpOptionKind::Nop,
-                TcpOptionKind::Timestamps {
-                    ts_val: tcb.current_ts_val(now_ms),
-                    ts_ecr: tcb.ts_recent,
-                },
-            ];
-            try_build_tcp_segment_with_options(
-                src_ip, dst_ip, src_port, dst_port, seq, ack, flags, window, &opts, payload,
-            )
-        } else {
-            try_build_tcp_segment_admitted(
-                src_ip, dst_ip, src_port, dst_port, seq, ack, flags, window, payload,
-            )
-        }
+        Self::try_serialize_tcb_segment_csum(
+            tcb, src_ip, dst_ip, src_port, dst_port, seq, ack, flags, window, payload, now_ms,
+            false,
+        )
     }
 
     #[inline]
@@ -14310,6 +14355,7 @@ impl SocketTable {
             TcpSendOutcome::Direct {
                 bytes_sent,
                 segments,
+                ..
             } => Ok((bytes_sent, segments)),
             TcpSendOutcome::PacedEnqueued { .. } => {
                 unreachable!("tcp_send without pacing prep never returns PacedEnqueued")
@@ -14475,6 +14521,14 @@ impl SocketTable {
         let path_mtu = crate::stack::ipv4_tcp_path_mtu(sock.net_ns_id.0, remote_ip);
         let is_offbox_paced_route =
             !is_loopback && crate::stack::is_paced_offbox_v4(sock.net_ns_id.0, remote_ip, 1);
+        // Query TX-checksum offload deferral eligibility BEFORE taking `sock.tcp`
+        // so config/device locks never nest under `sock.tcp` (`net-tcp-stack-11`).
+        // Only defer on the `tcp_send_paced*` syscall path whose segments flow
+        // exclusively through `transmit_tcp_batch_opts` / `drain_paced_tx_queue`.
+        let defer_tcp_csum = paced_ttl.is_some()
+            && is_offbox_paced_route
+            && !payload.is_empty()
+            && crate::stack::can_defer_tcp_tx_checksum_v4(sock.net_ns_id.0, remote_ip);
         let paced_prep_res: Option<(u8, Result<crate::stack::PacedTxPrep, crate::TxError>)> =
             if let Some(ttl) = paced_ttl {
                 if is_offbox_paced_route && !payload.is_empty() {
@@ -14529,6 +14583,7 @@ impl SocketTable {
             return Ok(TcpSendOutcome::Direct {
                 bytes_sent: 0,
                 segments: mm::AdmittedVec::new(HeapClass::SocketObject),
+                mss: 0,
             });
         }
 
@@ -14673,7 +14728,7 @@ impl SocketTable {
                 break;
             }
 
-            let segment = match Self::try_serialize_tcb_segment(
+            let segment = match Self::try_serialize_tcb_segment_csum(
                 &tcp_state.control,
                 local_ip,
                 remote_ip,
@@ -14685,6 +14740,7 @@ impl SocketTable {
                 advertised_wnd,
                 seg_payload,
                 now_ms,
+                defer_tcp_csum,
             ) {
                 Ok(segment) => segment,
                 Err(_) => break,
@@ -14702,7 +14758,13 @@ impl SocketTable {
             }
             let retrans_data =
                 match AdmittedVec::try_copy_from_slice(HeapClass::SocketPayload, seg_payload) {
-                    Ok(data) => data,
+                    Ok(data) => {
+                        #[cfg(test)]
+                        if !seg_payload.is_empty() {
+                            crate::tcp::record_tcp_tx_payload_copy_for_test();
+                        }
+                        data
+                    }
                     Err(_) => break,
                 };
             if let Some((ttl, prep)) = active_paced {
@@ -14837,6 +14899,7 @@ impl SocketTable {
             Ok(TcpSendOutcome::Direct {
                 bytes_sent: offset,
                 segments,
+                mss: mss.min(usize::from(u16::MAX)) as u16,
             })
         }
     }

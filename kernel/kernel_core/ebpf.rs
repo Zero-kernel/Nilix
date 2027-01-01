@@ -7865,6 +7865,7 @@ mod tests {
             out
         }
 
+        let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let owner =
             mm::heap_admission::HeapOwner::try_new_for_uid(44101).expect("cbpf test heap owner");

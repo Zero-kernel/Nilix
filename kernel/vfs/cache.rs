@@ -2625,6 +2625,8 @@ mod tests {
 
     #[test]
     fn dcache_negative_flood_never_evicts_hot_positive_entries() {
+        let _heap_guard = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
         let mut shard = DcacheShard::new();
         let fs_id = 0x1001;
         let parent_ino = 1;
@@ -3145,6 +3147,8 @@ mod tests {
 
     #[test]
     fn dcache_full_positive_working_set_is_preserved_against_negative_probes() {
+        let _heap_guard = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
         let mut shard = DcacheShard::new();
         let fs_id = 0x2002;
         let parent_ino = 7;
@@ -3227,6 +3231,8 @@ mod tests {
 
     #[test]
     fn rcu_dcache_and_icache_meta_seqlock_probe_and_contention_fallback() {
+        let _heap_guard = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
         let mut shard = DcacheShard::new();
         let mirror = RcuDcacheShard::new();
         let fs_id = 0x55aa_1100;
@@ -3357,6 +3363,8 @@ mod tests {
 
     #[test]
     fn dcache_caches_full_name_max_255_bytes_and_rcu_mirror_matches() {
+        let _heap_guard = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
         let mut shard = DcacheShard::new();
         let mirror = RcuDcacheShard::new();
         let fs_id = 0x7777;
