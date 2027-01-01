@@ -2667,6 +2667,15 @@ pub struct VfsFileAttr {
 
 const _: () = assert!(core::mem::size_of::<VfsFileAttr>() == 24);
 
+/// Descriptor references are captured under the caller's FilesTable lock.
+/// VFS resolves numeric namespace IDs and validates pins against a live view.
+pub enum MountQueryTarget {
+    Current,
+    Namespace(alloc::sync::Arc<crate::mount_namespace::MountNamespace>),
+    NamespaceId(u64),
+    File(alloc::sync::Arc<dyn core::any::Any + Send + Sync>),
+}
+
 /// VFS callbacks for New Mount API (`mount_setattr`, `statmount`,
 /// `listmount`, `open_tree`/`fspick`/`move_mount`), `file_getattr`/`file_setattr`,
 /// and `fchroot`.
@@ -2692,8 +2701,8 @@ pub struct VfsModernMountCallbacks {
         Option<alloc::sync::Arc<crate::user_namespace::MountIdmap>>,
         bool,
     ) -> Result<(), SyscallError>,
-    pub listmount: fn(u64, u64, bool, &mut [u64]) -> Result<usize, SyscallError>,
-    pub statmount: fn(u64, u64, &mut [u8]) -> Result<usize, SyscallError>,
+    pub listmount: fn(&MountQueryTarget, u64, u64, bool, &mut [u64]) -> Result<usize, SyscallError>,
+    pub statmount: fn(&MountQueryTarget, u64, u64, &mut [u8]) -> Result<usize, SyscallError>,
     pub file_getattr: fn(i32, Option<&str>, u32) -> Result<VfsFileAttr, SyscallError>,
     pub file_setattr: fn(i32, Option<&str>, u32, &VfsFileAttr) -> Result<(), SyscallError>,
     pub resolve_mount_path:

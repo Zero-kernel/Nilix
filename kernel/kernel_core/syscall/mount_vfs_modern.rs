@@ -1017,88 +1017,83 @@ pub(super) fn sys_mount_setattr(
     Ok(0)
 }
 
-/// Single-copy `MntIdReq` reader on the active CPU (1× `STAC`/`CLAC` when inside a single page).
+/// Read the common prefix once. VER0 ends at param, so its spare word
+/// must be zero and the next eight user bytes must never be consulted.
 #[inline]
-fn read_mnt_id_req_on_cpu(
+pub(super) fn copy_mnt_id_req(
     cpu: usize,
     pid: ProcessId,
     req_ptr: *const u8,
 ) -> Result<MntIdReq, SyscallError> {
-    if req_ptr.is_null() {
-        return Err(SyscallError::EFAULT);
-    }
-    let page_rem = 4096 - ((req_ptr as usize) & 0xfff);
-    let mut raw = [0u8; MNT_ID_REQ_SIZE_VER1];
-    if page_rem >= MNT_ID_REQ_SIZE_VER1 {
-        if crate::usercopy::copy_from_user_safe_on_cpu(cpu, pid, &mut raw, req_ptr).is_err() {
-            // Fall back to exact 24B VER0 read in case page ends after 24B.
-            if crate::usercopy::copy_from_user_safe_on_cpu(
+    let mut raw = [0u8; MNT_ID_REQ_SIZE_VER0];
+    crate::usercopy::copy_from_user_safe_on_cpu(cpu, pid, &mut raw, req_ptr)
+        .map_err(|_| SyscallError::EFAULT)?;
+    let size = u32::from_ne_bytes(raw[0..4].try_into().unwrap());
+    let mnt_ns_fd = u32::from_ne_bytes(raw[4..8].try_into().unwrap());
+    let mnt_ns_id = match size as usize {
+        MNT_ID_REQ_SIZE_VER0 if mnt_ns_fd == 0 => 0,
+        MNT_ID_REQ_SIZE_VER1 => {
+            let mut tail = [0u8; 8];
+            crate::usercopy::copy_from_user_safe_on_cpu(
                 cpu,
                 pid,
-                &mut raw[..MNT_ID_REQ_SIZE_VER0],
-                req_ptr,
+                &mut tail,
+                req_ptr.wrapping_add(MNT_ID_REQ_SIZE_VER0),
             )
-            .is_err()
-            {
-                return Err(SyscallError::EFAULT);
-            }
-            let req_size = u32::from_ne_bytes(raw[0..4].try_into().unwrap()) as usize;
-            if req_size != MNT_ID_REQ_SIZE_VER0 {
-                return Err(if req_size == MNT_ID_REQ_SIZE_VER1 {
-                    SyscallError::EFAULT
-                } else {
-                    SyscallError::EINVAL
-                });
-            }
-            return Ok(MntIdReq {
-                size: req_size as u32,
-                mnt_ns_fd: u32::from_ne_bytes(raw[4..8].try_into().unwrap()),
-                mnt_id: u64::from_ne_bytes(raw[8..16].try_into().unwrap()),
-                param: u64::from_ne_bytes(raw[16..24].try_into().unwrap()),
-                mnt_ns_id: 0,
-            });
+            .map_err(|_| SyscallError::EFAULT)?;
+            u64::from_ne_bytes(tail)
         }
-        let req_size = u32::from_ne_bytes(raw[0..4].try_into().unwrap()) as usize;
-        if req_size != MNT_ID_REQ_SIZE_VER0 && req_size != MNT_ID_REQ_SIZE_VER1 {
-            return Err(SyscallError::EINVAL);
-        }
-        return Ok(MntIdReq {
-            size: req_size as u32,
-            mnt_ns_fd: u32::from_ne_bytes(raw[4..8].try_into().unwrap()),
-            mnt_id: u64::from_ne_bytes(raw[8..16].try_into().unwrap()),
-            param: u64::from_ne_bytes(raw[16..24].try_into().unwrap()),
-            mnt_ns_id: if req_size == MNT_ID_REQ_SIZE_VER1 {
-                u64::from_ne_bytes(raw[24..32].try_into().unwrap())
-            } else {
-                0
-            },
-        });
-    }
-    if crate::usercopy::copy_from_user_safe_on_cpu(cpu, pid, &mut raw[..4], req_ptr).is_err() {
-        return Err(SyscallError::EFAULT);
-    }
-    let req_size = u32::from_ne_bytes(raw[0..4].try_into().unwrap()) as usize;
-    if req_size != MNT_ID_REQ_SIZE_VER0 && req_size != MNT_ID_REQ_SIZE_VER1 {
+        _ => return Err(SyscallError::EINVAL),
+    };
+    if mnt_ns_fd != 0 && mnt_ns_id != 0 {
         return Err(SyscallError::EINVAL);
     }
-    if crate::usercopy::copy_from_user_safe_on_cpu(cpu, pid, &mut raw[..req_size], req_ptr).is_err()
-    {
-        return Err(SyscallError::EFAULT);
-    }
     Ok(MntIdReq {
-        size: req_size as u32,
-        mnt_ns_fd: u32::from_ne_bytes(raw[4..8].try_into().unwrap()),
+        size,
+        mnt_ns_fd,
         mnt_id: u64::from_ne_bytes(raw[8..16].try_into().unwrap()),
         param: u64::from_ne_bytes(raw[16..24].try_into().unwrap()),
-        mnt_ns_id: if req_size == MNT_ID_REQ_SIZE_VER1 {
-            u64::from_ne_bytes(raw[24..32].try_into().unwrap())
-        } else {
-            0
-        },
+        mnt_ns_id,
     })
 }
 
-/// Fast-leaf `statmount(457)` using single-read `on_cpu` usercopy and zero double-zeroing.
+impl MntIdReq {
+    pub(super) fn target(
+        &self,
+        pid: ProcessId,
+        by_fd: bool,
+    ) -> Result<MountQueryTarget, SyscallError> {
+        if by_fd {
+            if self.mnt_id != 0 || self.mnt_ns_id != 0 {
+                return Err(SyscallError::EINVAL);
+            }
+            // In BY_FD mode zero refers to descriptor 0, not the current namespace.
+        } else if self.mnt_ns_id != 0 {
+            return Ok(MountQueryTarget::NamespaceId(self.mnt_ns_id));
+        } else if self.mnt_ns_fd == 0 {
+            return Ok(MountQueryTarget::Current);
+        }
+        crate::process::with_process_ref(pid, |process| {
+            let proc = process.lock();
+            let file = proc
+                .get_fd(self.mnt_ns_fd as i32)
+                .ok_or(SyscallError::EBADF)?;
+            if by_fd {
+                let pin = file.statmount_pin().ok_or(SyscallError::EOPNOTSUPP)?;
+                Ok(MountQueryTarget::File(pin))
+            } else {
+                let ns = file
+                    .as_any()
+                    .downcast_ref::<crate::mount_namespace::MountNamespaceFd>()
+                    .ok_or(SyscallError::EINVAL)?;
+                Ok(MountQueryTarget::Namespace(ns.namespace()))
+            }
+        })
+        .ok_or(SyscallError::ESRCH)?
+    }
+}
+
+/// statmount(457) - retrieve mount metadata for a namespace or pinned descriptor.
 #[inline(never)]
 pub(super) fn sys_statmount_fast_on_cpu(
     cpu: usize,
@@ -1117,39 +1112,33 @@ pub(super) fn sys_statmount_fast_on_cpu(
     if bufsize < STATMOUNT_HDR_SIZE {
         return Err(SyscallError::EINVAL);
     }
-    let req = read_mnt_id_req_on_cpu(cpu, pid, req_ptr)?;
+    let req = copy_mnt_id_req(cpu, pid, req_ptr)?;
+    let target = req.target(pid, flags & STATMOUNT_BY_FD != 0)?;
     let capped = bufsize.min(16 * 1024);
     let cb = get_vfs_modern_mount_callbacks()?;
     if capped <= 1024 {
-        let mut stack_buf = [core::mem::MaybeUninit::<u8>::uninit(); 1024];
-        // SAFETY: `statmount_ns` overwrites `[0..written]` (`0..512` zeroed + strings written)
-        // before returning `written <= capped`; initialize `[0..capped]` safely only for
-        // `capped > 512` tail if needed? `statmount_ns` takes `&mut [u8]` and writes all
-        // `written` bytes cleanly, so zeroing `0..0` is not valid Rust for `&mut [u8]`; use
-        // a 512-byte stack buffer when `capped == 512` to avoid zeroing 1024B unnecessarily.
         if capped == STATMOUNT_HDR_SIZE {
             let mut hdr_buf = [0u8; STATMOUNT_HDR_SIZE];
-            let written = (cb.statmount)(req.mnt_id, req.param, &mut hdr_buf)?;
+            let written = (cb.statmount)(&target, req.mnt_id, req.param, &mut hdr_buf)?;
             crate::usercopy::copy_to_user_safe_on_cpu(cpu, pid, buf, &hdr_buf[..written])
                 .map_err(|_| SyscallError::EFAULT)?;
             return Ok(0);
         }
-        let _ = &mut stack_buf;
         let mut full_buf = [0u8; 1024];
-        let written = (cb.statmount)(req.mnt_id, req.param, &mut full_buf[..capped])?;
+        let written = (cb.statmount)(&target, req.mnt_id, req.param, &mut full_buf[..capped])?;
         crate::usercopy::copy_to_user_safe_on_cpu(cpu, pid, buf, &full_buf[..written])
             .map_err(|_| SyscallError::EFAULT)?;
         return Ok(0);
     }
     let mut kbuf = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, capped)
         .map_err(|_| SyscallError::ENOMEM)?;
-    let written = (cb.statmount)(req.mnt_id, req.param, kbuf.as_mut_slice())?;
+    let written = (cb.statmount)(&target, req.mnt_id, req.param, kbuf.as_mut_slice())?;
     crate::usercopy::copy_to_user_safe_on_cpu(cpu, pid, buf, &kbuf.as_slice()[..written])
         .map_err(|_| SyscallError::EFAULT)?;
     Ok(0)
 }
 
-/// Fast-leaf `listmount(458)` using single-read `on_cpu` usercopy and zero intermediate byte buffer.
+/// listmount(458) - enumerate mount IDs. Flag 1 means reverse order here.
 #[inline(never)]
 pub(super) fn sys_listmount_fast_on_cpu(
     cpu: usize,
@@ -1165,8 +1154,9 @@ pub(super) fn sys_listmount_fast_on_cpu(
     if req_ptr.is_null() || (nr_mnt_ids > 0 && mnt_ids.is_null()) {
         return Err(SyscallError::EFAULT);
     }
-    let req = read_mnt_id_req_on_cpu(cpu, pid, req_ptr)?;
-    if nr_mnt_ids == 0 {
+    let req = copy_mnt_id_req(cpu, pid, req_ptr)?;
+    let target = req.target(pid, false)?;
+    if nr_mnt_ids == 0 && matches!(target, MountQueryTarget::Current) {
         return Ok(0);
     }
     let cap_n = nr_mnt_ids.min(1024);
@@ -1174,6 +1164,7 @@ pub(super) fn sys_listmount_fast_on_cpu(
     if cap_n <= 64 {
         let mut out = [0u64; 64];
         let count = (cb.listmount)(
+            &target,
             req.mnt_id,
             req.param,
             (flags & LISTMOUNT_REVERSE) != 0,
@@ -1194,6 +1185,7 @@ pub(super) fn sys_listmount_fast_on_cpu(
         out.try_push(0).map_err(|_| SyscallError::ENOMEM)?;
     }
     let count = (cb.listmount)(
+        &target,
         req.mnt_id,
         req.param,
         (flags & LISTMOUNT_REVERSE) != 0,
@@ -1210,107 +1202,25 @@ pub(super) fn sys_listmount_fast_on_cpu(
     Ok(count)
 }
 
-/// statmount(457) - retrieve structured metadata about a mount in caller's namespace.
+/// Use the same request decoder and target validation as the fast dispatch.
 pub(super) fn sys_statmount(
     req_ptr: *const u8,
     buf: *mut u8,
     bufsize: usize,
     flags: u32,
 ) -> SyscallResult {
-    if (flags & !STATMOUNT_BY_FD) != 0 {
-        return Err(SyscallError::EINVAL);
-    }
-    if req_ptr.is_null() || buf.is_null() {
-        return Err(SyscallError::EFAULT);
-    }
-    if bufsize < STATMOUNT_HDR_SIZE {
-        return Err(SyscallError::EINVAL);
-    }
-    let mut size_bytes = [0u8; 4];
-    copy_from_user(&mut size_bytes, req_ptr)?;
-    let req_size = u32::from_ne_bytes(size_bytes) as usize;
-    if req_size != MNT_ID_REQ_SIZE_VER0 && req_size != MNT_ID_REQ_SIZE_VER1 {
-        return Err(SyscallError::EINVAL);
-    }
-    let req: MntIdReq = copy_extensible_struct_in(req_ptr, req_size, MNT_ID_REQ_SIZE_VER0)?;
-
-    let capped = bufsize.min(16 * 1024);
-    let cb = get_vfs_modern_mount_callbacks()?;
-    if capped <= 1024 {
-        let mut stack_buf = [0u8; 1024];
-        let written = (cb.statmount)(req.mnt_id, req.param, &mut stack_buf[..capped])?;
-        copy_to_user(buf, &stack_buf[..written])?;
-        return Ok(0);
-    }
-    let mut kbuf = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, capped)
-        .map_err(|_| SyscallError::ENOMEM)?;
-    let written = (cb.statmount)(req.mnt_id, req.param, kbuf.as_mut_slice())?;
-    copy_to_user(buf, &kbuf.as_slice()[..written])?;
-    Ok(0)
+    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    sys_statmount_fast_on_cpu(current_cpu_id(), pid, req_ptr, buf, bufsize, flags)
 }
 
-/// listmount(458) - enumerate mount IDs in the caller's mount namespace.
 pub(super) fn sys_listmount(
     req_ptr: *const u8,
     mnt_ids: *mut u64,
     nr_mnt_ids: usize,
     flags: u32,
 ) -> SyscallResult {
-    if (flags & !LISTMOUNT_REVERSE) != 0 {
-        return Err(SyscallError::EINVAL);
-    }
-    if req_ptr.is_null() || (nr_mnt_ids > 0 && mnt_ids.is_null()) {
-        return Err(SyscallError::EFAULT);
-    }
-    let mut size_bytes = [0u8; 4];
-    copy_from_user(&mut size_bytes, req_ptr)?;
-    let req_size = u32::from_ne_bytes(size_bytes) as usize;
-    if req_size != MNT_ID_REQ_SIZE_VER0 && req_size != MNT_ID_REQ_SIZE_VER1 {
-        return Err(SyscallError::EINVAL);
-    }
-    let req: MntIdReq = copy_extensible_struct_in(req_ptr, req_size, MNT_ID_REQ_SIZE_VER0)?;
-    if nr_mnt_ids == 0 {
-        return Ok(0);
-    }
-    let cap_n = nr_mnt_ids.min(1024);
-    let cb = get_vfs_modern_mount_callbacks()?;
-    if cap_n <= 64 {
-        let mut out = [0u64; 64];
-        let count = (cb.listmount)(
-            req.mnt_id,
-            req.param,
-            (flags & LISTMOUNT_REVERSE) != 0,
-            &mut out[..cap_n],
-        )?;
-        if count > 0 {
-            let mut raw = [0u8; 64 * 8];
-            for (i, &id) in out[..count].iter().enumerate() {
-                raw[i * 8..i * 8 + 8].copy_from_slice(&id.to_ne_bytes());
-            }
-            copy_to_user(mnt_ids as *mut u8, &raw[..count * 8])?;
-        }
-        return Ok(count);
-    }
-    let mut out: mm::AdmittedVec<u64> = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
-    out.try_reserve(cap_n).map_err(|_| SyscallError::ENOMEM)?;
-    for _ in 0..cap_n {
-        out.try_push(0).map_err(|_| SyscallError::ENOMEM)?;
-    }
-    let count = (cb.listmount)(
-        req.mnt_id,
-        req.param,
-        (flags & LISTMOUNT_REVERSE) != 0,
-        out.as_mut_slice(),
-    )?;
-    if count > 0 {
-        let mut raw = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, count * 8)
-            .map_err(|_| SyscallError::ENOMEM)?;
-        for (i, &id) in out.as_slice()[..count].iter().enumerate() {
-            raw.as_mut_slice()[i * 8..i * 8 + 8].copy_from_slice(&id.to_ne_bytes());
-        }
-        copy_to_user(mnt_ids as *mut u8, raw.as_slice())?;
-    }
-    Ok(count)
+    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    sys_listmount_fast_on_cpu(current_cpu_id(), pid, req_ptr, mnt_ids, nr_mnt_ids, flags)
 }
 
 // ============================================================================
@@ -1353,20 +1263,15 @@ pub(super) fn sys_process_madvise(
         return Err(SyscallError::EINVAL);
     }
     let caller_pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let (target_tgid, caller_ctx, caller_mm) =
+    let pfd = super::event_fd::resolve_pidfd(pidfd)?;
+    let (caller_ctx, caller_mm) =
         crate::process::with_process_ref(caller_pid, |process| -> Result<_, SyscallError> {
             let proc = process.lock();
-            let fd_obj = proc.get_fd(pidfd).ok_or(SyscallError::EBADF)?;
-            let pfd = fd_obj
-                .as_any()
-                .downcast_ref::<PidFdFile>()
-                .ok_or(SyscallError::EBADF)?;
-            let lsm_ctx = lsm_process_ctx_from(&proc)?;
-            Ok((pfd.target_tgid, lsm_ctx, alloc::sync::Arc::clone(&proc.mm)))
+            Ok((lsm_process_ctx_from(&proc)?, Arc::clone(&proc.mm)))
         })
         .ok_or(SyscallError::ESRCH)??;
 
-    let target_proc = get_process(target_tgid).ok_or(SyscallError::ESRCH)?;
+    let target_proc = get_process(pfd.target_tgid).ok_or(SyscallError::ESRCH)?;
     let (
         target_ctx,
         target_mm,
@@ -1377,10 +1282,12 @@ pub(super) fn sys_process_madvise(
         target_cap_permitted,
     ) = {
         let tproc = target_proc.lock();
-        if matches!(
-            tproc.state,
-            crate::process::ProcessState::Zombie | crate::process::ProcessState::Terminated
-        ) {
+        if !pfd.matches_target(&tproc)
+            || matches!(
+                tproc.state,
+                crate::process::ProcessState::Zombie | crate::process::ProcessState::Terminated
+            )
+        {
             return Err(SyscallError::ESRCH);
         }
         let tc_arc = tproc.shared_credentials();
@@ -1566,27 +1473,13 @@ pub(super) fn sys_process_mrelease(pidfd: i32, flags: u32) -> SyscallResult {
     if flags != 0 {
         return Err(SyscallError::EINVAL);
     }
-    if pidfd < 0 {
-        return Err(SyscallError::EBADF);
-    }
-    let caller_pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let target_tgid =
-        crate::process::with_process_ref(caller_pid, |process| -> Result<_, SyscallError> {
-            let proc = process.lock();
-            let fd_obj = proc.get_fd(pidfd).ok_or(SyscallError::EBADF)?;
-            let pfd = fd_obj
-                .as_any()
-                .downcast_ref::<PidFdFile>()
-                .ok_or(SyscallError::EBADF)?;
-            Ok(pfd.target_tgid)
-        })
-        .ok_or(SyscallError::ESRCH)??;
-
-    let Some(target_proc) = get_process(target_tgid) else {
-        return Ok(0);
-    };
+    let pfd = super::event_fd::resolve_pidfd(pidfd)?;
+    let target_proc = get_process(pfd.target_tgid).ok_or(SyscallError::ESRCH)?;
     let dying = {
         let tproc = target_proc.lock();
+        if !pfd.matches_target(&tproc) {
+            return Err(SyscallError::ESRCH);
+        }
         matches!(
             tproc.state,
             crate::process::ProcessState::Zombie | crate::process::ProcessState::Terminated

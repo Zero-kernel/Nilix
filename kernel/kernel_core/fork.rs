@@ -1173,7 +1173,10 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
         None
     };
     let pidfd_staged = if clone_config.pidfd_user_ptr != 0 {
-        let child_gen = child_process.lock().generation;
+        let (child_gen, child_group) = {
+            let task = child_process.lock();
+            (task.generation, Arc::downgrade(&task.thread_group))
+        };
         let creds = parent_process.lock().shared_credentials();
         let stage_res: Result<_, ForkError> = (|| {
             let descriptor = crate::process::FileDescriptor::try_prepare(HeapClass::SocketObject)
@@ -1200,13 +1203,11 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
                     _ => ForkError::MemoryAllocationFailed,
                 })?
             };
-            let pfd =
-                crate::event_fd::create_pidfd(child_pid, child_gen, false).map_err(
-                    |e| match e {
-                        crate::syscall::SyscallError::EMFILE => ForkError::FdTableFull,
-                        _ => ForkError::MemoryAllocationFailed,
-                    },
-                )?;
+            let pfd = crate::event_fd::create_pidfd(child_pid, child_gen, child_group, false)
+                .map_err(|e| match e {
+                    crate::syscall::SyscallError::EMFILE => ForkError::FdTableFull,
+                    _ => ForkError::MemoryAllocationFailed,
+                })?;
             Ok((descriptor, fd_res, cap_res, pfd))
         })();
         match stage_res {

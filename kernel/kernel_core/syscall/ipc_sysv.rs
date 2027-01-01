@@ -11,7 +11,7 @@ use crate::ipc_sysv::{
     GETZCNT, IPC_INFO, IPC_RMID, IPC_SET, IPC_STAT, MSG_INFO, MSG_STAT, MSG_STAT_ANY, O_ACCMODE_MQ,
     O_CLOEXEC_MQ, O_CREAT_MQ, O_NONBLOCK_MQ, O_RDONLY_MQ, O_RDWR_MQ, O_WRONLY_MQ, SEM_INFO,
     SEM_MAX_OPS, SEM_STAT, SEM_STAT_ANY, SETALL, SETVAL, SHM_EXEC, SHM_INFO, SHM_LOCK, SHM_RDONLY,
-    SHM_REMAP, SHM_RND, SHM_STAT, SHM_STAT_ANY, SHM_UNLOCK,
+    SHM_REMAP, SHM_RND, SHM_STAT, SHM_STAT_ANY, SHM_UNLOCK, UNMAPPED_IPC_ID,
 };
 
 #[inline]
@@ -81,6 +81,9 @@ fn current_ipc_auth() -> Result<CallerIpcAuth, SyscallError> {
         let creds = creds_arc.try_read().ok_or(SyscallError::EAGAIN)?;
         let lsm_ctx = lsm_process_ctx_from_credentials(&proc, &creds);
         let root_ns = proc.user_ns.is_root();
+        let governs_ipc = proc
+            .user_ns
+            .is_same_or_ancestor_of(proc.ipc_ns.owner_user_ns());
         let (host_ruid, _) = creds.host_real_ids(&proc.user_ns);
         let (host_euid, host_egid) = creds.host_effective_ids(&proc.user_ns);
         Ok(CallerIpcAuth {
@@ -89,12 +92,12 @@ fn current_ipc_auth() -> Result<CallerIpcAuth, SyscallError> {
             ipc_ns_id: proc.ipc_ns.id().raw(),
             ipc_ns: Arc::clone(&proc.ipc_ns),
             ruid: host_ruid.unwrap_or_else(|| proc.user_ns.network_owner_uid()),
-            euid: host_euid.unwrap_or(OVERFLOW_ID),
-            egid: host_egid.unwrap_or(OVERFLOW_ID),
+            euid: host_euid.unwrap_or(UNMAPPED_IPC_ID),
+            egid: host_egid.unwrap_or(UNMAPPED_IPC_ID),
             umask: proc.fs.umask() as u32,
             has_cap_dac_override: root_ns && creds.has_cap(CAP_DAC_OVERRIDE_IPC),
-            has_cap_ipc_owner: root_ns && creds.has_cap(CAP_IPC_OWNER),
-            has_cap_sys_admin: root_ns && creds.has_cap(CAP_SYS_ADMIN_IPC),
+            has_cap_ipc_owner: governs_ipc && creds.has_cap(CAP_IPC_OWNER),
+            has_cap_sys_admin: governs_ipc && creds.has_cap(CAP_SYS_ADMIN_IPC),
             has_cap_sys_resource: root_ns && creds.has_cap(crate::process::CAP_SYS_RESOURCE),
             rlimit_msgqueue: proc
                 .effective_rlimit(crate::process::RLIMIT_MSGQUEUE)
@@ -108,10 +111,24 @@ fn current_ipc_auth() -> Result<CallerIpcAuth, SyscallError> {
 
 #[inline]
 fn map_perm_to_ns(perm: &mut ipc_sysv::IpcPerm, ns: &crate::user_namespace::UserNamespace) {
-    perm.uid = ns.map_uid_to_ns(perm.uid).unwrap_or(OVERFLOW_ID);
-    perm.gid = ns.map_gid_to_ns(perm.gid).unwrap_or(OVERFLOW_ID);
-    perm.cuid = ns.map_uid_to_ns(perm.cuid).unwrap_or(OVERFLOW_ID);
-    perm.cgid = ns.map_gid_to_ns(perm.cgid).unwrap_or(OVERFLOW_ID);
+    let uid = |id| {
+        if id == UNMAPPED_IPC_ID {
+            OVERFLOW_ID
+        } else {
+            ns.map_uid_to_ns(id).unwrap_or(OVERFLOW_ID)
+        }
+    };
+    let gid = |id| {
+        if id == UNMAPPED_IPC_ID {
+            OVERFLOW_ID
+        } else {
+            ns.map_gid_to_ns(id).unwrap_or(OVERFLOW_ID)
+        }
+    };
+    perm.uid = uid(perm.uid);
+    perm.gid = gid(perm.gid);
+    perm.cuid = uid(perm.cuid);
+    perm.cgid = gid(perm.cgid);
 }
 
 #[inline]
@@ -119,6 +136,9 @@ fn map_perm_from_ns(
     perm: &mut ipc_sysv::IpcPerm,
     ns: &crate::user_namespace::UserNamespace,
 ) -> Result<(), SyscallError> {
+    if perm.uid == UNMAPPED_IPC_ID || perm.gid == UNMAPPED_IPC_ID {
+        return Err(SyscallError::EINVAL);
+    }
     perm.uid = ns.map_uid_from_ns(perm.uid).ok_or(SyscallError::EINVAL)?;
     perm.gid = ns.map_gid_from_ns(perm.gid).ok_or(SyscallError::EINVAL)?;
     Ok(())
@@ -630,7 +650,7 @@ pub(super) fn sys_msgrcv(
     let ipc_ctx = lsm::IpcCtx::new(msqid as u64, msgsz);
     lsm::hook_ipc_recv(&auth.lsm_ctx, &ipc_ctx).map_err(lsm_error_to_syscall)?;
 
-    let (mtype, data) = ipc_sysv::msg_recv(
+    let claim = ipc_sysv::claim_msg(
         auth.ipc_ns_id,
         msqid,
         msgsz,
@@ -640,13 +660,29 @@ pub(super) fn sys_msgrcv(
         auth.euid,
         auth.egid,
         auth.has_cap_ipc_owner,
-    )?;
-    copy_to_user_slice(msgp, &mtype.to_ne_bytes())?;
-    if !data.is_empty() {
-        let data_ptr = (msgp as usize).checked_add(8).ok_or(SyscallError::EFAULT)? as *mut u8;
-        copy_to_user_slice(data_ptr, data.as_slice())?;
-    }
-    Ok(data.len())
+        true,
+    )?
+    .expect("blocking receive does not defer");
+    copy_sysv_receive(current_cpu_id(), auth.pid, msgp, claim)
+}
+
+fn copy_sysv_receive(
+    cpu: usize,
+    pid: ProcessId,
+    msgp: *mut u8,
+    claim: ipc_sysv::SysvReceive,
+) -> SyscallResult {
+    let n = claim.bytes().len();
+    let header = claim.mtype.to_ne_bytes();
+    let segs = [
+        (msgp, header.as_slice()),
+        (msgp.wrapping_add(header.len()), claim.bytes()),
+    ];
+    // Preflight both ranges before the first store. A later page fault
+    // still rolls the entire receive back when the claim drops.
+    crate::usercopy::copy_to_user_segs_on_cpu(cpu, pid, &segs).map_err(|_| SyscallError::EFAULT)?;
+    claim.commit();
+    Ok(n)
 }
 
 /// msgctl(71) - System V message queue control operations.
@@ -878,14 +914,27 @@ pub(super) fn sys_mq_timedreceive(
 
     let abs_dl = copy_user_timespec_abs_ns(abs_timeout)?;
     let mq = ipc_sysv::get_mq(mq_id).ok_or(SyscallError::EBADF)?;
-    let (prio, data) = mq.timedreceive(msg_len, nonblock, abs_dl)?;
-    if !data.is_empty() {
-        copy_to_user_slice(msg_ptr, data.as_slice())?;
-    }
-    if !msg_prio.is_null() {
-        copy_to_user_slice(msg_prio as *mut u8, &prio.to_ne_bytes())?;
-    }
-    Ok(data.len())
+    let claim = mq
+        .claim_receive(msg_len, nonblock, abs_dl, true)?
+        .expect("blocking receive does not defer");
+    copy_mq_receive(current_cpu_id(), auth.pid, msg_ptr, msg_prio, claim)
+}
+
+fn copy_mq_receive(
+    cpu: usize,
+    pid: ProcessId,
+    msg_ptr: *mut u8,
+    msg_prio: *mut u32,
+    claim: ipc_sysv::MqReceive<'_>,
+) -> SyscallResult {
+    let n = claim.bytes().len();
+    let prio = claim.prio.to_ne_bytes();
+    let segs = [(msg_ptr, claim.bytes()), (msg_prio.cast(), prio.as_slice())];
+    let count = if msg_prio.is_null() { 1 } else { 2 };
+    crate::usercopy::copy_to_user_segs_on_cpu(cpu, pid, &segs[..count])
+        .map_err(|_| SyscallError::EFAULT)?;
+    claim.commit();
+    Ok(n)
 }
 
 /// mq_notify(244) - register or unregister asynchronous notification on a POSIX message queue.
@@ -1028,12 +1077,9 @@ pub(super) fn sys_msgrcv_fast_on_cpu(
     if msgp.is_null() || msgsz > ipc_sysv::INLINE_IPC_PAYLOAD_CAP {
         return None;
     }
-    let mut out_buf =
-        [core::mem::MaybeUninit::<u8>::uninit(); 8 + ipc_sysv::INLINE_IPC_PAYLOAD_CAP];
-    let res = ipc_sysv::try_msg_recv_nonblock_into(
+    let claim = match ipc_sysv::claim_msg(
         ipc_ns_id,
         msqid,
-        &mut out_buf[8..8 + ipc_sysv::INLINE_IPC_PAYLOAD_CAP],
         msgsz,
         msgtyp,
         msgflg,
@@ -1041,30 +1087,14 @@ pub(super) fn sys_msgrcv_fast_on_cpu(
         euid,
         egid,
         has_cap_ipc_owner,
-    )?;
-    match res {
-        Ok((mtype, copy_len)) => {
-            let mtype_bytes = mtype.to_ne_bytes();
-            // SAFETY: writing 8 initialized bytes to `out_buf[..8]`.
-            // lint-repr-c-copy: allow (8-byte native i64 mtype header into raw byte staging buffer)
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    mtype_bytes.as_ptr(),
-                    out_buf.as_mut_ptr().cast::<u8>(),
-                    8,
-                );
-            }
-            let total = 8 + copy_len;
-            // SAFETY: `out_buf[..total]` is fully initialized (`8` header + `copy_len` payload).
-            // lint-repr-c-copy: allow (raw initialized byte staging buffer)
-            let raw = unsafe { core::slice::from_raw_parts(out_buf.as_ptr().cast::<u8>(), total) };
-            if crate::usercopy::copy_to_user_safe_on_cpu(cpu, pid, msgp, raw).is_err() {
-                return Some(Err(SyscallError::EFAULT));
-            }
-            Some(Ok(copy_len))
-        }
-        Err(e) => Some(Err(e)),
-    }
+        false,
+    )
+    .transpose()?
+    {
+        Ok(claim) => claim,
+        Err(e) => return Some(Err(e)),
+    };
+    Some(copy_sysv_receive(cpu, pid, msgp, claim))
 }
 
 /// Fast-leaf `mq_open(240)` (zero `Process.lock()`, single `AdmittedString`, `MQ_RECYCLE_POOL`).
@@ -1253,7 +1283,8 @@ pub(super) fn sys_mq_timedsend_fast_on_cpu(
     }
 }
 
-/// Fast-leaf `mq_timedreceive(243)` via `files_ptr` (zero `Arc` clone & zero 272B copy).
+/// Fast-leaf `mq_timedreceive(243)`. Pin the queue across copyout, with neither
+/// the file table nor the queue locked during faults or wakeups.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn sys_mq_timedreceive_fast_on_cpu(
@@ -1275,97 +1306,24 @@ pub(super) fn sys_mq_timedreceive_fast_on_cpu(
     if !abs_timeout.is_null() && copy_user_timespec_abs_ns(abs_timeout).is_err() {
         return None;
     }
-    let mut stack = [core::mem::MaybeUninit::<u8>::uninit(); ipc_sysv::INLINE_IPC_PAYLOAD_CAP];
-    enum FastMqRecv {
-        Inline(Result<(u32, usize), SyscallError>),
-        NeedArc(alloc::sync::Arc<ipc_sysv::PosixMq>, bool),
-    }
-    let step = unsafe {
+    let (mq, nonblock) = unsafe {
         crate::process::with_files_ptr_locked(files_ptr, |files| {
             let desc = files.get_fd_direct(mqdes)?;
-            let mq_file = desc.as_any().downcast_ref::<MqFile>()?;
-            if !mq_file.readable {
-                return Some(FastMqRecv::Inline(Err(SyscallError::EBADF)));
+            let file = desc.as_any().downcast_ref::<MqFile>()?;
+            if !file.readable {
+                return None;
             }
-            let mq = mq_file.mq.as_ref()?;
-            let nonblock = mq_file.is_nonblock();
-            if let Some(res) = mq.try_receive_fast_into_in_fd_lock(&mut stack, msg_len, nonblock) {
-                Some(FastMqRecv::Inline(res))
-            } else {
-                Some(FastMqRecv::NeedArc(alloc::sync::Arc::clone(mq), nonblock))
-            }
+            Some((Arc::clone(file.mq.as_ref()?), file.is_nonblock()))
         })
     }?;
-    match step {
-        FastMqRecv::Inline(Ok((prio, n))) => {
-            if n > 0 && !msg_prio.is_null() {
-                // SAFETY: `try_receive_fast_into_in_fd_lock` initialized `stack[..n]`.
-                // lint-repr-c-copy: allow (raw initialized byte staging buffer)
-                let slice = unsafe { core::slice::from_raw_parts(stack.as_ptr().cast::<u8>(), n) };
-                let prio_bytes = prio.to_ne_bytes();
-                let segs: [(*mut u8, &[u8]); 2] =
-                    [(msg_ptr, slice), (msg_prio as *mut u8, &prio_bytes)];
-                if crate::usercopy::copy_to_user_segs_on_cpu(cpu, pid, &segs).is_err() {
-                    return Some(Err(SyscallError::EFAULT));
-                }
-            } else {
-                if n > 0 {
-                    // SAFETY: `try_receive_fast_into_in_fd_lock` initialized `stack[..n]`.
-                    // lint-repr-c-copy: allow (raw initialized byte staging buffer)
-                    let slice =
-                        unsafe { core::slice::from_raw_parts(stack.as_ptr().cast::<u8>(), n) };
-                    if crate::usercopy::copy_to_user_safe_on_cpu(cpu, pid, msg_ptr, slice).is_err()
-                    {
-                        return Some(Err(SyscallError::EFAULT));
-                    }
-                }
-                if !msg_prio.is_null()
-                    && crate::usercopy::copy_to_user_safe_on_cpu(
-                        cpu,
-                        pid,
-                        msg_prio as *mut u8,
-                        &prio.to_ne_bytes(),
-                    )
-                    .is_err()
-                {
-                    return Some(Err(SyscallError::EFAULT));
-                }
-            }
-            Some(Ok(n))
-        }
-        FastMqRecv::Inline(Err(e)) => Some(Err(e)),
-        FastMqRecv::NeedArc(mq, nonblock) => {
-            let res = mq.try_receive_nonblock(msg_len, nonblock)?;
-            match res {
-                Ok((prio, data)) => {
-                    if !data.is_empty()
-                        && crate::usercopy::copy_to_user_safe_on_cpu(
-                            cpu,
-                            pid,
-                            msg_ptr,
-                            data.as_slice(),
-                        )
-                        .is_err()
-                    {
-                        return Some(Err(SyscallError::EFAULT));
-                    }
-                    if !msg_prio.is_null()
-                        && crate::usercopy::copy_to_user_safe_on_cpu(
-                            cpu,
-                            pid,
-                            msg_prio as *mut u8,
-                            &prio.to_ne_bytes(),
-                        )
-                        .is_err()
-                    {
-                        return Some(Err(SyscallError::EFAULT));
-                    }
-                    Some(Ok(data.len()))
-                }
-                Err(e) => Some(Err(e)),
-            }
-        }
-    }
+    let claim = match mq
+        .claim_receive(msg_len, nonblock, None, false)
+        .transpose()?
+    {
+        Ok(claim) => claim,
+        Err(e) => return Some(Err(e)),
+    };
+    Some(copy_mq_receive(cpu, pid, msg_ptr, msg_prio, claim))
 }
 
 /// Fast-leaf `mq_getsetattr(245)` via `files_ptr` (zero `Arc` clone/drop + `on_cpu` usercopy).
@@ -1535,7 +1493,11 @@ pub(super) fn sys_shmctl_fast_on_cpu(
                 Err(SyscallError::EFAULT)
             } else {
                 match ipc_sysv::shm_stat(ipc_ns_id, shmid, euid, egid, has_cap_ipc_owner) {
-                    Ok(ds) => {
+                    Ok(mut ds) => {
+                        map_perm_to_ns(
+                            &mut ds.shm_perm,
+                            &crate::user_namespace::ROOT_USER_NAMESPACE,
+                        );
                         // lint-repr-c-copy: allow (ShmidDs is dense Linux ABI struct)
                         let raw = unsafe {
                             core::slice::from_raw_parts(
@@ -1603,7 +1565,11 @@ pub(super) fn sys_msgctl_fast_on_cpu(
                 Err(SyscallError::EFAULT)
             } else {
                 match ipc_sysv::msg_ctl_stat(ipc_ns_id, msqid, euid, egid, has_cap_ipc_owner) {
-                    Ok(ds) => {
+                    Ok(mut ds) => {
+                        map_perm_to_ns(
+                            &mut ds.msg_perm,
+                            &crate::user_namespace::ROOT_USER_NAMESPACE,
+                        );
                         // lint-repr-c-copy: allow (MsqidDs is dense Linux ABI struct)
                         let raw = unsafe {
                             core::slice::from_raw_parts(

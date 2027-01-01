@@ -6,6 +6,7 @@ use crate::path::{
 use crate::topology::{self, Retirement};
 use core::ops::Deref;
 use core::sync::atomic::{AtomicU64, Ordering};
+use kernel_core::syscall::MountQueryTarget;
 use mm::HeapClass;
 use spin::Mutex;
 
@@ -5471,6 +5472,7 @@ impl Vfs {
         let lock_inherited = ns.crosses_user_ns_from_parent();
         let prepared = NamespaceMountTable::try_new_with_lock(
             ns_id.0,
+            Arc::downgrade(ns),
             parent.as_deref(),
             lock_inherited,
             &retirement,
@@ -31092,6 +31094,88 @@ impl Vfs {
         }
     }
 
+    /// Upgrade a live namespace before checking authority. A table queued
+    /// for retirement is still indexed but can no longer answer queries.
+    fn resolve_mount_query<'a>(
+        &self,
+        context: &OperationContext,
+        target: &'a MountQueryTarget,
+    ) -> Result<(Arc<MountNamespace>, Option<&'a Mount>), FsError> {
+        let (namespace, pin) = match target {
+            MountQueryTarget::Current => return Ok((context.mount_namespace().clone(), None)),
+            MountQueryTarget::Namespace(ns) => (ns.clone(), None),
+            MountQueryTarget::NamespaceId(id) => {
+                let ns = self
+                    .shared_if_init()
+                    .ok_or(FsError::NotFound)?
+                    .mount_tables
+                    .read()
+                    .get(&NamespaceId::new(*id))
+                    .and_then(|table| table.namespace.upgrade())
+                    .ok_or(FsError::NotFound)?;
+                (ns, None)
+            }
+            MountQueryTarget::File(opaque) => {
+                let mount = opaque.downcast_ref::<Mount>().ok_or(FsError::OpNotSupp)?;
+                if mount.is_detached() {
+                    return Err(FsError::OpNotSupp);
+                }
+                let ns = mount
+                    .owner_table()
+                    .and_then(|table| table.namespace.upgrade())
+                    .ok_or(FsError::NotFound)?;
+                (ns, Some(mount))
+            }
+        };
+        // Explicit namespace selection and a file from a foreign namespace
+        // require CAP_SYS_ADMIN in the user namespace that owns the target.
+        if (pin.is_none() || !Arc::ptr_eq(&namespace, context.mount_namespace()))
+            && !(context.has_cap_sys_admin
+                && context
+                    .user_namespace()
+                    .is_same_or_ancestor_of(namespace.owner_user_ns()))
+        {
+            return Err(FsError::NotPermitted);
+        }
+        Ok((namespace, pin))
+    }
+
+    fn mount_query_root(
+        context: &OperationContext,
+        namespace: &Arc<MountNamespace>,
+        view: &MountView,
+    ) -> Result<(ResolvedPath, bool), FsError> {
+        if !Arc::ptr_eq(namespace, context.mount_namespace()) {
+            // The caller's root handle belongs to another view. Only a
+            // namespace administrator can reach this branch.
+            return Ok((view.root_path()?, false));
+        }
+        let root = path::handle_path(&context.fs.root, view)?;
+        let filter = Self::should_filter_mounts_for_chroot(context, view, &root);
+        Ok((root, filter))
+    }
+
+    pub(crate) fn listmount_query(
+        &self,
+        target: &MountQueryTarget,
+        mnt_id: u64,
+        last_mnt_id: u64,
+        reverse: bool,
+        out: &mut [u64],
+    ) -> Result<usize, FsError> {
+        if matches!(target, MountQueryTarget::Current) {
+            return self.listmount_ns(mnt_id, last_mnt_id, reverse, out);
+        }
+        self.listmount_query_with_context(
+            &OperationContext::current()?,
+            target,
+            mnt_id,
+            last_mnt_id,
+            reverse,
+            out,
+        )
+    }
+
     /// `listmount(458)` - enumerate mount IDs in caller's mount namespace.
     pub fn listmount_ns(
         &self,
@@ -31173,16 +31257,38 @@ impl Vfs {
         reverse: bool,
         out: &mut [u64],
     ) -> Result<usize, FsError> {
+        self.listmount_query_with_context(
+            context,
+            &MountQueryTarget::Current,
+            mnt_id,
+            last_mnt_id,
+            reverse,
+            out,
+        )
+    }
+
+    fn listmount_query_with_context(
+        &self,
+        context: &OperationContext,
+        target: &MountQueryTarget,
+        mnt_id: u64,
+        last_mnt_id: u64,
+        reverse: bool,
+        out: &mut [u64],
+    ) -> Result<usize, FsError> {
         const LSMT_ROOT: u64 = u64::MAX;
 
-        let table = self.ensure_namespace_table(context.mount_namespace())?;
+        let (namespace, pin) = self.resolve_mount_query(context, target)?;
+        if pin.is_some() {
+            return Err(FsError::Invalid);
+        }
+        let table = self.ensure_namespace_table(&namespace)?;
         let mut locks = path::ViewLock::new_releasable(&table);
         context.revalidate()?;
 
         let (root_path, filter_chroot, target_parent, target_mount) = {
             let view = locks.view();
-            let root_path = path::handle_path(&context.fs.root, view)?;
-            let filter_chroot = Self::should_filter_mounts_for_chroot(context, view, &root_path);
+            let (root_path, filter_chroot) = Self::mount_query_root(context, &namespace, view)?;
             let (target_parent, target_mount) = if mnt_id == LSMT_ROOT {
                 let root_id = if filter_chroot {
                     root_path.mount.id
@@ -31491,6 +31597,20 @@ impl Vfs {
         Ok(total_size)
     }
 
+    pub(crate) fn statmount_query(
+        &self,
+        target: &MountQueryTarget,
+        mnt_id: u64,
+        req_mask: u64,
+        out: &mut [u8],
+    ) -> Result<usize, SyscallError> {
+        if matches!(target, MountQueryTarget::Current) {
+            return self.statmount_ns(mnt_id, req_mask, out);
+        }
+        let context = OperationContext::current().map_err(crate::manager::fs_error_to_syscall)?;
+        self.statmount_query_with_context(&context, target, mnt_id, req_mask, out)
+    }
+
     /// `statmount(457)` - populate Linux 512-byte `struct statmount` header
     /// plus trailing NUL-terminated string buffer for `mnt_id` in caller's namespace.
     pub fn statmount_ns(
@@ -31539,6 +31659,23 @@ impl Vfs {
         req_mask: u64,
         out: &mut [u8],
     ) -> Result<usize, kernel_core::syscall::SyscallError> {
+        self.statmount_query_with_context(
+            context,
+            &MountQueryTarget::Current,
+            mnt_id,
+            req_mask,
+            out,
+        )
+    }
+
+    fn statmount_query_with_context(
+        &self,
+        context: &OperationContext,
+        target: &MountQueryTarget,
+        mnt_id: u64,
+        req_mask: u64,
+        out: &mut [u8],
+    ) -> Result<usize, SyscallError> {
         use kernel_core::syscall::SyscallError;
         const STATMOUNT_HDR_SIZE: usize = 512;
         const STATMOUNT_SB_BASIC: u64 = 0x0000_0001;
@@ -31561,8 +31698,11 @@ impl Vfs {
         if out.len() < STATMOUNT_HDR_SIZE {
             return Err(SyscallError::EINVAL);
         }
+        let (namespace, pin) = self
+            .resolve_mount_query(context, target)
+            .map_err(crate::manager::fs_error_to_syscall)?;
         let table = self
-            .ensure_namespace_table(context.mount_namespace())
+            .ensure_namespace_table(&namespace)
             .map_err(crate::manager::fs_error_to_syscall)?;
         let mut locks = path::ViewLock::new_releasable(&table);
         context
@@ -31571,10 +31711,11 @@ impl Vfs {
 
         let (mount, root_path, view_epoch, filter_chroot) = {
             let view = locks.view();
-            let root_path = path::handle_path(&context.fs.root, view)
+            let (root_path, filter_chroot) = Self::mount_query_root(context, &namespace, view)
                 .map_err(crate::manager::fs_error_to_syscall)?;
-            let filter_chroot = Self::should_filter_mounts_for_chroot(context, view, &root_path);
-            let resolved_id = if mnt_id == u64::MAX {
+            let resolved_id = if let Some(pinned) = pin {
+                pinned.id
+            } else if mnt_id == u64::MAX {
                 if filter_chroot {
                     root_path.mount.id
                 } else {
@@ -31588,6 +31729,11 @@ impl Vfs {
                 .get(&resolved_id)
                 .ok_or(SyscallError::ENOENT)?
                 .clone();
+            // Cloned namespaces reuse IDs. A move may rebuild the placement,
+            // but only the same live MountState can satisfy a descriptor pin.
+            if pin.is_some_and(|pinned| !Arc::ptr_eq(&pinned.state, &mount.state)) {
+                return Err(SyscallError::ENOENT);
+            }
             (mount, root_path, view.epoch, filter_chroot)
         };
         if filter_chroot
@@ -31688,7 +31834,7 @@ impl Vfs {
             got_mask |= STATMOUNT_MNT_POINT;
         }
         if (req_mask & STATMOUNT_MNT_NS_ID) != 0 {
-            let ns_id = context.mount_namespace().id().raw();
+            let ns_id = namespace.id().raw();
             out[112..120].copy_from_slice(&ns_id.to_ne_bytes());
             got_mask |= STATMOUNT_MNT_NS_ID;
         }
@@ -52792,6 +52938,7 @@ mod tests {
                 .expect("ensure root ns table");
             let cloned_table = path::NamespaceMountTable::try_new_with_lock(
                 99464,
+                alloc::sync::Weak::new(),
                 Some(&orig_table),
                 false,
                 &retirement,
@@ -73606,3 +73753,7 @@ mod devpts_newinstance_regression_tests;
 #[cfg(test)]
 #[path = "regression_tests/audit_464_vfs_core.rs"]
 mod audit_464_vfs_core_regression_tests;
+
+#[cfg(test)]
+#[path = "regression_tests/issue_906_mount.rs"]
+mod issue_906_mount;

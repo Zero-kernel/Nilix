@@ -3266,6 +3266,9 @@ impl MountView {
 }
 
 pub(crate) struct NamespaceMountTable {
+    /// Tables can outlive their namespace during deferred retirement. Queries
+    /// must acquire a live namespace before inspecting its owner or view.
+    pub(crate) namespace: Weak<kernel_core::MountNamespace>,
     pub view: RwLock<MountView>,
     ns_id: u64,
     rcu_epoch: AtomicU64,
@@ -3331,11 +3334,12 @@ impl NamespaceMountTable {
         parent: Option<&Self>,
         retirement: &Arc<Retirement<Mount>>,
     ) -> Result<Arc<Self>, FsError> {
-        Self::try_new_with_lock(ns_id, parent, false, retirement)
+        Self::try_new_with_lock(ns_id, Weak::new(), parent, false, retirement)
     }
 
     pub fn try_new_with_lock(
         ns_id: u64,
+        namespace: Weak<kernel_core::MountNamespace>,
         parent: Option<&Self>,
         lock_inherited: bool,
         retirement: &Arc<Retirement<Mount>>,
@@ -3502,6 +3506,7 @@ impl NamespaceMountTable {
         };
         let init_has_transitions = !view.transitions.is_empty();
         let table = Arc::try_new(Self {
+            namespace,
             view: RwLock::new(view),
             ns_id,
             rcu_epoch: AtomicU64::new(init_epoch),

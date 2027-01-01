@@ -908,6 +908,13 @@ pub trait FileOps: Send + Sync {
         Ok(())
     }
 
+    /// Pin the mount for STATMOUNT_BY_FD while holding the descriptor table.
+    /// Only VFS-backed descriptors have a mount. Implementations may only
+    /// clone the existing pin here, without entering VFS or taking locks.
+    fn statmount_pin(&self) -> Option<Arc<dyn Any + Send + Sync>> {
+        None
+    }
+
     /// Fallibly clone this file descriptor (used by fork/dup).
     ///
     /// An infallible clone API could abort the kernel when descriptor storage
@@ -15978,13 +15985,9 @@ impl Process {
         self.files.lock().cloexec_fds.contains(&fd)
     }
 
-    /// `close_range(2)` `CLOSE_RANGE_UNSHARE`: if this task shares its `FilesTable`
-    /// with siblings (`owners > 1`), clone all open non-reserved descriptors
-    /// outside `exclude_range` into a fresh private `FilesTable`, charge the
-    /// cgroup FD budget, bump capability refcounts, and return the previous
-    /// `close_range(2)` `CLOSE_RANGE_UNSHARE`: if `self.files` is currently shared
-    /// with siblings (`owners > 1`), clone all open non-reserved descriptors
-    /// outside `exclude_range` into a fresh private `FilesTable`.
+    /// Split a shared FilesTable for unshare(CLONE_FILES) or CLOSE_RANGE_UNSHARE.
+    /// Copy non-reserved descriptors outside the excluded range, charging
+    /// the cgroup FD budget and incrementing capability refcounts.
     ///
     /// Returns `Ok(Some(old_arc))` so the caller drops `old_arc` outside `Process`
     /// lock, or `Err((err, rollback_fds, extra_drop))` so any partially cloned
@@ -16138,6 +16141,8 @@ impl Process {
         }
 
         let old_arc = core::mem::replace(&mut self.files, new_table);
+        // A cached FilesTable pointer must not survive this replacement.
+        self.bump_task_slow_event_seq();
         Ok(Some(old_arc))
     }
 

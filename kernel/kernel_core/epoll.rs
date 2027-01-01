@@ -5915,13 +5915,18 @@ mod tests {
             1,
         )
         .expect("create target pcb");
-        let target_gen = target_pcb.lock().generation;
+        let (target_gen, target_group) = {
+            let task = target_pcb.lock();
+            (task.generation, Arc::downgrade(&task.thread_group))
+        };
         crate::process::insert_process_for_test(target_pid, Arc::clone(&target_pcb));
 
         let pfd_a =
-            crate::event_fd::create_pidfd(target_pid, target_gen, false).expect("create pidfd A");
+            crate::event_fd::create_pidfd(target_pid, target_gen, target_group.clone(), false)
+                .expect("create pidfd A");
         let pfd_b =
-            crate::event_fd::create_pidfd(target_pid, target_gen, false).expect("create pidfd B");
+            crate::event_fd::create_pidfd(target_pid, target_gen, target_group.clone(), false)
+                .expect("create pidfd B");
         let ep = create_epoll_instance().expect("create epoll");
 
         epoll_ctl_add(
@@ -5968,9 +5973,11 @@ mod tests {
         // the matching pidfd_id), and `try_pin_pidfd` must defer final detach
         // across a concurrent close until the pin drops.
         let pfd_c =
-            crate::event_fd::create_pidfd(target_pid, target_gen, false).expect("create pidfd C");
+            crate::event_fd::create_pidfd(target_pid, target_gen, target_group.clone(), false)
+                .expect("create pidfd C");
         let pfd_d =
-            crate::event_fd::create_pidfd(target_pid, target_gen, false).expect("create pidfd D");
+            crate::event_fd::create_pidfd(target_pid, target_gen, target_group.clone(), false)
+                .expect("create pidfd D");
         epoll_ctl_add(
             &ep,
             10,
