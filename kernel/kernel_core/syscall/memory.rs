@@ -4360,11 +4360,113 @@ pub fn try_demand_grow_user_stack_outcome(
     }
 }
 
+/// Check the entire proposed top-down prefix under MmState, for both the
+/// process-context preflight and the nonblocking fault path.
+fn validate_stack_growth(
+    mm: &crate::process::MmState,
+    new_floor: usize,
+    rlim_cur: u64,
+) -> Result<(), SyscallError> {
+    let old_floor = mm.stack_floor_committed;
+    if new_floor & (PAGE_SIZE - 1) != 0
+        || new_floor >= old_floor
+        || old_floor > crate::elf_loader::user_stack_mapped_floor() as usize
+    {
+        return Err(SyscallError::EINVAL);
+    }
+    if new_floor < crate::elf_loader::stack_grow_floor_from(mm.stack_top, rlim_cur) {
+        return Err(SyscallError::ENOMEM);
+    }
+    if mm.fork_in_progress || mm.stack_grow_in_progress {
+        return Err(SyscallError::EAGAIN);
+    }
+    if mm.has_vma_overlap(new_floor, old_floor) || mm.has_elf_segment_overlap(new_floor, old_floor)
+    {
+        return Err(SyscallError::EINVAL);
+    }
+    Ok(())
+}
+
+#[test]
+fn usercopy_stack_growth_checks_randomized_limit_reservations_and_overlaps() {
+    let mut mm = crate::process::MmState::new(0);
+    let (_, usable, eager, _) = crate::elf_loader::user_stack_layout();
+    mm.stack_top -= PAGE_SIZE * 2;
+    let old = eager - PAGE_SIZE * 2;
+    let page = old - PAGE_SIZE;
+    let limit = (mm.stack_top - page) as u64;
+    assert_eq!(
+        validate_stack_growth(&mm, page, limit),
+        Err(SyscallError::EINVAL)
+    );
+    mm.stack_floor_committed = old;
+    assert_eq!(validate_stack_growth(&mm, page, limit), Ok(()));
+    assert_eq!(
+        validate_stack_growth(&mm, page, limit - 1),
+        Err(SyscallError::ENOMEM)
+    );
+    assert_eq!(
+        validate_stack_growth(&mm, old, u64::MAX),
+        Err(SyscallError::EINVAL)
+    );
+    assert_eq!(
+        validate_stack_growth(&mm, usable - PAGE_SIZE, u64::MAX),
+        Err(SyscallError::ENOMEM)
+    );
+    mm.fork_in_progress = true;
+    assert_eq!(
+        validate_stack_growth(&mm, page, limit),
+        Err(SyscallError::EAGAIN)
+    );
+    mm.fork_in_progress = false;
+    mm.mmap_regions
+        .try_insert(page, MmapEntry::prot_none(PAGE_SIZE))
+        .unwrap();
+    assert_eq!(
+        validate_stack_growth(&mm, page, limit),
+        Err(SyscallError::EINVAL)
+    );
+    mm.mmap_regions.remove(&page);
+    mm.elf_segments = Some(Arc::new(alloc::vec![(page, old)]));
+    assert_eq!(
+        validate_stack_growth(&mm, page, limit),
+        Err(SyscallError::EINVAL)
+    );
+}
+
 fn try_demand_grow_user_stack_inner(
     pid: crate::process::ProcessId,
     fault_addr: usize,
 ) -> Result<(), (SyscallError, bool)> {
-    use crate::elf_loader::user_stack_layout;
+    match crate::process::try_with_process_ref_irq(pid, |arc| {
+        let proc = arc.try_lock().ok_or((SyscallError::EAGAIN, false))?;
+        if current_pid() != Some(pid)
+            || proc.pid != pid
+            || !crate::fork::owns_active_user_root(&proc)
+        {
+            return Err((SyscallError::EINVAL, false));
+        }
+        let (_, usable_base, eager_floor, _) = crate::elf_loader::user_stack_layout();
+        if fault_addr < usable_base || fault_addr >= eager_floor {
+            return try_demand_grow_growsdown_vma(&proc, fault_addr);
+        }
+        let fault_page_base = fault_addr & !(PAGE_SIZE - 1);
+        let (stack_window_base, stack_window_top) = crate::elf_loader::user_stack_window();
+        if fault_page_base < stack_window_base || fault_page_base >= stack_window_top {
+            return Err((SyscallError::EINVAL, false));
+        }
+        grow_fault_stack_locked(&proc, fault_page_base)
+    }) {
+        Some(Some(result)) => result,
+        Some(None) => Err((SyscallError::ESRCH, false)),
+        None => Err((SyscallError::EAGAIN, false)),
+    }
+}
+
+fn grow_fault_stack_locked(
+    proc: &crate::process::Process,
+    fault_page_base: usize,
+) -> Result<(), (SyscallError, bool)> {
     use cgroup::{FaultChargeError, FaultMemoryCharge};
     use mm::page_table::try_with_current_manager;
     use x86_64::structures::paging::{Page, PageTableFlags};
@@ -4374,48 +4476,17 @@ fn try_demand_grow_user_stack_inner(
     const MAX_GROW_PT_PAGES: usize = MAX_GROW_PAGES * 3;
     let map_err = |err: SyscallError| (err, false);
 
-    // PROCESS_TABLE, PCB, and MmState are all nonblocking on #PF.
-    let process_arc = match crate::process::try_get_process(pid) {
-        Some(Some(p)) => p,
-        Some(None) => return Err(map_err(SyscallError::ESRCH)),
-        None => return Err(map_err(SyscallError::EAGAIN)),
-    };
-    let proc = process_arc
-        .try_lock()
-        .ok_or_else(|| map_err(SyscallError::EAGAIN))?;
-    if current_pid() != Some(proc.pid) || proc.pid != pid {
-        return Err(map_err(SyscallError::EINVAL));
-    }
-
-    let (_, usable_base, eager_floor, _) = user_stack_layout();
-    if fault_addr < usable_base || fault_addr >= eager_floor {
-        return try_demand_grow_growsdown_vma(&proc, fault_addr);
-    }
-    let fault_page_base = fault_addr & !(PAGE_SIZE - 1);
-    let (stack_window_base, stack_window_top) = crate::elf_loader::user_stack_window();
-    if fault_page_base < stack_window_base || fault_page_base >= stack_window_top {
-        return Err(map_err(SyscallError::EINVAL));
-    }
-
     let cgroup_id = proc.cgroup_id;
     let rlim_cur = proc
         .try_effective_rlimit(crate::process::RLIMIT_STACK)
         .ok_or_else(|| map_err(SyscallError::EAGAIN))?
         .rlim_cur;
-    let mm_arc = Arc::clone(&proc.mm);
-    let mut mm = mm_arc
+    let mut mm = proc
+        .mm
         .try_lock_mut_for_fault()
         .ok_or_else(|| map_err(SyscallError::EAGAIN))?;
+    validate_stack_growth(&mm, fault_page_base, rlim_cur).map_err(map_err)?;
     let old_floor = mm.stack_floor_committed;
-    if old_floor == 0 || fault_page_base >= old_floor {
-        return Err(map_err(SyscallError::EINVAL));
-    }
-    if fault_page_base < crate::elf_loader::stack_grow_floor_from(mm.stack_top, rlim_cur) {
-        return Err(map_err(SyscallError::ENOMEM));
-    }
-    if mm.fork_in_progress || mm.stack_grow_in_progress {
-        return Err(map_err(SyscallError::EAGAIN));
-    }
     mm.stack_grow_in_progress = true;
 
     let pages_needed = (old_floor - fault_page_base + PAGE_SIZE - 1) / PAGE_SIZE;
@@ -4581,8 +4652,8 @@ fn try_demand_grow_growsdown_vma(
         .try_effective_rlimit(crate::process::RLIMIT_AS)
         .ok_or_else(|| map_err(SyscallError::EAGAIN))?
         .rlim_cur;
-    let mm_arc = Arc::clone(&proc.mm);
-    let mut mm = mm_arc
+    let mut mm = proc
+        .mm
         .try_lock_mut_for_fault()
         .ok_or_else(|| map_err(SyscallError::EAGAIN))?;
 
@@ -4917,7 +4988,7 @@ pub fn try_grow_user_stack(
     // charging THIS process's cgroup (a confused deputy). SLICE 5's #PF arm always passes
     // the faulting (current) task; this HARD guard kills the class for any future caller
     // (mirrors the exec_from_bytes current-task assertion, but fail-closed in release too).
-    if current_pid() != Some(proc.pid) {
+    if current_pid() != Some(proc.pid) || !crate::fork::owns_active_user_root(&proc) {
         return Err(SyscallError::EINVAL);
     }
     let cgroup_id = proc.cgroup_id;
@@ -4927,30 +4998,7 @@ pub fn try_grow_user_stack(
     let (old_floor, grow_size, mut grow_resv) = {
         let mut mm = mm_arc.lock();
         let old_floor = mm.stack_floor_committed;
-        // Sentinel: no user image installed yet (MmState::new) — nothing to grow.
-        if old_floor == 0 {
-            return Err(SyscallError::EINVAL);
-        }
-        // Must descend (grow is downward) to a page boundary strictly below the floor.
-        if new_floor >= old_floor || (new_floor & (PAGE_SIZE - 1)) != 0 {
-            return Err(SyscallError::EINVAL);
-        }
-        // Bound by RLIMIT_STACK clamped to the architectural window (the load-bearing
-        // min() lives in stack_grow_floor). A request past the limit is ENOMEM (Linux
-        // delivers SIGSEGV for an over-limit auto-grow; the primitive's caller — SLICE 5
-        // — maps ENOMEM to the fatal fault).
-        let grow_floor = crate::elf_loader::stack_grow_floor_from(mm.stack_top, rlim_cur);
-        if new_floor < grow_floor {
-            return Err(SyscallError::ENOMEM);
-        }
-        // A sibling grow on this shared MmState is mid-flight — fail-closed EAGAIN
-        // (mirror brk_in_progress; the caller retries). brk_in_progress / a mid-flight
-        // brk does not block a stack grow and vice-versa: they touch disjoint VA ranges
-        // and DISJOINT charge lanes (brk_pending_growth vs stack_grow_pending_bytes), so
-        // a single shared MmState can have at most one of each in flight without aliasing.
-        if mm.fork_in_progress || mm.stack_grow_in_progress {
-            return Err(SyscallError::EAGAIN);
-        }
+        validate_stack_growth(&mm, new_floor, rlim_cur)?;
         mm.stack_grow_in_progress = true;
         (
             old_floor,
@@ -19085,6 +19133,7 @@ fn madvise_contention_rechecks_mapping_after_dropping_all_guards() {
                 ExecHandoff::try_new(
                     crate::elf_loader::ExecImage::new(),
                     None,
+                    crate::elf_loader::test_exec_plan(),
                     vec::Vec::new(),
                     vec::Vec::new(),
                     vec::Vec::new(),

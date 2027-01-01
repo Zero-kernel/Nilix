@@ -529,7 +529,7 @@ impl SocketWaiterShard {
     /// Check and wake timed-out waiters in this shard. Called from timer IRQ /
     /// hrtimer callback.
     ///
-    /// Never calls `try_get_process()` for untimed or unexpired slots (`#449`
+    /// Never looks up the PCB for untimed or unexpired slots (`#449`
     /// kc-socket-syscalls-6). Recomputes exact `(min_deadline_tick, min_deadline_mono)`
     /// whenever the full shard scan completes within `budget`.
     pub(super) fn check_timeouts_with_lookup<F>(
@@ -537,10 +537,10 @@ impl SocketWaiterShard {
         current_ticks: u64,
         now_mono: u64,
         budget: &mut usize,
-        mut lookup_proc: F,
+        mut finish_timeout: F,
     ) -> usize
     where
-        F: FnMut(ProcessId) -> Option<Option<ProcessArc>>,
+        F: FnMut(ProcessId, u64) -> bool,
     {
         if self.timed_count == 0 {
             self.min_deadline_tick = 0;
@@ -575,7 +575,7 @@ impl SocketWaiterShard {
                 now_mono,
             );
             if !is_timeout {
-                // Unexpired slot: skip `try_get_process` completely and fold
+                // Unexpired slot: skip the process lookup completely and fold
                 // into the exact recomputed lower bound for this shard.
                 if let Some(dl_mono) = deadline_mono {
                     let dm = dl_mono.max(1);
@@ -600,40 +600,9 @@ impl SocketWaiterShard {
             }
             let pid = self.slots[i].pid;
             let generation = self.slots[i].generation;
-            let mut cleared = false;
-            // tri-state try_get_process — NEVER block PROCESS_TABLE in IRQ.
-            // A contended table (None) is NOT "exited": leave the slot, retry next tick.
-            match lookup_proc(pid) {
-                None => {} // contended table — defer this slot
-                // Process gone — clear membership; set NO marker.
-                Some(None) => {
-                    self.clear_slot(i);
-                    cleared = true;
-                }
-                Some(Some(proc_arc)) => {
-                    // try_lock BEFORE clearing. Contended -> leave the slot.
-                    if let Some(mut proc) = proc_arc.try_lock() {
-                        if proc.state == ProcessState::Blocked
-                            && proc
-                                .active_socket_wait_gen
-                                .load(core::sync::atomic::Ordering::Relaxed)
-                                == generation
-                        {
-                            proc.socket_timeout_marker.store(
-                                crate::process::pack_timeout_marker(generation),
-                                core::sync::atomic::Ordering::Release,
-                            );
-                            proc.active_socket_wait_gen
-                                .store(0, core::sync::atomic::Ordering::Release);
-                            proc.enter_ready_at(current_ticks);
-                        }
-                        // Lock succeeded — clear our exact slot (woken or stale).
-                        self.clear_slot(i);
-                        cleared = true;
-                    }
-                }
-            }
-            if cleared {
+            // A contended table or PCB leaves the slot armed for the next tick.
+            if finish_timeout(pid, generation) {
+                self.clear_slot(i);
                 woken += 1;
                 *budget -= 1;
             } else if let Some(dl_mono) = deadline_mono {
@@ -673,7 +642,9 @@ impl SocketWaiterShard {
         now_mono: u64,
         budget: &mut usize,
     ) -> usize {
-        self.check_timeouts_with_lookup(current_ticks, now_mono, budget, try_get_process)
+        self.check_timeouts_with_lookup(current_ticks, now_mono, budget, |pid, generation| {
+            try_wake_socket_waiter(pid, generation, current_ticks, true).is_some()
+        })
     }
 
     /// R2: with the flat `.bss` slot array there are no BTreeMap nodes to
@@ -2044,10 +2015,45 @@ pub fn register_socket_hooks() {
     net::register_socket_wait_hooks(&KERNEL_SOCKET_WAIT_HOOKS);
 }
 
+/// None defers a contended lookup. A stale waiter can be cleared without
+/// waking a task. Borrow the table entry through the whole transition.
+fn try_wake_socket_waiter(
+    pid: ProcessId,
+    generation: u64,
+    now: u64,
+    timeout: bool,
+) -> Option<bool> {
+    crate::process::try_with_process_ref_irq(pid, |arc| {
+        let mut proc = arc.try_lock()?;
+        if proc.state != ProcessState::Blocked
+            || proc
+                .active_socket_wait_gen
+                .load(core::sync::atomic::Ordering::Relaxed)
+                != generation
+        {
+            return Some(false);
+        }
+        if timeout {
+            proc.socket_timeout_marker.store(
+                crate::process::pack_timeout_marker(generation),
+                core::sync::atomic::Ordering::Release,
+            );
+        }
+        proc.active_socket_wait_gen
+            .store(0, core::sync::atomic::Ordering::Release);
+        proc.enter_ready_at(now);
+        if !timeout {
+            cpu_local::current_cpu().set_sched_pending_flag(cpu_local::SCHED_FLAG_WAKE_PREEMPT);
+        }
+        Some(true)
+    })?
+    .unwrap_or(Some(false))
+}
+
 /// Non-blocking, zero-allocation wake for a [`net::WaitQueue`].
 ///
 /// Always bumps the queue's monotonic wake epoch (`SeqCst`), then uses strictly
-/// `try_lock()` / `try_get_process()` to wake queued waiters without spinning
+/// `try_lock()` / `try_with_process_ref_irq()` to wake queued waiters without spinning
 /// or re-entering blocking wait-key hooks. Returns `false` if any lock was
 /// contended (leaving unwoken waiters registered for deferred retry).
 pub(crate) fn try_wake_all_socket_waiters(queue: &net::WaitQueue) -> bool {
@@ -2072,34 +2078,11 @@ pub(crate) fn try_wake_all_socket_waiters(queue: &net::WaitQueue) -> bool {
         let mut any_cleared = false;
         for i in 0..count {
             let (_slot_idx, pid, wait_gen) = batch[i];
-            match crate::process::try_get_process(pid) {
-                None => {
-                    all_ok = false;
-                }
-                Some(None) => {
-                    cleared[i] = true;
-                    any_cleared = true;
-                }
-                Some(Some(proc_arc)) => {
-                    if let Some(mut proc) = proc_arc.try_lock() {
-                        if proc.state == ProcessState::Blocked
-                            && proc
-                                .active_socket_wait_gen
-                                .load(core::sync::atomic::Ordering::Relaxed)
-                                == wait_gen
-                        {
-                            proc.active_socket_wait_gen
-                                .store(0, core::sync::atomic::Ordering::Release);
-                            proc.enter_ready_at(now);
-                            cpu_local::current_cpu()
-                                .set_sched_pending_flag(cpu_local::SCHED_FLAG_WAKE_PREEMPT);
-                        }
-                        cleared[i] = true;
-                        any_cleared = true;
-                    } else {
-                        all_ok = false;
-                    }
-                }
+            if try_wake_socket_waiter(pid, wait_gen, now, false).is_some() {
+                cleared[i] = true;
+                any_cleared = true;
+            } else {
+                all_ok = false;
             }
         }
         if any_cleared {
@@ -2155,40 +2138,15 @@ pub(crate) fn try_wake_one_socket_waiter(queue: &net::WaitQueue) -> bool {
         let mut woke_one = false;
         for i in 0..count {
             let (_slot_idx, pid, wait_gen) = batch[i];
-            match crate::process::try_get_process(pid) {
-                None => {
-                    ok = false;
-                    break;
-                }
-                Some(None) => {
-                    cleared[i] = true;
-                    any_cleared = true;
-                }
-                Some(Some(proc_arc)) => {
-                    if let Some(mut proc) = proc_arc.try_lock() {
-                        let was_waiting = proc.state == ProcessState::Blocked
-                            && proc
-                                .active_socket_wait_gen
-                                .load(core::sync::atomic::Ordering::Relaxed)
-                                == wait_gen;
-                        if was_waiting {
-                            proc.active_socket_wait_gen
-                                .store(0, core::sync::atomic::Ordering::Release);
-                            proc.enter_ready_at(now);
-                            cpu_local::current_cpu()
-                                .set_sched_pending_flag(cpu_local::SCHED_FLAG_WAKE_PREEMPT);
-                            woke_one = true;
-                        }
-                        cleared[i] = true;
-                        any_cleared = true;
-                        if woke_one {
-                            break;
-                        }
-                    } else {
-                        ok = false;
-                        break;
-                    }
-                }
+            let Some(woke) = try_wake_socket_waiter(pid, wait_gen, now, false) else {
+                ok = false;
+                break;
+            };
+            cleared[i] = true;
+            any_cleared = true;
+            if woke {
+                woke_one = true;
+                break;
             }
         }
         if !woke_one && truncated {
@@ -15542,18 +15500,18 @@ mod tests {
         assert_eq!(shard.min_deadline_tick, 100);
         assert_eq!(shard.min_deadline_mono, 200_000_000);
 
-        // 4. `check_timeouts_with_lookup` MUST make ZERO `try_get_process()`
+        // 4. `check_timeouts_with_lookup` MUST make ZERO process lookup
         //    calls for untimed or unexpired slots (#449 kc-socket-syscalls-6).
         let mut lookup_calls = 0usize;
         let mut budget = 32usize;
-        let woke = shard.check_timeouts_with_lookup(99, 199_999_999, &mut budget, |_pid| {
+        let woke = shard.check_timeouts_with_lookup(99, 199_999_999, &mut budget, |_pid, _| {
             lookup_calls += 1;
-            Some(None)
+            true
         });
         assert_eq!(woke, 0);
         assert_eq!(
             lookup_calls, 0,
-            "unexpired and untimed slots must NEVER call try_get_process()"
+            "unexpired and untimed slots must NEVER perform process lookups"
         );
         assert_eq!(shard.min_deadline_tick, 100);
         assert_eq!(shard.min_deadline_mono, 200_000_000);
@@ -15563,9 +15521,9 @@ mod tests {
         //    (tick 500) must NOT trigger a lookup.
         let mut looked_up_pids = alloc::vec::Vec::new();
         let mut budget = 32usize;
-        let woke = shard.check_timeouts_with_lookup(100, 199_999_999, &mut budget, |pid| {
+        let woke = shard.check_timeouts_with_lookup(100, 199_999_999, &mut budget, |pid, _| {
             looked_up_pids.push(pid);
-            Some(None)
+            true
         });
         assert_eq!(woke, 1);
         assert_eq!(looked_up_pids.as_slice(), &[20_001]);
@@ -15577,9 +15535,9 @@ mod tests {
         //    waiters are caught on the next tick.
         let mut budget = 1usize;
         looked_up_pids.clear();
-        let woke = shard.check_timeouts_with_lookup(600, 300_000_000, &mut budget, |pid| {
+        let woke = shard.check_timeouts_with_lookup(600, 300_000_000, &mut budget, |pid, _| {
             looked_up_pids.push(pid);
-            Some(None)
+            true
         });
         assert_eq!(woke, 1);
         assert_eq!(budget, 0);
@@ -15591,7 +15549,7 @@ mod tests {
 
         // Final tick drains the last expired slot and zeroes both deadline mins.
         let mut budget = 32usize;
-        let woke = shard.check_timeouts_with_lookup(600, 300_000_000, &mut budget, |_| Some(None));
+        let woke = shard.check_timeouts_with_lookup(600, 300_000_000, &mut budget, |_, _| true);
         assert_eq!(woke, 1);
         assert_eq!(shard.timed_count, 0);
         assert_eq!(shard.min_deadline_tick, 0);
@@ -15674,7 +15632,7 @@ mod tests {
 
         // Before tick 150 with stalled mono=10: neither slot expires and hints stay intact.
         let mut budget = 32usize;
-        let woke = shard.check_timeouts_with_lookup(149, 10, &mut budget, |_| Some(None));
+        let woke = shard.check_timeouts_with_lookup(149, 10, &mut budget, |_, _| true);
         assert_eq!(woke, 0);
         assert_eq!(shard.min_deadline_tick, 150);
         assert_eq!(shard.min_deadline_mono, u64::MAX);
@@ -15683,9 +15641,9 @@ mod tests {
         // expires; the POSIX high-res slot remains queued without early expiry.
         let mut expired_pids = alloc::vec::Vec::new();
         let mut budget = 32usize;
-        let woke = shard.check_timeouts_with_lookup(150, 10, &mut budget, |pid| {
+        let woke = shard.check_timeouts_with_lookup(150, 10, &mut budget, |pid, _| {
             expired_pids.push(pid);
-            Some(None)
+            true
         });
         assert_eq!(woke, 1);
         assert_eq!(expired_pids.as_slice(), &[30_001]);

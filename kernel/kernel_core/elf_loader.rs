@@ -1189,6 +1189,7 @@ struct Elf64Phdr {
     p_vaddr: u64,
     p_filesz: u64,
     p_memsz: u64,
+    p_align: u64,
 }
 
 impl Elf64Phdr {
@@ -1220,6 +1221,12 @@ fn parse_and_validate_elf64_header<S: ElfImageSource + ?Sized>(
     if hdr[5] != ELF64_DATA_LSB {
         return Err(ElfLoadError::NotLittleEndian);
     }
+    if hdr[6] != 1
+        || hdr[20..24] != 1u32.to_le_bytes()
+        || u16::from_le_bytes([hdr[52], hdr[53]]) as usize != ELF64_EHDR_SIZE
+    {
+        return Err(ElfLoadError::InvalidSegment);
+    }
 
     let e_type = u16::from_le_bytes([hdr[16], hdr[17]]);
     let e_machine = u16::from_le_bytes([hdr[18], hdr[19]]);
@@ -1242,7 +1249,7 @@ fn parse_and_validate_elf64_header<S: ElfImageSource + ?Sized>(
     // Bound and 8-byte align the program-header table before
     // iterating program headers.
     if phnum != 0 {
-        if phentsize as usize != ELF64_PHDR_SIZE {
+        if phoff < ELF64_EHDR_SIZE as u64 || phentsize as usize != ELF64_PHDR_SIZE {
             return Err(ElfLoadError::OutOfBounds);
         }
         let table_bytes = (phnum as u64)
@@ -1282,6 +1289,13 @@ fn parse_elf_interp_source<S: ElfImageSource + ?Sized>(
 ) -> Result<Option<alloc::string::String>, ElfLoadError> {
     let hdr = parse_and_validate_elf64_header(source)?;
     let phdrs = Elf64PhdrTable::read_from_source(source, &hdr)?;
+    interp_from_phdrs(source, &phdrs)
+}
+
+fn interp_from_phdrs<S: ElfImageSource + ?Sized>(
+    source: &S,
+    phdrs: &Elf64PhdrTable,
+) -> Result<Option<alloc::string::String>, ElfLoadError> {
     let mut found: Option<Elf64Phdr> = None;
     for ph in phdrs.iter() {
         if ph.p_type == ELF64_PT_INTERP {
@@ -1301,12 +1315,10 @@ fn parse_elf_interp_source<S: ElfImageSource + ?Sized>(
     let len = ph.p_filesz as usize;
     let mut raw = [0u8; MAX_ELF_INTERP_PATH_LEN];
     source.read_at(off, &mut raw[..len])?;
-    // Strip a single trailing NUL byte (ELF spec: PT_INTERP is NUL-terminated).
-    let trimmed = if raw[len - 1] == 0 {
-        &raw[..len - 1]
-    } else {
-        &raw[..len]
-    };
+    // Require exactly one trailing NUL, including for a file-backed image.
+    let trimmed = raw[..len]
+        .strip_suffix(&[0])
+        .ok_or(ElfLoadError::InvalidSegment)?;
     if trimmed.is_empty() || trimmed.contains(&0) {
         return Err(ElfLoadError::InvalidSegment);
     }
@@ -1370,6 +1382,9 @@ impl Elf64PhdrTable {
             ]),
             p_memsz: u64::from_le_bytes([
                 raw[40], raw[41], raw[42], raw[43], raw[44], raw[45], raw[46], raw[47],
+            ]),
+            p_align: u64::from_le_bytes([
+                raw[48], raw[49], raw[50], raw[51], raw[52], raw[53], raw[54], raw[55],
             ]),
         }
     }
@@ -1600,165 +1615,246 @@ fn compute_randomized_load_bias(e_type: u16, is_interp: bool) -> usize {
     }
 }
 
+/// Keep only the validated load headers. In particular, a file-backed image
+/// is never asked for a fresh program-header table after the point of no return.
+struct ImagePlan {
+    header: Elf64Header,
+    loads: mm::AdmittedVec<Elf64Phdr>,
+    bias: usize,
+    entry: u64,
+    highest_end: usize,
+    phdr_va: u64,
+}
+
+#[derive(Default)]
+struct LoadLayout {
+    ranges: Vec<(usize, usize)>,
+    eager_pages: usize,
+    demand_pages: usize,
+}
+
+/// Both images share the same address space and page budgets. Their load
+/// biases are chosen once and travel with the snapshot across exec handoff.
+pub(crate) struct ElfLoadPlan {
+    main: ImagePlan,
+    interp: Option<ImagePlan>,
+    loaded_segments: Vec<(usize, usize)>,
+    bss_mode: BssMode,
+}
+
+#[cfg(test)]
+impl ElfLoadPlan {
+    pub(crate) fn empty_for_test() -> Self {
+        Self {
+            main: ImagePlan {
+                header: Elf64Header {
+                    e_type: ELF64_ET_EXEC,
+                    entry: 0,
+                    phoff: 0,
+                    phentsize: 0,
+                    phnum: 0,
+                },
+                loads: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+                bias: 0,
+                entry: 0,
+                highest_end: 0,
+                phdr_va: 0,
+            },
+            interp: None,
+            loaded_segments: Vec::new(),
+            bss_mode: EXECVE_BSS_MODE,
+        }
+    }
+}
+
+fn validate_elf_source<S: ElfImageSource + ?Sized>(
+    source: &S,
+    is_interp: bool,
+    choose_bias: fn(u16, bool) -> usize,
+    bss_mode: BssMode,
+    layout: &mut LoadLayout,
+) -> Result<(ImagePlan, Option<alloc::string::String>), ElfLoadError> {
+    let header = parse_and_validate_elf64_header(source)?;
+    let phdrs = Elf64PhdrTable::read_from_source(source, &header)?;
+    if is_interp && phdrs.iter().any(|ph| ph.p_type == ELF64_PT_INTERP) {
+        return Err(ElfLoadError::InvalidSegment);
+    }
+    let bias = choose_bias(header.e_type, is_interp);
+    let entry = (bias as u64)
+        .checked_add(header.entry)
+        .ok_or(ElfLoadError::SegmentOutOfRange)?;
+    let mode = if source.demand_file_backing().is_some() {
+        SegmentMode::File
+    } else {
+        SegmentMode::Memory(bss_mode)
+    };
+    let mut loads = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+    let mut highest_end = 0;
+    let mut executable_entry = false;
+    for (index, ph) in phdrs
+        .iter()
+        .filter(|ph| ph.p_type == ELF64_PT_LOAD)
+        .enumerate()
+    {
+        if index >= MAX_ELF_LOAD_SEGMENTS {
+            return Err(ElfLoadError::TooManySegments);
+        }
+        let segment = plan_segment(
+            source,
+            &ph,
+            bias,
+            layout.eager_pages,
+            layout.demand_pages,
+            mode,
+        )?;
+        if segment.segment_pages == 0 {
+            continue;
+        }
+        let start = segment.page_base;
+        let end = start + segment.segment_pages * PAGE_SIZE;
+        if layout.ranges.iter().any(|&(lo, hi)| start < hi && lo < end) {
+            return Err(ElfLoadError::OverlappingSegments);
+        }
+        layout
+            .ranges
+            .try_reserve(1)
+            .map_err(|_| ElfLoadError::OutOfMemory)?;
+        layout.ranges.push((start, end));
+        match mode {
+            SegmentMode::File => layout.demand_pages += segment.segment_pages,
+            SegmentMode::Memory(_) => {
+                layout.eager_pages += segment.segment_pages;
+                layout.demand_pages += segment.demand_bss_pages;
+            }
+        }
+        // Entry containment is byte-granular and local to this image. Neither
+        // page padding nor the other image's executable ranges qualify.
+        let vaddr = start + segment.page_offset;
+        let mem_end = vaddr + ph.p_memsz as usize;
+        executable_entry |= ph.is_execute() && (vaddr as u64..mem_end as u64).contains(&entry);
+        highest_end = highest_end.max(mem_end);
+        loads.try_push(ph).map_err(|_| ElfLoadError::OutOfMemory)?;
+    }
+    if !executable_entry {
+        return Err(ElfLoadError::SegmentOutOfRange);
+    }
+    let phdr_va = compute_phdr_va_from_phdrs(&phdrs, &header, bias as u64);
+    let path = interp_from_phdrs(source, &phdrs)?;
+    Ok((
+        ImagePlan {
+            header,
+            loads,
+            bias,
+            entry,
+            highest_end,
+            phdr_va,
+        },
+        path,
+    ))
+}
+
+fn exec_format_error(error: ElfLoadError) -> SyscallError {
+    match error {
+        ElfLoadError::OutOfMemory | ElfLoadError::CgroupLimitExceeded => SyscallError::ENOMEM,
+        _ => SyscallError::ENOEXEC,
+    }
+}
+
+/// The resolver does the VFS and LSM work in the original caller. No
+/// address-space or thread-group operation occurs until both plans succeed.
+pub(crate) fn prepare_exec_source(
+    image: &ExecImage,
+    resolve: impl FnOnce(&str) -> Result<ExecImage, SyscallError>,
+) -> Result<(ElfLoadPlan, Option<ExecImage>), SyscallError> {
+    let mut layout = LoadLayout::default();
+    let (main, path) = validate_elf_source(
+        image,
+        false,
+        compute_randomized_load_bias,
+        EXECVE_BSS_MODE,
+        &mut layout,
+    )
+    .map_err(exec_format_error)?;
+    let interp_image = path.as_deref().map(resolve).transpose()?;
+    let plan = finish_load_plan(main, interp_image.as_ref(), layout, EXECVE_BSS_MODE)
+        .map_err(exec_format_error)?;
+    Ok((plan, interp_image))
+}
+
+fn finish_load_plan<S: ElfImageSource + ?Sized>(
+    main: ImagePlan,
+    interp: Option<&S>,
+    mut layout: LoadLayout,
+    bss_mode: BssMode,
+) -> Result<ElfLoadPlan, ElfLoadError> {
+    let interp = interp
+        .map(|image| {
+            validate_elf_source(
+                image,
+                true,
+                compute_randomized_load_bias,
+                bss_mode,
+                &mut layout,
+            )
+            .map(|(plan, _)| plan)
+        })
+        .transpose()?;
+    Ok(ElfLoadPlan {
+        main,
+        interp,
+        loaded_segments: layout.ranges,
+        bss_mode,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn load_single_elf_segments<S: ElfImageSource + ?Sized>(
     source: &S,
-    is_interp: bool,
+    plan: &ImagePlan,
     bss_mode: BssMode,
     eager_segment_pages: &mut usize,
     demand_segment_pages: &mut usize,
-    loaded_ranges: &mut Vec<(usize, usize)>,
     all_mappings: &mut Vec<MappedRange>,
     demand_segments: &mut Vec<DemandElfSegment>,
     pt_frames_acc: &mut Vec<PhysFrame<Size4KiB>>,
     cgroup_id: cgroup::CgroupId,
-) -> Result<(Elf64Header, usize, usize, u64, u64, u64), ElfLoadError> {
-    let hdr = parse_and_validate_elf64_header(source)?;
-    let phdrs = Elf64PhdrTable::read_from_source(source, &hdr)?;
-    // Security: interpreter must not itself declare PT_INTERP (Linux fs/binfmt_elf.c).
-    if is_interp && phdrs.iter().any(|ph| ph.p_type == ELF64_PT_INTERP) {
-        return Err(ElfLoadError::InvalidSegment);
-    }
-    let load_bias = compute_randomized_load_bias(hdr.e_type, is_interp);
-    let mut highest_segment_end: usize = 0;
-    let mut charged_bytes: u64 = 0;
-    let mut load_segment_count: usize = 0;
-    let seg_range_start = loaded_ranges.len();
-
-    for ph in phdrs.iter() {
-        if ph.p_type == ELF64_PT_LOAD {
-            load_segment_count += 1;
-            if load_segment_count > MAX_ELF_LOAD_SEGMENTS {
-                klog_ratelimited!(
-                    Error,
-                    "ELF loader: too many PT_LOAD segments ({} > {})",
-                    load_segment_count,
-                    MAX_ELF_LOAD_SEGMENTS
-                );
-                return Err(ElfLoadError::TooManySegments);
-            }
-
-            let raw_vaddr =
-                usize::try_from(ph.p_vaddr).map_err(|_| ElfLoadError::InvalidSegment)?;
-            let vaddr = load_bias
-                .checked_add(raw_vaddr)
-                .ok_or(ElfLoadError::InvalidSegment)?;
-            let memsz = usize::try_from(ph.p_memsz).map_err(|_| ElfLoadError::InvalidSegment)?;
-            if memsz > 0 {
-                let segment_end = vaddr
-                    .checked_add(memsz)
-                    .ok_or(ElfLoadError::InvalidSegment)?;
-                let page_mask: usize = 0xFFF;
-                let page_start = vaddr & !page_mask;
-                let page_end = segment_end
-                    .checked_add(page_mask)
-                    .ok_or(ElfLoadError::InvalidSegment)?
-                    & !page_mask;
-                for &(prev_start, prev_end) in loaded_ranges.iter() {
-                    let prev_page_start = prev_start & !page_mask;
-                    let prev_page_end = prev_end.saturating_add(page_mask) & !page_mask;
-                    if page_start < prev_page_end && prev_page_start < page_end {
-                        klog!(
-                            Debug,
-                            "ELF loader: PT_LOAD segment [{:#x}, {:#x}) overlaps with [{:#x}, {:#x}) at page level",
-                            vaddr,
-                            segment_end,
-                            prev_start,
-                            prev_end
-                        );
-                        return Err(ElfLoadError::OverlappingSegments);
-                    }
-                }
-                loaded_ranges
-                    .try_reserve(1)
-                    .map_err(|_| ElfLoadError::OutOfMemory)?;
-                loaded_ranges.push((vaddr, segment_end));
-
-                if segment_end > highest_segment_end {
-                    highest_segment_end = segment_end;
-                }
-            }
-
-            if let Some(backing) = source.demand_file_backing() {
-                let seg_pages = register_demand_segment(
-                    source,
-                    backing,
-                    &ph,
-                    load_bias,
-                    *demand_segment_pages,
-                    demand_segments,
-                )?;
-                *demand_segment_pages = demand_segment_pages.saturating_add(seg_pages);
-            } else {
-                let (seg_charged, seg_pages, bss_demand_pages, seg_pt) = load_segment_tracked(
-                    source,
-                    &ph,
-                    load_bias,
-                    *eager_segment_pages,
-                    *demand_segment_pages,
-                    match bss_mode {
-                        BssMode::DemandZero => Some(demand_segments),
-                        BssMode::Eager => None,
-                    },
-                    all_mappings,
-                    cgroup_id,
-                )?;
-                *eager_segment_pages = eager_segment_pages.saturating_add(seg_pages);
-                *demand_segment_pages = demand_segment_pages.saturating_add(bss_demand_pages);
-                charged_bytes = charged_bytes.saturating_add(seg_charged);
-                pt_frames_acc
-                    .try_reserve(seg_pt.len())
-                    .map_err(|_| ElfLoadError::OutOfMemory)?;
-                pt_frames_acc.extend(seg_pt);
-            }
+) -> Result<u64, ElfLoadError> {
+    let mut charged_bytes = 0u64;
+    for ph in plan.loads.iter() {
+        if let Some(backing) = source.demand_file_backing() {
+            let seg_pages = register_demand_segment(
+                source,
+                backing,
+                ph,
+                plan.bias,
+                *demand_segment_pages,
+                demand_segments,
+            )?;
+            *demand_segment_pages += seg_pages;
+        } else {
+            let (seg_charged, seg_pages, bss_demand_pages, seg_pt) = load_segment_tracked(
+                source,
+                ph,
+                plan.bias,
+                *eager_segment_pages,
+                *demand_segment_pages,
+                match bss_mode {
+                    BssMode::DemandZero => Some(demand_segments),
+                    BssMode::Eager => None,
+                },
+                all_mappings,
+                cgroup_id,
+            )?;
+            *eager_segment_pages += seg_pages;
+            *demand_segment_pages += bss_demand_pages;
+            charged_bytes = charged_bytes.saturating_add(seg_charged);
+            pt_frames_acc
+                .try_reserve(seg_pt.len())
+                .map_err(|_| ElfLoadError::OutOfMemory)?;
+            pt_frames_acc.extend(seg_pt);
         }
     }
-
-    let entry = (load_bias as u64)
-        .checked_add(hdr.entry)
-        .ok_or(ElfLoadError::SegmentOutOfRange)?;
-    let user_min = crate::usercopy::MMAP_MIN_ADDR as u64;
-    if entry < user_min || entry >= USER_STACK_TOP {
-        klog!(
-            Debug,
-            "ELF loader: invalid entry point 0x{:x} (valid range: 0x{:x}-0x{:x})",
-            entry,
-            user_min,
-            USER_STACK_TOP
-        );
-        return Err(ElfLoadError::SegmentOutOfRange);
-    }
-    let sign_extended = ((entry as i64) >> 47) as u64;
-    if sign_extended != 0 && sign_extended != 0x1FFFF {
-        klog!(Debug, "ELF loader: non-canonical entry point");
-        return Err(ElfLoadError::SegmentOutOfRange);
-    }
-    let entry_in_segment = loaded_ranges[seg_range_start..]
-        .iter()
-        .any(|&(start, end)| (entry as usize) >= start && (entry as usize) < end);
-    if !entry_in_segment {
-        klog!(
-            Debug,
-            "ELF loader: entry point 0x{:x} not within any loaded segment",
-            entry
-        );
-        return Err(ElfLoadError::SegmentOutOfRange);
-    }
-
-    let phdr_va = if is_interp {
-        0
-    } else {
-        compute_phdr_va_from_phdrs(&phdrs, &hdr, load_bias as u64)
-    };
-
-    Ok((
-        hdr,
-        load_bias,
-        highest_segment_end,
-        charged_bytes,
-        entry,
-        phdr_va,
-    ))
+    Ok(charged_bytes)
 }
 
 fn load_elf_source_with_interp<S1: ElfImageSource + ?Sized, S2: ElfImageSource + ?Sized>(
@@ -1768,22 +1864,78 @@ fn load_elf_source_with_interp<S1: ElfImageSource + ?Sized, S2: ElfImageSource +
     min_initial_stack_bytes: usize,
     bss_mode: BssMode,
 ) -> Result<ElfLoadResult, ElfLoadError> {
+    let mut layout = LoadLayout::default();
+    let (main, _) = validate_elf_source(
+        source,
+        false,
+        compute_randomized_load_bias,
+        bss_mode,
+        &mut layout,
+    )?;
+    let plan = finish_load_plan(main, interp, layout, bss_mode)?;
+    load_prepared_sources(source, interp, plan, cgroup_id, min_initial_stack_bytes)
+}
+
+pub(crate) fn load_prepared_exec(
+    image: &ExecImage,
+    interp: Option<&ExecImage>,
+    plan: ElfLoadPlan,
+    cgroup_id: cgroup::CgroupId,
+    min_initial_stack_bytes: usize,
+) -> Result<ElfLoadResult, ElfLoadError> {
+    if interp.is_some() != plan.interp.is_some() {
+        return Err(ElfLoadError::InvalidSegment);
+    }
+    load_prepared_sources(image, interp, plan, cgroup_id, min_initial_stack_bytes)
+}
+
+fn load_prepared_sources<S1: ElfImageSource + ?Sized, S2: ElfImageSource + ?Sized>(
+    source: &S1,
+    interp: Option<&S2>,
+    plan: ElfLoadPlan,
+    cgroup_id: cgroup::CgroupId,
+    min_initial_stack_bytes: usize,
+) -> Result<ElfLoadResult, ElfLoadError> {
+    let ElfLoadPlan {
+        main,
+        interp: interp_plan,
+        loaded_segments,
+        bss_mode,
+    } = plan;
     let mut all_mappings: Vec<MappedRange> = Vec::new();
     let mut demand_segments: Vec<DemandElfSegment> = Vec::new();
-    let mut charged_bytes: u64 = 0;
     let mut pt_frames_acc: Vec<PhysFrame<Size4KiB>> = Vec::new();
     let mut eager_segment_pages: usize = 0;
     let mut demand_segment_pages: usize = 0;
-    let mut loaded_ranges: Vec<(usize, usize)> = Vec::new();
+    let main_hdr = main.header;
+    let main_entry = main.entry;
+    let main_phdr_va = main.phdr_va;
+    let main_highest_end = main.highest_end;
+    let mut charged_bytes = match load_single_elf_segments(
+        source,
+        &main,
+        bss_mode,
+        &mut eager_segment_pages,
+        &mut demand_segment_pages,
+        &mut all_mappings,
+        &mut demand_segments,
+        &mut pt_frames_acc,
+        cgroup_id,
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            rollback_all_mappings(&mut all_mappings, cgroup_id);
+            return Err(e);
+        }
+    };
 
-    let (main_hdr, _main_bias, main_highest_end, main_charged, main_entry, main_phdr_va) =
-        match load_single_elf_segments(
-            source,
-            false,
+    let (interp_entry, interp_base) = if let Some((interp_src, plan)) = interp.zip(interp_plan) {
+        let charge = match load_single_elf_segments(
+            interp_src,
+            &plan,
             bss_mode,
             &mut eager_segment_pages,
             &mut demand_segment_pages,
-            &mut loaded_ranges,
             &mut all_mappings,
             &mut demand_segments,
             &mut pt_frames_acc,
@@ -1795,30 +1947,8 @@ fn load_elf_source_with_interp<S1: ElfImageSource + ?Sized, S2: ElfImageSource +
                 return Err(e);
             }
         };
-    charged_bytes = charged_bytes.saturating_add(main_charged);
-
-    let (interp_entry, interp_base) = if let Some(interp_src) = interp {
-        let (_interp_hdr, interp_bias, _interp_hi, interp_charged, ie, _interp_phdr_va) =
-            match load_single_elf_segments(
-                interp_src,
-                true,
-                bss_mode,
-                &mut eager_segment_pages,
-                &mut demand_segment_pages,
-                &mut loaded_ranges,
-                &mut all_mappings,
-                &mut demand_segments,
-                &mut pt_frames_acc,
-                cgroup_id,
-            ) {
-                Ok(v) => v,
-                Err(e) => {
-                    rollback_all_mappings(&mut all_mappings, cgroup_id);
-                    return Err(e);
-                }
-            };
-        charged_bytes = charged_bytes.saturating_add(interp_charged);
-        (Some(ie), interp_bias as u64)
+        charged_bytes = charged_bytes.saturating_add(charge);
+        (Some(plan.entry), plan.bias as u64)
     } else {
         (None, 0)
     };
@@ -1857,23 +1987,6 @@ fn load_elf_source_with_interp<S1: ElfImageSource + ?Sized, S2: ElfImageSource +
         );
         rollback_all_mappings(&mut all_mappings, cgroup_id);
         return Err(ElfLoadError::OverlapWithStack);
-    }
-
-    // Record page-aligned PT_LOAD spans (main + interp) for RELRO mprotect.
-    let mut loaded_segments: Vec<(usize, usize)> = Vec::new();
-    if loaded_segments
-        .try_reserve_exact(loaded_ranges.len())
-        .is_err()
-    {
-        rollback_all_mappings(&mut all_mappings, cgroup_id);
-        return Err(ElfLoadError::OutOfMemory);
-    }
-    for &(seg_start, seg_end) in &loaded_ranges {
-        let p_start = seg_start & !(PAGE_SIZE - 1);
-        let p_end = (seg_end.saturating_add(PAGE_SIZE - 1)) & !(PAGE_SIZE - 1);
-        if p_end > p_start {
-            loaded_segments.push((p_start, p_end));
-        }
     }
 
     // Reserve space for up to 4 intermediate PT frames, then map the
@@ -1948,9 +2061,7 @@ fn load_elf_source_with_interp<S1: ElfImageSource + ?Sized, S2: ElfImageSource +
 /// AT_PHDR. A well-formed static binary keeps its phdrs in the first `PT_LOAD`, so this
 /// rejects only malformed images (musl then merely skips TLS-via-phdr).
 ///
-/// `ET_DYN` is rejected by [`validate_elf_header`], so the load bias is always `0` for
-/// accepted images; if PIE support is added, this is the single site that needs
-/// `+ load_bias`.
+/// PIE uses the same load bias as its validated `PT_LOAD` segments.
 fn compute_phdr_va_from_phdrs(phdrs: &Elf64PhdrTable, hdr: &Elf64Header, load_bias: u64) -> u64 {
     let e_phoff = hdr.phoff;
     let table_bytes = match (hdr.phentsize as u64).checked_mul(hdr.phnum as u64) {
@@ -2022,24 +2133,30 @@ fn compute_phdr_va_from_phdrs(phdrs: &Elf64PhdrTable, hdr: &Elf64Header, load_bi
     0
 }
 
-fn validate_elf_source<S: ElfImageSource + ?Sized>(source: &S) -> Result<(), ElfLoadError> {
-    let hdr = parse_and_validate_elf64_header(source)?;
-    let phdrs = Elf64PhdrTable::read_from_source(source, &hdr)?;
-    let load_bias = compute_load_bias(hdr.e_type, false) as u64;
-    let _ = compute_phdr_va_from_phdrs(&phdrs, &hdr, load_bias);
-    Ok(())
-}
-
 /// Pure, host-safe ELF pre-flight validation — the exact parse [`load_elf`] runs
 /// on untrusted bytes BEFORE it maps anything, with NO page-table, frame-allocator,
 /// or cgroup work.
 pub fn validate_elf_image(image: &[u8]) -> Result<(), ElfLoadError> {
-    validate_elf_source(image)
+    validate_elf_source(
+        image,
+        false,
+        compute_load_bias,
+        EXECVE_BSS_MODE,
+        &mut LoadLayout::default(),
+    )
+    .map(|_| ())
 }
 
 /// Pure pre-flight validation for an [`ExecImage`] (heap or frame-backed).
 pub fn validate_exec_image(image: &ExecImage) -> Result<(), ElfLoadError> {
-    validate_elf_source(image)
+    validate_elf_source(
+        image,
+        false,
+        compute_load_bias,
+        EXECVE_BSS_MODE,
+        &mut LoadLayout::default(),
+    )
+    .map(|_| ())
 }
 
 /// Z-10 / N2.1: Load a single `PT_LOAD` segment, zeroing and populating each
@@ -2138,50 +2255,25 @@ fn register_demand_segment<S: ElfImageSource + ?Sized>(
     accumulated_pages: usize,
     demand_segments: &mut Vec<DemandElfSegment>,
 ) -> Result<usize, ElfLoadError> {
-    let raw_vaddr = usize::try_from(ph.p_vaddr).map_err(|_| ElfLoadError::InvalidSegment)?;
-    let vaddr = load_bias
-        .checked_add(raw_vaddr)
-        .ok_or(ElfLoadError::InvalidSegment)?;
-    let memsz = usize::try_from(ph.p_memsz).map_err(|_| ElfLoadError::InvalidSegment)?;
-    let filesz = usize::try_from(ph.p_filesz).map_err(|_| ElfLoadError::InvalidSegment)?;
-    let offset = usize::try_from(ph.p_offset).map_err(|_| ElfLoadError::OutOfBounds)?;
-
-    if filesz > memsz {
-        return Err(ElfLoadError::OutOfBounds);
-    }
-    if memsz == 0 {
+    let plan = plan_segment(
+        source,
+        ph,
+        load_bias,
+        0,
+        accumulated_pages,
+        SegmentMode::File,
+    )?;
+    let page_count = plan.segment_pages;
+    if page_count == 0 {
         return Ok(0);
     }
-    let end = vaddr.checked_add(memsz).ok_or(ElfLoadError::OutOfBounds)?;
-    if vaddr < crate::usercopy::MMAP_MIN_ADDR {
-        return Err(ElfLoadError::SegmentOutOfRange);
-    }
-    if end > user_mapping_reserved_window().0 {
-        return Err(ElfLoadError::OverlapWithStack);
-    }
-    if offset.checked_add(filesz).is_none_or(|e| e > source.len()) {
-        return Err(ElfLoadError::OutOfBounds);
-    }
+    let page_base = plan.page_base;
+    let page_end = page_base + page_count * PAGE_SIZE;
+    let vaddr = page_base + plan.page_offset;
+    let filesz = plan.filesz;
+    let memsz = ph.p_memsz;
     let writable = ph.is_write();
     let executable = ph.is_execute();
-    if writable && executable {
-        return Err(ElfLoadError::WritableExecutableSegment);
-    }
-
-    let page_base = vaddr & !(PAGE_SIZE - 1);
-    let page_offset = vaddr - page_base;
-    let map_len = page_offset
-        .checked_add(memsz)
-        .ok_or(ElfLoadError::OutOfBounds)?;
-    let page_count = map_len
-        .checked_add(PAGE_SIZE - 1)
-        .ok_or(ElfLoadError::OutOfBounds)?
-        / PAGE_SIZE;
-    let page_end = page_base
-        .checked_add(page_count * PAGE_SIZE)
-        .ok_or(ElfLoadError::OutOfBounds)?;
-
-    let _ = check_demand_segment_page_budget(page_count, accumulated_pages)?;
     demand_segments
         .try_reserve(1)
         .map_err(|_| ElfLoadError::OutOfMemory)?;
@@ -2278,13 +2370,21 @@ impl EagerSegment {
     }
 }
 
-fn plan_eager_segment<S: ElfImageSource + ?Sized>(
+#[derive(Clone, Copy)]
+enum SegmentMode {
+    File,
+    Memory(BssMode),
+}
+
+/// The policy shared by preflight and both mapping paths. This only performs
+/// checked arithmetic on the ELF snapshot. No frame, backing or mapping is made.
+fn plan_segment<S: ElfImageSource + ?Sized>(
     source: &S,
     ph: &Elf64Phdr,
     load_bias: usize,
     accumulated_pages: usize,
     accumulated_demand_pages: usize,
-    demand_bss: Option<&mut Vec<DemandElfSegment>>,
+    mode: SegmentMode,
 ) -> Result<EagerSegment, ElfLoadError> {
     let raw_vaddr = usize::try_from(ph.p_vaddr).map_err(|_| ElfLoadError::InvalidSegment)?;
     let vaddr = load_bias
@@ -2298,6 +2398,11 @@ fn plan_eager_segment<S: ElfImageSource + ?Sized>(
         return Err(ElfLoadError::OutOfBounds);
     }
 
+    if ph.p_align > 1
+        && (!ph.p_align.is_power_of_two() || ph.p_vaddr % ph.p_align != ph.p_offset % ph.p_align)
+    {
+        return Err(ElfLoadError::InvalidSegment);
+    }
     let end = vaddr.checked_add(memsz).ok_or(ElfLoadError::OutOfBounds)?;
     if vaddr < crate::usercopy::MMAP_MIN_ADDR {
         return Err(ElfLoadError::SegmentOutOfRange);
@@ -2320,38 +2425,34 @@ fn plan_eager_segment<S: ElfImageSource + ?Sized>(
     let map_len = page_offset
         .checked_add(memsz)
         .ok_or(ElfLoadError::OutOfBounds)?;
-    let page_count = map_len
-        .checked_add(PAGE_SIZE - 1)
-        .ok_or(ElfLoadError::OutOfBounds)?
-        / PAGE_SIZE;
+    let page_count = if memsz == 0 {
+        0
+    } else {
+        map_len
+            .checked_add(PAGE_SIZE - 1)
+            .ok_or(ElfLoadError::OutOfBounds)?
+            / PAGE_SIZE
+    };
 
-    // Keep the original per-segment and aggregate limits on the full virtual
-    // span. Only resident pages are charged now. ELF faults charge the rest.
-    check_segment_page_budget(page_count, accumulated_pages)?;
-    let mut eager_pages = page_count;
-    let mut demand_bss_pages = 0usize;
-    if let Some(segments) = demand_bss {
-        // An unaligned pure BSS segment has no boundary page to populate.
-        eager_pages = if filesz == 0 {
-            0
-        } else {
-            (page_offset + filesz).div_ceil(PAGE_SIZE)
-        };
-        if eager_pages < page_count {
-            let bss_pages = page_count - eager_pages;
-            check_demand_segment_page_budget(bss_pages, accumulated_demand_pages)?;
-            let start = page_base + eager_pages * PAGE_SIZE;
-            let page_end = page_base + page_count * PAGE_SIZE;
-            segments
-                .try_reserve(1)
-                .map_err(|_| ElfLoadError::OutOfMemory)?;
-            let backing = Arc::try_new(AnonymousBss).map_err(|_| ElfLoadError::OutOfMemory)?;
-            segments.push(DemandElfSegment::new(
-                start, page_end, start, 0, 0, true, writable, executable, backing,
-            ));
-            demand_bss_pages = bss_pages;
+    let (eager_pages, demand_bss_pages) = match mode {
+        SegmentMode::File => {
+            check_demand_segment_page_budget(page_count, accumulated_demand_pages)?;
+            (0, 0)
         }
-    }
+        SegmentMode::Memory(bss_mode) => {
+            // Preserve the eager image limit on the full virtual span, even
+            // when the BSS tail is populated on demand.
+            check_segment_page_budget(page_count, accumulated_pages)?;
+            let eager = match bss_mode {
+                BssMode::Eager => page_count,
+                BssMode::DemandZero if filesz == 0 => 0,
+                BssMode::DemandZero => (page_offset + filesz).div_ceil(PAGE_SIZE),
+            };
+            let bss = page_count - eager;
+            check_demand_segment_page_budget(bss, accumulated_demand_pages)?;
+            (eager, bss)
+        }
+    };
     Ok(EagerSegment {
         page_base,
         segment_pages: page_count,
@@ -2361,6 +2462,49 @@ fn plan_eager_segment<S: ElfImageSource + ?Sized>(
         offset,
         filesz,
     })
+}
+
+fn plan_eager_segment<S: ElfImageSource + ?Sized>(
+    source: &S,
+    ph: &Elf64Phdr,
+    load_bias: usize,
+    accumulated_pages: usize,
+    accumulated_demand_pages: usize,
+    demand_bss: Option<&mut Vec<DemandElfSegment>>,
+) -> Result<EagerSegment, ElfLoadError> {
+    let mode = if demand_bss.is_some() {
+        BssMode::DemandZero
+    } else {
+        BssMode::Eager
+    };
+    let plan = plan_segment(
+        source,
+        ph,
+        load_bias,
+        accumulated_pages,
+        accumulated_demand_pages,
+        SegmentMode::Memory(mode),
+    )?;
+    if let Some(segments) = demand_bss.filter(|_| plan.demand_bss_pages != 0) {
+        let start = plan.page_base + plan.eager_pages * PAGE_SIZE;
+        let page_end = plan.page_base + plan.segment_pages * PAGE_SIZE;
+        segments
+            .try_reserve(1)
+            .map_err(|_| ElfLoadError::OutOfMemory)?;
+        let backing = Arc::try_new(AnonymousBss).map_err(|_| ElfLoadError::OutOfMemory)?;
+        segments.push(DemandElfSegment::new(
+            start,
+            page_end,
+            start,
+            0,
+            0,
+            true,
+            ph.is_write(),
+            ph.is_execute(),
+            backing,
+        ));
+    }
+    Ok(plan)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3035,10 +3179,21 @@ pub fn print_elf_info(image: &[u8]) {
 pub(crate) static DEMAND_ELF_COUNTER_TEST_LOCK: spin::Mutex<()> = spin::Mutex::new(());
 
 #[cfg(test)]
+pub(crate) fn test_exec_plan() -> ElfLoadPlan {
+    let image = ExecImage::from_vec(tests::build_synthetic_elf64(
+        512,
+        USER_BASE as u64,
+        512,
+        4096,
+    ));
+    prepare_exec_source(&image, |_| unreachable!()).unwrap().0
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    fn build_synthetic_elf64(
+    pub(super) fn build_synthetic_elf64(
         file_len: usize,
         p_vaddr: u64,
         p_filesz: u64,
@@ -3165,6 +3320,7 @@ mod tests {
     fn exec_unaligned_pure_bss_has_no_eager_frames_or_charge() {
         let _counter_guard = DEMAND_ELF_COUNTER_TEST_LOCK.lock();
         let mut ph = Elf64Phdr {
+            p_align: 0,
             p_type: ELF64_PT_LOAD,
             p_flags: 4 | ELF64_PF_X,
             p_offset: 0,
@@ -3239,6 +3395,7 @@ mod tests {
 
         // 1. memsz == 0 with nonzero filesz must fail closed in both eager and demand paths.
         let bad_zero_memsz = Elf64Phdr {
+            p_align: 0,
             p_type: ELF64_PT_LOAD,
             p_flags: 4,
             p_offset: 0,
@@ -3290,6 +3447,7 @@ mod tests {
             memsz,
         ] {
             let ph = Elf64Phdr {
+                p_align: 0,
                 p_type: ELF64_PT_LOAD,
                 p_flags: 4 | ELF64_PF_W,
                 p_offset: 0x321,
@@ -3381,31 +3539,45 @@ mod tests {
             build_synthetic_elf64(256, INTERP_LOAD_BASE as u64, 0, (3 * PAGE_SIZE) as u64);
         let mut eager_pages = 0usize;
         let mut demand_pages = 0usize;
-        let mut loaded_ranges = Vec::new();
+        let mut layout = LoadLayout::default();
+        let (main, _) = validate_elf_source(
+            main_elf.as_slice(),
+            false,
+            compute_load_bias,
+            EXECVE_BSS_MODE,
+            &mut layout,
+        )
+        .unwrap();
+        let (interp, _) = validate_elf_source(
+            interp_elf.as_slice(),
+            true,
+            compute_load_bias,
+            EXECVE_BSS_MODE,
+            &mut layout,
+        )
+        .unwrap();
         let mut all_mappings = Vec::new();
         let mut demand_segments = Vec::new();
         let mut pt_frames = Vec::new();
 
-        let (_, _, _, main_charged, _, _) = load_single_elf_segments(
+        let main_charged = load_single_elf_segments(
             main_elf.as_slice(),
-            false,
+            &main,
             EXECVE_BSS_MODE,
             &mut eager_pages,
             &mut demand_pages,
-            &mut loaded_ranges,
             &mut all_mappings,
             &mut demand_segments,
             &mut pt_frames,
             0,
         )
         .expect("pure-BSS main ELF should load demand-zero");
-        let (_, _, _, interp_charged, _, _) = load_single_elf_segments(
+        let interp_charged = load_single_elf_segments(
             interp_elf.as_slice(),
-            true,
+            &interp,
             EXECVE_BSS_MODE,
             &mut eager_pages,
             &mut demand_pages,
-            &mut loaded_ranges,
             &mut all_mappings,
             &mut demand_segments,
             &mut pt_frames,
@@ -3436,7 +3608,7 @@ mod tests {
             phdr: 0,
             phent: 56,
             phnum: 1,
-            loaded_segments: loaded_ranges,
+            loaded_segments: layout.ranges,
             demand_segments,
         };
         assert_eq!(load_res.demand_virtual_pages(), 7);
@@ -3507,6 +3679,128 @@ mod tests {
         assert!(matches!(
             validate_elf_image(&bad_align),
             Err(ElfLoadError::OutOfBounds)
+        ));
+    }
+
+    #[test]
+    fn exec_preflight_rejects_bad_loads_and_entry_before_resolving_or_draining() {
+        let valid = build_synthetic_elf64(PAGE_SIZE, USER_BASE as u64, 512, 1024);
+        let reject = |bytes: Vec<u8>| {
+            assert!(validate_elf_image(&bytes).is_err());
+            let image = ExecImage::from_vec(bytes);
+            assert!(matches!(
+                prepare_exec_source(&image, |_| panic!(
+                    "invalid executable reached interpreter lookup"
+                )),
+                Err(SyscallError::ENOEXEC)
+            ));
+        };
+        let ph = ELF64_EHDR_SIZE;
+        for (offset, value) in [
+            (ph + 32, 1025),            // filesz > memsz
+            (ph + 40, 0),               // nonzero filesz with empty memory
+            (ph + 8, PAGE_SIZE as u64), // file end out of bounds
+            (ph + 8, u64::MAX),         // file end overflow
+            (ph + 16, 0),               // below mmap_min_addr
+            (ph + 16, user_mapping_reserved_window().0 as u64),
+            (ph + 16, u64::MAX - 511), // memory end overflow
+            (ph + 40, (MAX_ELF_SEGMENT_PAGES * PAGE_SIZE + 1) as u64),
+            (ph + 48, 3), // invalid p_align
+            (ph + 8, 1),  // incongruent p_offset
+            (24, (USER_BASE - 1) as u64),
+            (24, (USER_BASE + 1024) as u64), // page padding
+            (24, u64::MAX),
+        ] {
+            let mut bytes = valid.clone();
+            bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+            reject(bytes);
+        }
+        for flags in [4u32, 4 | ELF64_PF_X | ELF64_PF_W] {
+            let mut bytes = valid.clone();
+            bytes[ph + 4..ph + 8].copy_from_slice(&flags.to_le_bytes());
+            reject(bytes);
+        }
+        let mut empty = valid.clone();
+        empty[56..58].copy_from_slice(&0u16.to_le_bytes());
+        reject(empty);
+
+        // Disjoint byte spans still overlap at page granularity.
+        let mut overlap = valid.clone();
+        overlap[56..58].copy_from_slice(&2u16.to_le_bytes());
+        let next = ph + ELF64_PHDR_SIZE;
+        overlap.copy_within(ph..next, next);
+        overlap[next + 16..next + 24].copy_from_slice(&((USER_BASE + 1024) as u64).to_le_bytes());
+        overlap[next + 48..next + 56].copy_from_slice(&1u64.to_le_bytes());
+        assert!(matches!(
+            validate_elf_image(&overlap),
+            Err(ElfLoadError::OverlappingSegments)
+        ));
+        reject(overlap);
+
+        let mut many = valid;
+        many[56..58].copy_from_slice(&((MAX_ELF_LOAD_SEGMENTS + 1) as u16).to_le_bytes());
+        for i in 1..=MAX_ELF_LOAD_SEGMENTS {
+            let start = ph + i * ELF64_PHDR_SIZE;
+            many.copy_within(ph..next, start);
+            many[start + 16..start + 24]
+                .copy_from_slice(&((USER_BASE + i * PAGE_SIZE) as u64).to_le_bytes());
+        }
+        assert!(matches!(
+            validate_elf_image(&many),
+            Err(ElfLoadError::TooManySegments)
+        ));
+        reject(many);
+    }
+
+    #[test]
+    fn exec_preflight_checks_resolved_interp_and_combined_layout() {
+        let mut main = build_synthetic_elf64(512, USER_BASE as u64, 512, PAGE_SIZE as u64);
+        main[56..58].copy_from_slice(&2u16.to_le_bytes());
+        let i = ELF64_EHDR_SIZE + ELF64_PHDR_SIZE;
+        main[i..i + 4].copy_from_slice(&ELF64_PT_INTERP.to_le_bytes());
+        main[i + 8..i + 16].copy_from_slice(&256u64.to_le_bytes());
+        main[i + 32..i + 40].copy_from_slice(&4u64.to_le_bytes());
+        main[256..260].copy_from_slice(b"/ld\0");
+        let image = ExecImage::from_vec(main.clone());
+        let interp = build_synthetic_elf64(512, INTERP_LOAD_BASE as u64, 512, PAGE_SIZE as u64);
+        let check = |bytes| {
+            prepare_exec_source(&image, |path| {
+                assert_eq!(path, "/ld");
+                Ok(ExecImage::from_vec(bytes))
+            })
+        };
+        let (plan, _) = check(interp.clone()).expect("disjoint main and interpreter");
+        assert_eq!(plan.loaded_segments.len(), 2);
+        assert_eq!(
+            plan.interp.unwrap().entry,
+            (INTERP_LOAD_BASE + 0x100) as u64
+        );
+        assert!(matches!(
+            prepare_exec_source(&image, |_| Err(SyscallError::ENOENT)),
+            Err(SyscallError::ENOENT)
+        ));
+
+        let mut bad = interp.clone();
+        bad[ELF64_EHDR_SIZE + 40..ELF64_EHDR_SIZE + 48].copy_from_slice(&1u64.to_le_bytes());
+        assert!(matches!(check(bad), Err(SyscallError::ENOEXEC)));
+        let mut foreign_entry = interp;
+        foreign_entry[24..32].copy_from_slice(&((USER_BASE + 0x100) as u64).to_le_bytes());
+        assert!(matches!(check(foreign_entry), Err(SyscallError::ENOEXEC)));
+        let colliding = build_synthetic_elf64(512, USER_BASE as u64, 512, PAGE_SIZE as u64);
+        assert!(matches!(check(colliding), Err(SyscallError::ENOEXEC)));
+        assert!(matches!(check(main.clone()), Err(SyscallError::ENOEXEC))); // nested PT_INTERP
+
+        let mut duplicate = main.clone();
+        duplicate[56..58].copy_from_slice(&3u16.to_le_bytes());
+        duplicate.copy_within(i..i + ELF64_PHDR_SIZE, i + ELF64_PHDR_SIZE);
+        assert!(matches!(
+            validate_elf_image(&duplicate),
+            Err(ElfLoadError::InvalidSegment)
+        ));
+        main[259] = b'x';
+        assert!(matches!(
+            validate_elf_image(&main),
+            Err(ElfLoadError::InvalidSegment)
         ));
     }
 
@@ -3846,6 +4140,8 @@ mod tests {
             raw[6] = 1;
             raw[16..18].copy_from_slice(&ELF64_ET_EXEC.to_le_bytes());
             raw[18..20].copy_from_slice(&ELF64_EM_X86_64.to_le_bytes());
+            raw[20..24].copy_from_slice(&1u32.to_le_bytes());
+            raw[52..54].copy_from_slice(&(ELF64_EHDR_SIZE as u16).to_le_bytes());
             raw[24..32].copy_from_slice(&(USER_BASE as u64 + 0x1000).to_le_bytes());
             raw[32..40].copy_from_slice(&(phoff as u64).to_le_bytes());
             raw[54..56].copy_from_slice(&(ELF64_PHDR_SIZE as u16).to_le_bytes());

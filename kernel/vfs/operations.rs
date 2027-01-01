@@ -39111,6 +39111,7 @@ mod tests {
                 let mut pcb = proc_arc.lock();
                 pcb.pid = slot;
                 pcb.tgid = slot;
+                pcb.state = kernel_core::process::ProcessState::Ready;
             }
             slot
         };
@@ -39349,6 +39350,7 @@ mod tests {
                 let mut pcb = target_arc.lock();
                 pcb.pid = tpid;
                 pcb.tgid = tpid;
+                pcb.state = kernel_core::process::ProcessState::Ready;
             }
             let cpid = table.len();
             table.try_push(Some(Arc::clone(&caller_arc))).unwrap();
@@ -39356,6 +39358,7 @@ mod tests {
                 let mut pcb = caller_arc.lock();
                 pcb.pid = cpid;
                 pcb.tgid = cpid;
+                pcb.state = kernel_core::process::ProcessState::Ready;
             }
             (tpid, cpid)
         };

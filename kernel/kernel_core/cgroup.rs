@@ -19360,12 +19360,36 @@ impl CgroupNode {
                     if stalled_pids.contains(&tid) {
                         continue;
                     }
-                    let proc_arc = if in_irq {
-                        crate::process::try_get_process(tid as usize)?
-                    } else {
-                        crate::process::get_process(tid as usize)
-                    };
-                    if let Some(proc_arc) = proc_arc {
+                    if in_irq {
+                        let mut hit = false;
+                        let outcome =
+                            crate::process::try_with_process_ref_irq(tid as usize, |proc_arc| {
+                                let mut locked = None;
+                                for _ in 0..8 {
+                                    if let Some(g) = proc_arc.try_lock() {
+                                        locked = Some(g);
+                                        break;
+                                    }
+                                    core::hint::spin_loop();
+                                }
+                                let proc = locked?;
+                                if proc.is_psi_accounted_runnable_at(now_tick, now_ns) {
+                                    if has_untracked {
+                                        return None;
+                                    }
+                                    hit = true;
+                                }
+                                Some(())
+                            });
+                        match outcome {
+                            None | Some(Some(None)) => return None,
+                            Some(None) | Some(Some(Some(()))) => {
+                                if hit {
+                                    *count = count.saturating_add(1);
+                                }
+                            }
+                        }
+                    } else if let Some(proc_arc) = crate::process::get_process(tid as usize) {
                         let mut locked = None;
                         for _ in 0..8 {
                             if let Some(g) = proc_arc.try_lock() {
