@@ -239,10 +239,24 @@ pub struct GpuResource {
     pub bound: bool,
 }
 
+/// Follow-up work after a checked, fenced completion (including late replies).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuCleanup {
+    Keep,
+    Unref,
+    FreeBacking,
+}
+
 impl GpuResource {
-    pub fn complete(&mut self, cmd: GpuCommand, success: bool) {
+    pub fn complete(&mut self, cmd: GpuCommand, success: bool) -> GpuCleanup {
         if !success {
-            return;
+            return match cmd {
+                // A rejected attachment never transferred ownership.
+                GpuCommand::Attach => GpuCleanup::FreeBacking,
+                GpuCommand::Scanout(true) | GpuCommand::Pixels => GpuCleanup::Unref,
+                // In particular, a failed UNREF leaves all pages pinned.
+                _ => GpuCleanup::Keep,
+            };
         }
         match cmd {
             GpuCommand::Create(id, width, height) => {
@@ -253,11 +267,20 @@ impl GpuResource {
                     ..Self::default()
                 };
             }
-            GpuCommand::Unref => *self = Self::default(),
+            GpuCommand::Unref => {
+                *self = Self::default();
+                return GpuCleanup::FreeBacking;
+            }
             GpuCommand::Attach => self.attached = true,
-            GpuCommand::Scanout(bound) => self.bound = bound,
+            GpuCommand::Scanout(bound) => {
+                self.bound = bound;
+                if !bound && self.id != 0 {
+                    return GpuCleanup::Unref;
+                }
+            }
             GpuCommand::Probe | GpuCommand::Pixels => {}
         }
+        GpuCleanup::Keep
     }
 }
 
@@ -281,6 +304,34 @@ mod tests {
         assert!(gpu.attached && !gpu.bound);
         gpu.complete(GpuCommand::Unref, true);
         assert!(!gpu.attached && !gpu.bound && gpu.id == 0);
+    }
+
+    #[test]
+    fn gpu_backing_release_requires_rejected_attach_or_confirmed_unref() {
+        let mut gpu = GpuResource::default();
+        gpu.complete(GpuCommand::Create(1, 1920, 1080), true);
+        assert_eq!(
+            gpu.complete(GpuCommand::Attach, false),
+            GpuCleanup::FreeBacking
+        );
+        assert!(!gpu.attached);
+        assert_eq!(gpu.complete(GpuCommand::Attach, true), GpuCleanup::Keep);
+        assert_eq!(
+            gpu.complete(GpuCommand::Scanout(true), false),
+            GpuCleanup::Unref
+        );
+        assert_eq!(gpu.complete(GpuCommand::Pixels, false), GpuCleanup::Unref);
+        assert_eq!(
+            gpu.complete(GpuCommand::Scanout(false), true),
+            GpuCleanup::Unref
+        );
+        assert_eq!(gpu.complete(GpuCommand::Unref, false), GpuCleanup::Keep);
+        assert!(gpu.attached);
+        assert_eq!(
+            gpu.complete(GpuCommand::Unref, true),
+            GpuCleanup::FreeBacking
+        );
+        assert!(!gpu.attached);
     }
 
     #[test]
