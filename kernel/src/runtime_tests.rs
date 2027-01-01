@@ -18,7 +18,7 @@
 //! - **Scheduler**: Starvation prevention
 //! - **Process**: Creation and lifecycle
 //! - **Security**: W^X, RNG, kptr validation
-//! - **P0 Regression**: 25 security-critical tests
+//! - **P0 Regression**: 26 security-critical tests
 //!
 //! # Framework Integration
 //!
@@ -481,6 +481,7 @@ impl RuntimeTest for UsercopyBootRootGuardTest {
 #[path = "../mm/heap_workflow_test_support.rs"]
 mod heap_workflow;
 
+/// Status: Implemented
 struct HeapOwnerWorkflowTest;
 
 impl RuntimeTest for HeapOwnerWorkflowTest {
@@ -562,6 +563,7 @@ fn assert_admission_lanes_at_least(
     Ok(())
 }
 
+/// Status: Implemented
 struct VmaHeapAdmissionTest;
 
 impl RuntimeTest for VmaHeapAdmissionTest {
@@ -632,6 +634,7 @@ impl RuntimeTest for VmaHeapAdmissionTest {
 }
 
 /// Test R186-4 P0-A Extended: VMA heap admission under memory pressure
+/// Status: Implemented
 struct VmaHeapAdmissionPressureTest;
 
 impl RuntimeTest for VmaHeapAdmissionPressureTest {
@@ -735,6 +738,7 @@ impl RuntimeTest for VmaHeapAdmissionPressureTest {
 }
 
 /// P0-A Combined-Load: Fork with VMA metadata under admission pressure
+/// Status: Implemented
 struct VmaForkCombinedLoadTest;
 
 impl RuntimeTest for VmaForkCombinedLoadTest {
@@ -895,6 +899,7 @@ impl RuntimeTest for VmaForkCombinedLoadTest {
 /// DERIVED from the live constants so the gate follows any future window
 /// move. Hard-FAIL polarity: a failed AS creation is a red result,
 /// never a Warning.
+/// Status: Implemented
 struct MmapWindowClearTest;
 
 impl RuntimeTest for MmapWindowClearTest {
@@ -1033,6 +1038,7 @@ impl RuntimeTest for MmapWindowClearTest {
 // ============================================================================
 
 /// Test capability table lifecycle
+/// Status: Implemented
 struct CapTableLifecycleTest;
 
 impl RuntimeTest for CapTableLifecycleTest {
@@ -1095,6 +1101,7 @@ impl RuntimeTest for CapTableLifecycleTest {
 // ============================================================================
 
 /// Test strict mode seccomp filter
+/// Status: Implemented
 struct StrictSeccompFilterTest;
 
 impl RuntimeTest for StrictSeccompFilterTest {
@@ -1153,6 +1160,7 @@ impl RuntimeTest for StrictSeccompFilterTest {
 }
 
 /// Test pledge promise filter
+/// Status: Implemented
 struct PledgeSeccompFilterTest;
 
 impl RuntimeTest for PledgeSeccompFilterTest {
@@ -1200,6 +1208,7 @@ impl RuntimeTest for PledgeSeccompFilterTest {
 // ============================================================================
 
 /// Test audit hash chain verification function
+/// Status: Implemented
 struct AuditHashChainTest;
 
 impl RuntimeTest for AuditHashChainTest {
@@ -1233,6 +1242,7 @@ impl RuntimeTest for AuditHashChainTest {
 // ============================================================================
 
 /// Test network packet parsing and serialization
+/// Status: Implemented
 struct NetworkParsingTest;
 
 impl RuntimeTest for NetworkParsingTest {
@@ -1383,6 +1393,7 @@ impl NetworkParsingTest {
 // ============================================================================
 
 /// Test network stack through software loopback (process_frame)
+/// Status: Implemented
 struct NetworkLoopbackTest;
 
 impl RuntimeTest for NetworkLoopbackTest {
@@ -1778,6 +1789,7 @@ impl NetworkLoopbackTest {
 // ============================================================================
 
 /// Test scheduler starvation prevention
+/// Status: Implemented
 struct SchedulerStarvationTest;
 
 impl RuntimeTest for SchedulerStarvationTest {
@@ -1841,6 +1853,7 @@ impl RuntimeTest for SchedulerStarvationTest {
 /// C3 (#90): a task that only this CPU may run is woken in another CPU's
 /// queue; the wake reaches the work-stealing hint and this CPU's next pass
 /// takes the task.
+/// Status: Implemented
 struct StealHintPinnedWakeTest;
 
 impl RuntimeTest for StealHintPinnedWakeTest {
@@ -1872,6 +1885,7 @@ impl RuntimeTest for StealHintPinnedWakeTest {
 /// The BSP runs this with its interrupts off, so it makes its own tick's
 /// check directly; the other CPUs make theirs from their ticks. Run from the
 /// kernel shell, a tick may add checks of its own, so counts are lower bounds.
+/// Status: Implemented
 struct CpuIdentityLookupTest;
 
 impl CpuIdentityLookupTest {
@@ -1963,6 +1977,7 @@ impl RuntimeTest for CpuIdentityLookupTest {
 /// Issue #109 §2.1: verify Ring-0 GS-base per-CPU addressing (`gs:[80]` / `gs:[88]`)
 /// is active, matches the LAPIC-registered CPU ID, holds the exact kernel GS slot,
 /// and returns the exact `&'static PerCpuData` address for this CPU.
+/// Status: Implemented
 struct GsBasePerCpuIdentityTest;
 
 impl RuntimeTest for GsBasePerCpuIdentityTest {
@@ -2052,6 +2067,7 @@ static WAIT_KICK_ATTEMPT: core::sync::atomic::AtomicU64 = core::sync::atomic::At
 /// and the BSP's interrupts are off. The probe uses an AP halted in its idle
 /// loop, the real hook (`note_ready_on`) and the real flush, and times the
 /// AP's halt exits: first those its ticks cause, then the one the kick causes.
+/// Status: Implemented
 struct WaitKickHaltedCpuTest;
 
 impl WaitKickHaltedCpuTest {
@@ -2256,6 +2272,7 @@ impl RuntimeTest for WaitKickHaltedCpuTest {
 ///
 /// As above, no task is dispatched: the probe publishes two wakes for an AP's
 /// queue through the real hook and kicks with the real targeted kick.
+/// Status: Implemented
 struct WaitKickOneIpiTest;
 
 impl RuntimeTest for WaitKickOneIpiTest {
@@ -2389,6 +2406,7 @@ impl RuntimeTest for WaitKickOneIpiTest {
 // ============================================================================
 
 /// Test process creation and basic lifecycle
+/// Status: Implemented
 struct ProcessCreationTest;
 
 impl RuntimeTest for ProcessCreationTest {
@@ -2453,6 +2471,7 @@ impl RuntimeTest for ProcessCreationTest {
 // ============================================================================
 
 /// Run security subsystem tests
+/// Status: Implemented
 struct SecuritySubsystemTest;
 
 impl RuntimeTest for SecuritySubsystemTest {
@@ -2518,6 +2537,7 @@ impl RuntimeTest for SecuritySubsystemTest {
 // ============================================================================
 
 /// Verify multiple CPUs are online for SMP testing
+/// Status: Implemented
 struct SmpOnlineTest;
 
 impl RuntimeTest for SmpOnlineTest {
@@ -2547,6 +2567,7 @@ impl RuntimeTest for SmpOnlineTest {
 }
 
 /// Send a reschedule IPI between CPUs and verify delivery
+/// Status: Implemented
 struct IpiPingPongTest;
 
 impl RuntimeTest for IpiPingPongTest {
@@ -2645,6 +2666,7 @@ impl RuntimeTest for IpiPingPongTest {
 
 /// C3 E1 (#90): the `/proc/schedstat` IPI, shootdown and `PT_LOCK` counters
 /// advance when their events happen.
+/// Status: Implemented
 struct SchedstatEventCountersTest;
 
 impl RuntimeTest for SchedstatEventCountersTest {
@@ -2734,6 +2756,7 @@ impl RuntimeTest for SchedstatEventCountersTest {
 /// 2. `pt_lock_owner_cpu()` reports this CPU while holding either lock and
 ///    clears to `None` after release.
 /// 3. `/proc/schedstat` `pt_lock_stats()` counts acquisitions across both domains.
+/// Status: Implemented
 struct PtLockSplitConcurrencyTest;
 
 impl RuntimeTest for PtLockSplitConcurrencyTest {
@@ -2806,6 +2829,7 @@ impl RuntimeTest for PtLockSplitConcurrencyTest {
 }
 
 /// Ensure TLB shootdown reaches remote CPUs and is acknowledged
+/// Status: Implemented
 struct TlbShootdownCoherencyTest;
 
 impl RuntimeTest for TlbShootdownCoherencyTest {
@@ -3379,6 +3403,7 @@ impl RuntimeTest for TlbShootdownTargetedNegativeControlTest {
 /// so every completion below is this test's own. Run later from the kernel
 /// shell, another CPU can complete the batch or move the free-page count
 /// inside the test's window and fail it.
+/// Status: Implemented
 struct KstackFlushBatchTest;
 
 impl KstackFlushBatchTest {
@@ -3569,6 +3594,7 @@ impl RuntimeTest for KstackFlushBatchTest {
 // ============================================================================
 
 /// Validate cpuset creation and effective mask calculation
+/// Status: Implemented
 struct CpusetIsolationTest;
 
 impl RuntimeTest for CpusetIsolationTest {
@@ -3836,6 +3862,7 @@ impl RuntimeTest for CpusetIsolationTest {
 }
 
 /// Verify CPU affinity masks are honored by the scheduler
+/// Status: Implemented
 struct SchedulerAffinityTest;
 
 impl RuntimeTest for SchedulerAffinityTest {
@@ -3914,6 +3941,7 @@ impl RuntimeTest for SchedulerAffinityTest {
 ///
 /// Validates the explicit Release fence in wait_for_acks() under SMP contention.
 /// This is a structural validation that the fence mechanism is present.
+/// Status: Implemented
 struct SmpCrossTlbFenceTest;
 
 impl RuntimeTest for SmpCrossTlbFenceTest {
@@ -3949,6 +3977,7 @@ impl RuntimeTest for SmpCrossTlbFenceTest {
 ///
 /// Validates task-bound frame pointer storage (not per-CPU).
 /// This is a structural validation that the PCB fields exist.
+/// Status: Implemented
 struct SignalFramePointerTest;
 
 impl RuntimeTest for SignalFramePointerTest {
@@ -3983,6 +4012,7 @@ impl RuntimeTest for SignalFramePointerTest {
 /// Scheduler Atomicity Stress Test
 ///
 /// Validates exact-identity, in-place resume during namespace teardown.
+/// Status: Implemented
 struct SmpCrossSchedAtomicTest;
 
 impl RuntimeTest for SmpCrossSchedAtomicTest {
@@ -4020,6 +4050,7 @@ impl RuntimeTest for SmpCrossSchedAtomicTest {
 /// Requires ≥2 CPUs online (harness hard-fails silent single-CPU). Re-runs the
 /// pure selector + identity-cleanup probes and verifies per-CPU online mask
 /// membership for distinct CPU IDs (preemption/fairness infrastructure is live).
+/// Status: Implemented
 struct SchedulerSmpGateTest;
 
 impl RuntimeTest for SchedulerSmpGateTest {
@@ -4319,6 +4350,7 @@ pub fn run_test(name: &str) -> Option<TestOutcome> {
 // ============================================================================
 
 /// Test buddy allocator rejects partial block frees
+/// Status: Implemented
 struct BuddyPartialFreeTest;
 
 impl RuntimeTest for BuddyPartialFreeTest {
@@ -4392,6 +4424,7 @@ impl RuntimeTest for BuddyPartialFreeTest {
 }
 
 /// Test TCP SYN flood limit enforcement
+/// Status: Implemented
 struct TcpSynFloodLimitTest;
 
 impl RuntimeTest for TcpSynFloodLimitTest {
@@ -4489,6 +4522,7 @@ impl RuntimeTest for TcpSynFloodLimitTest {
 }
 
 /// Test mount namespace materialization callback
+/// Status: Implemented
 struct MountNamespaceMaterializeTest;
 
 impl RuntimeTest for MountNamespaceMaterializeTest {
@@ -4532,6 +4566,7 @@ impl RuntimeTest for MountNamespaceMaterializeTest {
 }
 
 /// Test multithreaded unshare rejection
+/// Status: Implemented
 struct MultithreadedUnshareTest;
 
 impl RuntimeTest for MultithreadedUnshareTest {
@@ -4605,6 +4640,7 @@ impl RuntimeTest for MultithreadedUnshareTest {
 }
 
 /// Test TLB shootdown always flushes
+/// Status: Implemented
 struct TlbShootdownPcidTest;
 
 impl RuntimeTest for TlbShootdownPcidTest {
@@ -4655,6 +4691,7 @@ impl RuntimeTest for TlbShootdownPcidTest {
 /// 1. Child namespace inherits parent's mount table at creation time
 /// 2. New mounts in child don't appear in parent
 /// 3. New mounts in parent (after child creation) don't appear in child
+/// Status: Implemented
 struct MountNamespaceIsolationTest;
 
 impl RuntimeTest for MountNamespaceIsolationTest {
@@ -4828,6 +4865,7 @@ impl RuntimeTest for MountNamespaceIsolationTest {
 /// 4. Unique namespace IDs
 /// 5. Reference counting
 /// 6. MAX_IPC_NS_LEVEL depth limit enforcement
+/// Status: Implemented
 struct IpcNamespaceIsolationTest;
 
 impl RuntimeTest for IpcNamespaceIsolationTest {
@@ -4994,6 +5032,7 @@ impl RuntimeTest for IpcNamespaceIsolationTest {
 /// 5. Device management (add/remove devices)
 /// 6. Reference counting
 /// 7. MAX_NET_NS_LEVEL depth limit enforcement
+/// Status: Implemented
 struct NetNamespaceIsolationTest;
 
 impl RuntimeTest for NetNamespaceIsolationTest {
@@ -5209,6 +5248,7 @@ impl RuntimeTest for NetNamespaceIsolationTest {
 /// measuring enq = Δtx_packets + (space_before − space_after) with SIGNED
 /// arithmetic — invariant under completion (+1 completed / −1 in-flight),
 /// +1 per driver enqueue.
+/// Status: Implemented
 struct NetNsTxIsolationTest;
 
 impl NetNsTxIsolationTest {
@@ -5639,6 +5679,7 @@ impl RuntimeTest for NetNsTxIsolationTest {
 /// parameters), so no leg interacts with the real device configuration. The
 /// only residue is one Dynamic entry for a test-reserved IP in the root
 /// cache (TTL-expired after 5 min; the IP collides with no real traffic).
+/// Status: Implemented
 struct NetNsArpIsolationTest;
 
 impl RuntimeTest for NetNsArpIsolationTest {
@@ -5846,6 +5887,7 @@ impl RuntimeTest for NetNsArpIsolationTest {
 /// shared (global backstop) across tests, so this test's fake clocks
 /// (60s / 120s) deliberately sit ABOVE `netns_arp_isolation`'s (7s) and one
 /// refill window apart from each other.
+/// Status: Implemented
 struct NetNsArpExhaustionTest;
 
 impl RuntimeTest for NetNsArpExhaustionTest {
@@ -6033,6 +6075,7 @@ impl RuntimeTest for NetNsArpExhaustionTest {
 /// D3 NETNS-SUBBUDGET-1: the per-namespace config byte budget must scope
 /// rejection to ITS namespace only (ceiling semantics), recover when leases
 /// release, and close-without-zeroing on namespace teardown.
+/// Status: Implemented
 struct NetNsArpSubbudgetTest;
 
 impl RuntimeTest for NetNsArpSubbudgetTest {
@@ -6334,6 +6377,7 @@ impl RuntimeTest for NetNsArpSubbudgetTest {
 ///
 /// Clock discipline: 250 000 ms (above the 200 000 ms watermark from
 /// `netns_arp_subbudget`).
+/// Status: Implemented
 struct NetNsArpTxLimiterTest;
 
 impl RuntimeTest for NetNsArpTxLimiterTest {
@@ -6449,6 +6493,7 @@ impl RuntimeTest for NetNsArpTxLimiterTest {
 /// oldest dynamic entry must be evicted, and the new entry must be visible.
 ///
 /// Clock discipline: 300 000 ms (above 250 000 ms from TX-limiter test).
+/// Status: Implemented
 struct NetNsArpLruEvictionTest;
 
 impl RuntimeTest for NetNsArpLruEvictionTest {
@@ -6631,6 +6676,7 @@ impl RuntimeTest for NetNsArpLruEvictionTest {
 /// unaffected; the planted entry uses 360 000 to respect the monotonic
 /// ordering discipline anyway, and it is flushed before the real-tick
 /// gateway seed from leg 7's sends can share the cache.
+/// Status: Implemented
 struct NetNsConfigIsolationTest;
 
 impl RuntimeTest for NetNsConfigIsolationTest {
@@ -7183,6 +7229,7 @@ impl RuntimeTest for NetNsConfigIsolationTest {
 /// buckets never tick; plants use ≥360 000 per the watermark discipline.
 /// `resolve_dst_mac` reads real ticks internally: `saturating_sub` makes
 /// future-stamped plants simply "fresh", never stale.
+/// Status: Implemented
 struct NetNsRoutingTest;
 
 impl RuntimeTest for NetNsRoutingTest {
@@ -7607,6 +7654,7 @@ impl net::NetDevice for SyntheticRxDevice {
 /// 420_000..=420_500. The NEXT ARP test must use now_ms >= 480_000 (the
 /// SLIRP round-trip test consumes 480_000..=486_400 with a pass-advancing
 /// base; see NetNsRxEth0SlirpTest).
+/// Status: Implemented
 struct NetNsRxIngressTest;
 
 impl NetNsRxIngressTest {
@@ -8107,6 +8155,7 @@ impl net::NetDevice for SyntheticPooledRxDevice {
 ///
 /// Clock: non-ARP garbage frames only — no ARP/ICMP token bucket contact, so
 /// small fixed fake clocks are safe regardless of the ARP watermark.
+/// Status: Implemented
 struct NetNsRxPoolLifecycleTest;
 
 impl RuntimeTest for NetNsRxPoolLifecycleTest {
@@ -8394,6 +8443,7 @@ impl Drop for RootPendingFrameCleanup {
 /// (`alloc_arp_test_clock_window`, first stripe 480_000) and claims
 /// [base, base + 6_400] of it. Every fixed-clock ARP test MUST draw from
 /// the same allocator — see its doc for the cross-test collision analysis.
+/// Status: Implemented
 struct NetNsRxEth0SlirpTest;
 
 impl RuntimeTest for NetNsRxEth0SlirpTest {
@@ -8578,6 +8628,7 @@ impl Drop for RootFwRestore {
 /// delta asserts: real clock, per-pass-fresh targets, background RX
 /// quiesced for the whole body (planted/unsolicited replies must not be
 /// processed between legs; explicit filtered polls are unaffected).
+/// Status: Implemented
 struct NetNsArpProbeTxTest;
 
 impl RuntimeTest for NetNsArpProbeTxTest {
@@ -9105,6 +9156,7 @@ impl RuntimeTest for NetNsArpProbeTxTest {
 /// Architecture: allocate a child namespace, learn through the shared ARP
 /// handler with explicit child attribution, drive drains through the pub seam
 /// `net::drain_parked_ready`, and quiesce background RX for determinism.
+/// Status: Implemented
 struct NetNsPendingFrameTest;
 
 impl RuntimeTest for NetNsPendingFrameTest {

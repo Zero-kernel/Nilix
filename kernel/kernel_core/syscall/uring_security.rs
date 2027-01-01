@@ -52481,7 +52481,22 @@ mod uring_wave4_tests {
             70 + 10 + 20,
             "partition_point cursor must examine each watch entry strictly once (no quadratic prefix rescan)"
         );
-        drop(wide_children);
+        // Release Part A's graphs before Part E fills an entire watch set.
+        // Both charge the shared 1x SocketObject budget, including the Arcs
+        // held in EPOLL_TABLE after the local handles are dropped.
+        drop((
+            wide_children,
+            wide_top,
+            wide_hub,
+            top_dag,
+            root_dag,
+            mid1,
+            mid2,
+            leaf,
+        ));
+        for id in cleanup.ep_ids.drain(..) {
+            crate::epoll::close_epoll_instance(id);
+        }
         drop(live_owners);
 
         // Part B (A10-m1 / B10-M2 / C-M1): Seqlock-coherent

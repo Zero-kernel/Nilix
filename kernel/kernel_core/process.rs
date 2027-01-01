@@ -47106,6 +47106,9 @@ mod process_hotpath_tests {
 
     #[test]
     fn audit_subject_maps_user_ns_root_to_host_uid_and_unknown_creds_not_root() {
+        // Serialize slot insertion and cleanup with the hosted process-group
+        // probe. A waiting writer would block its nested PROCESS_TABLE read.
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         mm::publish_heap_budgets();
 
         // Create a child user namespace mapping inner uid/gid 0 -> host 1000.
@@ -50742,23 +50745,9 @@ mod cap_clone_reconcile_tests {
         let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         mm::publish_heap_budgets();
 
-        // Pick guaranteed-free PIDs under `HOSTED_CPU_CONTEXT_TEST_LOCK` so
-        // concurrent `process::` tests never collide on fixed slot numbers.
-        let free_pids = |count: usize| -> alloc::vec::Vec<ProcessId> {
-            let table = PROCESS_TABLE.read();
-            let mut out = alloc::vec::Vec::new();
-            out.try_reserve_exact(count).expect("reserve free pids");
-            let mut cand = 1_100usize;
-            while out.len() < count {
-                if table.get(cand).and_then(Option::as_ref).is_none() {
-                    out.push(cand);
-                }
-                cand += 1;
-            }
-            out
-        };
-
-        let all_pids = free_pids(43);
+        // Reserve the entire batch before publishing any PCB. Other fixtures
+        // can append to PROCESS_TABLE without the simulated CPU lock.
+        let all_pids = reserve_test_pids::<43>();
         let parent_pid = all_pids[0];
         let leader_pid = all_pids[1];
         let worker_pid = all_pids[2];
@@ -50810,23 +50799,20 @@ mod cap_clone_reconcile_tests {
             group.join_member_locked(worker_pid);
         }
 
-        // Cleanup guard to ensure every slot inserted by this test is removed.
-        struct TableBatchCleanup {
-            pids: alloc::vec::Vec<ProcessId>,
-        }
+        // Release the table entries and their accounting even on unwind.
+        struct TableBatchCleanup(alloc::vec::Vec<(ProcessId, ProcessArc)>);
         impl Drop for TableBatchCleanup {
             fn drop(&mut self) {
-                let mut table = PROCESS_TABLE.lock();
-                for &p in &self.pids {
-                    if let Some(slot) = table.get_mut(p) {
-                        *slot = None;
-                    }
+                for (pid, pcb) in &self.0 {
+                    remove_process_for_test(*pid, pcb);
                 }
             }
         }
-        let mut cleanup = TableBatchCleanup {
-            pids: alloc::vec![parent_pid, leader_pid, worker_pid],
-        };
+        let mut cleanup = TableBatchCleanup(alloc::vec![
+            (parent_pid, parent),
+            (leader_pid, Arc::clone(&leader)),
+            (worker_pid, Arc::clone(&worker)),
+        ]);
 
         let mut add_unrelated = |slice: &[ProcessId]| {
             for &upid in slice {
@@ -50837,8 +50823,8 @@ mod cap_clone_reconcile_tests {
                     10,
                 )
                 .expect("unrelated PCB");
-                insert_process_for_test(upid, u);
-                cleanup.pids.push(upid);
+                insert_process_for_test(upid, Arc::clone(&u));
+                cleanup.0.push((upid, u));
             }
         };
 
@@ -51125,20 +51111,7 @@ mod cap_clone_reconcile_tests {
         // verifying sibling lookup happens ONCE across all 3 bursts and every
         // orphan is adopted without quadratic contains scans.
         const ORPHAN_COUNT: usize = 48;
-        let free_pids = {
-            let table = PROCESS_TABLE.read();
-            let mut out = alloc::vec::Vec::new();
-            out.try_reserve_exact(ORPHAN_COUNT + 2)
-                .expect("reserve orphan pids");
-            let mut cand = 1_300usize;
-            while out.len() < ORPHAN_COUNT + 2 {
-                if table.get(cand).and_then(Option::as_ref).is_none() {
-                    out.push(cand);
-                }
-                cand += 1;
-            }
-            out
-        };
+        let free_pids = reserve_test_pids::<{ ORPHAN_COUNT + 2 }>();
         let dying_pid = free_pids[0];
         let sibling_pid = free_pids[1];
         let dying = Process::try_new_pcb(

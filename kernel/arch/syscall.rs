@@ -1108,6 +1108,126 @@ pub fn stage_pending_tls_bases(fs_base: u64, gs_base: u64) {
     });
 }
 
+/// Boot probe for the actual kernel switch-out assembly. Use one context
+/// as both operands: the save precedes every restore, so the continuation
+/// is our own call site and no other stack, task or CR3 becomes current.
+pub fn run_switch_out_probe(in_syscall: bool) -> Result<(), &'static str> {
+    use crate::context_switch::{switch_context, Context};
+    use x86_64::registers::segmentation::{Segment, CS, SS};
+
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let cpu = cpu_local::current_cpu_id();
+        if cpu >= SYSCALL_MAX_CPUS || kernel_core::process::current_pid().is_some() {
+            return Err("switch probe requires the boot context");
+        }
+        let mut ctx = Context::new();
+        let ptr = core::ptr::addr_of_mut!(ctx);
+        // SAFETY: SyscallFrame consists entirely of u64 registers. Keep the
+        // frame alive until the GS binding has been cleared, even on failure.
+        let frame: kernel_core::SyscallFrame = unsafe { core::mem::zeroed() };
+        // SAFETY: BSP after GS and FPU initialization, IRQs off, no live
+        // task or active debug registers. Access only our exact GS slot.
+        // The direct call saves into a live, aligned kernel Context, resumes
+        // on this same stack and restores CR0 (including lazy TS) before
+        // returning to Rust. No user selector or user-supplied IP is loaded.
+        unsafe {
+            if !gs_base_is_exact_slot(rdmsr(IA32_GS_BASE), cpu)
+                || SYSCALL_PERCPU[cpu].dr_dirty != DR_STATE_CLEAN
+                || SYSCALL_PERCPU[cpu].syscall_active != 0
+                || SYSCALL_PERCPU[cpu].frame_ptr != 0
+            {
+                return Err("switch probe found a busy GS slot");
+            }
+            if in_syscall {
+                SYSCALL_PERCPU[cpu].syscall_active = 1;
+                SYSCALL_PERCPU[cpu].frame_ptr = core::ptr::addr_of!(frame) as u64;
+            }
+            let (rip, flags, rsp): (u64, u64, u64);
+            asm!(
+                "mov r12, cr0",
+                "stc",
+                "call {switch}",
+                "2:",
+                "pushfq",
+                "pop r8",
+                "lea rax, [rip + 2b]",
+                "mov r9, rsp",
+                "mov cr0, r12",
+                switch = sym switch_context,
+                in("rdi") ptr,
+                in("rsi") ptr,
+                out("r12") _,
+                out("rax") rip,
+                out("r8") flags,
+                out("r9") rsp,
+                clobber_abi("C"),
+            );
+            let idle =
+                SYSCALL_PERCPU[cpu].syscall_active == 0 && SYSCALL_PERCPU[cpu].frame_ptr == 0;
+            SYSCALL_PERCPU[cpu].syscall_active = 0;
+            SYSCALL_PERCPU[cpu].frame_ptr = 0;
+            if !idle {
+                return Err("syscall_active or frame_ptr survived switch-out");
+            }
+            if ctx.rip != rip
+                || ctx.rsp != rsp
+                || ctx.rflags != flags
+                || flags & 0x201 != 1
+                || ctx.cs != u64::from(CS::get_reg().0)
+                || ctx.ss != u64::from(SS::get_reg().0)
+            {
+                return Err("saved RIP/RSP, RFLAGS or selectors differ from the resumed context");
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Exercise the switch-in TLS writer with two tasks' bases in A/B/A order.
+pub fn run_tls_isolation_probe() -> Result<(), &'static str> {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let cpu = cpu_local::current_cpu_id();
+        if cpu >= SYSCALL_MAX_CPUS || kernel_core::process::current_pid().is_some() {
+            return Err("TLS probe requires the boot context");
+        }
+        // SAFETY: IRQs pin us to this initialized slot. Only canonical,
+        // never dereferenced lower-half bases are staged. Save the live and
+        // pending pairs independently and restore both before reenabling IRQs.
+        unsafe {
+            let kernel_gs = rdmsr(IA32_GS_BASE);
+            if !gs_base_is_exact_slot(kernel_gs, cpu) {
+                return Err("TLS probe found a foreign GS slot");
+            }
+            let live = (rdmsr(IA32_FS_BASE), rdmsr(IA32_KERNEL_GS_BASE));
+            let pending = (
+                SYSCALL_PERCPU[cpu].pending_fs_base,
+                SYSCALL_PERCPU[cpu].pending_gs_base,
+            );
+            let a = (0x1234_5000, 0x3456_7000);
+            let b = (0x7654_3000, 0x5678_9000);
+            let mut result = Ok(());
+            for (fs, gs) in [a, b, a] {
+                stage_pending_tls_bases(fs, gs);
+                if (rdmsr(IA32_FS_BASE), rdmsr(IA32_KERNEL_GS_BASE)) != (fs, gs)
+                    || (
+                        SYSCALL_PERCPU[cpu].pending_fs_base,
+                        SYSCALL_PERCPU[cpu].pending_gs_base,
+                    ) != (fs, gs)
+                    || rdmsr(IA32_GS_BASE) != kernel_gs
+                {
+                    result = Err("staged FS/GS leaked or kernel GS changed");
+                    break;
+                }
+            }
+            wrmsr(IA32_FS_BASE, live.0);
+            wrmsr(IA32_KERNEL_GS_BASE, live.1);
+            SYSCALL_PERCPU[cpu].pending_fs_base = pending.0;
+            SYSCALL_PERCPU[cpu].pending_gs_base = pending.1;
+            result
+        }
+    })
+}
+
 /// M0 item 5: MUTABLE access to the current syscall frame, for signal-handler
 /// delivery (it redirects RIP/RSP/args to the handler).
 ///

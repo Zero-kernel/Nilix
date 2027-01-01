@@ -4622,8 +4622,6 @@ mod selective_wait_tests {
         PidNamespace::new_child(crate::pid_namespace::ROOT_PID_NAMESPACE.clone()).unwrap()
     }
 
-    static GROUP_FIXTURE_SERIAL: spin::Mutex<()> = spin::Mutex::new(());
-
     /// Run the actual group scan/block loop and group notifier on published
     /// PCBs, without installing a scheduler callback or physical stacks. The
     /// caller is a non-leader waiting for another thread's children. WNOWAIT
@@ -4641,7 +4639,9 @@ mod selective_wait_tests {
 
     impl GroupFixture {
         fn new() -> Self {
-            let serial = GROUP_FIXTURE_SERIAL.lock();
+            // A group wait scans the process table and locks each PCB. Exclude
+            // fixtures that pin a bystander PCB while consulting the table.
+            let serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
             let ns = namespace();
             let base = {
                 let table = crate::process::PROCESS_TABLE.lock();
@@ -4812,7 +4812,6 @@ mod selective_wait_tests {
                 &fx.group,
             )
         };
-        let _cpu_guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         fx.caller.lock().ppid = fx.base;
         fx.target.lock().ppid = fx.base + 1;
         fx.target.lock().thread_group.set_pgid(fx.base + 3);
@@ -5091,7 +5090,6 @@ mod selective_wait_tests {
 
     #[test]
     fn wnohang_single_thread_settles_inflight_exiting_zombie_and_ignores_nonfatal_signals() {
-        let _serial = GROUP_FIXTURE_SERIAL.lock();
         let _cpu_guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         mm::publish_heap_budgets();
 
@@ -5527,7 +5525,6 @@ mod selective_wait_tests {
     #[test]
     fn wnohang_group_wait_settles_inflight_exiting_zombie_and_waitid_all_dispatches_group() {
         let fx = GroupFixture::new();
-        let _cpu_guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         let prev_pid = crate::process::current_pid();
         struct RestorePid(Option<ProcessId>);
         impl Drop for RestorePid {

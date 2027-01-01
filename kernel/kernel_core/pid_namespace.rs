@@ -2226,6 +2226,79 @@ pub fn print_pid_chain(chain: &[PidNamespaceMembership]) {
     kprintln!();
 }
 
+/// Tear down private namespaces using the same closed-namespace cursor as
+/// init exit. No real PID, root mapping or scheduler entry is created.
+pub fn run_teardown_storm_probe(rounds: usize) -> Result<(), &'static str> {
+    const INIT: ProcessId = 0x894_0000;
+    // Cross a shutdown batch boundary while removing visited members.
+    const MEMBERS: usize = 35;
+    let root = Arc::clone(&ROOT_PID_NAMESPACE);
+    let before = mm::heap_class_snapshot(HeapClass::CoreProcess);
+    let count = PID_NS_COUNT.load(Ordering::Acquire);
+    let slots = active_pid_namespace_arc_slots();
+    for _ in 0..rounds {
+        {
+            let parent = PidNamespace::new_child(Arc::clone(&root))
+                .map_err(|_| "parent allocation failed")?;
+            let child = PidNamespace::new_child(Arc::clone(&parent))
+                .map_err(|_| "child allocation failed")?;
+            for (ns, init) in [(&parent, INIT), (&child, INIT + 1)] {
+                if ns.alloc_pid(init) != Ok(1) || ns.set_init(init).is_err() {
+                    return Err("namespace init did not get local PID 1");
+                }
+            }
+            for i in 1..=MEMBERS {
+                parent
+                    .alloc_pid(INIT + i)
+                    .map_err(|_| "parent PID mapping failed")?;
+                if i > 1 {
+                    child
+                        .alloc_pid(INIT + i)
+                        .map_err(|_| "child PID mapping failed")?;
+                }
+            }
+            if !parent.mark_shutting_down()
+                || !child.is_shutting_down()
+                || child.mark_shutting_down()
+                || child.alloc_pid(INIT + MEMBERS + 1)
+                    != Err(PidNamespaceError::NamespaceShuttingDown)
+                || !matches!(
+                    PidNamespace::new_child(Arc::clone(&child)),
+                    Err(PidNamespaceError::NamespaceShuttingDown)
+                )
+            {
+                return Err("namespace shutdown failed to close descendants");
+            }
+            let mut next = INIT + 1;
+            let mut exact = true;
+            parent.for_each_shutdown_victim(INIT, |pid| {
+                exact &= pid == next && child.lookup_global(pid - INIT) == Some(pid);
+                child.remove_pid(pid);
+                parent.remove_pid(pid);
+                next += 1;
+            });
+            if !exact
+                || next != INIT + MEMBERS + 1
+                || child.member_count() != 0
+                || parent.member_count() != 1
+                || parent.lookup_global(1) != Some(INIT)
+            {
+                return Err("cascade skipped or repeated a PID, or selected the exiting init");
+            }
+            child.clear_init(INIT + 1);
+            parent.clear_init(INIT);
+            parent.remove_pid(INIT);
+        }
+        if PID_NS_COUNT.load(Ordering::Acquire) != count
+            || active_pid_namespace_arc_slots() != slots
+            || mm::heap_class_snapshot(HeapClass::CoreProcess) != before
+        {
+            return Err("namespace teardown leaked mappings, references, or admission");
+        }
+    }
+    Ok(())
+}
+
 /// executable probe for the child-creation/shutdown linearization
 /// contract. Once shutdown wins, neither construction nor commit publication
 /// may treat the namespace as a live source.

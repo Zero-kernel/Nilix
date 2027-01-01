@@ -1,18 +1,20 @@
 //! Compile-time test coverage enforcement
-#![allow(clippy::manual_strip)]
 //!
 //! These tests run during `cargo test` to enforce minimum test coverage
 //! and detect stale placeholder tests.
 
+#[path = "../test_metadata.rs"]
+mod test_metadata;
+
 #[cfg(test)]
 mod test_coverage_tests {
-    use std::fs;
+    use super::test_metadata::*;
     use std::path::Path;
 
     /// Enforce minimum P0 coverage per category
     #[test]
     fn enforce_minimum_p0_coverage() {
-        let test_files = scan_test_files();
+        let test_files = scan_test_files(Path::new("."));
         let metadata = parse_test_metadata(&test_files);
 
         // Keep this integration oracle tied to the same source-discovery
@@ -31,40 +33,48 @@ mod test_coverage_tests {
             );
         }
 
-        let categories = [
-            ("Architecture", 3),
-            ("Memory", 3),
-            ("IPC", 3),
-            ("Scheduler", 3),
-            ("VFS", 3),
-        ];
+        if let Some(expected) = option_env!("NILIX_TEST_IMPLEMENTED") {
+            assert_eq!(
+                metadata
+                    .iter()
+                    .filter(|m| m.status == Status::Implemented)
+                    .count()
+                    .to_string(),
+                expected
+            );
+        }
+        if let Some(expected) = option_env!("NILIX_TEST_PLACEHOLDERS") {
+            assert_eq!(
+                metadata
+                    .iter()
+                    .filter(|m| !matches!(m.status, Status::Implemented | Status::Skipped))
+                    .count()
+                    .to_string(),
+                expected
+            );
+        }
 
+        // A surplus of other P0 tests must not hide a stub, even when
+        // running this gate alone with a test-name filter.
         let mut failures = Vec::new();
-
-        for (category, min_p0) in &categories {
+        for m in &metadata {
+            if matches!(m.status, Status::Unknown | Status::DeferredOnly) {
+                failures.push(format!(
+                    "{} at {}:{} is {:?}",
+                    m.name,
+                    m.file.display(),
+                    m.line,
+                    m.status
+                ));
+            }
+        }
+        for category in P0_CATEGORIES {
             let p0_count = metadata
                 .iter()
-                .filter(|m| {
-                    // Require explicit Status: Implemented (Safety > Efficiency).
-                    // Previously: unwrap_or(true) counted missing status as implemented.
-                    // Now: fail-closed - only count tests with explicit "Implemented" status.
-                    m.category
-                        .as_deref()
-                        .map(|c| category_matches(c, category))
-                        .unwrap_or(false)
-                        && m.priority.as_ref().map(|p| p == "P0").unwrap_or(false)
-                        && m.status
-                            .as_ref()
-                            .map(|s| s == "Implemented")
-                            .unwrap_or(false)
-                })
+                .filter(|m| m.category.eq_ignore_ascii_case(category) && m.implemented_p0())
                 .count();
-
-            if p0_count < *min_p0 {
-                failures.push(format!(
-                    "{} has only {} P0 tests (minimum {} required)",
-                    category, p0_count, min_p0
-                ));
+            if p0_count < MIN_P0 {
+                failures.push(format!("{category} has only {p0_count} implemented P0 tests (minimum {MIN_P0} required)"));
             }
         }
 
@@ -76,7 +86,7 @@ mod test_coverage_tests {
     /// Detect stale placeholder tests (>8 weeks without implementation)
     #[test]
     fn detect_stale_placeholders() {
-        let test_files = scan_test_files();
+        let test_files = scan_test_files(Path::new("."));
         let metadata = parse_test_metadata(&test_files);
 
         let now = std::time::SystemTime::now()
@@ -84,76 +94,41 @@ mod test_coverage_tests {
             .unwrap()
             .as_secs();
 
-        let eight_weeks = 8 * 7 * 24 * 60 * 60;
-        let mut stale_p0_p1 = Vec::new();
-        let mut stale_other = Vec::new();
-
+        let mut failures = Vec::new();
         for meta in metadata {
-            if meta.status.as_deref() != Some("Placeholder") {
+            let Some(problem) = placeholder_problem(&meta, now) else {
                 continue;
-            }
-            let Some(date_str) = &meta.placeholder_date else {
-                panic!("placeholder {} is missing its TODO date", meta.name);
             };
-            let Some(timestamp) = parse_date(date_str) else {
-                panic!(
-                    "placeholder {} has an invalid TODO date {:?}",
-                    meta.name, date_str
-                );
-            };
-            if now <= timestamp.saturating_add(eight_weeks) {
-                continue;
-            }
-
-            // Check for valid waiver (Safety > Efficiency).
-            // Waivers must have both owner and non-expired expiration date.
-            let has_valid_waiver = match (&meta.waiver_owner, &meta.waiver_expiration) {
-                (Some(owner), Some(exp_str)) if !owner.is_empty() => {
-                    parse_date(exp_str).is_some_and(|exp_ts| now <= exp_ts)
-                }
-                _ => false,
-            };
-            if has_valid_waiver {
-                continue;
-            }
-
-            let msg = format!("{} (created {}, >8 weeks old)", meta.name, date_str);
-            // P0/P1 placeholders fail CI, others warn only.
-            if matches!(meta.priority.as_deref(), Some("P0") | Some("P1")) {
-                stale_p0_p1.push(msg);
+            let message = format!(
+                "{} ({}:{}): {problem}",
+                meta.name,
+                meta.file.display(),
+                meta.line
+            );
+            if meta.status != Status::Placeholder
+                || matches!(meta.priority.as_str(), "P0" | "P1")
+                || meta
+                    .placeholder_date
+                    .as_deref()
+                    .and_then(parse_date)
+                    .is_none()
+            {
+                failures.push(message);
             } else {
-                stale_other.push(msg);
+                eprintln!("Warning: {message}");
             }
         }
-
-        // Warn about stale lower-priority placeholders
-        if !stale_other.is_empty() {
-            println!(
-                "Warning: {} stale P2/P3 placeholder tests:",
-                stale_other.len()
-            );
-            for s in &stale_other {
-                println!("  - {}", s);
-            }
-        }
-
-        // FAIL CI for stale P0/P1 placeholders without valid waivers
-        if !stale_p0_p1.is_empty() {
-            panic!(
-                "Stale P0/P1 placeholder tests detected (>8 weeks):\n{}\n\n\
-                 To waive a placeholder, add:\n\
-                 /// Waiver-Owner: <name>\n\
-                 /// Waiver-Expires: YYYY-MM-DD\n\
-                 to the test documentation.",
-                stale_p0_p1.join("\n")
-            );
-        }
+        assert!(
+            failures.is_empty(),
+            "Invalid runtime tests or stale P0/P1 placeholders:\n{}",
+            failures.join("\n")
+        );
     }
 
     /// Verify test naming convention: test_{round}_{id}_{description}
     #[test]
     fn verify_test_naming_convention() {
-        let test_files = scan_test_files();
+        let test_files = scan_test_files(Path::new("."));
         let metadata = parse_test_metadata(&test_files);
 
         let mut violations = Vec::new();
@@ -185,192 +160,178 @@ mod test_coverage_tests {
         }
     }
 
-    // Helper functions
+    fn parse_one(source: &str) -> TestMetadata {
+        let mut tests = parse_source(Path::new("regression_tests.rs"), source);
+        assert_eq!(tests.len(), 1);
+        tests.pop().unwrap()
+    }
 
-    fn scan_test_files() -> Vec<std::path::PathBuf> {
-        let mut files = Vec::new();
-        let src_dir = Path::new("src");
+    #[test]
+    fn missing_status_never_counts_as_implemented() {
+        let meta = parse_one(
+            r#"
+            /// Status: Implemented
+            struct Unrelated;
+            struct Subject;
+            impl RuntimeTest for Subject {
+                fn run(&self) -> TestResult { TestResult::Pass }
+            }
+        "#,
+        );
+        assert_eq!(meta.status, Status::Unknown);
+        assert!(!meta.implemented_p0());
+        assert!(placeholder_problem(&meta, 0).is_some());
+    }
 
-        if src_dir.join("runtime_tests.rs").exists() {
-            files.push(src_dir.join("runtime_tests.rs"));
-        }
+    #[test]
+    fn associates_struct_docs_across_attributes_and_prefers_impl_fields() {
+        let meta = parse_one(
+            r#"
+            /// Saved registers
+            /// Category: Architecture
+            /// Status: Implemented
+            /// Priority: P1
+            #[derive(
+                Debug,
+            )]
 
-        let runtime_tests_dir = src_dir.join("runtime_tests");
-        if runtime_tests_dir.exists() {
-            if let Ok(entries) = fs::read_dir(&runtime_tests_dir) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.extension().and_then(|s| s.to_str()) == Some("rs") {
-                        files.push(path);
-                    }
+            pub(crate) struct Subject;
+            struct Other;
+
+            /// Priority: P0
+            #[allow(dead_code)]
+            impl RuntimeTest for Subject {
+                fn name(&self) -> &'static str { "saved_registers" }
+                fn run(&self) -> TestResult {
+                    match probe() { Ok(()) => TestResult::Pass, Err(e) => TestResult::Fail(e) }
                 }
             }
+        "#,
+        );
+        assert_eq!(meta.runtime_name.as_deref(), Some("saved_registers"));
+        assert_eq!(meta.description.as_deref(), Some("Saved registers"));
+        assert_eq!(meta.category, "Architecture");
+        assert!(meta.implemented_p0());
+    }
+
+    #[test]
+    fn struct_docs_are_local_to_the_declaring_module() {
+        let source = r#"mod one {
+            /** Status: Implemented */
+            struct Subject;
+            impl crate::runtime_tests::RuntimeTest for Subject {
+                fn run(&self) -> TestResult { TestResult::Pass }
+            }
         }
-
-        files
+        mod two {
+            struct Subject;
+            impl RuntimeTest for Subject {
+                fn run(&self) -> TestResult { TestResult::Pass }
+            }
+        }"#;
+        let tests = parse_source(Path::new("regression_tests.rs"), source);
+        assert_eq!(tests.len(), 2);
+        assert_eq!(tests[0].line, 4);
+        assert!(tests[0].implemented_p0());
+        assert_eq!(tests[1].line, 10);
+        assert_eq!(tests[1].status, Status::Unknown);
     }
 
-    #[derive(Debug)]
-    struct TestMetadata {
-        name: String,
-        category: Option<String>,
-        priority: Option<String>,
-        status: Option<String>,
-        placeholder_date: Option<String>,
-        waiver_owner: Option<String>,
-        waiver_expiration: Option<String>,
+    #[test]
+    fn deferred_only_ignores_literals_comments_and_other_methods() {
+        let meta = parse_one(
+            r###"
+            /// Status: Implemented
+            struct Stub;
+            impl RuntimeTest for Stub {
+                fn run(&self) -> TestResult {
+                    // return TestResult::Pass;
+                    /* nested /* } */ TestResult::Pass */
+                    let _ = r##"} TestResult::Pass impl RuntimeTest for Fake {"##;
+                    if invalid() { return TestResult::Fail("TestResult::Pass".into()); }
+                    TestResult::Deferred("still pending".into())
+                }
+                fn other() -> TestResult { TestResult::Pass }
+            }
+        "###,
+        );
+        assert_eq!(meta.status, Status::DeferredOnly);
+        assert!(!meta.implemented_p0());
+        assert!(placeholder_problem(&meta, 0).is_some());
     }
 
-    fn parse_test_metadata(files: &[std::path::PathBuf]) -> Vec<TestMetadata> {
-        let mut metadata = Vec::new();
+    #[test]
+    fn unreachable_and_discarded_passes_do_not_count() {
+        for body in [
+            "return TestResult::Deferred(msg); TestResult::Pass",
+            "if false { return TestResult::Pass; } TestResult::Deferred(msg)",
+            "if (!true) { TestResult::Pass } else { TestResult::Deferred(msg) }",
+            "if false && ready() { return TestResult::Pass; } TestResult::Deferred(msg)",
+            "if ready() || true { return TestResult::Deferred(msg); } TestResult::Pass",
+            "match false { true => TestResult::Pass, _ => TestResult::Deferred(msg) }",
+            "match ready { _ if (false) => TestResult::Pass, _ => TestResult::Deferred(msg) }",
+            "match ready { _ => TestResult::Deferred(msg), true => TestResult::Pass }",
+            "while true { return TestResult::Deferred(msg); } TestResult::Pass",
+            "loop { return TestResult::Deferred(msg); } TestResult::Pass",
+            "return TestResult::Deferred(msg); /* return */ { TestResult::Pass }",
+            "let _ = (TestResult::Pass, '}'); TestResult::Deferred(msg)",
+            "let _ = TestResult::Pass; TestResult::Deferred(msg)",
+            "let _ = || TestResult::Pass; TestResult::Deferred(msg)",
+            "fn other() -> TestResult { TestResult::Pass } TestResult::Deferred(msg)",
+            "if ready { return TestResult::Deferred(msg); } else { return TestResult::Fail(msg); } TestResult::Pass",
+        ] {
+            let meta = parse_one(&format!("/// Status: Implemented\nimpl RuntimeTest for Stub {{ fn run(&self) -> TestResult {{ {body} }} }}"));
+            assert_eq!(meta.status, Status::DeferredOnly, "{body}");
+        }
+    }
 
-        for file in files {
-            if let Ok(content) = fs::read_to_string(file) {
-                let lines: Vec<&str> = content.lines().collect();
+    #[test]
+    fn impl_status_overrides_struct_and_does_not_bleed_between_tests() {
+        let source = r#"
+            /** Status: Implemented */
+            #[derive(Debug)]
+            struct First;
+            /// Status: Placeholder
+            #[allow(dead_code)]
+            impl RuntimeTest for First {
+                fn run(&self) -> TestResult { TestResult::Pass }
+            }
 
-                for (i, line) in lines.iter().enumerate() {
-                    if line.contains("impl RuntimeTest for") {
-                        let test_name = extract_test_name(line);
+            /// Category: Memory
+            struct Second;
+            impl RuntimeTest for Second {
+                fn run(&self) -> TestResult { TestResult::Pass }
+            }
 
-                        let mut doc_lines = Vec::new();
-                        let mut j = i;
-                        while j > 0 {
-                            j -= 1;
-                            let prev_line = lines[j].trim();
-                            if prev_line.starts_with("///") {
-                                doc_lines.insert(0, prev_line.trim_start_matches("///").trim());
-                            } else if !prev_line.is_empty() && !prev_line.starts_with("//") {
-                                break;
-                            }
-                        }
+            /// Status: Implemented
+            impl RuntimeTest for Third {
+                fn run(&self) -> TestResult { return (TestResult::Pass); }
+            }
+        "#;
+        let tests = parse_source(Path::new("regression_tests.rs"), source);
+        assert_eq!(tests.len(), 3);
+        assert_eq!(tests[0].status, Status::Placeholder);
+        assert_eq!(tests[1].status, Status::Unknown);
+        assert_eq!(tests[2].status, Status::Implemented);
+    }
 
-                        let file_is_p0 = file
-                            .file_name()
-                            .and_then(|name| name.to_str())
-                            .is_some_and(|name| name == "regression_tests.rs");
-                        let inferred_category = infer_category(&test_name).to_string();
-                        let meta = TestMetadata {
-                            name: test_name,
-                            // Mirror kernel/build.rs exactly.  RuntimeTest
-                            // implementations are the authoritative concrete
-                            // tests; missing optional tags are inferred from
-                            // the implementation/file rather than counted as
-                            // an absent test.
-                            category: extract_field(&doc_lines, "Category:")
-                                .or(Some(inferred_category)),
-                            priority: extract_field(&doc_lines, "Priority:")
-                                .or_else(|| Some(if file_is_p0 { "P0" } else { "P1" }.to_string())),
-                            status: extract_field(&doc_lines, "Status:")
-                                .or_else(|| Some("Implemented".to_string())),
-                            placeholder_date: extract_field(&doc_lines, "TODO:"),
-                            waiver_owner: extract_field(&doc_lines, "Waiver-Owner:"),
-                            waiver_expiration: extract_field(&doc_lines, "Waiver-Expires:"),
-                        };
-
-                        metadata.push(meta);
-                    }
+    #[test]
+    fn conditional_pass_and_dated_placeholder_are_distinct() {
+        let source = r#"
+            /// TODO: 2025-01-01
+            /// Status: Placeholder
+            struct Conditional;
+            impl RuntimeTest for Conditional {
+                fn run(&self) -> TestResult {
+                    if ready { return TestResult::Pass; }
+                    TestResult::Deferred(msg)
                 }
             }
-        }
-
-        metadata
-    }
-
-    fn extract_test_name(line: &str) -> String {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if let Some(pos) = parts.iter().position(|&s| s == "for") {
-            if let Some(name) = parts.get(pos + 1) {
-                return name.trim_end_matches('{').to_string();
-            }
-        }
-        "UnknownTest".to_string()
-    }
-
-    fn extract_field(doc_lines: &[&str], field: &str) -> Option<String> {
-        for line in doc_lines {
-            if line.starts_with(field) {
-                return Some(line[field.len()..].trim().to_string());
-            }
-        }
-        None
-    }
-
-    fn parse_date(date_str: &str) -> Option<u64> {
-        let mut parts = date_str.split('-');
-        let year: u64 = parts.next()?.parse().ok()?;
-        let month: u64 = parts.next()?.parse().ok()?;
-        let day: u64 = parts.next()?.parse().ok()?;
-        if parts.next().is_some() || year < 1970 || !(1..=12).contains(&month) {
-            return None;
-        }
-        let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-        let month_days = [
-            31u64,
-            if leap { 29 } else { 28 },
-            31,
-            30,
-            31,
-            30,
-            31,
-            31,
-            30,
-            31,
-            30,
-            31,
-        ];
-        if day == 0 || day > month_days[(month - 1) as usize] {
-            return None;
-        }
-        let years = year.checked_sub(1970)?;
-        let leap_days = ((year - 1) / 4 - 1969 / 4)
-            .checked_sub((year - 1) / 100 - 1969 / 100)?
-            .checked_add((year - 1) / 400 - 1969 / 400)?;
-        let prior_month_days = month_days[..(month - 1) as usize]
-            .iter()
-            .try_fold(0u64, |sum, days| sum.checked_add(*days))?;
-        years
-            .checked_mul(365)?
-            .checked_add(leap_days)?
-            .checked_add(prior_month_days)?
-            .checked_add(day - 1)?
-            .checked_mul(24 * 60 * 60)
-    }
-
-    fn infer_category(name: &str) -> &'static str {
-        let lower = name.to_ascii_lowercase();
-        if lower.contains("heap")
-            || lower.contains("tlb")
-            || lower.contains("cow")
-            || lower.contains("memory")
-        {
-            "Memory"
-        } else if lower.contains("futex") || lower.contains("pipe") || lower.contains("signal") {
-            "Ipc"
-        } else if lower.contains("sched") || lower.contains("cpu") || lower.contains("starvation") {
-            "Scheduler"
-        } else if lower.contains("vfs") || lower.contains("ramfs") || lower.contains("mount") {
-            "Vfs"
-        } else if lower.contains("net") || lower.contains("tcp") || lower.contains("arp") {
-            "Network"
-        } else if lower.contains("security") || lower.contains("seccomp") || lower.contains("audit")
-        {
-            "Security"
-        } else if lower.contains("smp") || lower.contains("ipi") {
-            "Smp"
-        } else if lower.contains("namespace") || lower.contains("ns") {
-            "Namespaces"
-        } else if lower.contains("context") || lower.contains("tls") || lower.contains("fpu") {
-            "Architecture"
-        } else {
-            "Regression"
-        }
-    }
-
-    fn category_matches(actual: &str, expected: &str) -> bool {
-        actual.eq_ignore_ascii_case(expected)
-            || matches!(
-                (actual, expected),
-                ("Ipc", "IPC") | ("Vfs", "VFS") | ("Smp", "SMP")
-            )
+        "#;
+        let meta = parse_one(source);
+        assert_eq!(meta.status, Status::Placeholder);
+        assert!(placeholder_problem(&meta, parse_date("2025-03-01").unwrap()).is_some());
+        let implemented = parse_one(&source.replace("Placeholder", "Implemented"));
+        assert!(implemented.implemented_p0());
     }
 }
