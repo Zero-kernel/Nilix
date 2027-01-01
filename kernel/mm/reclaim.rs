@@ -974,7 +974,12 @@ fn reclaim_round_robin_shard_mask() -> u32 {
 #[inline]
 fn shard_for_phys(phys_addr: u64) -> usize {
     let node = crate::numa::node_for_phys_addr(phys_addr) as usize;
-    if node < MAX_LRU_SHARDS && (active_lru_shard_mask() & (1u32 << node)) != 0 {
+    lru_shard_for_node(node, active_lru_shard_mask())
+}
+
+#[inline]
+fn lru_shard_for_node(node: usize, online: u32) -> usize {
+    if node < MAX_LRU_SHARDS && (online & (1u32 << node)) != 0 {
         node
     } else {
         0
@@ -3729,14 +3734,14 @@ impl ExtraShardMaskGuard {
 
     #[inline]
     fn get(&self, s: usize) -> &DynamicLruShard {
-        debug_assert!(self.contains(s));
+        assert!(self.contains(s), "LRU shard not locked");
         // SAFETY: `self` exclusively owns `GLOBAL_LRU_EXTRA_SHARDS[s - 1]` and `&self` prevents `&mut`.
         unsafe { &(*GLOBAL_LRU_EXTRA_SHARDS[s - 1].0.as_mut_ptr()).shard }
     }
 
     #[inline]
     fn get_mut(&mut self, s: usize) -> &mut DynamicLruShard {
-        debug_assert!(self.contains(s));
+        assert!(self.contains(s), "LRU shard not locked");
         // SAFETY: `self` exclusively owns `GLOBAL_LRU_EXTRA_SHARDS[s - 1]` and `&mut self` is exclusive.
         unsafe { &mut (*GLOBAL_LRU_EXTRA_SHARDS[s - 1].0.as_mut_ptr()).shard }
     }
@@ -4668,14 +4673,20 @@ impl PvMaskGuard {
 
     #[inline]
     fn get(&self, c: usize) -> &LruPagevec {
-        debug_assert!((self.0 & (1u64 << c)) != 0);
+        assert!(
+            c < cpu_local::MAX_CPUS && (self.0 & (1u64 << c)) != 0,
+            "pagevec not locked"
+        );
         // SAFETY: `self` owns `PER_CPU_PAGEVECS[c].pv` and `&self` prevents `&mut`.
         unsafe { &*PER_CPU_PAGEVECS[c].pv.as_mut_ptr() }
     }
 
     #[inline]
     fn get_mut(&mut self, c: usize) -> &mut LruPagevec {
-        debug_assert!((self.0 & (1u64 << c)) != 0);
+        assert!(
+            c < cpu_local::MAX_CPUS && (self.0 & (1u64 << c)) != 0,
+            "pagevec not locked"
+        );
         // SAFETY: `self` owns `PER_CPU_PAGEVECS[c].pv` and `&mut self` is exclusive.
         unsafe { &mut *PER_CPU_PAGEVECS[c].pv.as_mut_ptr() }
     }
@@ -4716,7 +4727,10 @@ impl InflightMaskGuard {
 
     #[inline]
     fn get(&self, c: usize) -> &LruPagevec {
-        debug_assert!((self.0 & (1u64 << c)) != 0);
+        assert!(
+            c < cpu_local::MAX_CPUS && (self.0 & (1u64 << c)) != 0,
+            "pagevec not locked"
+        );
         // SAFETY: `self` owns `PER_CPU_PAGEVECS[c].inflight_buf`.
         unsafe { &*PER_CPU_PAGEVECS[c].inflight_buf.as_mut_ptr() }
     }
@@ -4811,11 +4825,12 @@ static INFLIGHT_HUGE_2M_CPUS: AtomicU64 = AtomicU64::new(0);
 /// `SeqCst` Dekker fences against exact-PFN in-flight guards:
 /// - `PUSH_INFLIGHT_PFNS`: 1 dedicated slot per `PerCpuPagevecSlot` (held only
 ///   under `slot.pv`, so overflow is impossible) covering `LruPagevec::push`.
-/// - `BATCH_REMOVE_GROUPS`: 128 dedicated 8-PFN groups (1024 exact PFNs, 2x
-///   `MAX_CPUS`) acquired one group per `BatchRemoveGuard` (zero lock nesting,
-///   zero `in_flight_overflow`, zero false suppression of unrelated PFNs).
+/// - `BATCH_REMOVE_GROUPS`: one word of opportunistic slots and one word
+///   reserved for IRQ-masked, CPU-local removal. Neither path waits for a slot.
 const REMOVE_INFLIGHT_ACTIVE_BIT: u64 = 1u64 << 63;
 const BATCH_REMOVE_CHUNK_MAX: usize = 8;
+const SHARED_REMOVE_WORD: usize = 0;
+const CPU_REMOVE_WORD: usize = 1;
 const BATCH_REMOVE_GROUP_WORDS: usize = 2;
 const BATCH_REMOVE_GROUP_COUNT: usize = BATCH_REMOVE_GROUP_WORDS * 64;
 
@@ -5145,11 +5160,42 @@ fn frame_remove_epoch_bucket(phys_aligned: u64) -> usize {
 /// chunk/bucket table from `SHARED_RESERVE`.
 static SHARD_GROWING_MASK: AtomicU32 = AtomicU32::new(0);
 
-/// Exact-PFN RAII guard backed by 128 dedicated 8-PFN `BATCH_REMOVE_GROUPS`
-/// (zero `in_flight_overflow` across all CPUs, zero lock nesting). Every
-/// removed frame is published by exact PFN before draining pagevecs and
-/// notifies active `TrackWatchGuard`s both on entry and strictly before
-/// releasing the group on drop.
+/// Publish before the pagevec drain and keep every PFN protected through the
+/// direct shard commit. A descheduled IF=1 holder can tie up a shared slot,
+/// but never a slot needed by a remover holding AS_PT_LOCK or RmapShard.
+#[inline]
+fn with_batch_removal<R>(remove_phys: &[u64], commit: impl FnOnce() -> R) -> R {
+    if remove_phys.is_empty() {
+        return commit();
+    }
+    assert!(remove_phys.len() <= BATCH_REMOVE_CHUNK_MAX);
+
+    #[cfg(feature = "host_harness")]
+    let irq_enabled = true;
+    #[cfg(not(feature = "host_harness"))]
+    let irq_enabled = x86_64::instructions::interrupts::are_enabled();
+
+    if irq_enabled {
+        if let Some(_guard) = BatchRemoveGuard::try_shared(remove_phys) {
+            return commit();
+        }
+    }
+
+    // Sample the CPU *after* masking IRQs. No removal path recurses while
+    // publishing, draining or committing. The guard drops before IF restores.
+    // As for rmap callers already at IF=0, drains skip blocking buddy growth
+    // and optional large rehashes. Reserve refills only try-lock the buddy.
+    let local = || {
+        let _guard = BatchRemoveGuard::for_cpu(current_lru_cpu_id(), remove_phys);
+        commit()
+    };
+    #[cfg(feature = "host_harness")]
+    return local();
+    #[cfg(not(feature = "host_harness"))]
+    x86_64::instructions::interrupts::without_interrupts(local)
+}
+
+/// Notify exact-PFN watchers on entry and again before unpublishing on drop.
 struct BatchRemoveGuard {
     group_idx: usize,
     len: usize,
@@ -5157,51 +5203,38 @@ struct BatchRemoveGuard {
 }
 
 impl BatchRemoveGuard {
+    /// One attempt only. A lost race is equivalent to a full shared bank.
     #[inline]
-    fn claim_group() -> usize {
-        let start_word = (current_lru_cpu_id() >> 5) % BATCH_REMOVE_GROUP_WORDS;
-        loop {
-            for off in 0..BATCH_REMOVE_GROUP_WORDS {
-                let w = (start_word + off) % BATCH_REMOVE_GROUP_WORDS;
-                let mask_atom = &BATCH_REMOVE_CLAIMED_MASK[w];
-                let mut cur = mask_atom.load(Ordering::Acquire);
-                while cur != u64::MAX {
-                    let bit = (!cur).trailing_zeros() as usize;
-                    let next = cur | (1u64 << bit);
-                    match mask_atom.compare_exchange_weak(
-                        cur,
-                        next,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    ) {
-                        Ok(_) => return (w << 6) | bit,
-                        Err(actual) => cur = actual,
-                    }
-                }
-            }
-            core::hint::spin_loop();
+    fn try_shared(remove_phys: &[u64]) -> Option<Self> {
+        let claimed = &BATCH_REMOVE_CLAIMED_MASK[SHARED_REMOVE_WORD];
+        // Spread simultaneous claims across the word. Migration here is
+        // harmless: the CPU is only a hint for choosing a shared slot.
+        let start = current_lru_cpu_id() as u32;
+        let free = !claimed.load(Ordering::Relaxed);
+        let offset = free.rotate_right(start).trailing_zeros();
+        if offset == u64::BITS {
+            return None;
         }
+        let bit = ((start + offset) % u64::BITS) as usize;
+        let mask = 1u64 << bit;
+        if claimed.fetch_or(mask, Ordering::AcqRel) & mask != 0 {
+            return None;
+        }
+        Some(Self::publish(SHARED_REMOVE_WORD * 64 + bit, remove_phys))
     }
 
     #[inline]
-    fn for_frame(phys_addr: u64) -> Self {
-        let phys_aligned = phys_addr & !0xfff;
-        let slice = [phys_aligned];
-        Self::for_remove_slice(&slice)
+    fn for_cpu(cpu: usize, remove_phys: &[u64]) -> Self {
+        assert!(cpu < cpu_local::MAX_CPUS);
+        let bit = 1u64 << cpu;
+        let old = BATCH_REMOVE_CLAIMED_MASK[CPU_REMOVE_WORD].fetch_or(bit, Ordering::AcqRel);
+        assert_eq!(old & bit, 0, "recursive CPU-local LRU removal");
+        Self::publish(CPU_REMOVE_WORD * 64 + cpu, remove_phys)
     }
 
     #[inline]
-    fn for_remove_slice(remove_phys: &[u64]) -> Self {
-        if remove_phys.is_empty() {
-            return Self {
-                group_idx: usize::MAX,
-                len: 0,
-                pfns_aligned: [0; BATCH_REMOVE_CHUNK_MAX],
-            };
-        }
-        debug_assert!(remove_phys.len() <= BATCH_REMOVE_CHUNK_MAX);
-        let len = remove_phys.len().min(BATCH_REMOVE_CHUNK_MAX);
-        let group_idx = Self::claim_group();
+    fn publish(group_idx: usize, remove_phys: &[u64]) -> Self {
+        let len = remove_phys.len();
         let group = &BATCH_REMOVE_GROUPS[group_idx];
         let mut pfns_aligned = [0u64; BATCH_REMOVE_CHUNK_MAX];
         let mut bloom = 0u64;
@@ -5232,9 +5265,6 @@ impl BatchRemoveGuard {
 impl Drop for BatchRemoveGuard {
     #[inline]
     fn drop(&mut self) {
-        if self.group_idx == usize::MAX {
-            return;
-        }
         core::sync::atomic::fence(Ordering::SeqCst);
         for &p in &self.pfns_aligned[..self.len] {
             notify_remove_watchers(p, u64::MAX, None);
@@ -8666,12 +8696,13 @@ pub(crate) fn lru_anon_account_remove_sync(phys_addr: u64, debit_pages: usize) {
         }
     }
     if fall_back_direct {
-        let _remove_guard = BatchRemoveGuard::for_frame(phys_aligned);
-        drain_conflicting_pagevecs(None, phys_aligned, false, true, true);
-        let shard_id = shard_for_phys(phys_aligned);
-        with_lru_shard(shard_id, |shard, static_nodes, static_buckets| {
-            let _ = shard.remove_page(static_nodes, static_buckets, phys_aligned);
-            shard.apply_anon_delta(anon_delta);
+        with_batch_removal(&[phys_aligned], || {
+            drain_conflicting_pagevecs(None, phys_aligned, false, true, true);
+            let shard_id = shard_for_phys(phys_aligned);
+            with_lru_shard(shard_id, |shard, static_nodes, static_buckets| {
+                let _ = shard.remove_page(static_nodes, static_buckets, phys_aligned);
+                shard.apply_anon_delta(anon_delta);
+            });
         });
     }
 }
@@ -8703,27 +8734,12 @@ fn try_build_sorted_removes(remove_phys: &[u64]) -> Option<LruU64Buf> {
 #[inline(never)]
 fn flush_anon_batch_for_shard(
     shard_id: usize,
-    filter_by_shard: bool,
     add_phys: &[u64],
     remove_phys: &[u64],
     active_hint: bool,
 ) {
-    let add_count = if filter_by_shard {
-        add_phys
-            .iter()
-            .filter(|&&p| shard_for_phys(p & !0xfff) == shard_id)
-            .count()
-    } else {
-        add_phys.len()
-    };
-    let rem_count = if filter_by_shard {
-        remove_phys
-            .iter()
-            .filter(|&&p| shard_for_phys(p & !0xfff) == shard_id)
-            .count()
-    } else {
-        remove_phys.len()
-    };
+    let add_count = add_phys.len();
+    let rem_count = remove_phys.len();
     if add_count == 0 && rem_count == 0 {
         return;
     }
@@ -8782,9 +8798,6 @@ fn flush_anon_batch_for_shard(
                 // additions without freeing removals first.
                 for &phys in add_phys {
                     let phys_aligned = phys & !0xfff;
-                    if filter_by_shard && shard_for_phys(phys_aligned) != shard_id {
-                        continue;
-                    }
                     let _ = shard.try_insert_or_update(
                         static_nodes,
                         static_buckets,
@@ -8799,9 +8812,6 @@ fn flush_anon_batch_for_shard(
                 }
                 for &phys in remove_phys {
                     let phys_aligned = phys & !0xfff;
-                    if filter_by_shard && shard_for_phys(phys_aligned) != shard_id {
-                        continue;
-                    }
                     let _ = shard.remove_page(static_nodes, static_buckets, phys_aligned);
                 }
             } else {
@@ -8814,16 +8824,10 @@ fn flush_anon_batch_for_shard(
                 }
                 for &phys in remove_phys {
                     let phys_aligned = phys & !0xfff;
-                    if filter_by_shard && shard_for_phys(phys_aligned) != shard_id {
-                        continue;
-                    }
                     let _ = shard.remove_page(static_nodes, static_buckets, phys_aligned);
                 }
                 for (i, &phys) in add_phys.iter().enumerate() {
                     let phys_aligned = phys & !0xfff;
-                    if filter_by_shard && shard_for_phys(phys_aligned) != shard_id {
-                        continue;
-                    }
                     if remove_phys.len() <= 16 {
                         if remove_phys.iter().any(|&r| (r & !0xfff) == phys_aligned) {
                             continue;
@@ -8913,29 +8917,63 @@ fn flush_anon_batch_for_shard(
     drop(sorted_removes);
 }
 
+/// Shared with the rmap subpage reconciliation buffer. Removals are
+/// chunked separately to fit a single exact-PFN group.
+pub(crate) const ANON_BATCH_ADD_MAX: usize = 32;
+
+/// Keep one byte per PFN across LRU locks and allocation retries. The mask,
+/// growth counts and both commit orders must all use these exact assignments,
+/// even if a new NUMA topology is installed.
+struct AnonBatch<'a> {
+    add_phys: &'a [u64],
+    remove_phys: &'a [u64],
+    add_shards: [u8; ANON_BATCH_ADD_MAX],
+    remove_shards: [u8; BATCH_REMOVE_CHUNK_MAX],
+    shard_mask: u32,
+}
+
+impl<'a> AnonBatch<'a> {
+    fn snapshot(add_phys: &'a [u64], remove_phys: &'a [u64]) -> Self {
+        let mut batch = Self {
+            add_phys,
+            remove_phys,
+            add_shards: [0; ANON_BATCH_ADD_MAX],
+            remove_shards: [0; BATCH_REMOVE_CHUNK_MAX],
+            shard_mask: 0,
+        };
+        crate::numa::with_numa_topology(|topo| {
+            let mut classify = |phys: u64| {
+                let node = topo.node_for_phys_addr(phys & !0xfff) as usize;
+                let s = lru_shard_for_node(node, topo.online_nodes_mask as u32);
+                batch.shard_mask |= 1u32 << s;
+                s as u8
+            };
+            for (i, &phys) in add_phys.iter().enumerate() {
+                batch.add_shards[i] = classify(phys);
+            }
+            for (i, &phys) in remove_phys.iter().enumerate() {
+                batch.remove_shards[i] = classify(phys);
+            }
+        });
+        batch
+    }
+}
+
 /// Atomically commit a cross-NUMA anonymous batch across all touched shards
 /// in canonical ascending shard order (`0 < 1 < ... < shards - 1`) so
 /// `snapshot_all_lru_shard_counts` never observes a torn cross-shard migration.
 #[inline(never)]
-fn flush_anon_batch_multi_shard(
-    shard_mask: u32,
-    add_phys: &[u64],
-    remove_phys: &[u64],
-    active_hint: bool,
-) {
+fn flush_anon_batch_multi_shard(batch: &AnonBatch<'_>, active_hint: bool) {
+    let shard_mask = batch.shard_mask;
+    let add_phys = batch.add_phys;
+    let remove_phys = batch.remove_phys;
     let mut add_counts = [0usize; MAX_LRU_SHARDS];
     let mut rem_counts = [0usize; MAX_LRU_SHARDS];
-    for &p in add_phys {
-        let s = shard_for_phys(p & !0xfff);
-        if s < MAX_LRU_SHARDS {
-            add_counts[s] += 1;
-        }
+    for &s in &batch.add_shards[..add_phys.len()] {
+        add_counts[s as usize] += 1;
     }
-    for &p in remove_phys {
-        let s = shard_for_phys(p & !0xfff);
-        if s < MAX_LRU_SHARDS {
-            rem_counts[s] += 1;
-        }
+    for &s in &batch.remove_shards[..remove_phys.len()] {
+        rem_counts[s as usize] += 1;
     }
 
     let mut growth_failed = false;
@@ -9061,9 +9099,9 @@ fn flush_anon_batch_multi_shard(
             if all_shards_have_room || remove_phys.is_empty() {
                 // Fast O(N + M) path: every touched shard already has enough
                 // free slots for all additions.
-                for &phys in add_phys {
+                for (i, &phys) in add_phys.iter().enumerate() {
                     let phys_aligned = phys & !0xfff;
-                    let s = shard_for_phys(phys_aligned);
+                    let s = batch.add_shards[i] as usize;
                     if s == 0 {
                         let g0 = &mut **s0_guard.as_mut().unwrap();
                         let _ = g0.shard.try_insert_or_update(
@@ -9092,9 +9130,9 @@ fn flush_anon_batch_multi_shard(
                         );
                     }
                 }
-                for &phys in remove_phys {
+                for (i, &phys) in remove_phys.iter().enumerate() {
                     let phys_aligned = phys & !0xfff;
-                    let s = shard_for_phys(phys_aligned);
+                    let s = batch.remove_shards[i] as usize;
                     if s == 0 {
                         let g0 = &mut **s0_guard.as_mut().unwrap();
                         let _ = g0.shard.remove_page(
@@ -9114,9 +9152,9 @@ fn flush_anon_batch_multi_shard(
                     drop(s0_guard);
                     return;
                 }
-                for &phys in remove_phys {
+                for (i, &phys) in remove_phys.iter().enumerate() {
                     let phys_aligned = phys & !0xfff;
-                    let s = shard_for_phys(phys_aligned);
+                    let s = batch.remove_shards[i] as usize;
                     if s == 0 {
                         let g0 = &mut **s0_guard.as_mut().unwrap();
                         let _ = g0.shard.remove_page(
@@ -9150,7 +9188,7 @@ fn flush_anon_batch_multi_shard(
                     } else if remove_phys.iter().any(|&r| (r & !0xfff) == phys_aligned) {
                         continue;
                     }
-                    let s = shard_for_phys(phys_aligned);
+                    let s = batch.add_shards[i] as usize;
                     if s == 0 {
                         let g0 = &mut **s0_guard.as_mut().unwrap();
                         let _ = g0.shard.try_insert_or_update(
@@ -9314,9 +9352,8 @@ fn flush_anon_batch_multi_shard(
     }
 }
 
-/// Synchronously apply a batch of 4 KiB anonymous subpage LRU additions and
-/// removals atomically under a single NUMA shard lock acquisition per touched
-/// node.
+/// Synchronously apply 4 KiB subpage updates. Each bounded batch commits
+/// atomically across its touched shards. Larger inputs use successive batches.
 pub(crate) fn lru_anon_account_batch_sync(
     add_phys: &[u64],
     remove_phys: &[u64],
@@ -9325,10 +9362,8 @@ pub(crate) fn lru_anon_account_batch_sync(
     if add_phys.is_empty() && remove_phys.is_empty() {
         return;
     }
-    // Chunk large removal slices to at most `BATCH_REMOVE_CHUNK_MAX` (8)
-    // frames per guard (against `REMOVE_HIST_INFLIGHT_SLOTS = 32` slots per
-    // bucket) so even multiple overlapping removal batches never overflow any
-    // bucket's exact-PFN in-flight slots or suppress unrelated frames.
+    // Each chunk fits in one exact-PFN group. Finish it before claiming
+    // another, including when the caller already has interrupts masked.
     if remove_phys.len() > BATCH_REMOVE_CHUNK_MAX {
         for chunk in remove_phys.chunks(BATCH_REMOVE_CHUNK_MAX) {
             lru_anon_account_batch_sync(&[], chunk, active_hint);
@@ -9338,37 +9373,41 @@ pub(crate) fn lru_anon_account_batch_sync(
         }
         return;
     }
+    // Rmap already bounds additions. Keep larger slices safe without heap
+    // allocation or a variable-size stack frame. Apply removals last.
+    if add_phys.len() > ANON_BATCH_ADD_MAX {
+        for chunk in add_phys.chunks(ANON_BATCH_ADD_MAX) {
+            lru_anon_account_batch_sync(chunk, &[], active_hint);
+        }
+        if !remove_phys.is_empty() {
+            lru_anon_account_batch_sync(&[], remove_phys, active_hint);
+        }
+        return;
+    }
     // Publish active batch-removal state strictly BEFORE draining pagevecs so
     // any concurrent lockless `lru_track_page` either drains before removal or
     // rolls back via its Dekker check (never resurrecting a removed frame).
-    let _remove_guard =
-        (!remove_phys.is_empty()).then(|| BatchRemoveGuard::for_remove_slice(remove_phys));
-    // Bulk THP split / fork batch: flush pending per-CPU pagevecs first so
-    // ordering between queued single-page ops and this bulk update is exact.
-    drain_all_pagevecs();
+    with_batch_removal(remove_phys, || {
+        // Bulk THP split / fork batch: flush pending per-CPU pagevecs first so
+        // ordering between queued single-page ops and this bulk update is exact.
+        drain_all_pagevecs();
 
-    if active_lru_shard_count() == 1 {
-        flush_anon_batch_for_shard(0, false, add_phys, remove_phys, active_hint);
-    } else {
-        let mut shard_mask: u32 = 0;
-        for &p in add_phys {
-            shard_mask |= 1u32 << shard_for_phys(p & !0xfff);
+        if active_lru_shard_count() == 1 {
+            flush_anon_batch_for_shard(0, add_phys, remove_phys, active_hint);
+            return;
         }
-        for &p in remove_phys {
-            shard_mask |= 1u32 << shard_for_phys(p & !0xfff);
-        }
-        if shard_mask.count_ones() == 1 {
+        let batch = AnonBatch::snapshot(add_phys, remove_phys);
+        if batch.shard_mask.count_ones() == 1 {
             flush_anon_batch_for_shard(
-                shard_mask.trailing_zeros() as usize,
-                false,
+                batch.shard_mask.trailing_zeros() as usize,
                 add_phys,
                 remove_phys,
                 active_hint,
             );
         } else {
-            flush_anon_batch_multi_shard(shard_mask, add_phys, remove_phys, active_hint);
+            flush_anon_batch_multi_shard(&batch, active_hint);
         }
-    }
+    });
 }
 
 /// Synchronously demote or remove a 2 MiB anonymous huge head node under the
@@ -9382,39 +9421,45 @@ pub(crate) fn lru_demote_huge_head_sync(base_phys: u64, keep_page0_4k: bool) -> 
         HUGE_2M_BASE_PAGES
     };
     let base_aligned = base_phys & !0x1f_ffff;
-    let _remove_guard = (!keep_page0_4k).then(|| BatchRemoveGuard::for_frame(base_aligned));
-    if keep_page0_4k {
-        // Retaining page 0 as a 4 KiB node moves it to the MRU front of its
-        // shard list; drain all older pending pagevecs first so earlier
-        // pending insertions on the same shard do not subsequently drain ahead
-        // of it and invert eviction order.
-        drain_all_pagevecs();
+    let remove_phys: &[u64] = if keep_page0_4k {
+        &[]
     } else {
-        drain_conflicting_pagevecs(None, base_aligned, false, true, true);
-    }
-    let shard_id = shard_for_phys(base_aligned);
-    let (was_active, needs_growth) =
-        with_lru_shard(shard_id, |shard, static_nodes, static_buckets| {
-            shard.resident_anon = shard.resident_anon.saturating_sub(debit);
-            shard.demote_huge_head(static_nodes, static_buckets, base_aligned, keep_page0_4k)
-        });
-    if needs_growth && keep_page0_4k {
-        let _ = flush_ops_for_shard(
-            shard_id,
-            &[PagevecOp::Insert {
-                phys_aligned: base_aligned,
-                kind: LruPageKind::Anon,
-                is_huge_2m: false,
-                active_hint: false,
-                pre_access: 0,
-                post_access: 0,
-                reset_existing: false,
-                anon_delta: 0,
-            }],
-            &[u64::MAX],
-        );
-    }
-    was_active
+        core::slice::from_ref(&base_aligned)
+    };
+    with_batch_removal(remove_phys, || {
+        if keep_page0_4k {
+            // Retaining page 0 as a 4 KiB node moves it to the MRU front of its
+            // shard list; drain all older pending pagevecs first so earlier
+            // pending insertions on the same shard do not subsequently drain ahead
+            // of it and invert eviction order.
+            drain_all_pagevecs();
+        } else {
+            drain_conflicting_pagevecs(None, base_aligned, false, true, true);
+        }
+        let shard_id = shard_for_phys(base_aligned);
+        let (was_active, needs_growth) =
+            with_lru_shard(shard_id, |shard, static_nodes, static_buckets| {
+                shard.resident_anon = shard.resident_anon.saturating_sub(debit);
+                shard.demote_huge_head(static_nodes, static_buckets, base_aligned, keep_page0_4k)
+            });
+        if needs_growth && keep_page0_4k {
+            let _ = flush_ops_for_shard(
+                shard_id,
+                &[PagevecOp::Insert {
+                    phys_aligned: base_aligned,
+                    kind: LruPageKind::Anon,
+                    is_huge_2m: false,
+                    active_hint: false,
+                    pre_access: 0,
+                    post_access: 0,
+                    reset_existing: false,
+                    anon_delta: 0,
+                }],
+                &[u64::MAX],
+            );
+        }
+        was_active
+    })
 }
 
 /// Record an access to `phys_addr` in the global 2-list LRU (second-chance
@@ -9751,12 +9796,13 @@ fn lru_untrack_page_with_hook(phys_addr: u64, mut after_drain_hook: impl FnMut()
     // shard removal so a concurrent `lru_track_page` cannot publish a new
     // insert between the drain and `shard.remove_page` and resurrect a freed
     // frame on the next pagevec flush.
-    let _remove_guard = BatchRemoveGuard::for_frame(phys_aligned);
-    drain_conflicting_pagevecs(None, phys_aligned, false, true, true);
-    after_drain_hook();
-    let shard_id = shard_for_phys(phys_aligned);
-    with_lru_shard(shard_id, |shard, static_nodes, static_buckets| {
-        shard.remove_page(static_nodes, static_buckets, phys_aligned)
+    with_batch_removal(&[phys_aligned], || {
+        drain_conflicting_pagevecs(None, phys_aligned, false, true, true);
+        after_drain_hook();
+        let shard_id = shard_for_phys(phys_aligned);
+        with_lru_shard(shard_id, |shard, static_nodes, static_buckets| {
+            shard.remove_page(static_nodes, static_buckets, phys_aligned)
+        })
     })
 }
 
@@ -9820,24 +9866,19 @@ pub fn lru_age_active(nr_to_scan: usize) -> usize {
 /// cross-shard residency snapshots never double-count pages migrating between
 /// shards.
 fn snapshot_all_lru_shard_counts() -> (usize, usize, usize, usize, usize, u64) {
-    let shards = active_lru_shard_count().min(MAX_LRU_SHARDS);
-    let online_mask = active_lru_shard_mask();
-    let range_mask = if shards >= 32 {
-        u32::MAX
-    } else {
-        (1u32 << shards) - 1
-    };
-    let extra_mask = online_mask & range_mask & !1u32;
     let run = || {
         record_lru_list_lock_acquisition();
         let s0 = GLOBAL_LRU_SHARD0.0.lock();
+        // Count populated shards even after their node goes offline. Keep
+        // the snapshot mask separate from routing for new pages.
+        let extra_mask = reclaim_round_robin_shard_mask() & !1;
         let extra_guards = ExtraShardMaskGuard::lock_extra_mask(extra_mask);
         let mut active_anon = s0.shard.active_anon;
         let mut inactive_anon = s0.shard.inactive_anon;
         let mut active_nodes = s0.shard.active_nodes;
         let mut inactive_nodes = s0.shard.inactive_nodes;
         let mut total_res = s0.shard.resident_anon;
-        for s in 1..shards {
+        for s in 1..MAX_LRU_SHARDS {
             if extra_guards.contains(s) {
                 let g = extra_guards.get(s);
                 active_anon = active_anon.saturating_add(g.active_anon);
@@ -10001,8 +10042,6 @@ fn replay_snapshot_cur_state(
 
 #[inline(never)]
 fn snapshot_all_lru_shard_counts_exact() -> (usize, usize, usize, usize, usize) {
-    let shards = active_lru_shard_count();
-    let online_mask = active_lru_shard_mask();
     let mut growth_failed = false;
     let mut pending_chunks: [Option<LruChunkBox>; MAX_LRU_SHARDS] =
         [const { None }; MAX_LRU_SHARDS];
@@ -10025,13 +10064,8 @@ fn snapshot_all_lru_shard_counts_exact() -> (usize, usize, usize, usize, usize) 
 
             record_lru_list_lock_acquisition();
             let mut s0 = GLOBAL_LRU_SHARD0.0.lock();
-            let range_mask = if shards >= 32 {
-                u32::MAX
-            } else {
-                (1u32 << shards) - 1
-            };
-            let mut extra_guards =
-                ExtraShardMaskGuard::lock_extra_mask(online_mask & range_mask & !1u32);
+            let extra_mask = reclaim_round_robin_shard_mask() & !1;
+            let mut extra_guards = ExtraShardMaskGuard::lock_extra_mask(extra_mask);
             let pv_guards = PvMaskGuard::lock_mask(ALL_CPUS_MASK);
 
             // Count pending inserts per shard while holding `flush_lock + shard
@@ -10065,7 +10099,7 @@ fn snapshot_all_lru_shard_counts_exact() -> (usize, usize, usize, usize, usize) 
                     pending_buckets[0] = g0.shard.install_buckets(&g0.static_buckets, buckets);
                 }
             }
-            for s in 1..shards {
+            for s in 1..MAX_LRU_SHARDS {
                 if extra_guards.contains(s) {
                     let gs = extra_guards.get_mut(s);
                     gs.ensure_init(&mut [], &mut []);
@@ -10092,7 +10126,7 @@ fn snapshot_all_lru_shard_counts_exact() -> (usize, usize, usize, usize, usize) 
                         need_any = true;
                     }
                 }
-                for s in 1..shards {
+                for s in 1..MAX_LRU_SHARDS {
                     if scratch.pending_inserts[s] > 0 && extra_guards.contains(s) {
                         let gs = extra_guards.get(s);
                         if gs.buckets_len(&[]) == 0 {
@@ -10129,7 +10163,7 @@ fn snapshot_all_lru_shard_counts_exact() -> (usize, usize, usize, usize, usize) 
             } else {
                 GLOBAL_LRU_STATIC_CAPACITY
             };
-            for s in 1..shards {
+            for s in 1..MAX_LRU_SHARDS {
                 if extra_guards.contains(s) {
                     let g = extra_guards.get(s);
                     active_anon += g.active_anon as i128;
@@ -10475,7 +10509,7 @@ fn snapshot_all_lru_shard_counts_exact() -> (usize, usize, usize, usize, usize) 
             return counts;
         }
 
-        for s in 0..shards {
+        for s in 0..MAX_LRU_SHARDS {
             if need_chunks[s] {
                 if let Some(chunk) = try_alloc_lru_chunk_blocking() {
                     pending_chunks[s] = Some(chunk);

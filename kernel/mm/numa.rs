@@ -492,6 +492,12 @@ static NODE_BY_LAPIC: [AtomicU16; cpu_local::LAPIC_ID_REVERSE_MAP_SIZE] =
     [const { AtomicU16::new(0) }; cpu_local::LAPIC_ID_REVERSE_MAP_SIZE];
 static NUMA_TOPOLOGY: RwLock<NumaTopology> = RwLock::new(NumaTopology::single_node_default());
 
+/// Resolve a bounded batch against one coherent set of ranges and online
+/// nodes. Do not acquire other locks or allocate in the callback.
+pub(crate) fn with_numa_topology<R>(f: impl FnOnce(&NumaTopology) -> R) -> R {
+    f(&NUMA_TOPOLOGY.read())
+}
+
 /// Fast lock-free bitmask of online NUMA nodes (bit 0 always set at minimum).
 #[inline]
 pub fn online_nodes_mask() -> u64 {

@@ -1288,7 +1288,7 @@ fn lru_untrack_page_blocks_concurrent_track_resurrection() {
         let mut active_guard: Option<BatchRemoveGuard> = None;
         lru_track_page_with_hook(PHYS, LruPageKind::File, || {
             hook_fired = true;
-            active_guard = Some(BatchRemoveGuard::for_frame(PHYS));
+            active_guard = Some(BatchRemoveGuard::try_shared(&[PHYS]).unwrap());
         });
         assert!(hook_fired);
     }
@@ -3340,7 +3340,167 @@ fn persistent_peer_contention_on_3_1_12_does_not_starve_uncontended_shard1() {
     );
 }
 
-/// Regression test: an active multi-frame `BatchRemoveGuard::for_remove_slice`
+/// Model descheduled tasks occupying every shared slot and every other
+/// CPU doing an IRQ-masked removal. The last CPU must still make progress.
+#[test]
+fn saturated_batch_removal_uses_reserved_cpu_slot_until_commit() {
+    let _serial = GLOBAL_LRU_TEST_LOCK.lock();
+    clear_all_lru_shards_for_test();
+    const TARGET: u64 = 0x7500_0000;
+    lru_track_page(TARGET, LruPageKind::File);
+
+    let shared: alloc::vec::Vec<_> = (0..64)
+        .map(|i| BatchRemoveGuard::try_shared(&[0x7600_0000 + i * 4096]).unwrap())
+        .collect();
+    assert!(BatchRemoveGuard::try_shared(&[TARGET]).is_none());
+    let cpu = current_lru_cpu_id();
+    let others: alloc::vec::Vec<_> = (0..cpu_local::MAX_CPUS)
+        .filter(|&c| c != cpu)
+        .map(|c| BatchRemoveGuard::for_cpu(c, &[0x7700_0000 + c as u64 * 4096]))
+        .collect();
+
+    assert!(lru_untrack_page_with_hook(TARGET, || {
+        assert_eq!(
+            BATCH_REMOVE_ACTIVE_MASK[CPU_REMOVE_WORD].load(Ordering::Acquire),
+            ALL_CPUS_MASK
+        );
+        assert!(has_inflight_remove_guard_for(
+            TARGET,
+            pagevec_bloom_bit(TARGET)
+        ));
+        lru_track_page(TARGET, LruPageKind::File);
+    }));
+    assert!(!has_inflight_remove_guard_for(
+        TARGET,
+        pagevec_bloom_bit(TARGET)
+    ));
+    drain_all_pagevecs();
+    assert!(
+        !lru_untrack_page(TARGET),
+        "racing insert resurrected a freed frame"
+    );
+
+    // Reuse that one available group for successive chunks and huge removal.
+    let pages: [u64; ANON_BATCH_ADD_MAX + 1] = core::array::from_fn(|i| TARGET + i as u64 * 4096);
+    lru_anon_account_batch_sync(&pages, &[], false);
+    assert_eq!(active_inactive_anon_counts(), (0, pages.len()));
+    lru_anon_account_batch_sync(&[], &pages, false);
+    assert_eq!(active_inactive_anon_counts(), (0, 0));
+    lru_anon_account_add_sync(TARGET, true, true, HUGE_2M_BASE_PAGES);
+    assert!(lru_demote_huge_head_sync(TARGET, false));
+    assert_eq!(active_inactive_anon_counts(), (0, 0));
+
+    assert_eq!(
+        BATCH_REMOVE_ACTIVE_MASK[SHARED_REMOVE_WORD].load(Ordering::Acquire),
+        u64::MAX
+    );
+    assert_eq!(
+        BATCH_REMOVE_ACTIVE_MASK[CPU_REMOVE_WORD].load(Ordering::Acquire),
+        ALL_CPUS_MASK & !(1u64 << cpu)
+    );
+    drop(others);
+    drop(shared);
+    for mask in BATCH_REMOVE_CLAIMED_MASK
+        .iter()
+        .chain(&BATCH_REMOVE_ACTIVE_MASK)
+    {
+        assert_eq!(mask.load(Ordering::Acquire), 0);
+    }
+}
+
+#[test]
+fn anon_batch_keeps_original_shards_across_topology_replacement() {
+    use crate::numa::{install_numa_topology, NumaMemRange, NumaTopology};
+
+    let _serial = GLOBAL_LRU_TEST_LOCK.lock();
+    clear_all_lru_shards_for_test();
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            clear_all_lru_shards_for_test();
+            install_numa_topology(NumaTopology::single_node_default());
+        }
+    }
+    let _restore = Restore;
+
+    const OLD: u64 = 0x8100_0000;
+    const NEW: u64 = 0x8200_0000;
+    let range = |base, node| {
+        Some(NumaMemRange {
+            base,
+            end: base + 0x10_0000,
+            node,
+            hotpluggable: false,
+        })
+    };
+    let mut topo = NumaTopology::single_node_default();
+    topo.online_nodes_mask = (1 << 2) | (1 << 15);
+    topo.mem_ranges[0] = range(OLD, 2);
+    topo.mem_ranges[1] = range(NEW, 15);
+    topo.mem_range_count = 2;
+    install_numa_topology(topo);
+    lru_anon_account_batch_sync(&[OLD], &[], false);
+
+    let adds = [NEW, NEW + 4096];
+    let removes = [OLD];
+    with_batch_removal(&removes, || {
+        let batch = AnonBatch::snapshot(&adds, &removes);
+        assert_eq!(batch.shard_mask, (1 << 2) | (1 << 15));
+
+        // Re-resolving would send the removal to unlocked shard 0 and the
+        // insertions to unlocked shard 3. Neither is part of this commit.
+        let mut changed = NumaTopology::single_node_default();
+        changed.online_nodes_mask = 1 | (1 << 3);
+        changed.mem_ranges[0] = range(NEW, 3);
+        changed.mem_range_count = 1;
+        install_numa_topology(changed);
+        assert_eq!(shard_for_phys(OLD), 0);
+        assert_eq!(shard_for_phys(NEW), 3);
+        flush_anon_batch_multi_shard(&batch, true);
+    });
+
+    for (shard_id, expected) in [(0, 0), (2, 0), (3, 0), (15, 2)] {
+        with_lru_shard(shard_id, |shard, _, _| {
+            assert_eq!(shard.tracked_nodes(), expected);
+            assert_eq!(shard.resident_anon, expected);
+        });
+    }
+    // Both accounting paths must still include the populated offline shard.
+    assert_eq!(snapshot_all_lru_shard_counts(), (2, 0, 2, 0, 2, 0));
+    assert_eq!(snapshot_all_lru_shard_counts_exact(), (2, 0, 2, 0, 2));
+}
+
+#[test]
+fn mask_guards_reject_unlocked_access_even_in_release() {
+    use std::panic::catch_unwind;
+
+    let _serial = GLOBAL_LRU_TEST_LOCK.lock();
+    assert!(catch_unwind(|| {
+        ExtraShardMaskGuard::lock_extra_mask(2).get(2);
+    })
+    .is_err());
+    assert!(catch_unwind(|| {
+        ExtraShardMaskGuard::lock_extra_mask(2).get_mut(2);
+    })
+    .is_err());
+    assert!(catch_unwind(|| {
+        PvMaskGuard::lock_mask(1).get(1);
+    })
+    .is_err());
+    assert!(catch_unwind(|| {
+        PvMaskGuard::lock_mask(1).get_mut(1);
+    })
+    .is_err());
+    assert!(catch_unwind(|| {
+        InflightMaskGuard::lock_mask(1).get(1);
+    })
+    .is_err());
+    assert!(GLOBAL_LRU_EXTRA_SHARDS[0].0.try_lock().is_some());
+    assert!(PER_CPU_PAGEVECS[0].pv.try_lock().is_some());
+    assert!(PER_CPU_PAGEVECS[0].inflight_buf.try_lock().is_some());
+}
+
+/// Regression test: an active multi-frame `BatchRemoveGuard::try_shared`
 /// on shard 0 must NOT suppress tracking an unrelated frame on shard 0.
 #[test]
 fn unrelated_multi_frame_batch_remove_guard_does_not_suppress_tracking() {
@@ -3352,7 +3512,7 @@ fn unrelated_multi_frame_batch_remove_guard_does_not_suppress_tracking() {
     const UNRELATED: u64 = 0x40_9000;
 
     let slice = [REMOVED_A, REMOVED_B];
-    let guard = BatchRemoveGuard::for_remove_slice(&slice);
+    let guard = BatchRemoveGuard::try_shared(&slice).unwrap();
     lru_track_page(UNRELATED, LruPageKind::File);
     drop(guard);
     drain_all_pagevecs();
@@ -3380,15 +3540,15 @@ fn overlapping_single_and_slice_batch_remove_guards_preserve_third_pfn() {
         r += 0x1000;
     }
 
-    let g_single = BatchRemoveGuard::for_frame(P);
+    let g_single = BatchRemoveGuard::try_shared(&[P]).unwrap();
     let slice = [P, Q];
-    let g_slice = BatchRemoveGuard::for_remove_slice(&slice);
+    let g_slice = BatchRemoveGuard::try_shared(&slice).unwrap();
 
     // Drop the slice guard first, then acquire a guard for `R` in the same
     // bucket (which may reuse the freed slot), then drop the single guard for
     // `P`: `R` must remain protected and all slots for `P` must be clean.
     drop(g_slice);
-    let g_r = BatchRemoveGuard::for_frame(r);
+    let g_r = BatchRemoveGuard::try_shared(&[r]).unwrap();
     drop(g_single);
 
     assert!(
@@ -3859,7 +4019,7 @@ fn unrelated_same_bucket_removal_burst_never_drops_lru_track_page() {
     );
 }
 
-/// Regression test: 20 overlapping 8-frame `BatchRemoveGuard::for_remove_slice`
+/// Regression test: 20 overlapping 8-frame `BatchRemoveGuard::try_shared`
 /// guards (160 frames in the same bucket) must never trigger an in-flight
 /// overflow or suppress tracking an unrelated frame.
 #[test]
@@ -3883,7 +4043,7 @@ fn twenty_overlapping_batch_remove_guards_never_suppress_unrelated_track() {
 
     let mut guards: alloc::vec::Vec<BatchRemoveGuard> = alloc::vec::Vec::new();
     for slice in &slices {
-        guards.push(BatchRemoveGuard::for_remove_slice(slice));
+        guards.push(BatchRemoveGuard::try_shared(slice).unwrap());
     }
 
     lru_track_page(TARGET_PHYS, LruPageKind::File);
