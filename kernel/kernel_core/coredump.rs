@@ -14,10 +14,15 @@
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use core::fmt::Write as _;
+use mm::page_table::{decode_swap_pte, with_user_root_manager, UserLeafEntry, UserPtSpan};
 use mm::{AdmittedVec, HeapClass};
 use spin::RwLock;
+use x86_64::structures::paging::PageTableFlags;
+use x86_64::VirtAddr;
 
-use crate::process::{get_process, ProcessId, SavedAuxv, RLIMIT_CORE};
+use crate::process::{
+    get_process, MmState, Process, ProcessId, SavedAuxv, RLIMIT_CORE, VMA_MADV_DONTDUMP,
+};
 use crate::syscall::{get_vfs_coredump_callbacks, SyscallError};
 
 /// Maximum core dump size written by the kernel regardless of `RLIMIT_CORE` (16 MiB).
@@ -145,59 +150,62 @@ pub struct CoreRegs {
 }
 
 impl CoreRegs {
-    /// Capture verified Ring-3 registers from the dying task's pinned `SyscallFrame`.
-    ///
-    /// Security: NEVER reads `proc.context` (which stores Ring-0 kernel continuations
-    /// and would leak KASLR kernel `.text` / kernel stack pointers). If no verified
-    /// Ring-3 user frame is available, returns zeroed registers.
-    fn capture_verified_user_regs(proc: &crate::process::Process) -> Self {
-        let Ok(ur) = crate::syscall::read_tracee_regs(proc) else {
+    /// A live exception frame takes priority over a possibly older syscall entry.
+    /// Never read proc.context, which can contain Ring-0 continuations and stack
+    /// pointers. Apply the same user-boundary checks to both sources.
+    fn capture_verified_user_regs(
+        proc: &crate::process::Process,
+        exception: Option<&Self>,
+    ) -> Self {
+        let mut regs = if let Some(regs) = exception {
+            *regs
+        } else if let Ok(ur) = crate::syscall::read_tracee_regs(proc) {
+            Self {
+                r15: ur.words[0],
+                r14: ur.words[1],
+                r13: ur.words[2],
+                r12: ur.words[3],
+                rbp: ur.words[4],
+                rbx: ur.words[5],
+                r11: ur.words[6],
+                r10: ur.words[7],
+                r9: ur.words[8],
+                r8: ur.words[9],
+                rax: ur.words[10],
+                rcx: ur.words[11],
+                rdx: ur.words[12],
+                rsi: ur.words[13],
+                rdi: ur.words[14],
+                orig_rax: ur.words[15],
+                rip: ur.words[16],
+                cs: ur.words[17],
+                eflags: ur.words[18],
+                rsp: ur.words[19],
+                ss: ur.words[20],
+                fs_base: ur.words[21],
+                gs_base: ur.words[22],
+                ds: ur.words[23],
+                es: ur.words[24],
+                fs: ur.words[25],
+                gs: ur.words[26],
+            }
+        } else {
             return Self::default();
         };
-        let rip = ur.words[16];
-        let cs = ur.words[17];
-        let rsp = ur.words[19];
-        let ss = ur.words[20];
-        if (cs & 3) != 3 || (ss & 3) != 3 || rip >= USER_SPACE_TOP || rsp >= USER_SPACE_TOP {
+        if (regs.cs & 3) != 3
+            || (regs.ss & 3) != 3
+            || regs.rip >= USER_SPACE_TOP
+            || regs.rsp >= USER_SPACE_TOP
+        {
             return Self::default();
         }
-        Self {
-            r15: ur.words[0],
-            r14: ur.words[1],
-            r13: ur.words[2],
-            r12: ur.words[3],
-            rbp: ur.words[4],
-            rbx: ur.words[5],
-            r11: ur.words[6],
-            r10: ur.words[7],
-            r9: ur.words[8],
-            r8: ur.words[9],
-            rax: ur.words[10],
-            rcx: ur.words[11],
-            rdx: ur.words[12],
-            rsi: ur.words[13],
-            rdi: ur.words[14],
-            orig_rax: ur.words[15],
-            rip,
-            cs,
-            eflags: ur.words[18],
-            rsp,
-            ss,
-            fs_base: if ur.words[21] < USER_SPACE_TOP {
-                ur.words[21]
-            } else {
-                0
-            },
-            gs_base: if ur.words[22] < USER_SPACE_TOP {
-                ur.words[22]
-            } else {
-                0
-            },
-            ds: ur.words[23],
-            es: ur.words[24],
-            fs: ur.words[25],
-            gs: ur.words[26],
+        if regs.fs_base >= USER_SPACE_TOP {
+            regs.fs_base = 0;
         }
+        if regs.gs_base >= USER_SPACE_TOP {
+            regs.gs_base = 0;
+        }
+        regs
     }
 
     fn write_le_into(&self, dst: &mut [u8]) {
@@ -236,12 +244,19 @@ impl CoreRegs {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CoreSource {
+    User,
+    Elf,
+    Zero,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct CoreSegment {
     start: u64,
     end: u64,
     flags: u32,
-    is_unfaulted: bool,
+    source: CoreSource,
     file_offset: u64,
     filesz: u64,
 }
@@ -504,6 +519,122 @@ fn encode_elf64_phdr(
     p
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ElfPage {
+    Resident(u32),
+    Swapped(u32),
+    Missing,
+}
+
+fn resident_elf_page(flags: PageTableFlags) -> ElfPage {
+    // x86 user mappings are readable. COW preserves write permission until
+    // a real mprotect downgrade replaces it with read-only COW tracking.
+    let mut prot = PF_R;
+    if flags.intersects(PageTableFlags::WRITABLE | crate::fork::cow_flag()) {
+        prot |= PF_W;
+    }
+    if !flags.contains(PageTableFlags::NO_EXECUTE) {
+        prot |= PF_X;
+    }
+    ElfPage::Resident(prot)
+}
+
+fn elf_page_from_pte(raw: u64) -> ElfPage {
+    let flags = PageTableFlags::from_bits_truncate(raw);
+    if flags.contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE) {
+        resident_elf_page(flags)
+    } else if let Some((_, _, r, w, x)) = decode_swap_pte(raw) {
+        ElfPage::Swapped((u32::from(r) << 2) | (u32::from(w) << 1) | u32::from(x))
+    } else {
+        ElfPage::Missing
+    }
+}
+
+/// Inspect at most one PT (512 pages) per lock acquisition. Skip absent
+/// subtrees in one step even for very large demand-zero ELF segments.
+fn probe_elf_run(proc: &Process, start: u64, end: u64) -> (ElfPage, u64) {
+    // SAFETY: the caller holds the PCB lock, pinning this task's root. No
+    // mapping is modified and no PT reference escapes the read-only walk.
+    unsafe {
+        with_user_root_manager(proc.memory_space as u64, |mgr| {
+            let (span, limit) = mgr.user_pt_span(start as usize, end as usize);
+            let limit = limit as u64;
+            match span {
+                UserPtSpan::Skip => (ElfPage::Missing, limit),
+                UserPtSpan::Huge2M => {
+                    let page = match mgr.inspect_user_leaf(VirtAddr::new(start)) {
+                        Some(UserLeafEntry::Huge2M { flags, .. }) => resident_elf_page(flags),
+                        _ => ElfPage::Missing,
+                    };
+                    (page, limit)
+                }
+                UserPtSpan::Table => {
+                    let page = |va| {
+                        elf_page_from_pte(mgr.read_raw_user_pte(VirtAddr::new(va)).unwrap_or(0))
+                    };
+                    let first = page(start);
+                    let mut next = start + PAGE_SIZE;
+                    while next < limit && page(next) == first {
+                        next += PAGE_SIZE;
+                    }
+                    (first, next)
+                }
+            }
+        })
+    }
+    .unwrap_or((ElfPage::Missing, end))
+}
+
+/// Subtract every DONTDUMP interval, including a range beginning before
+/// this load. Merge adjacent permission runs before charging a segment slot.
+fn push_excluding_dontdump(
+    mm: &MmState,
+    segments: &mut AdmittedVec<CoreSegment>,
+    start: u64,
+    end: u64,
+    flags: u32,
+    source: CoreSource,
+) -> bool {
+    let mut push = |start: u64, end: u64| {
+        if start >= end {
+            return true;
+        }
+        if let Some(last) = segments.as_mut_slice().last_mut() {
+            if last.end == start && last.flags == flags && last.source == source {
+                last.end = end;
+                return true;
+            }
+        }
+        segments.len() < MAX_CORE_SEGMENTS
+            && segments
+                .try_push(CoreSegment {
+                    start,
+                    end,
+                    flags,
+                    source,
+                    file_offset: 0,
+                    filesz: 0,
+                })
+                .is_ok()
+    };
+
+    let mut cur = start;
+    if let Some((_, &(until, mask))) = mm.madv_flags.range(..start as usize).next_back() {
+        if mask & VMA_MADV_DONTDUMP != 0 {
+            cur = cur.max(until as u64);
+        }
+    }
+    for (&base, &(until, mask)) in mm.madv_flags.range(start as usize..end as usize) {
+        if mask & VMA_MADV_DONTDUMP != 0 {
+            if !push(cur, base as u64) {
+                return false;
+            }
+            cur = cur.max(until as u64);
+        }
+    }
+    push(cur, end)
+}
+
 /// Sort segments by start VA and coalesce overlapping or same-flag adjacent spans
 /// without losing permission distinctions.
 fn merge_segments(segments: &mut AdmittedVec<CoreSegment>) {
@@ -523,11 +654,10 @@ fn merge_segments(segments: &mut AdmittedVec<CoreSegment>) {
                 prev.end = cur.end;
             }
             prev.flags |= cur.flags;
-            prev.is_unfaulted &= cur.is_unfaulted;
-        } else if cur.start == prev.end
-            && cur.flags == prev.flags
-            && cur.is_unfaulted == prev.is_unfaulted
-        {
+            if prev.source == CoreSource::Zero || cur.source == CoreSource::Elf {
+                prev.source = cur.source;
+            }
+        } else if cur.start == prev.end && cur.flags == prev.flags && cur.source == prev.source {
             // Adjacent with identical permissions and fault state: coalesce cleanly.
             prev.end = cur.end;
         } else {
@@ -562,6 +692,30 @@ fn write_all_fd(
 ///
 /// Returns `true` if a valid ELF core file was successfully created and written.
 pub fn maybe_write_coredump(pid: ProcessId, exit_code: i32) -> bool {
+    maybe_write_coredump_with_regs(pid, exit_code, None)
+}
+
+pub(crate) fn maybe_write_coredump_with_regs(
+    pid: ProcessId,
+    exit_code: i32,
+    exception: Option<&CoreRegs>,
+) -> bool {
+    write_coredump(
+        pid,
+        exit_code,
+        exception,
+        get_vfs_coredump_callbacks(),
+        probe_elf_run,
+    )
+}
+
+fn write_coredump(
+    pid: ProcessId,
+    exit_code: i32,
+    exception: Option<&CoreRegs>,
+    vfs: Option<crate::syscall::VfsCoredumpCallbacks>,
+    probe_elf: impl Fn(&Process, u64, u64) -> (ElfPage, u64),
+) -> bool {
     if exit_code <= 128 || exit_code > 128 + 64 {
         return false;
     }
@@ -621,113 +775,74 @@ pub fn maybe_write_coredump(pid: ProcessId, exit_code: i32) -> bool {
 
         let mut segments = AdmittedVec::new(HeapClass::CoreProcess);
 
-        let push_excluding_dontdump = |segments: &mut AdmittedVec<CoreSegment>,
-                                       start: u64,
-                                       end: u64,
-                                       flags: u32,
-                                       is_unfaulted: bool|
-         -> bool {
-            let vma_start = start as usize;
-            let vma_end = end as usize;
-            if !mm.range_has_madv_flags(vma_start, vma_end, crate::process::VMA_MADV_DONTDUMP) {
-                return segments.len() < MAX_CORE_SEGMENTS
-                    && segments
-                        .try_push(CoreSegment {
-                            start,
-                            end,
-                            flags,
-                            is_unfaulted,
-                            file_offset: 0,
-                            filesz: 0,
-                        })
-                        .is_ok();
-            }
-            let mut cur = vma_start;
-            if let Some((&_ps, &(pe, pm))) = mm.madv_flags.range(..vma_start).next_back() {
-                if pe > vma_start && (pm & crate::process::VMA_MADV_DONTDUMP) != 0 {
-                    cur = pe.min(vma_end);
-                }
-            }
-            for (&ms, &(me, mmask)) in mm.madv_flags.range(vma_start..vma_end) {
-                if (mmask & crate::process::VMA_MADV_DONTDUMP) == 0 {
-                    continue;
-                }
-                if ms > cur {
-                    if segments.len() >= MAX_CORE_SEGMENTS
-                        || segments
-                            .try_push(CoreSegment {
-                                start: cur as u64,
-                                end: ms.min(vma_end) as u64,
-                                flags,
-                                is_unfaulted,
-                                file_offset: 0,
-                                filesz: 0,
-                            })
-                            .is_err()
-                    {
-                        return false;
-                    }
-                }
-                cur = cur.max(me.min(vma_end));
-                if cur >= vma_end {
-                    break;
-                }
-            }
-            if cur < vma_end {
-                if segments.len() >= MAX_CORE_SEGMENTS
-                    || segments
-                        .try_push(CoreSegment {
-                            start: cur as u64,
-                            end: vma_end as u64,
-                            flags,
-                            is_unfaulted,
-                            file_offset: 0,
-                            filesz: 0,
-                        })
-                        .is_err()
-                {
-                    return false;
-                }
-            }
-            true
-        };
-
         // Prioritize Stack, ELF, and Brk before mmap_regions so high-VA stack memory is
         // never dropped when a process has > MAX_CORE_SEGMENTS VMAs, while still
         // honoring per-range `MADV_DONTDUMP` exclusions on `[stack]` and `[heap]`.
         let stk_s = align_down(mm.stack_floor_committed as u64, PAGE_SIZE);
         let stk_e = align_up(mm.stack_top as u64, PAGE_SIZE);
         if stk_s > 0 && stk_s < stk_e && stk_e <= USER_SPACE_TOP {
-            let _ = push_excluding_dontdump(&mut segments, stk_s, stk_e, PF_R | PF_W, false);
+            let _ = push_excluding_dontdump(
+                &mm,
+                &mut segments,
+                stk_s,
+                stk_e,
+                PF_R | PF_W,
+                CoreSource::User,
+            );
         }
 
-        if let Some(ref elf_segs) = mm.elf_segments {
-            for (idx, &(seg_start, seg_end)) in elf_segs.iter().enumerate() {
-                if segments.len() >= MAX_CORE_SEGMENTS {
-                    break;
-                }
-                let s = align_down(seg_start as u64, PAGE_SIZE);
-                let e = align_up(seg_end as u64, PAGE_SIZE);
-                if s >= e || e > USER_SPACE_TOP {
+        if let Some(elf_segs) = mm.elf_segments.as_deref() {
+            'loads: for &(start, end) in elf_segs {
+                if start >= end || end as u64 > USER_SPACE_TOP {
                     continue;
                 }
-                // Text segment (index 0) is R+X; subsequent data/BSS segments are R+W (never RWX).
-                let flags = if idx == 0 { PF_R | PF_X } else { PF_R | PF_W };
-                let _ = segments.try_push(CoreSegment {
-                    start: s,
-                    end: e,
-                    flags,
-                    is_unfaulted: false,
-                    file_offset: 0,
-                    filesz: 0,
-                });
+                let mut va = align_down(start as u64, PAGE_SIZE);
+                let end = align_up(end as u64, PAGE_SIZE);
+                while va < end {
+                    let (page, next) = probe_elf(&proc, va, end);
+                    // The loader records both the executable and PT_INTERP. A
+                    // materialized page (notably GNU_RELRO) overrides its
+                    // original permissions. A hole with no backing is omitted.
+                    let flags = match page {
+                        ElfPage::Resident(flags) | ElfPage::Swapped(flags) => flags,
+                        ElfPage::Missing => mm
+                            .elf_demand_segments
+                            .as_deref()
+                            .and_then(|segs| {
+                                segs.iter().find(|seg| {
+                                    (seg.page_base..seg.page_end).contains(&(va as usize))
+                                })
+                            })
+                            .map_or(0, |seg| seg.load_flags()),
+                    };
+                    if flags != 0
+                        && !push_excluding_dontdump(
+                            &mm,
+                            &mut segments,
+                            va,
+                            next,
+                            flags,
+                            CoreSource::Elf,
+                        )
+                    {
+                        break 'loads;
+                    }
+                    va = next;
+                }
             }
         }
 
         let brk_s = align_down(mm.brk_start as u64, PAGE_SIZE);
         let brk_e = align_up(mm.brk as u64, PAGE_SIZE);
         if brk_s > 0 && brk_s < brk_e && brk_e <= USER_SPACE_TOP {
-            let _ = push_excluding_dontdump(&mut segments, brk_s, brk_e, PF_R | PF_W, false);
+            let _ = push_excluding_dontdump(
+                &mm,
+                &mut segments,
+                brk_s,
+                brk_e,
+                PF_R | PF_W,
+                CoreSource::User,
+            );
         }
 
         for (&base, &entry) in mm.mmap_regions.iter() {
@@ -765,7 +880,12 @@ pub fn maybe_write_coredump(pid: ProcessId, exit_code: i32) -> bool {
                 continue;
             }
             // Exclude any sub-ranges marked `MADV_DONTDUMP` (`VMA_MADV_DONTDUMP`).
-            if !push_excluding_dontdump(&mut segments, start, end, flags, entry.is_unfaulted()) {
+            let source = if entry.is_unfaulted() {
+                CoreSource::Zero
+            } else {
+                CoreSource::User
+            };
+            if !push_excluding_dontdump(&mm, &mut segments, start, end, flags, source) {
                 break;
             }
         }
@@ -777,7 +897,7 @@ pub fn maybe_write_coredump(pid: ProcessId, exit_code: i32) -> bool {
 
         let active_pid_ns = proc.pid_ns_chain.last().map(|e| Arc::clone(&e.ns));
         let ns_pid = proc.pid_ns_chain.last().map(|e| e.pid).unwrap_or(proc.pid) as u32;
-        let regs = CoreRegs::capture_verified_user_regs(&proc);
+        let regs = CoreRegs::capture_verified_user_regs(&proc, exception);
 
         let Ok(meta) = Box::try_new(CoreMeta {
             global_pid: proc.pid as u32,
@@ -841,7 +961,7 @@ pub fn maybe_write_coredump(pid: ProcessId, exit_code: i32) -> bool {
     }
     drop(active_pid_ns);
 
-    let Some(vfs_cb) = get_vfs_coredump_callbacks() else {
+    let Some(vfs_cb) = vfs else {
         return false;
     };
 
@@ -958,12 +1078,27 @@ pub fn maybe_write_coredump(pid: ProcessId, exit_code: i32) -> bool {
                 while va < dump_end {
                     let chunk = (dump_end - va).min(PAGE_SIZE) as usize;
                     let buf_slice = &mut page_buf.as_mut_slice()[..chunk];
-                    if seg.is_unfaulted {
-                        // Never fault in physical frames for untouched lazy-anonymous VMAs.
-                        buf_slice.fill(0);
-                    } else if crate::usercopy::copy_from_user_safe(buf_slice, va as *const u8)
-                        .is_err()
-                    {
+                    let src = va as *const u8;
+                    let copied = match seg.source {
+                        CoreSource::Zero => Err(()),
+                        CoreSource::User => crate::usercopy::copy_from_user_safe(buf_slice, src),
+                        CoreSource::Elf => {
+                            // Page tables may change during VFS I/O. Recheck
+                            // residency under the PCB lock, then drop *all*
+                            // locks before usercopy. Only swap may fault in.
+                            let page = probe_elf(&proc_arc.lock(), va, va + PAGE_SIZE).0;
+                            match page {
+                                ElfPage::Missing => Err(()),
+                                ElfPage::Resident(_) => {
+                                    crate::usercopy::copy_from_user_no_fault(buf_slice, src)
+                                }
+                                ElfPage::Swapped(_) => {
+                                    crate::usercopy::copy_from_user_safe(buf_slice, src)
+                                }
+                            }
+                        }
+                    };
+                    if copied.is_err() {
                         buf_slice.fill(0);
                     }
                     write_all_fd(vfs_cb.write, &fd, &page_buf.as_slice()[..chunk])?;
@@ -1041,6 +1176,241 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "host_harness")]
+    mod hosted {
+        use super::*;
+        use crate::process::{ConsoleFile, FileDescriptor, HostedTasks};
+
+        // Inject a private sink so hosted dumps exercise the ELF writer without
+        // installing the process-wide VFS callbacks or affecting other tests.
+        static IMAGE: spin::Mutex<alloc::vec::Vec<u8>> = spin::Mutex::new(alloc::vec::Vec::new());
+
+        fn dump(
+            tasks: &HostedTasks<1>,
+            regs: Option<&CoreRegs>,
+            probe_elf: impl Fn(&Process, u64, u64) -> (ElfPage, u64),
+        ) -> alloc::vec::Vec<u8> {
+            let vfs = crate::syscall::VfsCoredumpCallbacks {
+                open: |_| {
+                    IMAGE.lock().clear();
+                    FileDescriptor::try_new(ConsoleFile { readable: false }, HeapClass::CoreProcess)
+                        .map_err(|_| SyscallError::ENOMEM)
+                },
+                write: |_, bytes| {
+                    IMAGE.lock().extend_from_slice(bytes);
+                    Ok(bytes.len())
+                },
+                unlink: |_, _| panic!("unexpected partial core dump"),
+            };
+            {
+                let mut p = tasks.tasks[0].lock();
+                p.memory_space = 0x2000_0000;
+                p.term_sig = 11;
+                let mut limit = p.effective_rlimit(RLIMIT_CORE);
+                limit.rlim_cur = MAX_CORE_DUMP_BYTES;
+                p.set_rlimit(RLIMIT_CORE, limit);
+                p.mm.lock().dumpable = true;
+            }
+            assert!(write_coredump(
+                tasks.pids[0],
+                139,
+                regs,
+                Some(vfs),
+                probe_elf
+            ));
+            core::mem::take(&mut *IMAGE.lock())
+        }
+
+        fn word(bytes: &[u8], pos: usize) -> u64 {
+            u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap())
+        }
+
+        #[test]
+        fn elf_loads_follow_live_relro_and_interp_permissions_exclude_dontdump_and_skip_bss() {
+            struct Untouched;
+            impl crate::process::MmapFileBacking for Untouched {
+                fn read_at(&self, _: u64, _: &mut [u8]) -> Result<usize, SyscallError> {
+                    panic!("core writer faulted in an untouched ELF page")
+                }
+                fn file_size(&self) -> Result<u64, SyscallError> {
+                    Ok(0)
+                }
+                fn dev_ino(&self) -> (u64, u64) {
+                    (0, 0)
+                }
+            }
+            let mut tasks = HostedTasks::new();
+            tasks.enable_usercopy();
+            crate::process::set_current_pid(Some(tasks.pids[0]));
+            // Real usercopy addresses, filled even for synthetic absent pages:
+            // a stray access to BSS or excluded bytes is visible in the image.
+            let mut memory = alloc::vec![0x5au8; 14 * PAGE_SIZE as usize];
+            let base = align_up(memory.as_mut_ptr() as u64, PAGE_SIZE);
+            let addr = |page: u64| (base + page * PAGE_SIZE) as usize;
+            let private = addr(5) - memory.as_ptr() as usize;
+            memory[private..private + 2 * PAGE_SIZE as usize].fill(0xa7);
+            {
+                let p = tasks.tasks[0].lock();
+                let mut mm = p.mm.lock();
+                // Four lld loads followed by the interpreter. RELRO changes
+                // only the first page of the third load to read-only.
+                mm.elf_segments = Some(Arc::new(alloc::vec![
+                    (addr(0), addr(1)),
+                    (addr(1), addr(2)),
+                    (addr(2), addr(4)),
+                    (addr(4), addr(9)),
+                    (addr(10), addr(11)),
+                    (addr(11), addr(12)),
+                    (addr(12), addr(13)),
+                ]));
+                mm.elf_demand_segments = Some(Arc::new(alloc::vec![
+                    crate::elf_loader::DemandElfSegment::new(
+                        addr(6),
+                        addr(9),
+                        addr(6),
+                        0,
+                        0,
+                        true,
+                        true,
+                        false,
+                        Arc::new(Untouched),
+                    )
+                ]));
+                mm.update_madv_flags(addr(5), addr(7), VMA_MADV_DONTDUMP, 0)
+                    .unwrap();
+            }
+            let present = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
+            let ro = present | PageTableFlags::NO_EXECUTE;
+            let core = dump(&tasks, None, |_, va, end| {
+                let pte = match (va - base) / PAGE_SIZE {
+                    0 | 10 => ro,
+                    1 | 11 => present,
+                    2 => ro | crate::fork::cow_readonly_flag(),
+                    4 => ro | crate::fork::cow_flag(),
+                    6..=8 => PageTableFlags::empty(),
+                    _ => ro | PageTableFlags::WRITABLE,
+                };
+                (elf_page_from_pte(pte.bits()), (va + PAGE_SIZE).min(end))
+            });
+            let loads = [
+                (0, 1, PF_R),
+                (1, 2, PF_R | PF_X),
+                (2, 3, PF_R),
+                (3, 5, PF_R | PF_W),
+                (7, 9, PF_R | PF_W),
+                (10, 11, PF_R),
+                (11, 12, PF_R | PF_X),
+                (12, 13, PF_R | PF_W),
+            ];
+            let phnum = u16::from_le_bytes(core[56..58].try_into().unwrap());
+            assert_eq!(phnum as usize, 1 + loads.len());
+            for (i, (first, end, flags)) in loads.into_iter().enumerate() {
+                let h = ELF64_EHDR_SIZE + (i + 1) * ELF64_PHDR_SIZE;
+                assert_eq!(word(&core, h) as u32, PT_LOAD);
+                assert_eq!((word(&core, h) >> 32) as u32, flags);
+                assert_eq!(word(&core, h + 16), addr(first) as u64);
+                let size = (end - first) * PAGE_SIZE;
+                assert_eq!(word(&core, h + 32), size);
+                assert_eq!(word(&core, h + 40), size);
+                let off = word(&core, h + 8) as usize;
+                let expected = if first == 7 { 0 } else { 0x5a };
+                assert!(
+                    core[off..off + size as usize]
+                        .iter()
+                        .all(|b| *b == expected),
+                    "load {i}"
+                );
+            }
+            assert!(!core.windows(16).any(|window| window == [0xa7; 16]));
+        }
+
+        #[test]
+        fn exception_without_syscall_frame_populates_et_core_prstatus() {
+            let tasks = HostedTasks::new();
+            let regs = CoreRegs {
+                cs: 0x33,
+                ss: 0x2b,
+                rip: 0x401280,
+                rsp: 0x7fff_fff0,
+                eflags: 0x246,
+                rax: 0xdead_beef,
+                rcx: 0xcafe,
+                r11: 0x11,
+                r15: 0x15,
+                fs_base: 0x71234000,
+                gs_base: 0x75678000,
+                orig_rax: u64::MAX,
+                ..CoreRegs::default()
+            };
+            {
+                let p = tasks.tasks[0].lock();
+                assert!(crate::syscall::read_tracee_regs(&p).is_err());
+                assert_eq!(CoreRegs::capture_verified_user_regs(&p, None).rip, 0);
+                for bad in [
+                    CoreRegs { cs: 8, ..regs },
+                    CoreRegs { ss: 16, ..regs },
+                    CoreRegs {
+                        rip: USER_SPACE_TOP,
+                        ..regs
+                    },
+                    CoreRegs {
+                        rsp: u64::MAX,
+                        ..regs
+                    },
+                ] {
+                    let rejected = CoreRegs::capture_verified_user_regs(&p, Some(&bad));
+                    assert_eq!((rejected.rip, rejected.rax), (0, 0));
+                }
+                let bad_tls = CoreRegs {
+                    fs_base: USER_SPACE_TOP,
+                    gs_base: u64::MAX,
+                    ..regs
+                };
+                let sanitized = CoreRegs::capture_verified_user_regs(&p, Some(&bad_tls));
+                assert_eq!((sanitized.fs_base, sanitized.gs_base), (0, 0));
+            }
+            let core = dump(&tasks, Some(&regs), |_, _, _| unreachable!());
+            assert_eq!(&core[..4], b"\x7fELF");
+            assert_eq!(
+                u16::from_le_bytes(core[16..18].try_into().unwrap()),
+                ET_CORE
+            );
+            let phdr = word(&core, 32) as usize;
+            assert_eq!(word(&core, phdr) as u32, PT_NOTE);
+            let note = word(&core, phdr + 8) as usize;
+            assert_eq!(word(&core, note + 8) as u32, NT_PRSTATUS);
+            for (idx, expected) in [
+                (0, regs.r15),
+                (6, regs.r11),
+                (10, regs.rax),
+                (11, regs.rcx),
+                (15, regs.orig_rax),
+                (16, regs.rip),
+                (17, regs.cs),
+                (18, regs.eflags),
+                (19, regs.rsp),
+                (20, regs.ss),
+                (21, regs.fs_base),
+                (22, regs.gs_base),
+            ] {
+                assert_eq!(word(&core, note + 20 + 112 + idx * 8), expected);
+            }
+            let p = tasks.tasks[0].lock();
+            assert_eq!(CoreRegs::capture_verified_user_regs(&p, None).rip, 0);
+        }
+    }
+
+    #[test]
+    fn elf_swap_entries_keep_saved_permissions_and_are_distinct_from_holes() {
+        let swap = mm::page_table::encode_swap_pte(0, 12, true, false, true);
+        assert_eq!(elf_page_from_pte(swap), ElfPage::Swapped(PF_R | PF_X));
+        assert_eq!(elf_page_from_pte(0), ElfPage::Missing);
+        assert_eq!(
+            elf_page_from_pte(PageTableFlags::PRESENT.bits()),
+            ElfPage::Missing
+        );
+    }
+
     #[test]
     fn core_pattern_expansion_and_pipe_rejection() {
         let mut meta = sample_meta();
@@ -1114,7 +1484,7 @@ mod tests {
             start: 0x1000,
             end: 0x2000,
             flags: PF_R | PF_X,
-            is_unfaulted: false,
+            source: CoreSource::User,
             file_offset: 0,
             filesz: 0,
         })
@@ -1123,7 +1493,7 @@ mod tests {
             start: 0x2000,
             end: 0x3000,
             flags: PF_R | PF_W,
-            is_unfaulted: false,
+            source: CoreSource::User,
             file_offset: 0,
             filesz: 0,
         })

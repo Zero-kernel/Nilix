@@ -2269,6 +2269,55 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn fatal_signal_posts_and_kicks_every_live_thread_before_return() {
+        use crate::process::{self, ProcessState};
+        use crate::signal::{send_signal_kernel, send_signal_kernel_thread, Signal, SignalAction};
+        let _serial = KERNEL_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        register_cpu_kick(record_kick);
+        for (sig, process_directed, deferred_self) in [
+            (Signal::SIGKILL, true, false),
+            (Signal::SIGTERM, false, false),
+            (Signal::SIGPIPE, false, true),
+        ] {
+            let fixture = process::HostedTasks::<4>::new();
+            let [leader, tid, _, _] = fixture.pids;
+            fixture.join_thread(0, 1);
+            fixture.join_thread(0, 2);
+            process::set_current_pid(deferred_self.then_some(tid));
+            let mask = bit(48) | bit(49) | bit(50);
+            for (i, task) in fixture.tasks[..3].iter().enumerate() {
+                let mut p = task.lock();
+                p.state = ProcessState::Blocked;
+                p.stopped = i == 2;
+                crate::steal_hint::hint().note_enqueued(p.pid, 48 + i, 1);
+            }
+            let _ = kicks().take_published(0);
+            KICKED.fetch_and(!mask, Ordering::SeqCst);
+            let sent = if process_directed {
+                send_signal_kernel(leader, sig)
+            } else {
+                send_signal_kernel_thread(tid, sig)
+            };
+            assert_eq!(sent, Ok(SignalAction::Terminate));
+            assert_eq!(kicked_in(mask), mask, "missing sibling IPI for {sig:?}");
+            for (i, task) in fixture.tasks[..3].iter().enumerate() {
+                let p = task.lock();
+                crate::steal_hint::hint().note_removed(p.pid, 48 + i, 0, false);
+                assert!(p.thread_group.closed());
+                assert!(p.pending_kill.load(Ordering::Acquire) && p.group_fatal);
+                assert_eq!(
+                    p.pending_exit_code.load(Ordering::Acquire),
+                    128 + sig.as_i32()
+                );
+                assert_eq!(p.state, ProcessState::Ready);
+                assert!(!p.stopped);
+            }
+            assert!(!fixture.tasks[3].lock().pending_kill.load(Ordering::Acquire));
+        }
+    }
+
     #[test]
     fn wake_affine_keeps_home_cpu_when_idle_or_halted() {
         let online = 0b1111u64;

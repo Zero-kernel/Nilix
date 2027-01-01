@@ -462,7 +462,9 @@ pub enum CapObject {
     /// Process handle (for process control operations).
     Process(ProcessId),
 
-    /// Namespace handle (mount/net/ipc/pid/user namespaces).
+    /// Governing user namespace of a namespace handle. Namespace ID spaces
+    /// are per-kind: store the owner user namespace ID, never a raw PID,
+    /// mount, network, or IPC namespace number here.
     Namespace(NamespaceId),
 }
 

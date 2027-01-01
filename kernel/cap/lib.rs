@@ -744,6 +744,26 @@ impl CapTable {
         })
     }
 
+    /// Check ADMIN on a live namespace handle, keeping the object and its
+    /// rights bound to the same slot. The predicate runs under the table
+    /// lock and must only inspect immutable namespace ancestry.
+    pub fn has_namespace_admin(&self, manages: impl Fn(NamespaceId) -> bool) -> bool {
+        interrupts::without_interrupts(|| {
+            let mut inner = self.inner.lock();
+            inner
+                .refresh_ambient_rights_union()
+                .allows(CapRights::ADMIN)
+                && inner.slots.iter().flatten().any(|slot| {
+                    let entry = &slot.entry;
+                    matches!(entry.object, CapObject::Namespace(id)
+                        if !entry.flags.contains(CapFlags::O_PATH)
+                            && entry.refcount() > 0
+                            && entry.allows(CapRights::ADMIN)
+                            && manages(id))
+                })
+        })
+    }
+
     /// Get the number of active capabilities.
     pub fn len(&self) -> usize {
         interrupts::without_interrupts(|| {

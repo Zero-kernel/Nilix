@@ -590,6 +590,14 @@ unsafe fn rdmsr(msr: u32) -> u64 {
     ((high as u64) << 32) | (low as u64)
 }
 
+/// The Ring-3 entry stub has executed SWAPGS. The inactive GS base is
+/// therefore the interrupted user's TLS base, not the kernel per-CPU pointer.
+#[inline]
+pub(crate) fn interrupted_user_bases() -> (u64, u64) {
+    // SAFETY: Both base MSRs are present on x86-64 and we are in Ring 0.
+    unsafe { (rdmsr(IA32_FS_BASE), rdmsr(IA32_KERNEL_GS_BASE)) }
+}
+
 /// 写入 MSR
 #[inline]
 unsafe fn wrmsr(msr: u32, value: u64) {
