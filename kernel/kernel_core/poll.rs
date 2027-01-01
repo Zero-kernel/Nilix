@@ -436,6 +436,194 @@ impl Drop for OwnedPollProbe {
 /// `Process.lock()` + `PROCESS_TABLE.read()` acquisition on every pipe or VFS I/O.
 const INLINE_DIRECT_RW_WORDS: usize = 10; // 80 bytes, align 8
 
+struct DirectRwInlineVtable {
+    read_commit: unsafe fn(
+        *const u8,
+        &mut [u8],
+        &mut dyn FnMut(&[u8]) -> Result<(), crate::syscall::SyscallError>,
+    ) -> Result<usize, crate::syscall::SyscallError>,
+    read_partial_commit: unsafe fn(
+        *const u8,
+        &mut [u8],
+        &mut dyn FnMut(&[u8]) -> Result<usize, crate::syscall::SyscallError>,
+    ) -> Result<usize, crate::syscall::SyscallError>,
+    read_uninit_commit: unsafe fn(
+        *const u8,
+        &mut [core::mem::MaybeUninit<u8>],
+        &mut dyn FnMut(&[u8]) -> Result<(), crate::syscall::SyscallError>,
+    ) -> Result<usize, crate::syscall::SyscallError>,
+    read_chunked_commit: unsafe fn(
+        *const u8,
+        &mut [u8],
+        usize,
+        &mut dyn FnMut(usize, &[u8]) -> Result<(), crate::syscall::SyscallError>,
+    ) -> Result<usize, crate::syscall::SyscallError>,
+    write: unsafe fn(*const u8, &[u8], u32) -> Result<usize, crate::syscall::SyscallError>,
+    write_with_rlimit: unsafe fn(
+        *const u8,
+        &[u8],
+        u32,
+        u64,
+        Option<crate::process::ProcessId>,
+    ) -> Result<usize, crate::syscall::SyscallError>,
+    pread: unsafe fn(*const u8, u64, &mut [u8]) -> Result<usize, crate::syscall::SyscallError>,
+    pwrite: unsafe fn(*const u8, u64, &[u8], u32) -> Result<usize, crate::syscall::SyscallError>,
+    pwrite_with_rlimit: unsafe fn(
+        *const u8,
+        u64,
+        &[u8],
+        u32,
+        u64,
+        Option<crate::process::ProcessId>,
+    ) -> Result<usize, crate::syscall::SyscallError>,
+    sync_barrier: unsafe fn(*const u8, u32) -> Result<(), crate::syscall::SyscallError>,
+    direct_io_align: unsafe fn(*const u8) -> Option<usize>,
+    is_append_mode: unsafe fn(*const u8) -> bool,
+    current_write_offset: unsafe fn(*const u8, u32) -> Option<u64>,
+    preflight_write:
+        unsafe fn(*const u8, Option<u64>, usize, u32) -> Result<(), crate::syscall::SyscallError>,
+    drop_in_place: unsafe fn(*mut u8),
+}
+
+trait HasDirectRwInlineVtable: DirectRwInline + Sized {
+    const VTABLE: DirectRwInlineVtable;
+}
+
+impl<T: DirectRwInline> HasDirectRwInlineVtable for T {
+    const VTABLE: DirectRwInlineVtable = {
+        unsafe fn read_trampoline<T: DirectRwInline>(
+            raw: *const u8,
+            buf: &mut [u8],
+            copyout: &mut dyn FnMut(&[u8]) -> Result<(), crate::syscall::SyscallError>,
+        ) -> Result<usize, crate::syscall::SyscallError> {
+            let this = &*(raw as *const T);
+            this.read_with_commit(buf, copyout)
+        }
+        unsafe fn read_partial_trampoline<T: DirectRwInline>(
+            raw: *const u8,
+            buf: &mut [u8],
+            copyout: &mut dyn FnMut(&[u8]) -> Result<usize, crate::syscall::SyscallError>,
+        ) -> Result<usize, crate::syscall::SyscallError> {
+            let this = &*(raw as *const T);
+            this.read_with_partial_commit(buf, copyout)
+        }
+        unsafe fn read_uninit_trampoline<T: DirectRwInline>(
+            raw: *const u8,
+            buf: &mut [core::mem::MaybeUninit<u8>],
+            copyout: &mut dyn FnMut(&[u8]) -> Result<(), crate::syscall::SyscallError>,
+        ) -> Result<usize, crate::syscall::SyscallError> {
+            let this = &*(raw as *const T);
+            this.read_uninit_with_commit(buf, copyout)
+        }
+        unsafe fn read_chunked_trampoline<T: DirectRwInline>(
+            raw: *const u8,
+            scratch: &mut [u8],
+            total_count: usize,
+            copyout: &mut dyn FnMut(usize, &[u8]) -> Result<(), crate::syscall::SyscallError>,
+        ) -> Result<usize, crate::syscall::SyscallError> {
+            let this = &*(raw as *const T);
+            this.read_chunked_with_commit(scratch, total_count, copyout)
+        }
+        unsafe fn write_trampoline<T: DirectRwInline>(
+            raw: *const u8,
+            buf: &[u8],
+            rwf_flags: u32,
+        ) -> Result<usize, crate::syscall::SyscallError> {
+            let this = &*(raw as *const T);
+            this.write_flags(buf, rwf_flags)
+        }
+        unsafe fn write_with_rlimit_trampoline<T: DirectRwInline>(
+            raw: *const u8,
+            buf: &[u8],
+            rwf_flags: u32,
+            rlimit_fsize: u64,
+            sigxfsz_pid: Option<crate::process::ProcessId>,
+        ) -> Result<usize, crate::syscall::SyscallError> {
+            let this = &*(raw as *const T);
+            this.write_flags_with_rlimit(buf, rwf_flags, rlimit_fsize, sigxfsz_pid)
+        }
+        unsafe fn pread_trampoline<T: DirectRwInline>(
+            raw: *const u8,
+            offset: u64,
+            buf: &mut [u8],
+        ) -> Result<usize, crate::syscall::SyscallError> {
+            let this = &*(raw as *const T);
+            this.pread(offset, buf)
+        }
+        unsafe fn pwrite_trampoline<T: DirectRwInline>(
+            raw: *const u8,
+            offset: u64,
+            data: &[u8],
+            rwf_flags: u32,
+        ) -> Result<usize, crate::syscall::SyscallError> {
+            let this = &*(raw as *const T);
+            this.pwrite_flags(offset, data, rwf_flags)
+        }
+        unsafe fn pwrite_with_rlimit_trampoline<T: DirectRwInline>(
+            raw: *const u8,
+            offset: u64,
+            data: &[u8],
+            rwf_flags: u32,
+            rlimit_fsize: u64,
+            sigxfsz_pid: Option<crate::process::ProcessId>,
+        ) -> Result<usize, crate::syscall::SyscallError> {
+            let this = &*(raw as *const T);
+            this.pwrite_flags_with_rlimit(offset, data, rwf_flags, rlimit_fsize, sigxfsz_pid)
+        }
+        unsafe fn sync_barrier_trampoline<T: DirectRwInline>(
+            raw: *const u8,
+            rwf_flags: u32,
+        ) -> Result<(), crate::syscall::SyscallError> {
+            let this = &*(raw as *const T);
+            this.sync_barrier(rwf_flags)
+        }
+        unsafe fn direct_io_align_trampoline<T: DirectRwInline>(raw: *const u8) -> Option<usize> {
+            let this = &*(raw as *const T);
+            this.direct_io_align()
+        }
+        unsafe fn is_append_mode_trampoline<T: DirectRwInline>(raw: *const u8) -> bool {
+            let this = &*(raw as *const T);
+            this.is_append_mode()
+        }
+        unsafe fn current_write_offset_trampoline<T: DirectRwInline>(
+            raw: *const u8,
+            rwf_flags: u32,
+        ) -> Option<u64> {
+            let this = &*(raw as *const T);
+            this.current_write_offset(rwf_flags)
+        }
+        unsafe fn preflight_write_trampoline<T: DirectRwInline>(
+            raw: *const u8,
+            offset: Option<u64>,
+            len: usize,
+            rwf_flags: u32,
+        ) -> Result<(), crate::syscall::SyscallError> {
+            let this = &*(raw as *const T);
+            this.preflight_write(offset, len, rwf_flags)
+        }
+        unsafe fn drop_trampoline<T>(raw: *mut u8) {
+            core::ptr::drop_in_place(raw as *mut T);
+        }
+        DirectRwInlineVtable {
+            read_commit: read_trampoline::<T>,
+            read_partial_commit: read_partial_trampoline::<T>,
+            read_uninit_commit: read_uninit_trampoline::<T>,
+            read_chunked_commit: read_chunked_trampoline::<T>,
+            write: write_trampoline::<T>,
+            write_with_rlimit: write_with_rlimit_trampoline::<T>,
+            pread: pread_trampoline::<T>,
+            pwrite: pwrite_trampoline::<T>,
+            pwrite_with_rlimit: pwrite_with_rlimit_trampoline::<T>,
+            sync_barrier: sync_barrier_trampoline::<T>,
+            direct_io_align: direct_io_align_trampoline::<T>,
+            is_append_mode: is_append_mode_trampoline::<T>,
+            current_write_offset: current_write_offset_trampoline::<T>,
+            preflight_write: preflight_write_trampoline::<T>,
+            drop_in_place: drop_trampoline::<T>,
+        }
+    };
+}
+
 enum OwnedDirectRwInner {
     Raw {
         ptr: *const (),
@@ -472,30 +660,10 @@ enum OwnedDirectRwInner {
     },
     Inline {
         buf: [core::mem::MaybeUninit<u64>; INLINE_DIRECT_RW_WORDS],
-        read_commit: unsafe fn(
-            *const u8,
-            &mut [u8],
-            &mut dyn FnMut(&[u8]) -> Result<(), crate::syscall::SyscallError>,
-        ) -> Result<usize, crate::syscall::SyscallError>,
-        read_partial_commit: unsafe fn(
-            *const u8,
-            &mut [u8],
-            &mut dyn FnMut(&[u8]) -> Result<usize, crate::syscall::SyscallError>,
-        ) -> Result<usize, crate::syscall::SyscallError>,
-        read_uninit_commit: unsafe fn(
-            *const u8,
-            &mut [core::mem::MaybeUninit<u8>],
-            &mut dyn FnMut(&[u8]) -> Result<(), crate::syscall::SyscallError>,
-        ) -> Result<usize, crate::syscall::SyscallError>,
-        write: unsafe fn(*const u8, &[u8], u32) -> Result<usize, crate::syscall::SyscallError>,
-        pread: unsafe fn(*const u8, u64, &mut [u8]) -> Result<usize, crate::syscall::SyscallError>,
-        pwrite:
-            unsafe fn(*const u8, u64, &[u8], u32) -> Result<usize, crate::syscall::SyscallError>,
-        sync_barrier: unsafe fn(*const u8, u32) -> Result<(), crate::syscall::SyscallError>,
-        direct_io_align: unsafe fn(*const u8) -> Option<usize>,
-        is_append_mode: unsafe fn(*const u8) -> bool,
-        drop_in_place: unsafe fn(*mut u8),
+        vtable: &'static DirectRwInlineVtable,
         is_console: bool,
+        is_regular_file: bool,
+        enforces_rlimit_fsize: bool,
     },
 }
 
@@ -619,74 +787,9 @@ impl OwnedDirectRw {
             );
             assert!(core::mem::align_of::<T>() <= core::mem::align_of::<u64>());
         }
-        unsafe fn read_trampoline<T: DirectRwInline>(
-            raw: *const u8,
-            buf: &mut [u8],
-            copyout: &mut dyn FnMut(&[u8]) -> Result<(), crate::syscall::SyscallError>,
-        ) -> Result<usize, crate::syscall::SyscallError> {
-            let this = &*(raw as *const T);
-            this.read_with_commit(buf, copyout)
-        }
-        unsafe fn read_partial_trampoline<T: DirectRwInline>(
-            raw: *const u8,
-            buf: &mut [u8],
-            copyout: &mut dyn FnMut(&[u8]) -> Result<usize, crate::syscall::SyscallError>,
-        ) -> Result<usize, crate::syscall::SyscallError> {
-            let this = &*(raw as *const T);
-            this.read_with_partial_commit(buf, copyout)
-        }
-        unsafe fn read_uninit_trampoline<T: DirectRwInline>(
-            raw: *const u8,
-            buf: &mut [core::mem::MaybeUninit<u8>],
-            copyout: &mut dyn FnMut(&[u8]) -> Result<(), crate::syscall::SyscallError>,
-        ) -> Result<usize, crate::syscall::SyscallError> {
-            let this = &*(raw as *const T);
-            this.read_uninit_with_commit(buf, copyout)
-        }
-        unsafe fn write_trampoline<T: DirectRwInline>(
-            raw: *const u8,
-            buf: &[u8],
-            rwf_flags: u32,
-        ) -> Result<usize, crate::syscall::SyscallError> {
-            let this = &*(raw as *const T);
-            this.write_flags(buf, rwf_flags)
-        }
-        unsafe fn pread_trampoline<T: DirectRwInline>(
-            raw: *const u8,
-            offset: u64,
-            buf: &mut [u8],
-        ) -> Result<usize, crate::syscall::SyscallError> {
-            let this = &*(raw as *const T);
-            this.pread(offset, buf)
-        }
-        unsafe fn pwrite_trampoline<T: DirectRwInline>(
-            raw: *const u8,
-            offset: u64,
-            data: &[u8],
-            rwf_flags: u32,
-        ) -> Result<usize, crate::syscall::SyscallError> {
-            let this = &*(raw as *const T);
-            this.pwrite_flags(offset, data, rwf_flags)
-        }
-        unsafe fn sync_barrier_trampoline<T: DirectRwInline>(
-            raw: *const u8,
-            rwf_flags: u32,
-        ) -> Result<(), crate::syscall::SyscallError> {
-            let this = &*(raw as *const T);
-            this.sync_barrier(rwf_flags)
-        }
-        unsafe fn direct_io_align_trampoline<T: DirectRwInline>(raw: *const u8) -> Option<usize> {
-            let this = &*(raw as *const T);
-            this.direct_io_align()
-        }
-        unsafe fn is_append_mode_trampoline<T: DirectRwInline>(raw: *const u8) -> bool {
-            let this = &*(raw as *const T);
-            this.is_append_mode()
-        }
-        unsafe fn drop_trampoline<T>(raw: *mut u8) {
-            core::ptr::drop_in_place(raw as *mut T);
-        }
         let is_console = value.is_console_device();
+        let is_regular_file = value.is_regular_file();
+        let enforces_rlimit_fsize = value.enforces_rlimit_fsize();
         let mut buf = [core::mem::MaybeUninit::<u64>::uninit(); INLINE_DIRECT_RW_WORDS];
         unsafe {
             buf.as_mut_ptr().cast::<T>().write(value);
@@ -694,17 +797,10 @@ impl OwnedDirectRw {
         Self {
             inner: OwnedDirectRwInner::Inline {
                 buf,
-                read_commit: read_trampoline::<T>,
-                read_partial_commit: read_partial_trampoline::<T>,
-                read_uninit_commit: read_uninit_trampoline::<T>,
-                write: write_trampoline::<T>,
-                pread: pread_trampoline::<T>,
-                pwrite: pwrite_trampoline::<T>,
-                sync_barrier: sync_barrier_trampoline::<T>,
-                direct_io_align: direct_io_align_trampoline::<T>,
-                is_append_mode: is_append_mode_trampoline::<T>,
-                drop_in_place: drop_trampoline::<T>,
+                vtable: &<T as HasDirectRwInlineVtable>::VTABLE,
                 is_console,
+                is_regular_file,
+                enforces_rlimit_fsize,
             },
         }
     }
@@ -714,6 +810,33 @@ impl OwnedDirectRw {
     #[inline]
     pub fn is_buffered_file(&self) -> bool {
         matches!(self.inner, OwnedDirectRwInner::Inline { .. })
+    }
+
+    /// Return `true` when this direct handle targets a seekable regular file
+    /// (excluding pipes, sockets, terminals, char/block devices, FIFOs, and directories).
+    #[inline]
+    pub fn is_regular_file(&self) -> bool {
+        matches!(
+            self.inner,
+            OwnedDirectRwInner::Inline {
+                is_regular_file: true,
+                ..
+            }
+        )
+    }
+
+    /// Return `true` when writes to this direct handle are governed by
+    /// `RLIMIT_FSIZE` (false for pipes, devices, and kernel pseudo-filesystems
+    /// such as procfs, sysfs, cgroupfs, and tracefs).
+    #[inline]
+    pub fn enforces_rlimit_fsize(&self) -> bool {
+        matches!(
+            self.inner,
+            OwnedDirectRwInner::Inline {
+                enforces_rlimit_fsize: true,
+                ..
+            }
+        )
     }
 
     /// Return `true` when this direct handle targets a VFS console character
@@ -735,9 +858,9 @@ impl OwnedDirectRw {
             OwnedDirectRwInner::Raw { .. } => None,
             OwnedDirectRwInner::Inline {
                 buf: storage,
-                direct_io_align,
+                vtable,
                 ..
-            } => unsafe { direct_io_align(storage.as_ptr().cast::<u8>()) },
+            } => unsafe { (vtable.direct_io_align)(storage.as_ptr().cast::<u8>()) },
         }
     }
 
@@ -747,9 +870,24 @@ impl OwnedDirectRw {
             OwnedDirectRwInner::Raw { .. } => false,
             OwnedDirectRwInner::Inline {
                 buf: storage,
-                is_append_mode,
+                vtable,
                 ..
-            } => unsafe { is_append_mode(storage.as_ptr().cast::<u8>()) },
+            } => unsafe { (vtable.is_append_mode)(storage.as_ptr().cast::<u8>()) },
+        }
+    }
+
+    /// Return the effective starting file offset for a write on this regular-file
+    /// handle (accounting for `O_APPEND` / `RWF_APPEND` / `RWF_NOAPPEND`), or
+    /// `None` for non-regular / stateless handles.
+    #[inline]
+    pub fn current_write_offset(&self, rwf_flags: u32) -> Option<u64> {
+        match &self.inner {
+            OwnedDirectRwInner::Raw { .. } => None,
+            OwnedDirectRwInner::Inline {
+                buf: storage,
+                vtable,
+                ..
+            } => unsafe { (vtable.current_write_offset)(storage.as_ptr().cast::<u8>(), rwf_flags) },
         }
     }
 
@@ -787,9 +925,11 @@ impl OwnedDirectRw {
             }
             OwnedDirectRwInner::Inline {
                 buf: storage,
-                read_partial_commit,
+                vtable,
                 ..
-            } => unsafe { read_partial_commit(storage.as_ptr().cast::<u8>(), buf, copyout) },
+            } => unsafe {
+                (vtable.read_partial_commit)(storage.as_ptr().cast::<u8>(), buf, copyout)
+            },
         }
     }
 
@@ -808,9 +948,9 @@ impl OwnedDirectRw {
             } => unsafe { read_commit(*ptr, *is_write_end, buf, copyout) },
             OwnedDirectRwInner::Inline {
                 buf: storage,
-                read_commit,
+                vtable,
                 ..
-            } => unsafe { read_commit(storage.as_ptr().cast::<u8>(), buf, copyout) },
+            } => unsafe { (vtable.read_commit)(storage.as_ptr().cast::<u8>(), buf, copyout) },
         }
     }
 
@@ -835,9 +975,38 @@ impl OwnedDirectRw {
             },
             OwnedDirectRwInner::Inline {
                 buf: storage,
-                read_uninit_commit,
+                vtable,
                 ..
-            } => unsafe { read_uninit_commit(storage.as_ptr().cast::<u8>(), buf, copyout) },
+            } => unsafe {
+                (vtable.read_uninit_commit)(storage.as_ptr().cast::<u8>(), buf, copyout)
+            },
+        }
+    }
+
+    #[inline]
+    pub fn read_chunked_with_commit(
+        &self,
+        scratch: &mut [u8],
+        total_count: usize,
+        copyout: &mut dyn FnMut(usize, &[u8]) -> Result<(), crate::syscall::SyscallError>,
+    ) -> Result<usize, crate::syscall::SyscallError> {
+        match &self.inner {
+            OwnedDirectRwInner::Raw { .. } => {
+                let n = scratch.len().min(total_count);
+                self.read_with_commit(&mut scratch[..n], &mut |bytes| copyout(0, bytes))
+            }
+            OwnedDirectRwInner::Inline {
+                buf: storage,
+                vtable,
+                ..
+            } => unsafe {
+                (vtable.read_chunked_commit)(
+                    storage.as_ptr().cast::<u8>(),
+                    scratch,
+                    total_count,
+                    copyout,
+                )
+            },
         }
     }
 
@@ -865,9 +1034,40 @@ impl OwnedDirectRw {
             } => unsafe { write(*ptr, *is_write_end, buf) },
             OwnedDirectRwInner::Inline {
                 buf: storage,
+                vtable,
+                ..
+            } => unsafe { (vtable.write)(storage.as_ptr().cast::<u8>(), buf, rwf_flags) },
+        }
+    }
+
+    #[inline]
+    pub fn write_flags_with_rlimit(
+        &self,
+        buf: &[u8],
+        rwf_flags: u32,
+        rlimit_fsize: u64,
+        sigxfsz_pid: Option<crate::process::ProcessId>,
+    ) -> Result<usize, crate::syscall::SyscallError> {
+        match &self.inner {
+            OwnedDirectRwInner::Raw {
+                ptr,
+                is_write_end,
                 write,
                 ..
-            } => unsafe { write(storage.as_ptr().cast::<u8>(), buf, rwf_flags) },
+            } => unsafe { write(*ptr, *is_write_end, buf) },
+            OwnedDirectRwInner::Inline {
+                buf: storage,
+                vtable,
+                ..
+            } => unsafe {
+                (vtable.write_with_rlimit)(
+                    storage.as_ptr().cast::<u8>(),
+                    buf,
+                    rwf_flags,
+                    rlimit_fsize,
+                    sigxfsz_pid,
+                )
+            },
         }
     }
 
@@ -914,9 +1114,9 @@ impl OwnedDirectRw {
             OwnedDirectRwInner::Raw { .. } => Err(crate::syscall::SyscallError::ESPIPE),
             OwnedDirectRwInner::Inline {
                 buf: storage,
-                pread,
+                vtable,
                 ..
-            } => unsafe { pread(storage.as_ptr().cast::<u8>(), offset, buf) },
+            } => unsafe { (vtable.pread)(storage.as_ptr().cast::<u8>(), offset, buf) },
         }
     }
 
@@ -940,9 +1140,37 @@ impl OwnedDirectRw {
             OwnedDirectRwInner::Raw { .. } => Err(crate::syscall::SyscallError::ESPIPE),
             OwnedDirectRwInner::Inline {
                 buf: storage,
-                pwrite,
+                vtable,
                 ..
-            } => unsafe { pwrite(storage.as_ptr().cast::<u8>(), offset, data, rwf_flags) },
+            } => unsafe { (vtable.pwrite)(storage.as_ptr().cast::<u8>(), offset, data, rwf_flags) },
+        }
+    }
+
+    #[inline]
+    pub fn pwrite_flags_with_rlimit(
+        &self,
+        offset: u64,
+        data: &[u8],
+        rwf_flags: u32,
+        rlimit_fsize: u64,
+        sigxfsz_pid: Option<crate::process::ProcessId>,
+    ) -> Result<usize, crate::syscall::SyscallError> {
+        match &self.inner {
+            OwnedDirectRwInner::Raw { .. } => Err(crate::syscall::SyscallError::ESPIPE),
+            OwnedDirectRwInner::Inline {
+                buf: storage,
+                vtable,
+                ..
+            } => unsafe {
+                (vtable.pwrite_with_rlimit)(
+                    storage.as_ptr().cast::<u8>(),
+                    offset,
+                    data,
+                    rwf_flags,
+                    rlimit_fsize,
+                    sigxfsz_pid,
+                )
+            },
         }
     }
 
@@ -957,9 +1185,30 @@ impl OwnedDirectRw {
             OwnedDirectRwInner::Raw { .. } => Ok(()),
             OwnedDirectRwInner::Inline {
                 buf: storage,
-                sync_barrier,
+                vtable,
                 ..
-            } => unsafe { sync_barrier(storage.as_ptr().cast::<u8>(), rwf_flags) },
+            } => unsafe { (vtable.sync_barrier)(storage.as_ptr().cast::<u8>(), rwf_flags) },
+        }
+    }
+
+    /// Validate write mode, read-only mount, write-blocked inode, seekability,
+    /// and `O_DIRECT` offset/EOF alignment BEFORE enforcing `RLIMIT_FSIZE`.
+    #[inline]
+    pub fn preflight_write(
+        &self,
+        offset: Option<u64>,
+        len: usize,
+        rwf_flags: u32,
+    ) -> Result<(), crate::syscall::SyscallError> {
+        match &self.inner {
+            OwnedDirectRwInner::Raw { .. } => Ok(()),
+            OwnedDirectRwInner::Inline {
+                buf: storage,
+                vtable,
+                ..
+            } => unsafe {
+                (vtable.preflight_write)(storage.as_ptr().cast::<u8>(), offset, len, rwf_flags)
+            },
         }
     }
 }
@@ -1041,6 +1290,78 @@ pub trait DirectRwInline {
         false
     }
 
+    /// True iff this inline handle backs a seekable regular file (eligible for
+    /// multi-chunk regular-file reads). Fail-closed (`false`) by default so
+    /// streams/devices cannot be misclassified as regular files.
+    fn is_regular_file(&self) -> bool {
+        false
+    }
+
+    /// True iff writes to this inline handle enforce `RLIMIT_FSIZE` (false for
+    /// streams, devices, and kernel pseudo-filesystems like procfs/sysfs/cgroupfs).
+    fn enforces_rlimit_fsize(&self) -> bool {
+        self.is_regular_file()
+    }
+
+    /// Read up to `total_count` bytes in `scratch.len()` chunks from the current
+    /// file offset, keeping the shared OFD position serialized when backed by a
+    /// regular VFS file.
+    fn read_chunked_with_commit(
+        &self,
+        scratch: &mut [u8],
+        total_count: usize,
+        copyout: &mut dyn FnMut(usize, &[u8]) -> Result<(), crate::syscall::SyscallError>,
+    ) -> Result<usize, crate::syscall::SyscallError> {
+        let mut total_read = 0usize;
+        while total_read < total_count {
+            let chunk = (total_count - total_read).min(scratch.len());
+            match self.read_with_commit(&mut scratch[..chunk], &mut |bytes| {
+                copyout(total_read, bytes)
+            }) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let n = n.min(chunk);
+                    total_read += n;
+                    if n < chunk {
+                        break;
+                    }
+                    if total_read < total_count {
+                        crate::scheduler_hook::cond_resched();
+                        if crate::process::current_pid()
+                            .and_then(crate::signal::pending_fatal_signal)
+                            .is_some()
+                        {
+                            break;
+                        }
+                    }
+                }
+                Err(e) => {
+                    if total_read > 0 {
+                        return Ok(total_read);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Ok(total_read)
+    }
+
+    /// Effective starting write offset for a regular-file write under `rwf_flags`
+    /// (`O_APPEND` / `RWF_APPEND` returns EOF unless overridden by `RWF_NOAPPEND`).
+    fn current_write_offset(&self, _rwf_flags: u32) -> Option<u64> {
+        None
+    }
+
+    fn write_flags_with_rlimit(
+        &self,
+        buf: &[u8],
+        rwf_flags: u32,
+        _rlimit_fsize: u64,
+        _sigxfsz_pid: Option<crate::process::ProcessId>,
+    ) -> Result<usize, crate::syscall::SyscallError> {
+        self.write_flags(buf, rwf_flags)
+    }
+
     fn pwrite_flags(
         &self,
         offset: u64,
@@ -1054,7 +1375,31 @@ pub trait DirectRwInline {
         }
     }
 
+    fn pwrite_flags_with_rlimit(
+        &self,
+        offset: u64,
+        data: &[u8],
+        rwf_flags: u32,
+        _rlimit_fsize: u64,
+        _sigxfsz_pid: Option<crate::process::ProcessId>,
+    ) -> Result<usize, crate::syscall::SyscallError> {
+        self.pwrite_flags(offset, data, rwf_flags)
+    }
+
     fn sync_barrier(&self, _rwf_flags: u32) -> Result<(), crate::syscall::SyscallError> {
+        Ok(())
+    }
+
+    /// Validate descriptor writability, mount read-only status, swap/write
+    /// blocks, seekability, and `O_DIRECT` offset/EOF alignment BEFORE
+    /// checking `RLIMIT_FSIZE` so higher-precedence errors never deliver
+    /// `SIGXFSZ`.
+    fn preflight_write(
+        &self,
+        _offset: Option<u64>,
+        _len: usize,
+        _rwf_flags: u32,
+    ) -> Result<(), crate::syscall::SyscallError> {
         Ok(())
     }
 }
@@ -1068,9 +1413,9 @@ impl Drop for OwnedDirectRw {
                 drop_owner,
                 ..
             } => unsafe { drop_owner(*ptr, *is_write_end) },
-            OwnedDirectRwInner::Inline {
-                buf, drop_in_place, ..
-            } => unsafe { drop_in_place(buf.as_mut_ptr().cast::<u8>()) },
+            OwnedDirectRwInner::Inline { buf, vtable, .. } => unsafe {
+                (vtable.drop_in_place)(buf.as_mut_ptr().cast::<u8>())
+            },
         }
     }
 }

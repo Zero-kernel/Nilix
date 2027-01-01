@@ -4521,6 +4521,14 @@ impl Fat32Fs {
 }
 
 impl FileSystem for Fat32Fs {
+    fn is_disk_backed_fs(&self) -> bool {
+        true
+    }
+
+    fn retires_watches_and_handles_on_unlink(&self) -> bool {
+        true
+    }
+
     fn fs_id(&self) -> u64 {
         self.fs_id
     }
@@ -4872,6 +4880,13 @@ impl FileSystem for Fat32Fs {
             None
         };
 
+        // Pre-reserve 1 slot in `st.metas` BEFORE deleting the directory slot
+        // so the synchronous `!still_live` watch-retirement path can always
+        // hold a retiring-identity reservation across `drop(st)` without OOM.
+        if !st.metas.contains_key(&live_ino) {
+            st.metas.try_reserve(1).map_err(|_| FsError::NoMem)?;
+        }
+
         let dir_chain = self.collect_chain(dir_cluster)?;
         st.dir_cache = None;
         let (short_outcome, del_res) = self.mark_slots_deleted_in_chain_tracked(
@@ -4903,6 +4918,7 @@ impl FileSystem for Fat32Fs {
             .is_some_and(|w| w.strong_count() > 0);
         let mut post_err = del_res.err();
         let fault_after_cleanup = post_err.is_some();
+        let mut sync_retire_ino: Option<u64> = None;
         if still_live {
             if let Some(meta) = st.metas.get_mut(&live_ino) {
                 meta.unlinked = true;
@@ -4915,11 +4931,39 @@ impl FileSystem for Fat32Fs {
             }
         } else {
             st.inodes.remove(&live_ino);
-            removed_meta = st.metas.remove(&live_ino);
-            let cluster_to_free = removed_meta
-                .as_ref()
-                .map(|m| m.first_cluster)
-                .unwrap_or(entry.first_cluster);
+            let cluster_to_free = if let Some(meta) = st.metas.get_mut(&live_ino) {
+                meta.unlinked = true;
+                core::mem::replace(&mut meta.first_cluster, 0)
+            } else {
+                // Retain a retiring-identity reservation in `st.metas` while
+                // `notify_inode_destroyed` runs outside `self.state.lock()` so
+                // a concurrent `create()` reusing the freed 0xE5 slot cannot
+                // recycle `live_ino` before its watches are retired.
+                let _ = st.metas.try_insert(
+                    live_ino,
+                    Fat32InodeMeta {
+                        ino: live_ino,
+                        is_root: false,
+                        is_dir,
+                        attr: entry.attr,
+                        first_cluster: 0,
+                        size: 0,
+                        parent_cluster: dir_cluster,
+                        first_slot: entry.first_slot,
+                        short_slot: entry.short_slot,
+                        atime: TimeSpec::default(),
+                        mtime: TimeSpec::default(),
+                        ctime: TimeSpec::default(),
+                        unlinked: true,
+                        deleted_name: None,
+                        deleted_parent: None,
+                        cluster_cursor: None,
+                        tail_cluster: None,
+                        parent_slot_cluster: None,
+                    },
+                );
+                entry.first_cluster
+            };
             if cluster_to_free != 0 {
                 if let Err(e) = self.free_chain_noalloc(&mut st, cluster_to_free) {
                     self.pending_reclaim_err.store(true, Ordering::Release);
@@ -4928,6 +4972,7 @@ impl FileSystem for Fat32Fs {
                     }
                 }
             }
+            sync_retire_ino = Some(live_ino);
         }
         if fault_after_cleanup {
             // Preceding LFN cleanup failed after confirmed short-slot deletion;
@@ -4936,6 +4981,19 @@ impl FileSystem for Fat32Fs {
             self.mark_lfn_cleanup_faulted();
         }
         drop(st);
+        if let Some(retire_ino) = sync_retire_ino {
+            kernel_core::fs_notify::notify_inode_destroyed(self.fs_id, retire_ino);
+            let mut st = self.state.lock();
+            if st
+                .inodes
+                .get(&retire_ino)
+                .map(|w| w.strong_count() == 0)
+                .unwrap_or(true)
+            {
+                st.inodes.remove(&retire_ino);
+                removed_meta = st.metas.remove(&retire_ino);
+            }
+        }
         drop(removed_meta);
         drop(saved_deleted_parent);
         if let Some(e) = post_err {
@@ -4965,6 +5023,7 @@ impl FileSystem for Fat32Fs {
         // reference drops outside `self.state.lock()`.
         let mut saved_dst_deleted_parent: Option<Arc<Fat32Inode>> = None;
         let mut removed_dst_meta: Option<Fat32InodeMeta> = None;
+        let mut sync_retire_dst_ino: Option<u64> = None;
         let mut st = self.state.lock();
         let old_dir_cluster = self.require_dir_cluster_locked(&st, old_parent)?;
         let new_dir_cluster = self.require_dir_cluster_locked(&st, new_parent)?;
@@ -5166,6 +5225,11 @@ impl FileSystem for Fat32Fs {
         st.loc_to_ino.try_reserve(1).map_err(|_| FsError::NoMem)?;
         if src_is_dir && cur_cluster != 0 {
             st.dir_info.try_reserve(1).map_err(|_| FsError::NoMem)?;
+        }
+        if let Some((_, _, _, dst_ino, _)) = replacing_dst {
+            if !st.metas.contains_key(&dst_ino) {
+                st.metas.try_reserve(1).map_err(|_| FsError::NoMem)?;
+            }
         }
         let prepared_dotdot = if src_is_dir && !same_dir && cur_cluster != 0 {
             let child_chain = self.collect_chain(cur_cluster)?;
@@ -5418,11 +5482,35 @@ impl FileSystem for Fat32Fs {
                     }
                 } else {
                     st.inodes.remove(&dst_ino);
-                    removed_dst_meta = st.metas.remove(&dst_ino);
-                    let to_free = removed_dst_meta
-                        .as_ref()
-                        .map(|m| m.first_cluster)
-                        .unwrap_or(dst_first_cluster);
+                    let to_free = if let Some(meta) = st.metas.get_mut(&dst_ino) {
+                        meta.unlinked = true;
+                        core::mem::replace(&mut meta.first_cluster, 0)
+                    } else {
+                        let _ = st.metas.try_insert(
+                            dst_ino,
+                            Fat32InodeMeta {
+                                ino: dst_ino,
+                                is_root: false,
+                                is_dir: dst_is_dir,
+                                attr: if dst_is_dir { ATTR_DIRECTORY } else { 0 },
+                                first_cluster: 0,
+                                size: 0,
+                                parent_cluster: new_dir_cluster,
+                                first_slot: dst_first_slot,
+                                short_slot: dst_short_slot,
+                                atime: TimeSpec::default(),
+                                mtime: TimeSpec::default(),
+                                ctime: TimeSpec::default(),
+                                unlinked: true,
+                                deleted_name: None,
+                                deleted_parent: None,
+                                cluster_cursor: None,
+                                tail_cluster: None,
+                                parent_slot_cluster: None,
+                            },
+                        );
+                        dst_first_cluster
+                    };
                     if to_free != 0 {
                         if let Err(e) = self.free_chain_noalloc(&mut st, to_free) {
                             self.pending_reclaim_err.store(true, Ordering::Release);
@@ -5431,6 +5519,7 @@ impl FileSystem for Fat32Fs {
                             }
                         }
                     }
+                    sync_retire_dst_ino = Some(dst_ino);
                 }
             } else {
                 // Source entry was already deleted while the previous destination
@@ -5469,6 +5558,19 @@ impl FileSystem for Fat32Fs {
         }
 
         drop(st);
+        if let Some(retire_ino) = sync_retire_dst_ino {
+            kernel_core::fs_notify::notify_inode_destroyed(self.fs_id, retire_ino);
+            let mut st = self.state.lock();
+            if st
+                .inodes
+                .get(&retire_ino)
+                .map(|w| w.strong_count() == 0)
+                .unwrap_or(true)
+            {
+                st.inodes.remove(&retire_ino);
+                removed_dst_meta = st.metas.remove(&retire_ino);
+            }
+        }
         drop(removed_dst_meta);
         drop(saved_dst_deleted_parent);
 
@@ -5554,19 +5656,23 @@ impl Fat32Inode {
         let mut removed_meta: Option<Fat32InodeMeta> = None;
         if let Some(fs) = self.fs.upgrade() {
             let mut st = fs.state.lock();
-            // Only remove if the cache still points to a dead Weak (i.e. not replaced).
+            // Only remove if the cache still points to a dead Weak (i.e. not
+            // already taken over by synchronous unlink/rename retirement or
+            // replaced by a newer inode).
             let dead = st
                 .inodes
                 .get(&self.ino)
-                .map(|w| w.strong_count() == 0)
-                .unwrap_or(true);
+                .is_some_and(|w| w.strong_count() == 0);
             if dead {
                 let is_unlinked = st.metas.get(&self.ino).is_some_and(|m| m.unlinked);
                 if is_unlinked {
-                    // Retain the `st.metas` entry as an allocation-free
-                    // retiring-identity reservation while watch destruction runs
-                    // outside `fs.state.lock()` so `get_or_insert_inode_locked`
-                    // cannot hand out `self.ino` to a newly created entry first.
+                    // Claim exclusive deferred retirement by removing `st.inodes`
+                    // now (matching synchronous unlink/rename retirement) while
+                    // retaining `st.metas` as an allocation-free identity
+                    // reservation across `notify_inode_destroyed` outside locks,
+                    // preventing any racing stale drop from double-retiring or
+                    // recycling `self.ino` prematurely.
+                    st.inodes.remove(&self.ino);
                     let cluster_to_free = st
                         .metas
                         .get_mut(&self.ino)
@@ -5612,13 +5718,7 @@ impl Fat32Inode {
             let mut retired_meta: Option<Fat32InodeMeta> = None;
             {
                 let mut st = fs.state.lock();
-                if st
-                    .inodes
-                    .get(&self.ino)
-                    .map(|w| w.strong_count() == 0)
-                    .unwrap_or(true)
-                {
-                    st.inodes.remove(&self.ino);
+                if !st.inodes.contains_key(&self.ino) {
                     retired_meta = st.metas.remove(&self.ino);
                 }
             }
@@ -5680,6 +5780,10 @@ impl Inode for Fat32Inode {
     }
 
     fn is_disk_backed(&self) -> bool {
+        true
+    }
+
+    fn mark_unlinked_for_watch_retire(&self) -> bool {
         true
     }
 
@@ -5927,6 +6031,40 @@ impl Inode for Fat32Inode {
         let fs = self.fs.upgrade().ok_or(FsError::Io)?;
         let _io = self.io_lock.write();
         fs.write_at_with_io_lock(self.ino, None, Some(align), data)
+    }
+
+    fn append_write_limited(
+        &self,
+        data: &[u8],
+        max_file_size: u64,
+        direct_align: Option<usize>,
+        _sync: bool,
+    ) -> Result<Option<(usize, u64)>, FsError> {
+        if self.is_dir {
+            return Err(FsError::IsDir);
+        }
+        let fs = self.fs.upgrade().ok_or(FsError::Io)?;
+        fs.require_writable()?;
+        let _io = self.io_lock.write();
+        let eof = {
+            let st = fs.state.lock();
+            u64::from(st.metas.get(&self.ino).ok_or(FsError::NotFound)?.size)
+        };
+        if let Some(align) = direct_align {
+            if !data.is_empty()
+                && (!data.len().is_multiple_of(align) || !eof.is_multiple_of(align as u64))
+            {
+                return Err(FsError::Invalid);
+            }
+        }
+        let Some(allowed) =
+            crate::traits::rlimit_fsize_clamp_len(max_file_size, eof, data.len(), direct_align)
+        else {
+            return Ok(None);
+        };
+        let eof_align = direct_align.map(|a| a as u64);
+        fs.write_at_with_io_lock(self.ino, None, eof_align, &data[..allowed])
+            .map(Some)
     }
 
     fn check_acct_appendable(&self, record_len: u64) -> Result<(), FsError> {

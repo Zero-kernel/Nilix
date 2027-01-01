@@ -947,6 +947,36 @@ static FIREWALL_TABLES: RwLock<AdmittedMap<u64, Arc<FirewallTable>>> =
 /// with the default deny policy and `default_rules()`. Rules in namespace A
 /// do not affect packet filtering in namespace B.
 ///
+/// Explicitly allocate and register the default-deny firewall table for `ns_id`
+/// during network namespace creation (or test setup).
+pub fn firewall_create_ns(ns_id: u64) -> Option<Arc<FirewallTable>> {
+    {
+        let guard = FIREWALL_TABLES.read();
+        if let Some(table) = guard.get(&ns_id) {
+            return Some(Arc::clone(table));
+        }
+    }
+
+    let mut guard = FIREWALL_TABLES.write();
+    if let Some(table) = guard.get(&ns_id) {
+        return Some(Arc::clone(table));
+    }
+
+    let rules = default_rules_try()?;
+    let table = FirewallTable::new_with_rules(FirewallAction::Drop, rules).ok()?;
+    let table = Arc::try_new(table).ok()?;
+    guard.try_insert(ns_id, Arc::clone(&table)).ok()?;
+    Some(table)
+}
+
+/// Look up the firewall table for a specific network namespace.
+///
+/// The root namespace (`ns_id == 0`) is lazily initialized on first use. Every
+/// non-root namespace MUST be created eagerly by [`firewall_create_ns`] when
+/// the `NetNamespace` is constructed; unknown or already-torn-down non-root
+/// namespace IDs fail closed (`None`) without re-inserting into `FIREWALL_TABLES`
+/// (#457 `net-filter-l2l3-12`).
+///
 /// The Arc is cloned so callers can evaluate rules without holding the global
 /// map lock, avoiding contention in the packet processing hot path.
 pub fn try_firewall_table_for_ns(ns_id: u64) -> Option<Arc<FirewallTable>> {
@@ -958,28 +988,19 @@ pub fn try_firewall_table_for_ns(ns_id: u64) -> Option<Arc<FirewallTable>> {
         }
     }
 
-    // Slow path: write lock for lazy initialization (double-checked)
-    let mut guard = FIREWALL_TABLES.write();
-    if let Some(table) = guard.get(&ns_id) {
-        return Some(Arc::clone(table));
+    if ns_id != 0 {
+        return None;
     }
 
-    let rules = default_rules_try()?;
-    let table = FirewallTable::new_with_rules(FirewallAction::Drop, rules).ok()?;
-    let table = Arc::try_new(table).ok()?;
-    // Reserve and charge map backing before publication.  Ingress therefore
-    // sees `None` under heap pressure instead of an allocator abort from an
-    // infallible BTreeMap insertion.
-    guard.try_insert(ns_id, Arc::clone(&table)).ok()?;
-    Some(table)
+    firewall_create_ns(0)
 }
 
 /// Infallible compatibility wrapper for administrative/test callers.  Packet
 /// ingress uses [`try_firewall_table_for_ns`] and drops on `None`; this wrapper
-/// retains the historical API for callers that can tolerate a boot-time
-/// allocation failure being fatal.
+/// eagerly ensures a table exists for `ns_id` for callers/tests that own the
+/// namespace lifecycle and can tolerate a boot/test allocation failure.
 pub fn firewall_table_for_ns(ns_id: u64) -> Arc<FirewallTable> {
-    try_firewall_table_for_ns(ns_id)
+    firewall_create_ns(ns_id)
         .unwrap_or_else(|| panic!("firewall table admission failed for namespace {ns_id}"))
 }
 
@@ -1348,5 +1369,28 @@ mod tests {
                 "expected InvalidCommand for {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn removed_or_unknown_non_root_ns_never_recreates_firewall_table() {
+        mm::publish_heap_budgets();
+        let ns = 0x7e57_4571_2012u64;
+        firewall_remove_ns(ns);
+        let len_before = FIREWALL_TABLES.read().len();
+        assert!(
+            try_firewall_table_for_ns(ns).is_none(),
+            "unknown non-root namespace must fail closed without creating a table"
+        );
+        assert_eq!(FIREWALL_TABLES.read().len(), len_before);
+
+        assert!(firewall_create_ns(ns).is_some());
+        assert!(try_firewall_table_for_ns(ns).is_some());
+        firewall_remove_ns(ns);
+        let len_after_remove = FIREWALL_TABLES.read().len();
+        assert!(
+            try_firewall_table_for_ns(ns).is_none(),
+            "removed namespace must not be lazily recreated by try_firewall_table_for_ns"
+        );
+        assert_eq!(FIREWALL_TABLES.read().len(), len_after_remove);
     }
 }

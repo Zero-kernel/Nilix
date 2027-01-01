@@ -481,6 +481,7 @@ mod tests {
 
     #[test]
     fn bdi_flush_sleep_interval_and_throttle_noop_when_clean() {
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         // 0 centisecs disables periodic flush -> parks on 10s idle interval.
         assert_eq!(bdi_flush_sleep_interval_ns(0), BDI_FLUSH_DISABLED_SLEEP_NS);
         // Tiny positive centisecs floors at 50 ms.

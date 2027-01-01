@@ -5772,7 +5772,7 @@ impl Inode for BlockDevInode {
                 if full_len > 0 {
                     let aligned_buf = &mut buf[buf_pos..buf_pos + full_len];
                     self.device
-                        .read_sync(sector_idx, aligned_buf)
+                        .read_sync_sleepable(sector_idx, aligned_buf)
                         .map_err(|_| FsError::Io)?;
                     buf_pos += full_len;
                     file_offset += full_len as u64;
@@ -5782,7 +5782,7 @@ impl Inode for BlockDevInode {
 
             // Handle partial sector read
             self.device
-                .read_sync(sector_idx, &mut sector_buf)
+                .read_sync_sleepable(sector_idx, &mut sector_buf)
                 .map_err(|_| FsError::Io)?;
             buf[buf_pos..buf_pos + available]
                 .copy_from_slice(&sector_buf[sector_off..sector_off + available]);
@@ -5814,7 +5814,7 @@ pub(crate) fn fsync_block_dev_inode(inode: &dyn Inode) -> Option<Result<(), FsEr
     let device = block_device_from_inode(inode)?;
     let res = match device.durability() {
         block::DurabilityGuarantee::WriteThrough => Ok(()),
-        block::DurabilityGuarantee::FlushBarrier => match device.flush() {
+        block::DurabilityGuarantee::FlushBarrier => match device.flush_sleepable() {
             Ok(()) => Ok(()),
             Err(block::BlockError::NoMem) => Err(FsError::NoMem),
             Err(block::BlockError::ReadOnly) => Err(FsError::ReadOnly),
@@ -6319,5 +6319,73 @@ pub(crate) mod block_geometry_tests {
             .read(&mut read_buf)
             .expect("read reopened memfd");
         assert_eq!(&read_buf[..read_n], payload);
+    }
+
+    #[test]
+    // lint-fallible-fn: INFALLIBLE-OK(hosted unit test verifying #542 Landlock rejection of synthetic /dev/fd wrappers)
+    fn landlock_rejects_synthetic_devfd_wrapper_inodes() {
+        use kernel_core::process::FileOps;
+
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let devfs = DevFs::new();
+        let memfd_fs = crate::ramfs::RamFs::try_new().expect("create memfd ramfs");
+        let memfd_inode = memfd_fs
+            .create_memfd_inode(true, false, 0, 0)
+            .expect("create memfd inode");
+        let memfd_fs_dyn: Arc<dyn FileSystem> = Arc::clone(&memfd_fs) as Arc<dyn FileSystem>;
+        let memfd_fd = Arc::clone(&memfd_inode)
+            .open(
+                OpenFlags::new(OpenFlags::O_RDWR),
+                PreparedFileHandle::try_new()
+                    .expect("prepare memfd handle")
+                    .bind_filesystem(memfd_fs_dyn),
+            )
+            .expect("open memfd handle");
+
+        let entry_inode: Arc<dyn Inode> = Arc::new(DevFdEntryInode {
+            fs_id: devfs.fs_id(),
+            ino: 9001,
+            fd_num: 3,
+        });
+        let path_inode: Arc<dyn Inode> = Arc::new(DevFdPathInode {
+            fs_id: devfs.fs_id(),
+            ino: 9002,
+            file_type: crate::FileType::Regular,
+            perm: 0o600,
+            uid: 0,
+            gid: 0,
+            size: 0,
+        });
+        let special_inode: Arc<dyn Inode> =
+            match wrap_fd_special_target(devfs.fs_id(), 9003, memfd_fd)
+                .expect("wrap unmounted memfd")
+            {
+                DevFdMagicTarget::Special(inode) => inode,
+                DevFdMagicTarget::VfsPath { .. } => panic!("unmounted memfd must stay Special"),
+            };
+
+        for (label, inode) in [
+            ("DevFdEntryInode", &entry_inode),
+            ("DevFdPathInode", &path_inode),
+            ("DevFdSpecialTargetInode", &special_inode),
+        ] {
+            assert_eq!(
+                inode.landlock_generation(),
+                None,
+                "{label} must report landlock_generation() == None"
+            );
+            let fd = PreparedFileHandle::try_new()
+                .expect("prepare wrapper fh")
+                .bind_filesystem(devfs.clone())
+                .finalize(inode.clone(), OpenFlags::new(OpenFlags::O_RDONLY), true);
+            assert_eq!(
+                fd.landlock_inode_pin(inode.fs_id(), inode.ino())
+                    .map(|_| ()),
+                Err(kernel_core::syscall::SyscallError::EBADF),
+                "{label} FileHandle::landlock_inode_pin must fail closed with EBADF"
+            );
+        }
     }
 }

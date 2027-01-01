@@ -1550,4 +1550,71 @@ mod tests {
         assert_eq!(domain.mapping_count(), 0);
         assert_eq!(domain.mapped_bytes(), 0);
     }
+
+    #[test]
+    fn per_device_domains_isolate_mappings_and_enforce_to_device_read_only() {
+        mm::publish_heap_budgets();
+        let dev_a_domain = Domain::new_identity(101).expect("domain A");
+        let dev_b_domain = Domain::new_identity(102).expect("domain B");
+        assert_ne!(dev_a_domain.id(), crate::KERNEL_DOMAIN_ID);
+        assert_ne!(dev_b_domain.id(), crate::KERNEL_DOMAIN_ID);
+        assert_ne!(dev_a_domain.id(), dev_b_domain.id());
+
+        let tx_iova = 0x0010_0000u64;
+        let rx_iova = 0x0020_0000u64;
+        // Device A maps a ToDevice TX buffer (read-only) and a FromDevice RX buffer (read-write).
+        dev_a_domain
+            .map_range(
+                tx_iova,
+                tx_iova,
+                IOMMU_PAGE_SIZE,
+                mm::dma::DmaDirection::ToDevice.device_writable(),
+            )
+            .expect("map ToDevice in domain A");
+        dev_a_domain
+            .map_range(
+                rx_iova,
+                rx_iova,
+                IOMMU_PAGE_SIZE,
+                mm::dma::DmaDirection::FromDevice.device_writable(),
+            )
+            .expect("map FromDevice in domain A");
+
+        // Verify Device A sees ToDevice as read-only (`!writable`) and FromDevice as writable,
+        // and that the SLPT leaf PTE constructor strips `SlPteFlags::WRITE` for ToDevice.
+        let mappings_a = dev_a_domain.get_mappings().expect("domain A mappings");
+        let tx_entry = mappings_a
+            .iter()
+            .find(|m| m.iova == tx_iova)
+            .expect("TX mapping in domain A");
+        assert!(!tx_entry.write, "ToDevice buffer must be mapped read-only");
+        let rx_entry = mappings_a
+            .iter()
+            .find(|m| m.iova == rx_iova)
+            .expect("RX mapping in domain A");
+        assert!(rx_entry.write, "FromDevice buffer must be writable");
+
+        let tx_pte = SlPte::new_leaf(
+            tx_iova,
+            SlPteFlags::new(if tx_entry.write {
+                SlPteFlags::PRESENT | SlPteFlags::WRITE
+            } else {
+                SlPteFlags::PRESENT
+            }),
+        );
+        assert!(tx_pte.is_present());
+        assert!(!tx_pte.flags().is_writable());
+
+        // Verify Device B's domain has ZERO mappings for Device A's buffers.
+        let mappings_b = dev_b_domain.get_mappings().expect("domain B mappings");
+        assert!(
+            mappings_b.is_empty(),
+            "Device B domain must not expose Device A's DMA buffers"
+        );
+        assert_eq!(dev_b_domain.mapping_count(), 0);
+        assert_eq!(
+            dev_b_domain.prepare_unmap(tx_iova, IOMMU_PAGE_SIZE),
+            Err(IommuError::InvalidRange)
+        );
+    }
 }

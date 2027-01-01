@@ -619,6 +619,10 @@ impl FileSystem for CgroupFs {
         Ok(())
     }
 
+    fn enforces_rlimit_fsize(&self) -> bool {
+        false
+    }
+
     fn directory_parent(
         &self,
         inode: &Arc<dyn Inode>,

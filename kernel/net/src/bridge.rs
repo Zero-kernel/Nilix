@@ -17,8 +17,14 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 use mm::{AdmittedMap, AdmittedString, AdmittedVec, HeapClass};
 use spin::RwLock;
+
+/// Minimum elapsed time before refreshing an unchanged FDB / IP-MAC entry's
+/// timestamp under `BRIDGE_REGISTRY.write()`, keeping steady-state packets on
+/// the shared read lock (#457 `net-filter-l2l3-13`).
+const FDB_REFRESH_INTERVAL_MS: u64 = 1_000;
 
 use crate::ethernet::EthAddr;
 use crate::ipv4::Ipv4Addr;
@@ -171,11 +177,11 @@ struct BridgeDevice {
     /// dropped before learning/forwarding (#457 net-filter-l2l3-7).
     port_allowed_ips: AdmittedMap<u32, AdmittedVec<u32>>,
     /// Count of rejected IP->MAC spoofing / cross-port overwrite attempts.
-    ip_mac_conflicts: u64,
-    tx_packets: u64,
-    tx_bytes: u64,
-    rx_packets: u64,
-    rx_bytes: u64,
+    ip_mac_conflicts: AtomicU64,
+    tx_packets: AtomicU64,
+    tx_bytes: AtomicU64,
+    rx_packets: AtomicU64,
+    rx_bytes: AtomicU64,
 }
 
 struct BridgeRegistry {
@@ -273,10 +279,10 @@ impl BridgeRegistry {
             mac: br.mac,
             flags: Self::effective_flags(br),
             mtu: br.mtu,
-            tx_packets: br.tx_packets,
-            tx_bytes: br.tx_bytes,
-            rx_packets: br.rx_packets,
-            rx_bytes: br.rx_bytes,
+            tx_packets: br.tx_packets.load(Ordering::Relaxed),
+            tx_bytes: br.tx_bytes.load(Ordering::Relaxed),
+            rx_packets: br.rx_packets.load(Ordering::Relaxed),
+            rx_bytes: br.rx_bytes.load(Ordering::Relaxed),
             addrs,
             ports,
         })
@@ -363,11 +369,11 @@ pub fn create_bridge(ns_id: u64, name: &str) -> Result<u32, BridgeError> {
         fdb: AdmittedMap::new(HeapClass::NetnsConfig),
         ip_mac: AdmittedMap::new(HeapClass::NetnsConfig),
         port_allowed_ips: AdmittedMap::new(HeapClass::NetnsConfig),
-        ip_mac_conflicts: 0,
-        tx_packets: 0,
-        tx_bytes: 0,
-        rx_packets: 0,
-        rx_bytes: 0,
+        ip_mac_conflicts: AtomicU64::new(0),
+        tx_packets: AtomicU64::new(0),
+        tx_bytes: AtomicU64::new(0),
+        rx_packets: AtomicU64::new(0),
+        rx_bytes: AtomicU64::new(0),
     };
     reg.bridges
         .try_insert(ifindex, br)
@@ -975,7 +981,7 @@ pub fn bridge_ip_mac_conflicts(ns_id: u64, bridge_ifindex: u32) -> u64 {
     reg.bridges
         .get(&bridge_ifindex)
         .filter(|b| b.net_ns_id == ns_id)
-        .map(|b| b.ip_mac_conflicts)
+        .map(|b| b.ip_mac_conflicts.load(Ordering::Relaxed))
         .unwrap_or(0)
 }
 
@@ -1015,6 +1021,64 @@ pub fn bridge_learn_ipv4_mac_gen(
     src_mac: EthAddr,
     now_ms: u64,
 ) -> bool {
+    let ip_key = u32::from_be_bytes(src_ip.0);
+    // Fast path: check under shared read lock so steady-state packets whose
+    // `(ip -> mac, port)` is already fresh do not take `BRIDGE_REGISTRY.write()`
+    // (#457 `net-filter-l2l3-13`).
+    {
+        let reg = BRIDGE_REGISTRY.read();
+        let Some(br) = reg
+            .bridges
+            .get(&bridge_ifindex)
+            .filter(|b| b.net_ns_id == ns_id)
+        else {
+            return true;
+        };
+        if !br.ports.as_slice().contains(&port_ifindex) {
+            return true;
+        }
+        if let Some(expected_gen) = expected_port_gen {
+            if !reg
+                .port_master
+                .get(&port_ifindex)
+                .is_some_and(|&(owner_ns, br_idx, g)| {
+                    owner_ns == ns_id && br_idx == bridge_ifindex && g == expected_gen
+                })
+            {
+                return false;
+            }
+        }
+        if let Some(allowed) = br.port_allowed_ips.get(&port_ifindex) {
+            if !allowed.as_slice().contains(&ip_key) {
+                br.ip_mac_conflicts.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+        }
+        if src_ip.is_unspecified()
+            || src_ip.is_loopback()
+            || src_ip.is_broadcast()
+            || src_ip.is_multicast()
+            || !is_unicast_learnable_mac(src_mac)
+            || src_mac == br.mac
+        {
+            return true;
+        }
+        if let Some(&(old_mac, old_port, old_ts)) = br.ip_mac.get(&ip_key) {
+            let old_fresh = now_ms.saturating_sub(old_ts) <= DEFAULT_FDB_AGING_MS;
+            let old_port_present = br.ports.as_slice().contains(&old_port);
+            if old_port != port_ifindex && old_fresh && old_port_present {
+                br.ip_mac_conflicts.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            if old_mac == src_mac
+                && old_port == port_ifindex
+                && now_ms.saturating_sub(old_ts) < FDB_REFRESH_INTERVAL_MS
+            {
+                return true;
+            }
+        }
+    }
+
     let mut reg = BRIDGE_REGISTRY.write();
     let BridgeRegistry {
         bridges,
@@ -1040,13 +1104,12 @@ pub fn bridge_learn_ipv4_mac_gen(
             return false;
         }
     }
-    let ip_key = u32::from_be_bytes(src_ip.0);
     // Enforce explicit per-port source IPv4 allowlist BEFORE skipping
     // non-learnable MACs or special IPs so spoofed frames cannot bypass the
     // allowlist by using a non-learnable or bridge-owned source MAC.
     if let Some(allowed) = br.port_allowed_ips.get(&port_ifindex) {
         if !allowed.as_slice().contains(&ip_key) {
-            br.ip_mac_conflicts = br.ip_mac_conflicts.saturating_add(1);
+            br.ip_mac_conflicts.fetch_add(1, Ordering::Relaxed);
             return false;
         }
     }
@@ -1063,7 +1126,7 @@ pub fn bridge_learn_ipv4_mac_gen(
         let old_fresh = now_ms.saturating_sub(old_ts) <= DEFAULT_FDB_AGING_MS;
         let old_port_present = br.ports.as_slice().contains(&old_port);
         if old_port != port_ifindex && old_fresh && old_port_present {
-            br.ip_mac_conflicts = br.ip_mac_conflicts.saturating_add(1);
+            br.ip_mac_conflicts.fetch_add(1, Ordering::Relaxed);
             return false;
         }
         if let Some(existing) = br.ip_mac.get_mut(&ip_key) {
@@ -1118,15 +1181,17 @@ pub fn bridge_lookup_ipv4_mac(
 }
 
 /// Account accepted egress frame counters on a bridge after MTU & NAT checks pass.
+///
+/// Uses `BRIDGE_REGISTRY.read()` with atomic counters (#457 `net-filter-l2l3-13`).
 pub fn record_bridge_tx(ns_id: u64, bridge_ifindex: u32, frame_bytes: usize) {
-    let mut reg = BRIDGE_REGISTRY.write();
+    let reg = BRIDGE_REGISTRY.read();
     if let Some(br) = reg
         .bridges
-        .get_mut(&bridge_ifindex)
+        .get(&bridge_ifindex)
         .filter(|b| b.net_ns_id == ns_id)
     {
-        br.tx_packets = br.tx_packets.saturating_add(1);
-        br.tx_bytes = br.tx_bytes.saturating_add(frame_bytes as u64);
+        br.tx_packets.fetch_add(1, Ordering::Relaxed);
+        br.tx_bytes.fetch_add(frame_bytes as u64, Ordering::Relaxed);
     }
 }
 
@@ -1192,6 +1257,141 @@ pub fn bridge_forward_decision_with_gens(
     frame_bytes: usize,
     now_ms: u64,
 ) -> Option<BridgeForwardPlan> {
+    // Fast path under shared read lock: when FDB does not need insertion,
+    // port movement, >=1s refresh, or stale-destination eviction, compute the
+    // full forwarding plan and update atomic RX counters without taking
+    // `BRIDGE_REGISTRY.write()` (#457 `net-filter-l2l3-13`).
+    {
+        let reg = BRIDGE_REGISTRY.read();
+        let br = reg
+            .bridges
+            .get(&bridge_ifindex)
+            .filter(|b| b.net_ns_id == ns_id && expected_gen.map_or(true, |g| b.link_gen == g))?;
+        let checked_ingress = if let Some((port, port_gen)) = ingress_port {
+            if !br.ports.as_slice().contains(&port) {
+                return None;
+            }
+            if let Some(expected_port_gen) = port_gen {
+                if !reg
+                    .port_master
+                    .get(&port)
+                    .is_some_and(|&(owner_ns, br_idx, g)| {
+                        owner_ns == ns_id && br_idx == bridge_ifindex && g == expected_port_gen
+                    })
+                {
+                    return None;
+                }
+            }
+            Some(port)
+        } else {
+            None
+        };
+
+        let bridge_up = (br.admin_flags & IFF_UP) != 0;
+        if !bridge_up {
+            return Some(BridgeForwardPlan {
+                bridge_ifindex,
+                bridge_link_gen: br.link_gen,
+                bridge_mac: br.mac,
+                bridge_mtu: br.mtu,
+                bridge_up: false,
+                deliver_local: false,
+                egress_ports: [0; MAX_BRIDGE_PORTS],
+                egress_port_gens: [0; MAX_BRIDGE_PORTS],
+                egress_count: 0,
+            });
+        }
+        let max_frame_bytes =
+            crate::ethernet::ETH_HEADER_LEN + crate::ethernet::ETH_VLAN_TAG_LEN + br.mtu as usize;
+        if frame_bytes > max_frame_bytes {
+            return Some(BridgeForwardPlan {
+                bridge_ifindex,
+                bridge_link_gen: br.link_gen,
+                bridge_mac: br.mac,
+                bridge_mtu: br.mtu,
+                bridge_up: true,
+                deliver_local: false,
+                egress_ports: [0; MAX_BRIDGE_PORTS],
+                egress_port_gens: [0; MAX_BRIDGE_PORTS],
+                egress_count: 0,
+            });
+        }
+
+        let needs_fdb_learn = if let Some(port) = checked_ingress {
+            if is_unicast_learnable_mac(src_mac) && src_mac != br.mac {
+                match br.fdb.get(&src_mac) {
+                    Some(existing) => {
+                        existing.port_ifindex != port
+                            || now_ms.saturating_sub(existing.last_seen_ms)
+                                >= FDB_REFRESH_INTERVAL_MS
+                    }
+                    None => true,
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        let needs_dst_evict = !dst_mac.is_multicast()
+            && !dst_mac.is_zero()
+            && !(checked_ingress.is_some() && dst_mac == br.mac)
+            && br.fdb.get(&dst_mac).is_some_and(|entry| {
+                now_ms.saturating_sub(entry.last_seen_ms) > DEFAULT_FDB_AGING_MS
+                    || !br.ports.as_slice().contains(&entry.port_ifindex)
+            });
+
+        if !needs_fdb_learn && !needs_dst_evict {
+            if checked_ingress.is_some() {
+                br.rx_packets.fetch_add(1, Ordering::Relaxed);
+                br.rx_bytes.fetch_add(frame_bytes as u64, Ordering::Relaxed);
+            }
+            let mut plan = BridgeForwardPlan {
+                bridge_ifindex,
+                bridge_link_gen: br.link_gen,
+                bridge_mac: br.mac,
+                bridge_mtu: br.mtu,
+                bridge_up: true,
+                deliver_local: false,
+                egress_ports: [0; MAX_BRIDGE_PORTS],
+                egress_port_gens: [0; MAX_BRIDGE_PORTS],
+                egress_count: 0,
+            };
+            if checked_ingress.is_some() && dst_mac == br.mac {
+                plan.deliver_local = true;
+                return Some(plan);
+            }
+            if !dst_mac.is_multicast() && !dst_mac.is_zero() {
+                if let Some(&entry) = br.fdb.get(&dst_mac) {
+                    if checked_ingress != Some(entry.port_ifindex) {
+                        plan.egress_ports[0] = entry.port_ifindex;
+                        plan.egress_port_gens[0] = reg
+                            .port_master
+                            .get(&entry.port_ifindex)
+                            .map_or(0, |&(_, _, g)| g);
+                        plan.egress_count = 1;
+                    }
+                    return Some(plan);
+                }
+            }
+            if checked_ingress.is_some() {
+                plan.deliver_local = true;
+            }
+            for &port in br.ports.as_slice() {
+                if checked_ingress == Some(port) {
+                    continue;
+                }
+                if plan.egress_count < MAX_BRIDGE_PORTS {
+                    plan.egress_ports[plan.egress_count] = port;
+                    plan.egress_port_gens[plan.egress_count] =
+                        reg.port_master.get(&port).map_or(0, |&(_, _, g)| g);
+                    plan.egress_count += 1;
+                }
+            }
+            return Some(plan);
+        }
+    }
+
     let mut reg = BRIDGE_REGISTRY.write();
     let BridgeRegistry {
         bridges,
@@ -1255,8 +1455,8 @@ pub fn bridge_forward_decision_with_gens(
     // Account RX counters on ingress (TX counters are committed via `record_bridge_tx`
     // only after callers complete MTU and POSTROUTING NAT checks).
     if ingress_port.is_some() {
-        br.rx_packets = br.rx_packets.saturating_add(1);
-        br.rx_bytes = br.rx_bytes.saturating_add(frame_bytes as u64);
+        br.rx_packets.fetch_add(1, Ordering::Relaxed);
+        br.rx_bytes.fetch_add(frame_bytes as u64, Ordering::Relaxed);
     }
 
     // 1. Source MAC learning when arriving from an enslaved port (never learn bridge's own MAC).
@@ -1501,11 +1701,11 @@ mod tests {
             fdb: AdmittedMap::new(HeapClass::NetnsConfig),
             ip_mac: AdmittedMap::new(HeapClass::NetnsConfig),
             port_allowed_ips: AdmittedMap::new(HeapClass::NetnsConfig),
-            ip_mac_conflicts: 0,
-            tx_packets: 0,
-            tx_bytes: 0,
-            rx_packets: 0,
-            rx_bytes: 0,
+            ip_mac_conflicts: AtomicU64::new(0),
+            tx_packets: AtomicU64::new(0),
+            tx_bytes: AtomicU64::new(0),
+            rx_packets: AtomicU64::new(0),
+            rx_bytes: AtomicU64::new(0),
         };
         reg.bridges.try_insert(occupied, br).unwrap();
         assert_eq!(
@@ -1677,6 +1877,158 @@ mod tests {
         // learned, now-disallowed ip_a binding on v1.
         set_bridge_port_allowed_ipv4(ns, br_idx, v1, &[ip_b]).expect("switch allowed IP to IP_B");
         assert_eq!(bridge_lookup_ipv4_mac(ns, br_idx, ip_a, 1_020), None);
+
+        let _ = bridge_drain_ns(ns);
+        let _ = crate::veth::veth_drain_ns(ns);
+    }
+
+    #[test]
+    fn bridge_steady_state_fast_paths_use_read_lock_and_refresh_fdb_at_interval() {
+        mm::publish_heap_budgets();
+        let ns = 82_457;
+        let br_idx = create_bridge(ns, "brrl0").expect("create brrl0");
+        let (v1, _p1) =
+            crate::veth::create_veth_pair(ns, "rlveth1", ns, "rlpeer1").expect("veth pair 1");
+        let (v2, _p2) =
+            crate::veth::create_veth_pair(ns, "rlveth2", ns, "rlpeer2").expect("veth pair 2");
+        add_bridge_port(ns, br_idx, v1).expect("enslave v1");
+        add_bridge_port(ns, br_idx, v2).expect("enslave v2");
+        set_bridge_flags(ns, br_idx, IFF_UP, IFF_UP).expect("brrl0 up");
+
+        let br_gen = bridge_link_gen_in_ns(ns, br_idx);
+        let (v1_gen, v2_gen) = {
+            let reg = BRIDGE_REGISTRY.read();
+            (
+                reg.port_master.get(&v1).map(|&(_, _, g)| g),
+                reg.port_master.get(&v2).map(|&(_, _, g)| g),
+            )
+        };
+        assert!(br_gen.is_some());
+        assert!(v1_gen.is_some());
+        assert!(v2_gen.is_some());
+
+        let mac_a = EthAddr([0x02, 0xaa, 0x45, 0x70, 0x00, 0x01]);
+        let mac_b = EthAddr([0x02, 0xbb, 0x45, 0x70, 0x00, 0x02]);
+        let ip_a = Ipv4Addr([172, 20, 45, 1]);
+        let ip_a_key = u32::from_be_bytes(ip_a.0);
+        let t0 = 1_000u64;
+
+        // Cold learning takes the write lock and populates FDB + IP-MAC tables.
+        let p_init_a = bridge_forward_decision(ns, br_idx, Some(v1), mac_a, mac_b, 64, t0).unwrap();
+        assert_eq!(p_init_a.egress_slice(), &[v2]);
+        let p_init_b = bridge_forward_decision(ns, br_idx, Some(v2), mac_b, mac_a, 64, t0).unwrap();
+        assert_eq!(p_init_b.egress_slice(), &[v1]);
+        assert!(bridge_learn_ipv4_mac_gen(
+            ns, br_idx, v1, v1_gen, ip_a, mac_a, t0
+        ));
+
+        // Hold a concurrent `BRIDGE_REGISTRY.read()` guard on the SAME thread:
+        // every steady-state fast path MUST complete via shared read lock and
+        // atomic counter updates without deadlocking on `.write()`.
+        {
+            let _read_guard = BRIDGE_REGISTRY.read();
+            let p1 = bridge_forward_decision(ns, br_idx, Some(v1), mac_a, mac_b, 128, t0 + 500)
+                .expect("steady forward decision under read lock");
+            assert!(!p1.deliver_local);
+            assert_eq!(p1.egress_slice(), &[v2]);
+
+            let p2 = bridge_forward_decision_gen(
+                ns,
+                br_idx,
+                br_gen,
+                Some(v2),
+                mac_b,
+                mac_a,
+                256,
+                t0 + FDB_REFRESH_INTERVAL_MS - 1,
+            )
+            .expect("steady forward_decision_gen under read lock");
+            assert!(!p2.deliver_local);
+            assert_eq!(p2.egress_slice(), &[v1]);
+
+            let p3 = bridge_forward_decision_with_gens(
+                ns,
+                br_idx,
+                br_gen,
+                Some((v1, v1_gen)),
+                mac_a,
+                mac_b,
+                64,
+                t0 + FDB_REFRESH_INTERVAL_MS - 1,
+            )
+            .expect("steady forward_decision_with_gens under read lock");
+            assert!(!p3.deliver_local);
+            assert_eq!(p3.egress_slice(), &[v2]);
+
+            assert!(bridge_learn_ipv4_mac_gen(
+                ns,
+                br_idx,
+                v1,
+                v1_gen,
+                ip_a,
+                mac_a,
+                t0 + FDB_REFRESH_INTERVAL_MS - 1,
+            ));
+            // Spoof rejection also stays on the read-lock fast path with atomic conflict count.
+            assert!(!bridge_learn_ipv4_mac_gen(
+                ns,
+                br_idx,
+                v2,
+                v2_gen,
+                ip_a,
+                mac_b,
+                t0 + FDB_REFRESH_INTERVAL_MS - 1,
+            ));
+
+            record_bridge_tx(ns, br_idx, 300);
+            record_bridge_tx(ns, br_idx, 400);
+
+            let snap = lookup_bridge_by_index(ns, br_idx).expect("snapshot under read lock");
+            assert_eq!(snap.rx_packets, 5);
+            assert_eq!(snap.rx_bytes, 64 + 64 + 128 + 256 + 64);
+            assert_eq!(snap.tx_packets, 2);
+            assert_eq!(snap.tx_bytes, 700);
+            assert_eq!(bridge_ip_mac_conflicts(ns, br_idx), 1);
+
+            let br = _read_guard.bridges.get(&br_idx).expect("bridge entry");
+            assert_eq!(br.fdb.get(&mac_a).unwrap().last_seen_ms, t0);
+            assert_eq!(br.ip_mac.get(&ip_a_key).unwrap().2, t0);
+        }
+
+        // At `t0 + FDB_REFRESH_INTERVAL_MS`, slow path refreshes FDB and IP-MAC timestamps.
+        let t_refresh = t0 + FDB_REFRESH_INTERVAL_MS;
+        let p_ref = bridge_forward_decision(ns, br_idx, Some(v1), mac_a, mac_b, 64, t_refresh)
+            .expect("refresh forward decision");
+        assert_eq!(p_ref.egress_slice(), &[v2]);
+        assert!(bridge_learn_ipv4_mac_gen(
+            ns, br_idx, v1, v1_gen, ip_a, mac_a, t_refresh
+        ));
+
+        {
+            let reg = BRIDGE_REGISTRY.read();
+            let br = reg.bridges.get(&br_idx).expect("bridge entry");
+            assert_eq!(br.fdb.get(&mac_a).unwrap().last_seen_ms, t_refresh);
+            assert_eq!(br.ip_mac.get(&ip_a_key).unwrap().2, t_refresh);
+        }
+        let snap_after = lookup_bridge_by_index(ns, br_idx).expect("snapshot after refresh");
+        assert_eq!(snap_after.rx_packets, 6);
+        assert_eq!(snap_after.rx_bytes, 64 + 64 + 128 + 256 + 64 + 64);
+        assert_eq!(snap_after.tx_packets, 2);
+        assert_eq!(snap_after.tx_bytes, 700);
+
+        // Refreshed timestamp keeps `mac_a` live past `t0 + DEFAULT_FDB_AGING_MS`.
+        let p_live = bridge_forward_decision(
+            ns,
+            br_idx,
+            Some(v2),
+            mac_b,
+            mac_a,
+            64,
+            t0 + DEFAULT_FDB_AGING_MS + 1,
+        )
+        .expect("refreshed FDB remains live");
+        assert!(!p_live.deliver_local);
+        assert_eq!(p_live.egress_slice(), &[v1]);
 
         let _ = bridge_drain_ns(ns);
         let _ = crate::veth::veth_drain_ns(ns);

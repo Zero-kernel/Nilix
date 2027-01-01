@@ -129,7 +129,7 @@ def main():
         execute("qemu-version", [qemu, "--version"])
         execute("rustc-version", ["rustc", "+nightly-2025-12-08", "-vV"])
         out = root / "kernel-target/iommu-device-probe"
-        flags = f"-C link-arg=-T{root}/kernel/kernel.ld -C link-arg=-nostdlib -C link-arg=-static -C link-arg=-pie -C relocation-model=pie -C code-model=kernel -C panic=abort -Z retpoline --cfg nilix_retpoline"
+        flags = f"-C link-arg=-T{root}/kernel/kernel.ld -C link-arg=-nostdlib -C link-arg=-static -C link-arg=-pie -C relocation-model=pie -C code-model=kernel -C panic=abort -Z retpoline --cfg nilix_retpoline -Z stack-protector=strong"
         env = {"CARGO_TARGET_DIR": str(out), "RUSTFLAGS": flags, "CARGO_ENCODED_RUSTFLAGS": "\x1f".join(flags.split())}
         build = ["cargo", "+nightly-2025-12-08", "build", "--release", "--target", "x86_64-unknown-none", "-Z", "build-std=core,alloc,compiler_builtins", "--features", "retpoline,iommu_device_probe", "--locked"]
         if execute("build", build, root / "kernel", env) != 0:

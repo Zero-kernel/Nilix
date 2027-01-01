@@ -13,6 +13,8 @@ default = []
 retpoline = ["security/retpoline", "arch/retpoline"]
 # Enable interactive shell instead of hello test program
 shell = []
+# Explicitly opt in to the Ring-0 serial debug shell fallback (off by default).
+debug_shell = []
 # Enable syscall test program
 syscall_test = ["kernel_core/syscall_test", "arch/syscall_test", "lsm/syscall_test", "mm/syscall_test"]
 # Enable musl libc test program (its pthread workload needs the thread
