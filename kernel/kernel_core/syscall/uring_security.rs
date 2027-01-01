@@ -21371,6 +21371,7 @@ impl<'a> LandlockFsEvaluator<'a> {
 #[cfg(test)]
 #[test]
 fn landlock_merged_sorted_table_bounds_comparisons_to_depth_times_log_rules() {
+    let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
     mm::publish_heap_budgets();
     let pin: Arc<dyn core::any::Any + Send + Sync> = Arc::new(0u8);
     let target_ino = 9_999_999u64;
@@ -36739,6 +36740,8 @@ mod uring_wave4_tests {
 
     #[test]
     fn bpf_btf_validation_and_registry() {
+        let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
         let mut raw = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
         let mut blob = [0u8; 32];
         blob[0..2].copy_from_slice(&BTF_MAGIC.to_le_bytes());
@@ -36775,6 +36778,7 @@ mod uring_wave4_tests {
     fn bpf_lru_hash_ringbuf_weak_registry_and_perf_groups() {
         use crate::ebpf::BpfMapRuntime;
         let _wait_key = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         mm::publish_heap_budgets();
 
         // 1. BPF_MAP_TYPE_LRU_HASH: evicts LRU entry when full; lookup refreshes MRU order.
@@ -37753,6 +37757,7 @@ mod uring_wave4_tests {
     #[test]
     fn bpf_percpu_prog_array_and_ringbuf_wire_protocol() {
         use crate::ebpf::BpfMapRuntime;
+        let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         mm::publish_heap_budgets();
 
         // 1. BPF_MAP_TYPE_PERCPU_HASH & PERCPU_ARRAY: 8-byte stride per CPU + per-CPU isolation.
@@ -38834,6 +38839,7 @@ mod uring_wave4_tests {
     #[cfg(feature = "host_harness")]
     #[test]
     fn io_uring_async_poll_timeout_link_timeout_and_cancel() {
+        let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         let _test_guard = IO_URING_TEST_LOCK.lock();
         let state = make_test_io_uring_state(99_001, 16, 32);
 
@@ -39373,6 +39379,7 @@ mod uring_wave4_tests {
     #[cfg(feature = "host_harness")]
     #[test]
     fn io_uring_sqpoll_and_iowq_dispatch_nops_and_wakeup_flags() {
+        let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         let _test_guard = IO_URING_TEST_LOCK.lock();
         check_iowq_stream_wait_and_cancel();
         let state = make_test_io_uring_state(99_002, 16, 32);
@@ -39504,6 +39511,7 @@ mod uring_wave4_tests {
     #[cfg(feature = "host_harness")]
     #[test]
     fn io_uring_iterative_completion_drain_deep_count_timeout_cancel_chain() {
+        let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         let _test_guard = IO_URING_TEST_LOCK.lock();
         // Reproduces the High-1 stack-overflow vector: 128 chained
         // `[TIMEOUT(IOSQE_IO_LINK, off=1), ASYNC_CANCEL]` pairs followed by a
@@ -39705,6 +39713,7 @@ mod uring_wave4_tests {
     #[test]
     fn ebpf_fentry_fexit_trampoline_direct_dispatch_and_link_lifecycle() {
         let _test_guard = crate::probes::HOSTED_PROBE_TEST_LOCK.lock();
+        let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         // Pre-allocated 2-slot ARRAY map: slot 0 records fentry arg0, slot 1 records fexit retval.
         let mut entries = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
         for idx in 0u32..2 {
@@ -39839,6 +39848,7 @@ mod uring_wave4_tests {
     #[test]
     fn ebpf_xdp_devmap_cpumap_redirect_and_fallback_semantics() {
         let _test_guard = crate::probes::HOSTED_PROBE_TEST_LOCK.lock();
+        let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         let make_redirect_map = |id: u32, map_type: u32, init_slot: (u32, u32)| {
             let mut entries = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
             for idx in 0u32..4 {
@@ -40023,6 +40033,7 @@ mod uring_wave4_tests {
     #[cfg(feature = "host_harness")]
     #[test]
     fn virtual_link_delete_move_and_peer_drain_detach_xdp_and_validate_routes() {
+        let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         let _test_guard = IO_URING_TEST_LOCK.lock();
         mm::publish_heap_budgets();
 
@@ -40275,6 +40286,7 @@ mod uring_wave4_tests {
     #[cfg(feature = "host_harness")]
     #[test]
     fn io_uring_owner_ctx_rejects_cross_mm_pbuf_and_exec_gen_mismatch() {
+        let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         let _test_guard = IO_URING_TEST_LOCK.lock();
         mm::publish_heap_budgets();
 
@@ -40438,6 +40450,8 @@ mod uring_wave4_tests {
     #[cfg(feature = "host_harness")]
     #[test]
     fn io_uring_cq_overflow_nodrop_preserves_fifo_and_flushes() {
+        let _wait_serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         let _test_guard = IO_URING_TEST_LOCK.lock();
         mm::publish_heap_budgets();
 
@@ -41215,6 +41229,7 @@ mod uring_wave4_tests {
     #[cfg(feature = "host_harness")]
     #[test]
     fn bpf_btf_registry_uses_weak_refs_and_prunes_dead_entries() {
+        let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         mm::publish_heap_budgets();
 
         // Minimal valid BTF header (24 bytes, magic 0xeb9f, version 1, empty types + "\0" str).
@@ -42484,6 +42499,7 @@ mod uring_wave4_tests {
     #[test]
     fn perf_event_empty_ledger_bucket_reclaimed_on_fd_close() {
         let _wait_key = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let proc_arc = crate::process::Process::try_new_pcb(
             0,
@@ -42534,6 +42550,7 @@ mod uring_wave4_tests {
     #[test]
     fn perf_event_dead_hardware_event_cannot_rearm_or_attach_bpf() {
         let _wait_key = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let hw = make_test_perf_event_full(
             99301,
@@ -43253,6 +43270,7 @@ mod uring_wave4_tests {
     #[cfg(feature = "host_harness")]
     #[test]
     fn io_uring_permission_denials_emit_audit_records_with_submitter_creds() {
+        let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         let _test_guard = IO_URING_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let prev_mode = audit::syscall_audit_mode();
@@ -43492,6 +43510,7 @@ mod uring_wave4_tests {
 
     #[test]
     fn bpf_hash_map_seeded_siphash_resists_legacy_fnv_collision_flood() {
+        let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         mm::publish_heap_budgets();
 
         // Reproduce the old unseeded FNV-1a + SplitMix64 hash and craft 4096 keys
@@ -43945,6 +43964,7 @@ mod uring_wave4_tests {
     #[test]
     fn perf_event_failed_mmap_preserves_concurrent_bpf_and_never_arms_pmu() {
         let _wait_key = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         mm::publish_heap_budgets();
 
         let hw = make_test_perf_event_full(
@@ -44586,6 +44606,7 @@ mod uring_wave4_tests {
     #[test]
     fn perf_event_lazy_leader_retirement_via_read_and_reset_pauses_members() {
         let _wait_key = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         mm::publish_heap_budgets();
 
         struct PcbGuard(ProcessId);
@@ -52269,11 +52290,8 @@ mod uring_wave4_tests {
             pids: alloc::vec::Vec<crate::process::ProcessId>,
             prev_current_pid: Option<crate::process::ProcessId>,
         }
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                R10_SEQ_STAGE.store(2, Ordering::Release);
-                *TEST_PERF_PUBLISH_BETWEEN_GEN_AND_NOTIF_HOOK.lock() = None;
-                *TEST_SEQLOCK_ODD_OBSERVED_HOOK.lock() = None;
+        impl Cleanup {
+            fn release_instances(&mut self) {
                 for (wk, rid) in self.subs.drain(..) {
                     unregister_uring_poll_sub(wk, rid);
                 }
@@ -52286,9 +52304,17 @@ mod uring_wave4_tests {
                 for pid in self.pids.drain(..) {
                     crate::process::replace_test_pcb_slot(pid, None);
                 }
-                crate::process::set_current_pid(self.prev_current_pid);
                 drain_deferred_uring_perf_wakes_process_ctx();
                 drain_deferred_perf_wakes();
+            }
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                R10_SEQ_STAGE.store(2, Ordering::Release);
+                *TEST_PERF_PUBLISH_BETWEEN_GEN_AND_NOTIF_HOOK.lock() = None;
+                *TEST_SEQLOCK_ODD_OBSERVED_HOOK.lock() = None;
+                self.release_instances();
+                crate::process::set_current_pid(self.prev_current_pid);
             }
         }
         let mut cleanup = Cleanup {
@@ -53124,6 +53150,30 @@ mod uring_wave4_tests {
         assert_ne!(cqe_post.1 & (crate::poll::POLLIN as i32), 0);
         assert!(pop_test_cqe(&r_nodrop).is_none());
         drop(evdev_r);
+
+        // Release Parts A-D epoll/io_uring/PCB instances before Part E creates
+        // max-watch epoll tables so SocketObject/CoreProcess budgets stay well
+        // below ceiling under parallel hosted test execution.
+        cleanup.release_instances();
+        crate::process::set_current_pid(prev_current_pid);
+        drop((
+            r_nodrop,
+            r_cap,
+            ep_ready,
+            proc_arc,
+            r_sync_post,
+            r_sync_pre,
+            dummy_evfd,
+            ep_sync,
+            ev_sync,
+            wide_top,
+            wide_hub,
+            top_dag,
+            root_dag,
+            mid1,
+            mid2,
+            leaf,
+        ));
 
         // Part E (B10-m1): Failed nested `epoll_ctl_add` on an ancestor holding
         // >8 tracked sources (non-empty `overflow`) MUST shrink enlarged
@@ -57750,8 +57800,11 @@ mod uring_wave4_tests {
     #[test]
     fn round16_exec_saturated_retention_rollback_race_nodrop_oom_uprobe_gen_and_linux_timeout_parity(
     ) {
+        let _wait_key = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         let _u_guard = IO_URING_TEST_LOCK.lock();
         let _p_guard = PERF_WAKE_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
 
         struct Cleanup {
             ring_ids: alloc::vec::Vec<u64>,
@@ -58510,8 +58563,11 @@ mod uring_wave4_tests {
     #[cfg(feature = "host_harness")]
     #[test]
     fn round17_stale_timeout_claim_exec_sweep_restart_shared_drain_and_rearm_guard() {
+        let _wait_key = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         let _u_guard = IO_URING_TEST_LOCK.lock();
         let _p_guard = PERF_WAKE_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
 
         struct Cleanup {
             ring_ids: alloc::vec::Vec<u64>,
@@ -60967,6 +61023,7 @@ mod uring_wave4_tests {
         let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         let _clear_irq_poll = ClearIrqPollGuard;
         let _test_guard = IO_URING_TEST_LOCK.lock();
+        let _cg_reg = crate::cgroup::HOSTED_CGROUP_REGISTRY_TEST_LOCK.lock();
 
         struct MockDiskDirect {
             calls: Arc<AtomicUsize>,
@@ -61229,6 +61286,7 @@ mod uring_wave4_tests {
         let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         let _clear_irq_poll = ClearIrqPollGuard;
         let _test_guard = IO_URING_TEST_LOCK.lock();
+        let _cg_reg = crate::cgroup::HOSTED_CGROUP_REGISTRY_TEST_LOCK.lock();
 
         struct MockDiskDirect {
             calls: Arc<AtomicUsize>,
@@ -61545,6 +61603,7 @@ mod uring_wave4_tests {
         let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         let _clear_irq_poll = ClearIrqPollGuard;
         let _test_guard = IO_URING_TEST_LOCK.lock();
+        let _cg_reg = crate::cgroup::HOSTED_CGROUP_REGISTRY_TEST_LOCK.lock();
         mm::publish_heap_budgets();
 
         struct GrowingDiskDirect {
@@ -62114,6 +62173,7 @@ mod uring_wave4_tests {
         let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         let _clear_irq_poll = ClearIrqPollGuard;
         let _serial = IO_URING_TEST_LOCK.lock();
+        let _cg_reg = crate::cgroup::HOSTED_CGROUP_REGISTRY_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let _ = crate::workqueue::init_system_workqueues();
 
@@ -62768,6 +62828,7 @@ mod uring_wave4_tests {
         let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         let _clear_irq_poll = ClearIrqPollGuard;
         let _serial = IO_URING_TEST_LOCK.lock();
+        let _cg_reg = crate::cgroup::HOSTED_CGROUP_REGISTRY_TEST_LOCK.lock();
         mm::publish_heap_budgets();
 
         // 1. [B-M6 / B-M7]
@@ -63061,6 +63122,7 @@ mod uring_wave4_tests {
         let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         let _clear_irq_poll = ClearIrqPollGuard;
         let _serial = IO_URING_TEST_LOCK.lock();
+        let _cg_reg = crate::cgroup::HOSTED_CGROUP_REGISTRY_TEST_LOCK.lock();
         mm::publish_heap_budgets();
 
         // 1. [A3-B2 / B3-B1] Positioned throttled `WRITEV` across 3 iovecs of
@@ -64259,6 +64321,7 @@ mod uring_wave4_tests {
     #[test]
     fn perf_sampler_quota_root_reserve_and_dummy_skip() {
         let _wait_key = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         mm::publish_heap_budgets();
 
         // 1. Helper to construct a standalone `PerfEventState` for a given principal.
@@ -64389,6 +64452,7 @@ mod uring_wave4_tests {
     #[test]
     fn flat_percpu_array_and_array_bypass_global_entries_lock() {
         use crate::ebpf::BpfMapRuntime;
+        let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         mm::publish_heap_budgets();
 
         // 1. Flat `PERCPU_ARRAY`: single 64-byte-aligned `Aligned64Cells` backing

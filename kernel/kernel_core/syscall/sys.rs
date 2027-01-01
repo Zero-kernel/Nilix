@@ -4804,6 +4804,7 @@ mod sysinfo_rusage_priority_tests {
     fn rt_clamp_only_update_preserves_fifo_and_rr_enqueue_seq() {
         use crate::process::{Process, ProcessNameSnapshot};
 
+        let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let pcb = Process::try_new_pcb(
             910_301,
@@ -4993,6 +4994,7 @@ mod sysinfo_rusage_priority_tests {
 
     #[test]
     fn prlimit64_self_pid_accepts_nonleader_tgid_and_rejects_foreign() {
+        let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let root_pid_ns = crate::pid_namespace::ROOT_PID_NAMESPACE.clone();
         let leader = crate::process::Process::try_new_pcb(
@@ -5055,6 +5057,7 @@ mod sysinfo_rusage_priority_tests {
         use std::sync::{Arc as StdArc, Barrier};
         use std::thread;
 
+        let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let t1 = crate::process::Process::try_new_pcb(
             9961,
@@ -5556,28 +5559,25 @@ mod sysinfo_rusage_priority_tests {
         // - 6-thread parent group (exercises multi-thread TG_MEMBER_INDEX traversal)
         // - 2-thread stopped child group
         // - 1 target process for PRIO_PROCESS getpriority/setpriority
-        // - 64 unrelated bystander processes
-        let base = 800usize;
-        let leader_pid = base;
-        let worker_pids: [usize; 5] = [base + 1, base + 2, base + 3, base + 4, base + 5];
-        let child_leader_pid = base + 6;
-        let child_worker_pid = base + 7;
-        let prio_target_pid = base + 8;
-        let bystander_start = base + 9;
-        let bystander_count = 20usize;
-        let total_slots = 9 + bystander_count;
+        // - 20 unrelated bystander processes
+        let pids = crate::process::reserve_test_pids::<29>();
+        let leader_pid = pids[0];
+        let worker_pids: [usize; 5] = [pids[1], pids[2], pids[3], pids[4], pids[5]];
+        let child_leader_pid = pids[6];
+        let child_worker_pid = pids[7];
+        let prio_target_pid = pids[8];
+        let bystander_pids = &pids[9..29];
 
         struct RangeCleanup {
-            base: usize,
-            count: usize,
+            pids: [usize; 29],
         }
         impl Drop for RangeCleanup {
             fn drop(&mut self) {
                 let mut taken = alloc::vec::Vec::new();
                 {
                     let mut table = crate::process::PROCESS_TABLE.lock();
-                    for offset in 0..self.count {
-                        if let Some(slot) = table.get_mut(self.base + offset) {
+                    for &pid in &self.pids {
+                        if let Some(slot) = table.get_mut(pid) {
                             if let Some(arc) = slot.take() {
                                 taken.push(arc);
                             }
@@ -5587,10 +5587,7 @@ mod sysinfo_rusage_priority_tests {
                 drop(taken);
             }
         }
-        let _cleanup = RangeCleanup {
-            base,
-            count: total_slots,
-        };
+        let _cleanup = RangeCleanup { pids };
 
         let leader = Process::try_new_pcb(
             leader_pid,
@@ -5696,8 +5693,7 @@ mod sysinfo_rusage_priority_tests {
         }
 
         let mut bystanders = alloc::vec::Vec::new();
-        for i in 0..bystander_count {
-            let bpid = bystander_start + i;
+        for &bpid in bystander_pids {
             let b = Process::try_new_pcb(bpid, 1, ProcessNameSnapshot::from_parts("kc7-b", ""), 10)
                 .expect("bystander");
             {
@@ -5706,12 +5702,12 @@ mod sysinfo_rusage_priority_tests {
                 bg.cpu_time = 9999;
                 bg.sys_ticks = 999;
             }
-            bystanders.push(b);
+            bystanders.push((bpid, b));
         }
 
         {
             let mut table = crate::process::PROCESS_TABLE.lock();
-            let need = base + total_slots;
+            let need = pids.iter().copied().max().unwrap_or(0) + 1;
             if table.len() < need {
                 let missing = need - table.len();
                 table.try_reserve_exact(missing).unwrap();
@@ -5728,8 +5724,8 @@ mod sysinfo_rusage_priority_tests {
             table[child_worker_pid] = Some(Arc::clone(&child_worker));
             child_group.join_member_locked(child_worker_pid);
             table[prio_target_pid] = Some(Arc::clone(&prio_target));
-            for (i, b) in bystanders.iter().enumerate() {
-                table[bystander_start + i] = Some(Arc::clone(b));
+            for (bpid, b) in &bystanders {
+                table[*bpid] = Some(Arc::clone(b));
             }
         }
 

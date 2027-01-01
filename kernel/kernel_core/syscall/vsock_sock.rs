@@ -5104,6 +5104,7 @@ mod tests {
     #[test]
     fn vsock_listen_close_race_never_leaves_ghost_listener() {
         extern crate std;
+        let _wait_serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let make_resolved = |ep: &Arc<VsockEndpoint>| ResolvedVsockFd {
             cap_id: cap::CapId(1),

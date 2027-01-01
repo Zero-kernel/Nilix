@@ -4740,16 +4740,12 @@ pub(in crate::syscall) mod selective_wait_tests {
         fn new() -> Self {
             let serial = GROUP_FIXTURE_SERIAL.lock();
             let ns = namespace();
-            let base = {
-                let table = crate::process::PROCESS_TABLE.lock();
-                // Separate from the child-creation fixtures' 768..1024 slots.
-                (2048..4096)
-                    .step_by(5)
-                    .find(|base| {
-                        (*base..*base + 5).all(|pid| table.get(pid).is_none_or(Option::is_none))
-                    })
-                    .expect("unused group-wait fixture slots")
-            };
+            // Reserve 5 contiguous, guaranteed-unique PID slots atomically under
+            // `PROCESS_TABLE.write()` so parallel `process::` tests never race on
+            // the same PID range between discovery and insertion.
+            let pids = crate::process::reserve_test_pids::<5>();
+            let base = pids[0];
+            debug_assert_eq!(pids, [base, base + 1, base + 2, base + 3, base + 4]);
             let owner = fixture(base, 0, 1, &ns);
             let caller = fixture(base + 1, 0, 2, &ns);
             let sibling = fixture(base + 2, base, 3, &ns);
@@ -4774,22 +4770,14 @@ pub(in crate::syscall) mod selective_wait_tests {
                 proc.enter_blocked_at(0);
                 proc.waiting_child = Some(base + 3);
             }
+            for (offset, proc) in [&owner, &caller, &sibling, &target, &outsider]
+                .into_iter()
+                .enumerate()
             {
-                let mut table = crate::process::PROCESS_TABLE.lock();
-                if table.len() < base + 5 {
-                    let missing = base + 5 - table.len();
-                    table.try_reserve_exact(missing).unwrap();
-                    while table.len() < base + 5 {
-                        table.push_reserved(None).unwrap();
-                    }
-                }
-                for (offset, proc) in [&owner, &caller, &sibling, &target, &outsider]
-                    .into_iter()
-                    .enumerate()
-                {
-                    assert!(table[base + offset].is_none());
-                    table[base + offset] = Some(proc.clone());
-                }
+                crate::process::insert_process_for_test(base + offset, proc.clone());
+            }
+            {
+                let _table = crate::process::PROCESS_TABLE.lock();
                 group.join_locked();
             }
             Self {

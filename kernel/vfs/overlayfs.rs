@@ -9799,6 +9799,8 @@ mod tests {
 
     #[test]
     fn overlay_unpriv_copyup_rejects_unreadable_and_unmapped_lower() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
         let lower_fs = RamFs::try_new().expect("lower ramfs");
         let upper_fs = RamFs::try_new().expect("upper ramfs");
         let topo = crate::topology::write();
@@ -9910,6 +9912,8 @@ mod tests {
 
     #[test]
     fn overlay_xino_listing_does_not_grow_ino_map() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
         let lower_fs = RamFs::try_new().expect("lower ramfs");
         let upper_fs = RamFs::try_new().expect("upper ramfs");
         let topo = crate::topology::write();
@@ -9979,6 +9983,8 @@ mod tests {
 
     #[test]
     fn overlay_unlink_propagates_lower_io_error() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
         struct FailOnceLookupFs {
             inner: Arc<RamFs>,
             fail_name: &'static str,

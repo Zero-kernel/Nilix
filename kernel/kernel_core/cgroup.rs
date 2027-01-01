@@ -36862,9 +36862,25 @@ mod cgroup_limit_tests {
         mm::publish_heap_budgets();
         init();
 
+        struct Cleanup {
+            child_id: CgroupId,
+            parent_id: CgroupId,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = delete_cgroup(self.child_id);
+                let _ = delete_cgroup(self.parent_id);
+                reset_throttle_trackers_for_test();
+            }
+        }
+
         let parent = create_cgroup(0, CgroupControllers::CPU).expect("create atomic parent");
         let child =
             create_cgroup(parent.id(), CgroupControllers::CPU).expect("create atomic child");
+        let _cleanup = Cleanup {
+            child_id: child.id(),
+            parent_id: parent.id(),
+        };
         parent
             .set_limit(CgroupLimits {
                 cpu_max: Some((10_000, 100_000)),
@@ -36872,6 +36888,12 @@ mod cgroup_limit_tests {
             })
             .expect("set parent quota");
 
+        // Anchor synthetic timestamps well ahead of `get_ticks() * 1ms` so parallel
+        // timer tests advancing global `TICKS` cannot force a 100 ms period rollover
+        // between `charge_cgroup_exec` and `flush_cpu_quota_debt`.
+        let base_ns = crate::get_ticks()
+            .saturating_mul(1_000_000)
+            .saturating_add(10_000_000_000);
         let root_before = root_cgroup().get_stats().cpu_time_ns;
         // Hold parent's quota lock to force ContentionDeferred: ZERO cpuacct or quota mutation.
         // (`limits` is no longer acquired on the hot path since `has_finite_limit`
@@ -36879,7 +36901,7 @@ mod cgroup_limit_tests {
         {
             let _held = parent.cpu_quota.inner.lock();
             assert!(matches!(
-                charge_cgroup_exec(child.id(), 700_000, 10_000_000),
+                charge_cgroup_exec(child.id(), 700_000, base_ns),
                 CpuQuotaStatus::ContentionDeferred(_)
             ));
         }
@@ -36889,12 +36911,10 @@ mod cgroup_limit_tests {
 
         // Retry lands both cpuacct (including unlimited child + limited parent + root) and quota once.
         let status =
-            retry_hosted_contention(
-                || match charge_cgroup_exec(child.id(), 700_000, 10_000_000) {
-                    CpuQuotaStatus::ContentionDeferred(_) => None,
-                    other => Some(other),
-                },
-            );
+            retry_hosted_contention(|| match charge_cgroup_exec(child.id(), 700_000, base_ns) {
+                CpuQuotaStatus::ContentionDeferred(_) => None,
+                other => Some(other),
+            });
         assert_eq!(status, CpuQuotaStatus::Allowed);
         assert_eq!(child.get_stats().cpu_time_ns, 700_000);
         assert_eq!(parent.get_stats().cpu_time_ns, 700_000);
@@ -36902,14 +36922,10 @@ mod cgroup_limit_tests {
         assert_eq!(parent.cpu_quota.inner.lock().period_usage_ns, 700_000);
 
         // Blocking debt flush (used on migration/exit) also lands both cpuacct and quota.
-        flush_cpu_quota_debt(child.id(), 300_000, 11_000_000);
+        flush_cpu_quota_debt(child.id(), 300_000, base_ns + 1_000_000);
         assert_eq!(child.get_stats().cpu_time_ns, 1_000_000);
         assert_eq!(parent.get_stats().cpu_time_ns, 1_000_000);
         assert_eq!(parent.cpu_quota.inner.lock().period_usage_ns, 1_000_000);
-
-        let _ = delete_cgroup(child.id());
-        let _ = delete_cgroup(parent.id());
-        reset_throttle_trackers_for_test();
     }
 
     #[test]

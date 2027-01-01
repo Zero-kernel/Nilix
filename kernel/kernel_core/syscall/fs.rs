@@ -12882,6 +12882,7 @@ mod vfs_abi_tests {
 
     #[test]
     fn unix_socket_pin_preserves_capability_and_endpoint_across_final_close() {
+        let _wait_serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
         let _guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let process = write_test_process();
@@ -13157,6 +13158,8 @@ mod vfs_abi_tests {
 
     #[test]
     fn fionread_enforces_cap_and_netns_isolation() {
+        let _wait_serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
         let ns_a = cap::NamespaceId(9911);
         let ns_b = cap::NamespaceId(9912);
         let cred = crate::unix_socket::UnixPeerCred::default();
@@ -13733,6 +13736,7 @@ mod vfs_abi_tests {
     fn sendfile_splice_and_copy_file_range_post_publication_barrier_semantics() {
         use crate::process::FileOps;
 
+        let _wait_key = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
         let _guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         mm::publish_heap_budgets();
 
@@ -14280,6 +14284,34 @@ mod vfs_abi_tests {
                     .expect("set splice-defer limit");
                 sp_proc.lock().cgroup_id = sp_cg.id();
 
+                fn probe_io_lease_retry_contention(
+                    bytes: u64,
+                    dev: crate::cgroup::IoDeviceKey,
+                ) -> Result<crate::cgroup::IoChargeLease, (crate::cgroup::IoThrottleStatus, u64)>
+                {
+                    extern crate std;
+                    // Only retry the 1 us trylock-contention backoff (`now_ns + 1_000`)
+                    // caused by an unrelated parallel hosted test holding `PROCESS_TABLE.lock()`;
+                    // any genuine 10 B/s or 1 IOPS throttle (`>= 100 ms`) fails immediately.
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                    loop {
+                        let before_ns = crate::time::monotonic_ns();
+                        match crate::cgroup::try_acquire_io_lease_nonblocking_current_for_device(
+                            bytes,
+                            crate::cgroup::IoDirection::Write,
+                            dev,
+                        ) {
+                            Ok(lease) => return Ok(lease),
+                            Err((crate::cgroup::IoThrottleStatus::WouldBlock, wait_until))
+                                if wait_until.saturating_sub(before_ns) <= 10_000_000
+                                    && std::time::Instant::now() < deadline =>
+                            {
+                                std::thread::yield_now();
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    }
+                }
                 struct DeferLogPipe {
                     calls: spin::Mutex<Vec<(bool, usize)>>,
                     drain_on_second: bool,
@@ -14356,50 +14388,23 @@ mod vfs_abi_tests {
                             let dev = crate::cgroup::IoDeviceKey::WILDCARD;
                             assert!(
                                 matches!(
-                                    crate::cgroup::try_acquire_io_lease_nonblocking_current_for_device(
-                                        40,
-                                        crate::cgroup::IoDirection::Write,
-                                        dev,
-                                    ),
+                                    probe_io_lease_retry_contention(40, dev),
                                     Err((crate::cgroup::IoThrottleStatus::WouldBlock, _))
                                 ),
                                 "1 byte must be reserved from 40-byte burst while lease is live"
                             );
-                            let p39 = crate::cgroup::try_acquire_io_lease_nonblocking_current_for_device(
-                                39,
-                                crate::cgroup::IoDirection::Write,
-                                dev,
-                            )
-                            .expect("remaining 39 bytes of 40-byte burst must be available (proving exact 1-byte reservation)");
+                            let p39 = probe_io_lease_retry_contention(39, dev)
+                                .expect("remaining 39 bytes of 40-byte burst must be available (proving exact 1-byte reservation)");
                             assert_eq!(p39.reserved_bytes(), 39);
                             drop(p39);
-                            let i1 =
-                                crate::cgroup::try_acquire_io_lease_nonblocking_current_for_device(
-                                    1,
-                                    crate::cgroup::IoDirection::Write,
-                                    dev,
-                                )
+                            let i1 = probe_io_lease_retry_contention(1, dev)
                                 .expect("2nd IOPS slot available");
-                            let i2 =
-                                crate::cgroup::try_acquire_io_lease_nonblocking_current_for_device(
-                                    1,
-                                    crate::cgroup::IoDirection::Write,
-                                    dev,
-                                )
+                            let i2 = probe_io_lease_retry_contention(1, dev)
                                 .expect("3rd IOPS slot available");
-                            let i3 =
-                                crate::cgroup::try_acquire_io_lease_nonblocking_current_for_device(
-                                    1,
-                                    crate::cgroup::IoDirection::Write,
-                                    dev,
-                                )
+                            let i3 = probe_io_lease_retry_contention(1, dev)
                                 .expect("4th IOPS slot available");
                             assert!(matches!(
-                                crate::cgroup::try_acquire_io_lease_nonblocking_current_for_device(
-                                    1,
-                                    crate::cgroup::IoDirection::Write,
-                                    dev,
-                                ),
+                                probe_io_lease_retry_contention(1, dev),
                                 Err((crate::cgroup::IoThrottleStatus::WouldBlock, _))
                             ));
                             drop((i1, i2, i3));
@@ -14558,22 +14563,15 @@ mod vfs_abi_tests {
                                     // Verify ALL 40 bytes and ALL 4 IOPS of burst capacity
                                     // were restored when the unused lease was cancelled!
                                     let dev = crate::cgroup::IoDeviceKey::WILDCARD;
-                                    let full_b = crate::cgroup::try_acquire_io_lease_nonblocking_current_for_device(
-                                        40,
-                                        crate::cgroup::IoDirection::Write,
-                                        dev,
-                                    )
-                                    .expect("full 40-byte burst must be restored after lease cancel");
+                                    let full_b = probe_io_lease_retry_contention(40, dev).expect(
+                                        "full 40-byte burst must be restored after lease cancel",
+                                    );
                                     drop(full_b);
                                     let mut iops = Vec::new();
                                     for _ in 0..4 {
                                         iops.push(
-                                            crate::cgroup::try_acquire_io_lease_nonblocking_current_for_device(
-                                                1,
-                                                crate::cgroup::IoDirection::Write,
-                                                dev,
-                                            )
-                                            .expect("all 4 IOPS burst slots must be restored"),
+                                            probe_io_lease_retry_contention(1, dev)
+                                                .expect("all 4 IOPS burst slots must be restored"),
                                         );
                                     }
                                     drop(iops);
