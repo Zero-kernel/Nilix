@@ -10,7 +10,6 @@
 
 use alloc::{
     alloc::{AllocError, Allocator, Global},
-    collections::{BTreeMap, VecDeque},
     sync::Arc,
     vec::Vec,
 };
@@ -20,8 +19,9 @@ use core::{
     sync::atomic::{AtomicU64, Ordering},
 };
 use mm::{
-    arc_charge_bytes, try_reserve_heap, AdmittedAllocError, AdmittedDeque, HeapCharge, HeapClass,
-    PreparedAdmittedDequeCapacity, RetiredAdmittedDequeCapacity,
+    arc_charge_bytes, try_reserve_heap, AdmittedAllocError, AdmittedDeque, AdmittedMap,
+    AdmittedVec, HeapCharge, HeapClass, PreparedAdmittedDequeCapacity, PreparedAdmittedMapCapacity,
+    RetiredAdmittedDequeCapacity, RetiredAdmittedMapCapacity,
 };
 use spin::Mutex;
 
@@ -45,23 +45,30 @@ const MAX_ALLOWED_SENDERS: usize = 32;
 /// 单条消息最大数据长度（字节）
 const MAX_MESSAGE_SIZE: usize = 4096;
 
-/// IPC消息
-#[derive(Debug, Clone)]
+/// IPC消息。接收后保留原始内存记账，直到接收者释放消息。
+#[derive(Debug)]
 pub struct Message {
     /// 发送者进程ID（由系统自动填充，不可伪造）
     pub sender: ProcessId,
-    /// 消息数据
-    pub data: Vec<u8>,
+    pub data: AdmittedVec<u8>,
 }
 
-/// 接收到的消息
-#[derive(Debug, Clone)]
-pub struct ReceivedMessage {
-    /// 发送者进程ID
-    pub sender: ProcessId,
-    /// 消息数据
-    pub data: Vec<u8>,
+impl Message {
+    fn try_new(sender: ProcessId, data: Vec<u8>) -> Result<Self, IpcError> {
+        // Never pin arbitrary sender-provided spare capacity. Exact buffers
+        // can be adopted without a second allocation or copy.
+        let data = if data.capacity() == data.len() {
+            AdmittedVec::try_adopt(data, HeapClass::BlockingIo)
+        } else {
+            AdmittedVec::try_copy_from_slice(HeapClass::BlockingIo, &data)
+        }
+        .map_err(|_| IpcError::NoMemory)?;
+        Ok(Self { sender, data })
+    }
 }
+
+/// Receive transfers ownership of the charged payload without allocating.
+pub type ReceivedMessage = Message;
 
 /// IPC错误类型
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,33 +113,28 @@ struct Endpoint {
     /// 端点所有者的 generation
     owner_generation: u64,
     /// 允许发送消息的进程 (pid -> generation)
-    allowed_senders: BTreeMap<ProcessId, u64>,
+    allowed_senders: AdmittedMap<ProcessId, u64>,
     /// 消息队列
-    queue: VecDeque<Message>,
+    queue: AdmittedDeque<Message>,
 }
 
 impl Endpoint {
-    /// 创建新端点
-    ///
-    /// 接受预解析的 (pid, generation) 对，避免在持有 ENDPOINTS 锁时
-    /// 访问 PROCESS_TABLE（防止锁序反转死锁）。
-    fn new(owner: ProcessId, owner_generation: u64, resolved_senders: &[(ProcessId, u64)]) -> Self {
-        let mut allowed = BTreeMap::new();
-        // 所有者总是可以发送（给自己）
-        allowed.insert(owner, owner_generation);
-        for &(pid, gen) in resolved_senders {
-            if pid == owner {
-                continue; // 已添加
-            }
-            allowed.insert(pid, gen);
-        }
-
-        Endpoint {
+    fn try_new(owner: ProcessId, owner_generation: u64) -> Result<Self, IpcError> {
+        // Prepare the bounded ACL before publication. Later grants and
+        // revocations never allocate or release backing under ENDPOINTS.
+        let mut allowed_senders = AdmittedMap::new(HeapClass::BlockingIo);
+        allowed_senders
+            .try_reserve(MAX_ALLOWED_SENDERS + 1)
+            .map_err(|_| IpcError::NoMemory)?;
+        allowed_senders
+            .insert_unique_reserved(owner, owner_generation)
+            .map_err(|_| IpcError::NoMemory)?;
+        Ok(Self {
             owner,
             owner_generation,
-            allowed_senders: allowed,
-            queue: VecDeque::new(),
-        }
+            allowed_senders,
+            queue: AdmittedDeque::new(HeapClass::BlockingIo),
+        })
     }
 
     /// 检查进程是否有发送权限
@@ -151,186 +153,192 @@ impl Endpoint {
     /// 更新现有发送者的 generation 总是允许的（不增加计数）。
     /// 所有者自动包含，限制适用于显式授权的非所有者发送者。
     fn grant_access(&mut self, pid: ProcessId, generation: u64) -> Result<(), IpcError> {
-        // 所有者总是允许（已在构造时添加），不计入显式授权配额
-        if pid == self.owner {
-            self.allowed_senders.insert(pid, generation);
+        if let Some(current) = self.allowed_senders.get_mut(&pid) {
+            *current = generation;
             return Ok(());
         }
-
-        // 如果是新增授权（而非更新现有），检查是否超过限制
-        // allowed_senders.len() 包含所有者，所以上限是 MAX_ALLOWED_SENDERS + 1
-        if !self.allowed_senders.contains_key(&pid)
-            && self.allowed_senders.len() >= MAX_ALLOWED_SENDERS + 1
-        {
+        if self.allowed_senders.len() >= MAX_ALLOWED_SENDERS + 1 {
             return Err(IpcError::TooManySenders);
         }
-        self.allowed_senders.insert(pid, generation);
-        Ok(())
+        self.allowed_senders
+            .insert_unique_reserved(pid, generation)
+            .map_err(|_| IpcError::NoMemory)
     }
 
     /// 撤销另一个进程的发送权限
     fn revoke_access(&mut self, pid: ProcessId) {
         // 所有者权限不可撤销
         if pid != self.owner {
-            self.allowed_senders.remove(&pid);
+            self.allowed_senders.remove_retaining_capacity(&pid);
         }
     }
 
-    /// 推送消息到队列
-    fn push_message(&mut self, msg: Message) -> Result<(), IpcError> {
+    fn check_send(&self, sender: ProcessId, generation: u64) -> Result<(), IpcError> {
+        if !self.can_send(sender, generation) {
+            return Err(IpcError::AccessDenied);
+        }
         if self.queue.len() >= MAX_MESSAGES_PER_ENDPOINT {
             return Err(IpcError::QueueFull);
         }
-        self.queue.push_back(msg);
         Ok(())
     }
 }
 
-/// 全局端点注册表
-///
-/// 按 IPC 命名空间分区，提供真正的 IPC 隔离。
-/// 不同命名空间的端点互不可见、互不可访问。
-#[derive(Default)]
+type EndpointOwner = (NamespaceId, ProcessId);
+type EndpointKey = (NamespaceId, ProcessId, EndpointId);
+
+/// One ordered range per (namespace, PID) avoids allocating intermediate
+/// tables. The range is bounded by MAX_ENDPOINTS_PER_PROCESS.
 struct EndpointRegistry {
-    /// 每命名空间、每进程端点表: NamespaceId -> ProcessId -> (EndpointId -> Endpoint)
-    per_ns: BTreeMap<NamespaceId, BTreeMap<ProcessId, BTreeMap<EndpointId, Endpoint>>>,
-    /// 端点到所有者的索引: EndpointId -> (NamespaceId, ProcessId)
-    owner_index: BTreeMap<EndpointId, (NamespaceId, ProcessId)>,
+    per_ns: AdmittedMap<EndpointKey, Endpoint>,
+    owner_index: AdmittedMap<EndpointId, EndpointOwner>,
+}
+
+struct RegistryGrowth {
+    endpoints: PreparedAdmittedMapCapacity<EndpointKey, Endpoint>,
+    owners: PreparedAdmittedMapCapacity<EndpointId, EndpointOwner>,
+}
+
+impl RegistryGrowth {
+    fn prepare(len: usize) -> Result<Self, IpcError> {
+        let prepare = |target| -> Result<Self, AdmittedAllocError> {
+            Ok(Self {
+                endpoints: PreparedAdmittedMapCapacity::try_new(HeapClass::BlockingIo, target)?,
+                owners: PreparedAdmittedMapCapacity::try_new(HeapClass::BlockingIo, target)?,
+            })
+        };
+        let required = len.checked_add(1).ok_or(IpcError::NoMemory)?;
+        prepare(len.max(2).saturating_mul(2))
+            .or_else(|_| prepare(required))
+            .map_err(|_| IpcError::NoMemory)
+    }
+}
+
+/// Move all destructors, including empty index backing, past the registry lock.
+#[must_use]
+struct RemovedEndpoint {
+    id: EndpointId,
+    _endpoint: Endpoint,
+    _endpoints: Option<RetiredAdmittedMapCapacity<EndpointKey, Endpoint>>,
+    _owners: Option<RetiredAdmittedMapCapacity<EndpointId, EndpointOwner>>,
 }
 
 impl EndpointRegistry {
-    /// 注册新端点
-    ///
-    /// 端点注册在调用者的 IPC 命名空间内
-    ///
-    /// 接受预解析的 (pid, generation) 对，所有 PROCESS_TABLE 查询
-    /// 必须在获取 ENDPOINTS 锁之前完成（防止锁序反转死锁）。
+    const fn new() -> Self {
+        Self {
+            per_ns: AdmittedMap::new(HeapClass::BlockingIo),
+            owner_index: AdmittedMap::new(HeapClass::BlockingIo),
+        }
+    }
+
+    fn for_owner(
+        &self,
+        ns: NamespaceId,
+        pid: ProcessId,
+    ) -> impl Iterator<Item = (&EndpointKey, &Endpoint)> {
+        self.per_ns.range((ns, pid, 0)..=(ns, pid, EndpointId::MAX))
+    }
+
+    /// Reserve both indices as a pair, then recheck quota and capacity after
+    /// every unlock. Neither index is visible without the other.
     fn register_endpoint(
-        &mut self,
-        ns_id: NamespaceId,
-        owner: ProcessId,
-        owner_generation: u64,
-        resolved_senders: &[(ProcessId, u64)],
+        registry: &Mutex<Self>,
+        ns: NamespaceId,
+        endpoint: Endpoint,
     ) -> Result<EndpointId, IpcError> {
-        // 检查端点数量限制
-        let process_endpoints = self
-            .per_ns
-            .entry(ns_id)
-            .or_default()
-            .entry(owner)
-            .or_default();
-        if process_endpoints.len() >= MAX_ENDPOINTS_PER_PROCESS {
-            return Err(IpcError::TooManyEndpoints);
-        }
-
-        // Use fetch_update with checked_add to prevent wrapping to 0
-        // on u64 overflow.  In practice u64 exhaustion is unreachable, but
-        // correctness should not depend on probabilistic arguments.
-        let endpoint_id = NEXT_ENDPOINT_ID
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |id| id.checked_add(1))
-            .map_err(|_| IpcError::EndpointIdExhausted)?;
-        let endpoint = Endpoint::new(owner, owner_generation, resolved_senders);
-
-        process_endpoints.insert(endpoint_id, endpoint);
-        self.owner_index.insert(endpoint_id, (ns_id, owner));
-
-        Ok(endpoint_id)
-    }
-
-    /// 获取端点的可变引用
-    ///
-    /// 只返回同命名空间内的端点
-    fn endpoint_mut(
-        &mut self,
-        ns_id: NamespaceId,
-        endpoint_id: EndpointId,
-    ) -> Option<&mut Endpoint> {
-        let (stored_ns, owner) = *self.owner_index.get(&endpoint_id)?;
-        if stored_ns != ns_id {
-            // 命名空间不匹配 - 端点对调用者不可见
-            return None;
-        }
-        self.per_ns
-            .get_mut(&ns_id)
-            .and_then(|by_pid| by_pid.get_mut(&owner))
-            .and_then(|table| table.get_mut(&endpoint_id))
-    }
-
-    /// 获取端点的不可变引用
-    ///
-    /// 只返回同命名空间内的端点
-    fn endpoint(&self, ns_id: NamespaceId, endpoint_id: EndpointId) -> Option<&Endpoint> {
-        let (stored_ns, owner) = *self.owner_index.get(&endpoint_id)?;
-        if stored_ns != ns_id {
-            // 命名空间不匹配 - 端点对调用者不可见
-            return None;
-        }
-        self.per_ns
-            .get(&ns_id)
-            .and_then(|by_pid| by_pid.get(&owner))
-            .and_then(|table| table.get(&endpoint_id))
-    }
-
-    /// 删除端点
-    ///
-    /// 只能删除同命名空间内的端点
-    fn remove_endpoint(&mut self, ns_id: NamespaceId, endpoint_id: EndpointId) -> bool {
-        if let Some((stored_ns, owner)) = self.owner_index.get(&endpoint_id).copied() {
-            if stored_ns != ns_id {
-                // 命名空间不匹配 - 不允许跨命名空间删除
-                return false;
+        let owner = endpoint.owner;
+        let mut growth: Option<RegistryGrowth> = None;
+        loop {
+            let mut retired_endpoints = None;
+            let mut retired_owners = None;
+            let mut table = registry.lock();
+            if table.for_owner(ns, owner).count() >= MAX_ENDPOINTS_PER_PROCESS {
+                return Err(IpcError::TooManyEndpoints);
             }
-            self.owner_index.remove(&endpoint_id);
-            if let Some(table) = self
-                .per_ns
-                .get_mut(&ns_id)
-                .and_then(|ns| ns.get_mut(&owner))
+            let len = table.per_ns.len();
+            let full = len == table.per_ns.capacity() || len == table.owner_index.capacity();
+            if full
+                && growth
+                    .as_ref()
+                    .is_none_or(|g| g.endpoints.capacity() <= len || g.owners.capacity() <= len)
             {
-                table.remove(&endpoint_id);
-                return true;
+                drop(table);
+                drop(growth.take());
+                growth = Some(RegistryGrowth::prepare(len)?);
+                continue;
             }
+            let id = NEXT_ENDPOINT_ID
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |id| id.checked_add(1))
+                .map_err(|_| IpcError::EndpointIdExhausted)?;
+            if full {
+                let prepared = growth.take().ok_or(IpcError::NoMemory)?;
+                retired_endpoints = Some(
+                    table
+                        .per_ns
+                        .install_prepared_deferred(prepared.endpoints)
+                        .map_err(|_| IpcError::NoMemory)?,
+                );
+                retired_owners = Some(
+                    table
+                        .owner_index
+                        .install_prepared_deferred(prepared.owners)
+                        .map_err(|_| IpcError::NoMemory)?,
+                );
+            }
+            table
+                .owner_index
+                .insert_unique_reserved(id, (ns, owner))
+                .map_err(|_| IpcError::NoMemory)?;
+            let inserted = table
+                .per_ns
+                .insert_unique_reserved((ns, owner, id), endpoint);
+            if inserted.is_err() {
+                table.owner_index.remove_retaining_capacity(&id);
+            }
+            drop(table);
+            drop((retired_endpoints, retired_owners));
+            return inserted.map(|()| id).map_err(|_| IpcError::NoMemory);
         }
-        false
     }
 
-    /// 清理进程的所有端点（进程退出时调用）
-    ///
-    /// 只清理指定命名空间内该进程的端点
-    /// Only remove endpoints whose `owner_generation` matches the
-    /// reaped identity. A successor may already own `(ns, pid)` after slot
-    /// recycle; its endpoints carry a different generation and must survive.
+    fn key(&self, ns: NamespaceId, id: EndpointId) -> Option<EndpointKey> {
+        let &(stored_ns, owner) = self.owner_index.get(&id)?;
+        (stored_ns == ns).then_some((ns, owner, id))
+    }
+
+    fn endpoint_mut(&mut self, ns: NamespaceId, id: EndpointId) -> Option<&mut Endpoint> {
+        let key = self.key(ns, id)?;
+        self.per_ns.get_mut(&key)
+    }
+
+    fn endpoint(&self, ns: NamespaceId, id: EndpointId) -> Option<&Endpoint> {
+        self.per_ns.get(&self.key(ns, id)?)
+    }
+
+    fn remove_endpoint(&mut self, ns: NamespaceId, id: EndpointId) -> Option<RemovedEndpoint> {
+        let key = self.key(ns, id)?;
+        let endpoint = self.per_ns.remove_retaining_capacity(&key)?;
+        self.owner_index.remove_retaining_capacity(&id);
+        Some(RemovedEndpoint {
+            id,
+            _endpoint: endpoint,
+            _endpoints: self.per_ns.take_empty_capacity(),
+            _owners: self.owner_index.take_empty_capacity(),
+        })
+    }
+
+    /// Stream one removal at a time without allocating. A recycled PID's
+    /// new endpoints must survive cleanup of its predecessor.
     fn remove_one_process_endpoint(
         &mut self,
-        ns_id: NamespaceId,
+        ns: NamespaceId,
         pid: ProcessId,
         generation: u64,
-    ) -> Option<EndpointId> {
-        // Stream one bounded endpoint removal at a time.  The
-        // previous repair collected the same ID set twice with infallible Vec
-        // allocation in exit cleanup, reopening teardown-OOM panic exposure.
-        let endpoint_id = self
-            .per_ns
-            .get(&ns_id)
-            .and_then(|by_pid| by_pid.get(&pid))
-            .and_then(|table| {
-                table
-                    .iter()
-                    .find(|(_, endpoint)| endpoint.owner_generation == generation)
-                    .map(|(id, _)| *id)
-            })?;
-
-        let mut remove_pid_bucket = false;
-        if let Some(by_pid) = self.per_ns.get_mut(&ns_id) {
-            if let Some(table) = by_pid.get_mut(&pid) {
-                table.remove(&endpoint_id);
-                remove_pid_bucket = table.is_empty();
-            }
-            if remove_pid_bucket {
-                by_pid.remove(&pid);
-            }
-        }
-        self.owner_index.remove(&endpoint_id);
-        Some(endpoint_id)
+    ) -> Option<RemovedEndpoint> {
+        let (&(_, _, id), _) = self
+            .for_owner(ns, pid)
+            .find(|(_, endpoint)| endpoint.owner_generation == generation)?;
+        self.remove_endpoint(ns, id)
     }
 }
 
@@ -339,7 +347,7 @@ static NEXT_ENDPOINT_ID: AtomicU64 = AtomicU64::new(1);
 
 lazy_static::lazy_static! {
     /// 全局端点注册表
-    static ref ENDPOINTS: Mutex<EndpointRegistry> = Mutex::new(EndpointRegistry::default());
+    static ref ENDPOINTS: Mutex<EndpointRegistry> = Mutex::new(EndpointRegistry::new());
 }
 
 /// 初始化IPC系统
@@ -380,33 +388,16 @@ pub fn register_endpoint(allowed_senders: &[ProcessId]) -> Result<EndpointId, Ip
 
     // 在获取 ENDPOINTS 锁之前解析所有 sender 的 generation，
     // 避免在持有 ENDPOINTS 锁时访问 PROCESS_TABLE（防止锁序反转死锁）。
-    let mut resolved_senders = Vec::new();
-    resolved_senders
-        .try_reserve_exact(allowed_senders.len())
-        .map_err(|_| IpcError::NoMemory)?;
-
+    let mut endpoint = Endpoint::try_new(owner, owner_generation)?;
     for &pid in allowed_senders {
-        if pid == owner {
-            continue; // 所有者已在 Endpoint::new() 中自动添加
-        }
-
-        // MAX_ALLOWED_SENDERS bounds this linear scan. Reusing resolved_senders
-        // avoids a second allocation and deduplicates before generation lookup.
-        if resolved_senders
-            .iter()
-            .any(|&(resolved_pid, _)| resolved_pid == pid)
-        {
+        if endpoint.allowed_senders.contains_key(&pid) {
             continue;
         }
-
         let proc_arc = process::get_process(pid).ok_or(IpcError::ProcessNotFound)?;
-        let gen = proc_arc.lock().generation;
-        resolved_senders.push((pid, gen));
+        let generation = proc_arc.lock().generation;
+        endpoint.grant_access(pid, generation)?;
     }
-
-    ENDPOINTS
-        .lock()
-        .register_endpoint(ns_id, owner, owner_generation, &resolved_senders)
+    EndpointRegistry::register_endpoint(&ENDPOINTS, ns_id, endpoint)
 }
 
 /// 发送消息到端点
@@ -431,31 +422,71 @@ pub fn register_endpoint(allowed_senders: &[ProcessId]) -> Result<EndpointId, Ip
 /// * `AccessDenied` - 当前进程无发送权限
 /// * `QueueFull` - 端点消息队列已满
 /// * `MessageTooLarge` - 消息数据超过大小限制
+/// * `NoMemory` - 消息数据或队列扩容申请失败
 pub fn send_message(endpoint_id: EndpointId, data: Vec<u8>) -> Result<(), IpcError> {
     // 自动获取发送者身份（不可伪造）
     let sender = process::current_pid().ok_or(IpcError::NoCurrentProcess)?;
     let sender_generation = process::current_generation().ok_or(IpcError::ProcessNotFound)?;
     let ns_id = current_ipc_ns_id().ok_or(IpcError::NoCurrentProcess)?;
 
-    // 检查消息大小
+    enqueue_message(
+        &ENDPOINTS,
+        ns_id,
+        endpoint_id,
+        sender,
+        sender_generation,
+        data,
+    )?;
+    increment_counter(TraceCounter::IpcMessages, 1);
+    Ok(())
+}
+
+fn enqueue_message(
+    registry: &Mutex<EndpointRegistry>,
+    ns: NamespaceId,
+    id: EndpointId,
+    sender: ProcessId,
+    generation: u64,
+    data: Vec<u8>,
+) -> Result<(), IpcError> {
     if data.len() > MAX_MESSAGE_SIZE {
         return Err(IpcError::MessageTooLarge);
     }
-
-    let mut registry = ENDPOINTS.lock();
-    let endpoint = registry
-        .endpoint_mut(ns_id, endpoint_id)
-        .ok_or(IpcError::EndpointNotFound)?;
-
-    // 检查发送权限（PID + generation 双重验证）
-    if !endpoint.can_send(sender, sender_generation) {
-        return Err(IpcError::AccessDenied);
+    // Reject unauthorized/full sends before charging the sender. A revoke,
+    // destroy, or competing enqueue can race either detached allocation.
+    let (mut len, mut capacity) = {
+        let table = registry.lock();
+        let endpoint = table.endpoint(ns, id).ok_or(IpcError::EndpointNotFound)?;
+        endpoint.check_send(sender, generation)?;
+        (endpoint.queue.len(), endpoint.queue.capacity())
+    };
+    let message = Message::try_new(sender, data)?;
+    loop {
+        let mut prepared =
+            prepare_endpoint_deque_growth(len, capacity).map_err(|_| IpcError::NoMemory)?;
+        let mut retired = None;
+        let mut table = registry.lock();
+        let endpoint = table
+            .endpoint_mut(ns, id)
+            .ok_or(IpcError::EndpointNotFound)?;
+        endpoint.check_send(sender, generation)?;
+        let queue = &mut endpoint.queue;
+        if queue.len() == queue.capacity() {
+            let Some(backing) = prepared.take_if(|p| p.capacity() > queue.len()) else {
+                (len, capacity) = (queue.len(), queue.capacity());
+                continue;
+            };
+            retired = Some(
+                queue
+                    .install_prepared_deferred(backing)
+                    .map_err(|_| IpcError::NoMemory)?,
+            );
+        }
+        let result = queue.push_back_reserved(message);
+        drop(table);
+        drop(retired);
+        return result.map_err(|_| IpcError::NoMemory);
     }
-
-    endpoint.push_message(Message { sender, data })?;
-    // Track successful IPC message sends
-    increment_counter(TraceCounter::IpcMessages, 1);
-    Ok(())
 }
 
 /// 接收消息
@@ -494,10 +525,10 @@ pub fn receive_message(endpoint_id: EndpointId) -> Result<Option<ReceivedMessage
         return Err(IpcError::AccessDenied);
     }
 
-    let result = endpoint.queue.pop_front().map(|msg| ReceivedMessage {
-        sender: msg.sender,
-        data: msg.data,
-    });
+    let result = endpoint.queue.pop_front_retaining_capacity();
+    let retired = endpoint.queue.take_empty_capacity();
+    drop(registry);
+    drop(retired);
     // Track successful IPC message receives
     if result.is_some() {
         increment_counter(TraceCounter::IpcMessages, 1);
@@ -591,7 +622,7 @@ pub fn destroy_endpoint(endpoint_id: EndpointId) -> Result<(), IpcError> {
     let owner_generation = process::current_generation().ok_or(IpcError::ProcessNotFound)?;
     let ns_id = current_ipc_ns_id().ok_or(IpcError::NoCurrentProcess)?;
 
-    let registry = ENDPOINTS.lock();
+    let mut registry = ENDPOINTS.lock();
     let endpoint = registry
         .endpoint(ns_id, endpoint_id)
         .ok_or(IpcError::EndpointNotFound)?;
@@ -601,10 +632,13 @@ pub fn destroy_endpoint(endpoint_id: EndpointId) -> Result<(), IpcError> {
         return Err(IpcError::AccessDenied);
     }
 
+    // Check ownership and unlink under the same lock. The entire message
+    // queue and its charges remain owned by `removed` until after unlock.
+    let removed = registry
+        .remove_endpoint(ns_id, endpoint_id)
+        .ok_or(IpcError::EndpointNotFound)?;
     drop(registry);
-
-    // 先移除端点注册，确保被唤醒的等待者在下一次 receive 时立即得到 EndpointNotFound
-    ENDPOINTS.lock().remove_endpoint(ns_id, endpoint_id);
+    drop(removed);
 
     // X-6 修复：清理等待队列，唤醒所有阻塞的接收者
     // 被唤醒的进程会在下次 receive_message 时得到 EndpointNotFound 错误
@@ -637,13 +671,13 @@ pub fn cleanup_process_endpoints(ns_id: NamespaceId, pid: ProcessId, generation:
     // X-6 + R180-5 + RF180-3: remove registry state before each wake/close,
     // without any heap snapshot.  Successor-generation endpoints remain.
     loop {
-        let endpoint_id = ENDPOINTS
+        let removed = ENDPOINTS
             .lock()
             .remove_one_process_endpoint(ns_id, pid, generation);
-        match endpoint_id {
-            Some(id) => cleanup_wait_queue(ns_id, id),
-            None => break,
-        }
+        let Some(removed) = removed else { break };
+        let id = removed.id;
+        drop(removed);
+        cleanup_wait_queue(ns_id, id);
     }
 }
 
@@ -841,10 +875,10 @@ lazy_static::lazy_static! {
         spin::Mutex::new(EndpointWaitQueueRegistry::new());
 }
 
-fn prepare_endpoint_wait_queue_registry_growth(
+fn prepare_endpoint_deque_growth<T>(
     len: usize,
     capacity: usize,
-) -> Result<Option<PreparedAdmittedDequeCapacity<EndpointWaitQueueEntry>>, AdmittedAllocError> {
+) -> Result<Option<PreparedAdmittedDequeCapacity<T>>, AdmittedAllocError> {
     let required = len.checked_add(1).ok_or(AdmittedAllocError::Admission(
         mm::HeapAdmissionError::ArithmeticOverflow,
     ))?;
@@ -973,8 +1007,8 @@ fn get_or_create_wait_queue(
             let queues = ENDPOINT_WAIT_QUEUES.lock();
             (queues.entries.len(), queues.entries.capacity())
         };
-        let mut prepared = prepare_endpoint_wait_queue_registry_growth(len, capacity)
-            .map_err(|_| IpcError::NoMemory)?;
+        let mut prepared =
+            prepare_endpoint_deque_growth(len, capacity).map_err(|_| IpcError::NoMemory)?;
         let mut retired = None;
         let outcome = publish_endpoint_wait_queue_candidate(
             &ENDPOINT_WAIT_QUEUES,
@@ -1232,6 +1266,163 @@ mod tests {
     use super::*;
 
     #[test]
+    fn endpoint_exact_payload_stays_charged_through_receive_and_destroy() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let [pid] = process::reserve_test_pids();
+        let pcb = process::Process::try_new_pcb(
+            pid,
+            0,
+            process::ProcessNameSnapshot::from_parts("ipc-owner", ""),
+            120,
+        )
+        .unwrap();
+        pcb.lock().state = process::ProcessState::Running;
+        process::insert_process_for_test(pid, Arc::clone(&pcb));
+        let previous = process::current_pid();
+        process::set_current_pid(Some(pid));
+        let before = mm::heap_class_snapshot(HeapClass::BlockingIo);
+        let id = register_endpoint(&[pid, pid]).unwrap();
+        let registered = mm::heap_class_snapshot(HeapClass::BlockingIo);
+        assert!(registered.committed_bytes > before.committed_bytes);
+
+        let mut data = alloc::vec![42; 2 * MAX_MESSAGE_SIZE];
+        data.truncate(3);
+        send_message(id, data).unwrap();
+        let message = receive_message(id).unwrap().unwrap();
+        assert_eq!(message.sender, pid);
+        assert_eq!(message.data.as_slice(), &[42; 3]);
+        assert_eq!(message.data.capacity(), 3);
+        assert_eq!(message.data.class(), HeapClass::BlockingIo);
+        assert_eq!(
+            mm::heap_class_snapshot(HeapClass::BlockingIo).committed_bytes,
+            registered.committed_bytes + mm::vec_charge_bytes::<u8>(3).unwrap()
+        );
+        drop(message);
+        assert_eq!(mm::heap_class_snapshot(HeapClass::BlockingIo), registered);
+        // Grow the deque through its quota, then verify FIFO across each resize.
+        for i in 0..MAX_MESSAGES_PER_ENDPOINT {
+            send_message(id, alloc::vec![i as u8]).unwrap();
+        }
+        assert_eq!(send_message(id, Vec::new()), Err(IpcError::QueueFull));
+        for i in 0..MAX_MESSAGES_PER_ENDPOINT {
+            let msg = receive_message(id).unwrap().unwrap();
+            assert_eq!(msg.data.as_slice(), &[i as u8]);
+        }
+        assert_eq!(mm::heap_class_snapshot(HeapClass::BlockingIo), registered);
+        send_message(id, alloc::vec![1; MAX_MESSAGE_SIZE]).unwrap();
+        destroy_endpoint(id).unwrap();
+        assert_eq!(get_queue_length(id), Err(IpcError::EndpointNotFound));
+        assert_eq!(mm::heap_class_snapshot(HeapClass::BlockingIo), before);
+        process::set_current_pid(previous);
+        process::remove_process_for_test(pid, &pcb);
+    }
+
+    #[test]
+    fn endpoint_removal_defers_drops_and_preserves_recycled_pid() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let before = mm::heap_class_snapshot(HeapClass::BlockingIo);
+        let ns = NamespaceId::new(902);
+        let owner = 91;
+        let create = |generation| {
+            EndpointRegistry::register_endpoint(
+                &ENDPOINTS,
+                ns,
+                Endpoint::try_new(owner, generation).unwrap(),
+            )
+        };
+        let old = create(1).unwrap();
+        for _ in 2..MAX_ENDPOINTS_PER_PROCESS {
+            create(1).unwrap();
+        }
+        let new = create(2).unwrap();
+        assert_eq!(create(2), Err(IpcError::TooManyEndpoints));
+        assert_eq!(
+            enqueue_message(&ENDPOINTS, ns, old, owner, 2, alloc::vec![1]),
+            Err(IpcError::AccessDenied)
+        );
+        cleanup_process_endpoints(ns, owner, 1);
+        assert!(ENDPOINTS.lock().endpoint(ns, old).is_none());
+        enqueue_message(&ENDPOINTS, ns, new, owner, 2, alloc::vec![1, 2]).unwrap();
+        let charged = mm::heap_class_snapshot(HeapClass::BlockingIo);
+        let removed = {
+            let mut table = ENDPOINTS.lock();
+            assert!(table.remove_endpoint(NamespaceId::new(903), new).is_none());
+            let removed = table.remove_one_process_endpoint(ns, owner, 2).unwrap();
+            assert!(table.owner_index.is_empty() && table.per_ns.is_empty());
+            removed
+        };
+        assert!(ENDPOINTS.try_lock().is_some());
+        assert_eq!(
+            removed._endpoint.queue.front().unwrap().data.as_slice(),
+            &[1, 2]
+        );
+        // Both empty indices, the ACL, queue and payload are still live.
+        assert_eq!(mm::heap_class_snapshot(HeapClass::BlockingIo), charged);
+        drop(removed);
+        assert_eq!(mm::heap_class_snapshot(HeapClass::BlockingIo), before);
+    }
+
+    #[test]
+    fn endpoint_admission_failure_rolls_back_both_indexes_and_payload() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let class = HeapClass::BlockingIo;
+        let before = mm::heap_class_snapshot(class);
+        let leave_free = |bytes| {
+            let s = mm::heap_class_snapshot(class);
+            try_reserve_heap(
+                class,
+                s.capacity_bytes - s.committed_bytes - s.reserved_bytes - bytes,
+            )
+            .unwrap()
+        };
+        let registry = Mutex::new(EndpointRegistry::new());
+        let ns = NamespaceId::new(902);
+        let candidate = Endpoint::try_new(91, 1).unwrap();
+        // Only the first exact-sized index fits. The second must roll it back.
+        let pressure = leave_free(mm::vec_charge_bytes::<(EndpointKey, Endpoint)>(1).unwrap());
+        assert_eq!(
+            EndpointRegistry::register_endpoint(&registry, ns, candidate),
+            Err(IpcError::NoMemory)
+        );
+        drop(pressure);
+        assert!(registry.lock().owner_index.is_empty());
+        assert!(registry.lock().per_ns.is_empty());
+        assert_eq!(mm::heap_class_snapshot(class), before);
+
+        let id =
+            EndpointRegistry::register_endpoint(&registry, ns, Endpoint::try_new(91, 1).unwrap())
+                .unwrap();
+        let registered = mm::heap_class_snapshot(class);
+        for available in [0, mm::vec_charge_bytes::<u8>(3).unwrap()] {
+            // Refuse first the payload itself, then the queue's backing.
+            let pressure = leave_free(available);
+            assert!(matches!(Endpoint::try_new(92, 1), Err(IpcError::NoMemory)));
+            // Published ACLs can still grant, refresh and revoke at the limit.
+            {
+                let mut table = registry.lock();
+                let endpoint = table.endpoint_mut(ns, id).unwrap();
+                endpoint.grant_access(92, 1).unwrap();
+                endpoint.grant_access(92, 2).unwrap();
+                assert!(!endpoint.can_send(92, 1) && endpoint.can_send(92, 2));
+                endpoint.revoke_access(92);
+                assert!(!endpoint.can_send(92, 2));
+            }
+            assert_eq!(
+                enqueue_message(&registry, ns, id, 91, 1, alloc::vec![7; 3]),
+                Err(IpcError::NoMemory)
+            );
+            assert!(registry.lock().endpoint(ns, id).unwrap().queue.is_empty());
+            drop(pressure);
+            assert_eq!(mm::heap_class_snapshot(class), registered);
+        }
+        drop(registry);
+        assert_eq!(mm::heap_class_snapshot(class), before);
+    }
+
+    #[test]
     fn endpoint_wait_queue_arc_charge_releases_after_final_weak() {
         let _serial = crate::HEAP_TEST_LOCK.lock();
         mm::publish_heap_budgets();
@@ -1260,8 +1451,7 @@ mod tests {
         let endpoint_key: EndpointWaitQueueKey = (NamespaceId::new(1), 0x1804_0042);
 
         let mut winner = Some(try_new_endpoint_wait_queue_arc().expect("winner Arc"));
-        let mut winner_backing =
-            prepare_endpoint_wait_queue_registry_growth(0, 0).expect("winner backing");
+        let mut winner_backing = prepare_endpoint_deque_growth(0, 0).expect("winner backing");
         let mut winner_retired = None;
         let published = match publish_endpoint_wait_queue_candidate(
             &registry,

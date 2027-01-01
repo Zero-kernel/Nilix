@@ -884,6 +884,20 @@ impl WaitQueue {
         }
     }
 
+    /// Serialize the final close check with publication. If close already
+    /// drained the queue, no waiter may arm behind its last wake_all.
+    fn lock_open_waiters(
+        &self,
+        capacity: &mut PreparedWaitQueueCapacity,
+    ) -> Result<spin::MutexGuard<'_, AdmittedDeque<WaitQueueEntry>>, WaitOutcome> {
+        let mut queue = self.waiters.lock();
+        if self.closed.load(Ordering::Acquire) {
+            Self::retire_empty_queue_locked(&mut queue, capacity);
+            return Err(WaitOutcome::Closed);
+        }
+        Ok(queue)
+    }
+
     fn prepare_transaction_capacity(
         &self,
         pid: ProcessId,
@@ -1160,11 +1174,12 @@ impl WaitQueue {
             // blocking SMP TLB shootdown IPIs. Only the leaf `TIMED_WAITERS`
             // critical section below runs under `without_interrupts`.
             let attempt = (|| {
-                if self.closed.load(Ordering::Relaxed) {
-                    return ArmAttempt::Complete(Ok(PrepareWait::Immediate(WaitOutcome::Closed)));
-                }
-
-                let mut queue = self.waiters.lock();
+                let mut queue = match self.lock_open_waiters(&mut capacity.queue) {
+                    Ok(queue) => queue,
+                    Err(outcome) => {
+                        return ArmAttempt::Complete(Ok(PrepareWait::Immediate(outcome)))
+                    }
+                };
                 let queue_pos = WaitQueueEntry::position(queue.iter(), pid);
                 if queue_pos.is_none()
                     && !Self::ensure_queue_capacity_locked(&mut queue, &mut capacity.queue)
@@ -1878,11 +1893,9 @@ impl WaitQueue {
 
         let _arming = ArmingGuard::enter(&self.arming);
         let proc_arc = process::get_process(pid);
-        let mut waiters = self.waiters.lock();
-        if self.closed.load(Ordering::Relaxed) {
-            Self::retire_empty_queue_locked(&mut waiters, capacity);
+        let Ok(mut waiters) = self.lock_open_waiters(capacity) else {
             return PrepareToWaitCapacityOutcome::Prepared(false);
-        }
+        };
 
         if let Some(pos) = WaitQueueEntry::position(waiters.iter(), pid) {
             if let Some(proc_arc) = proc_arc {
@@ -3278,6 +3291,55 @@ impl Default for KRwSem {
 #[cfg(test)]
 mod wait_queue_tests {
     use super::*;
+
+    #[test]
+    fn futex_parity_wait_queue_close_between_preparation_and_arm_retires_backing() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        extern crate std;
+        let [pid] = process::reserve_test_pids();
+        let pcb = process::Process::try_new_pcb(
+            pid,
+            0,
+            process::ProcessNameSnapshot::from_parts("wait-close", ""),
+            120,
+        )
+        .unwrap();
+        pcb.lock().state = ProcessState::Running;
+        process::insert_process_for_test(pid, pcb.clone());
+        let before = mm::heap_class_snapshot(HeapClass::Scheduler);
+        let queue = WaitQueue::try_new_with_capacity(HeapClass::Scheduler, 1).unwrap();
+
+        // Hold the publication lock until the waiter passes its first close
+        // check. With resident capacity it goes straight to this lock.
+        let closed = std::thread::scope(|scope| {
+            let guard = queue.waiters.lock();
+            let waiter = scope.spawn(|| {
+                let previous = process::current_pid();
+                process::set_current_pid(Some(pid));
+                let result = queue.try_prepare_inner(None, || Err(()), false, false);
+                process::set_current_pid(previous);
+                matches!(
+                    result,
+                    Ok(Some(Ok(PrepareWait::Immediate(WaitOutcome::Closed))))
+                )
+            });
+            while queue.wait_generation.load(Ordering::Acquire) == 0 && !waiter.is_finished() {
+                std::thread::yield_now();
+            }
+            // Split close's store and wake_all around the guard. Even if
+            // wake_all wins the lock first, the waiter must never arm.
+            queue.closed.store(true, Ordering::Release);
+            drop(guard);
+            queue.wake_all();
+            waiter.join().unwrap()
+        });
+        process::remove_process_for_test(pid, &pcb);
+        assert!(closed);
+        assert_eq!(queue.queued_len_for_test(), 0);
+        assert_eq!(queue.waiters_capacity_for_test(), 0);
+        assert_eq!(mm::heap_class_snapshot(HeapClass::Scheduler), before);
+    }
 
     #[test]
     fn futex_parity_wait_queue_distinct_pid_probes_and_fifo() {
