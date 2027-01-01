@@ -3697,7 +3697,7 @@ static DURABLE_FLUSH_LOCK: Mutex<()> = Mutex::new(());
 /// Advances `NEXT_UNEXPORTED_AUDIT_ID` only after each event's durable write succeeds,
 /// stopping at the first error or lock contention so no frame is skipped.
 /// Re-arms `BACKGROUND_DRAIN_REQUESTED` whenever additional unexported events remain
-/// after forward progress or on bounded transient lock contention so trailing events
+/// after forward progress, transient I/O errors or lock contention so trailing events
 /// drain to completion even after syscall producers go quiet.
 fn flush_new_events_to_durable_sink() {
     const MAX_CONTEND_RETRIES: usize = 16;
@@ -3792,7 +3792,7 @@ fn flush_new_events_to_durable_sink() {
         }
     });
     let mut all_ok = true;
-    let mut sink_contended = false;
+    let mut retry_sink = false;
     let mut committed_next_id = next_id;
     // #431 `audit-8`: if ring eviction or snapshot drain overtook `next_id`,
     // record an explicit authenticated `AGAP` frame covering `first..=last`
@@ -3803,8 +3803,9 @@ fn flush_new_events_to_durable_sink() {
             durable_sink::DurableExportOutcome::Exported => {
                 committed_next_id = last_missing.saturating_add(1);
             }
-            durable_sink::DurableExportOutcome::Contended => {
-                sink_contended = true;
+            durable_sink::DurableExportOutcome::Contended
+            | durable_sink::DurableExportOutcome::IoError => {
+                retry_sink = true;
                 all_ok = false;
             }
             durable_sink::DurableExportOutcome::Failed => {
@@ -3818,8 +3819,9 @@ fn flush_new_events_to_durable_sink() {
                 durable_sink::DurableExportOutcome::Exported => {
                     committed_next_id = ev.id.saturating_add(1);
                 }
-                durable_sink::DurableExportOutcome::Contended => {
-                    sink_contended = true;
+                durable_sink::DurableExportOutcome::Contended
+                | durable_sink::DurableExportOutcome::IoError => {
+                    retry_sink = true;
                     all_ok = false;
                     break;
                 }
@@ -3835,7 +3837,7 @@ fn flush_new_events_to_durable_sink() {
         DURABLE_FLUSH_CONTEND_RETRIES.store(0, Ordering::Release);
     }
     let latest_id = LATEST_FINALIZED_AUDIT_ID.load(Ordering::Acquire);
-    if ring_contended || sink_contended {
+    if ring_contended || retry_sink {
         if DURABLE_FLUSH_CONTEND_RETRIES.load(Ordering::Acquire) < MAX_CONTEND_RETRIES {
             let _ = DURABLE_FLUSH_CONTEND_RETRIES.fetch_update(
                 Ordering::AcqRel,
@@ -3844,7 +3846,7 @@ fn flush_new_events_to_durable_sink() {
             );
             BACKGROUND_DRAIN_REQUESTED.store(true, Ordering::Release);
         } else {
-            // Stop immediate spinning under sustained contention, but remember that
+            // Bound immediate retries under sustained contention or I/O errors. Remember that
             // unexported events remain so the next lock release or idle readiness
             // check re-arms the background drain even on a quiet system.
             DURABLE_FLUSH_CONTEND_RETRIES.store(0, Ordering::Release);

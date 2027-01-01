@@ -103,22 +103,18 @@ pub trait AuditDurableBackend: Send + Sync {
     /// Human-readable backend identifier.
     fn name(&self) -> &'static str;
 
-    /// Append one serialized frame to `segment_id`.
-    fn write_frame(&self, segment_id: u64, frame: &[u8]) -> Result<(), AuditSinkError>;
-
-    /// Notify backend of segment rotation; backend should prune segments beyond
-    /// `max_retained` if bounded.
-    fn rotate(&self, new_segment_id: u64, max_retained: usize) -> Result<(), AuditSinkError>;
+    /// Append and apply retention as one transaction. On error, leave all
+    /// retained bytes and the stream offset unchanged. Return the number of
+    /// segments dropped for space beyond normal rotation.
+    fn write_frame(
+        &self,
+        segment_id: u64,
+        frame: &[u8],
+        config: &AuditRotationConfig,
+    ) -> Result<usize, AuditSinkError>;
 
     /// Flush buffered frames to durable media.
     fn sync(&self) -> Result<(), AuditSinkError>;
-
-    /// Evict the oldest retained segment to reclaim space under
-    /// [`BackpressurePolicy::DropOldest`]. Returns `Ok(true)` if space was
-    /// reclaimed, `Ok(false)` if eviction is unsupported or nothing remains.
-    fn evict_oldest(&self) -> Result<bool, AuditSinkError> {
-        Ok(false)
-    }
 }
 
 /// Serialize an [`AuditEvent`] into a fixed 256-byte deterministic wire frame
@@ -703,56 +699,53 @@ impl<B: AuditDurableBackend> AuditSinkPipeline<B> {
     ) -> Result<(), AuditSinkError> {
         let mut stats = self.stats.lock();
 
-        if self.config.max_segment_bytes > 0
+        let rotate = self.config.max_segment_bytes > 0
+            && stats.current_segment_bytes > 0
             && stats
                 .current_segment_bytes
                 .saturating_add(frame.len() as u64)
-                > self.config.max_segment_bytes
-            && stats.current_segment_bytes > 0
-        {
-            let next_seg = stats.current_segment_id.saturating_add(1);
-            self.backend
-                .rotate(next_seg, self.config.max_retained_segments)?;
-            stats.current_segment_id = next_seg;
+                > self.config.max_segment_bytes;
+        let segment_id = if rotate {
+            stats
+                .current_segment_id
+                .checked_add(1)
+                .ok_or(AuditSinkError::Full)?
+        } else {
+            stats.current_segment_id
+        };
+
+        match self.backend.write_frame(segment_id, frame, &self.config) {
+            Ok(dropped) => {
+                stats.dropped_backpressure =
+                    stats.dropped_backpressure.saturating_add(dropped as u64);
+            }
+            Err(AuditSinkError::Full) => {
+                stats.dropped_backpressure = stats.dropped_backpressure.saturating_add(1);
+                return if self.config.backpressure == BackpressurePolicy::DropNewest {
+                    Ok(())
+                } else {
+                    Err(AuditSinkError::Full)
+                };
+            }
+            Err(e) => return Err(e),
+        }
+
+        if rotate {
+            stats.current_segment_id = segment_id;
             stats.current_segment_bytes = 0;
             stats.rotations = stats.rotations.saturating_add(1);
         }
-
-        loop {
-            match self.backend.write_frame(stats.current_segment_id, frame) {
-                Ok(()) => {
-                    if let Some(missing) = gap_missing_count {
-                        stats.gap_records = stats.gap_records.saturating_add(1);
-                        stats.skipped_events = stats.skipped_events.saturating_add(missing);
-                    } else {
-                        stats.records_exported = stats.records_exported.saturating_add(1);
-                    }
-                    stats.bytes_written = stats.bytes_written.saturating_add(frame.len() as u64);
-                    stats.current_segment_bytes = stats
-                        .current_segment_bytes
-                        .saturating_add(frame.len() as u64);
-                    return Ok(());
-                }
-                Err(AuditSinkError::Full) => match self.config.backpressure {
-                    BackpressurePolicy::DropNewest => {
-                        stats.dropped_backpressure = stats.dropped_backpressure.saturating_add(1);
-                        return Ok(());
-                    }
-                    BackpressurePolicy::DropOldest => {
-                        stats.dropped_backpressure = stats.dropped_backpressure.saturating_add(1);
-                        if self.backend.evict_oldest()? {
-                            continue;
-                        }
-                        return Err(AuditSinkError::Full);
-                    }
-                    BackpressurePolicy::FailClosed => {
-                        stats.dropped_backpressure = stats.dropped_backpressure.saturating_add(1);
-                        return Err(AuditSinkError::Full);
-                    }
-                },
-                Err(e) => return Err(e),
-            }
+        if let Some(missing) = gap_missing_count {
+            stats.gap_records = stats.gap_records.saturating_add(1);
+            stats.skipped_events = stats.skipped_events.saturating_add(missing);
+        } else {
+            stats.records_exported = stats.records_exported.saturating_add(1);
         }
+        stats.bytes_written = stats.bytes_written.saturating_add(frame.len() as u64);
+        stats.current_segment_bytes = stats
+            .current_segment_bytes
+            .saturating_add(frame.len() as u64);
+        Ok(())
     }
 
     /// Flush the underlying durable backend.
@@ -792,6 +785,8 @@ pub struct MemorySegmentSink {
     max_total_bytes: usize,
     state: Mutex<MemorySegmentState>,
     sync_count: Mutex<u64>,
+    #[cfg(test)]
+    fail_next_write: AtomicBool,
 }
 
 impl MemorySegmentSink {
@@ -805,6 +800,8 @@ impl MemorySegmentSink {
                 base_offset: 0,
             }),
             sync_count: Mutex::new(0),
+            #[cfg(test)]
+            fail_next_write: AtomicBool::new(false),
         }
     }
 
@@ -877,68 +874,67 @@ impl AuditDurableBackend for MemorySegmentSink {
         "memory-segment-sink"
     }
 
-    fn write_frame(&self, segment_id: u64, frame: &[u8]) -> Result<(), AuditSinkError> {
+    fn write_frame(
+        &self,
+        segment_id: u64,
+        frame: &[u8],
+        config: &AuditRotationConfig,
+    ) -> Result<usize, AuditSinkError> {
+        let available = self
+            .max_total_bytes
+            .checked_sub(frame.len())
+            .ok_or(AuditSinkError::Full)?;
         let mut st = self.state.lock();
-        if st.total_bytes.saturating_add(frame.len()) > self.max_total_bytes {
-            return Err(AuditSinkError::Full);
-        }
-        if let Some((last_id, buf)) = st.segments.back_mut() {
-            if *last_id == segment_id {
-                buf.try_reserve(frame.len())
-                    .map_err(|_| AuditSinkError::IoError)?;
-                buf.extend_from_slice(frame);
-                st.total_bytes += frame.len();
-                return Ok(());
+        let new_segment = st.segments.back().is_none_or(|(id, _)| *id != segment_id);
+        // Plan normal rotation first, then any extra evictions needed for
+        // DropOldest. Credit reclaimable bytes without releasing them yet.
+        let trim = (st.segments.len() + usize::from(new_segment))
+            .saturating_sub(config.max_retained_segments.max(1));
+        let mut retained = st.total_bytes;
+        let mut evict = 0;
+        for (_, bytes) in &st.segments {
+            if evict >= trim {
+                if retained <= available {
+                    break;
+                }
+                if config.backpressure != BackpressurePolicy::DropOldest {
+                    return Err(AuditSinkError::Full);
+                }
             }
+            retained -= bytes.len();
+            evict += 1;
         }
-        let mut buf = Vec::new();
-        buf.try_reserve(frame.len())
-            .map_err(|_| AuditSinkError::IoError)?;
-        buf.extend_from_slice(frame);
-        st.segments
-            .try_reserve(1)
-            .map_err(|_| AuditSinkError::IoError)?;
-        st.segments.push_back((segment_id, buf));
-        st.total_bytes += frame.len();
-        Ok(())
-    }
 
-    fn rotate(&self, new_segment_id: u64, max_retained: usize) -> Result<(), AuditSinkError> {
-        let mut st = self.state.lock();
-        st.segments
-            .try_reserve(1)
-            .map_err(|_| AuditSinkError::IoError)?;
-        st.segments.push_back((new_segment_id, Vec::new()));
-        let keep = max_retained.max(1);
-        while st.segments.len() > keep {
-            if let Some((_, evicted)) = st.segments.pop_front() {
-                let freed = evicted.len();
-                st.total_bytes = st.total_bytes.saturating_sub(freed);
-                st.base_offset = st.base_offset.saturating_add(freed as u64);
-            }
+        #[cfg(test)]
+        if self.fail_next_write.swap(false, Ordering::Relaxed) {
+            return Err(AuditSinkError::IoError);
         }
-        Ok(())
-    }
 
-    fn evict_oldest(&self) -> Result<bool, AuditSinkError> {
-        let mut st = self.state.lock();
-        if st.segments.len() > 1 {
-            if let Some((_, evicted)) = st.segments.pop_front() {
-                let freed = evicted.len();
-                st.total_bytes = st.total_bytes.saturating_sub(freed);
-                st.base_offset = st.base_offset.saturating_add(freed as u64);
-                return Ok(freed > 0 || !st.segments.is_empty());
-            }
-        } else if let Some((_, only)) = st.segments.front_mut() {
-            if !only.is_empty() {
-                let freed = only.len();
-                only.clear();
-                st.total_bytes = st.total_bytes.saturating_sub(freed);
-                st.base_offset = st.base_offset.saturating_add(freed as u64);
-                return Ok(true);
-            }
+        // Complete all fallible reservations and append before pruning, even
+        // when pressure replaces the sole segment with the same segment ID.
+        if new_segment || evict == st.segments.len() {
+            let mut buf = Vec::new();
+            buf.try_reserve(frame.len())
+                .map_err(|_| AuditSinkError::IoError)?;
+            buf.extend_from_slice(frame);
+            st.segments
+                .try_reserve(1)
+                .map_err(|_| AuditSinkError::IoError)?;
+            st.segments.push_back((segment_id, buf));
+        } else {
+            let (_, buf) = st.segments.back_mut().ok_or(AuditSinkError::IoError)?;
+            buf.try_reserve(frame.len())
+                .map_err(|_| AuditSinkError::IoError)?;
+            buf.extend_from_slice(frame);
         }
-        Ok(false)
+        for _ in 0..evict {
+            st.segments.pop_front();
+        }
+        st.base_offset = st
+            .base_offset
+            .saturating_add((st.total_bytes - retained) as u64);
+        st.total_bytes = retained + frame.len();
+        Ok(evict - trim)
     }
 
     fn sync(&self) -> Result<(), AuditSinkError> {
@@ -992,12 +988,24 @@ pub enum DurableExportOutcome {
     Exported,
     /// Sink lock was transiently contended; caller should retry later without advancing cursor.
     Contended,
-    /// Durable sink is disabled or returned a backend write error.
+    /// A transient I/O or allocation failure left the frame uncommitted.
+    IoError,
+    /// Durable sink is disabled or rejected the write permanently.
     Failed,
 }
 
+impl DurableExportOutcome {
+    fn from_write(result: Result<(), AuditSinkError>) -> Self {
+        match result {
+            Ok(()) => Self::Exported,
+            Err(AuditSinkError::IoError) => Self::IoError,
+            Err(AuditSinkError::Full | AuditSinkError::NoSink) => Self::Failed,
+        }
+    }
+}
+
 /// Export one finalized `AuditEvent` into the global durable sink, distinguishing
-/// transient lock contention from permanent backend failure.
+/// transient lock contention and I/O errors from permanent failures.
 #[inline]
 pub fn export_event_if_enabled(event: &AuditEvent) -> DurableExportOutcome {
     if !DURABLE_SINK_ENABLED.load(Ordering::Acquire) {
@@ -1007,9 +1015,7 @@ pub fn export_event_if_enabled(event: &AuditEvent) -> DurableExportOutcome {
         return DurableExportOutcome::Contended;
     };
     if let Some(ref pipeline) = *guard {
-        if pipeline.export_event(event).is_ok() {
-            return DurableExportOutcome::Exported;
-        }
+        return DurableExportOutcome::from_write(pipeline.export_event(event));
     }
     DurableExportOutcome::Failed
 }
@@ -1030,12 +1036,11 @@ pub fn record_gap_if_enabled(
         return DurableExportOutcome::Contended;
     };
     if let Some(ref pipeline) = *guard {
-        if pipeline
-            .record_gap(first_missing_id, last_missing_id, auth_tag)
-            .is_ok()
-        {
-            return DurableExportOutcome::Exported;
-        }
+        return DurableExportOutcome::from_write(pipeline.record_gap(
+            first_missing_id,
+            last_missing_id,
+            auth_tag,
+        ));
     }
     DurableExportOutcome::Failed
 }
@@ -1103,6 +1108,121 @@ mod tests {
         ev.prev_hash = prev_hash;
         ev.hash = crate::crypto::sha256_digest(&prev_hash);
         ev
+    }
+
+    #[test]
+    fn failed_frame_preserves_segment_and_offset_until_successful_retry() {
+        let first = make_chained_event(1, [0; 32]);
+        let second = make_chained_event(2, first.hash);
+        for (rotate, policy) in [
+            (true, BackpressurePolicy::FailClosed),
+            (false, BackpressurePolicy::DropOldest),
+        ] {
+            let pipe = AuditSinkPipeline::new(
+                MemorySegmentSink::new(AUDIT_FRAME_SIZE),
+                AuditRotationConfig {
+                    max_segment_bytes: if rotate { AUDIT_FRAME_SIZE as u64 } else { 0 },
+                    max_retained_segments: 1,
+                    backpressure: policy,
+                },
+            );
+            pipe.export_event(&first).unwrap();
+            let before = pipe.stats();
+            let sink = pipe.backend();
+            let segments = sink.snapshot_segments();
+            sink.fail_next_write.store(true, Ordering::Relaxed);
+            assert_eq!(pipe.export_event(&second), Err(AuditSinkError::IoError));
+            assert_eq!(sink.snapshot_segments(), segments);
+            assert_eq!(sink.base_offset(), 0);
+            assert_eq!(pipe.stats(), before);
+
+            pipe.export_event(&second).unwrap();
+            assert_eq!(sink.base_offset(), AUDIT_FRAME_SIZE as u64);
+            let segments = sink.snapshot_segments();
+            assert_eq!(segments.len(), 1);
+            assert_eq!(segments[0].0, 1 + u64::from(rotate));
+            assert_eq!(segments[0].1, encode_audit_event_frame(&second));
+            assert_eq!(pipe.stats().rotations, u64::from(rotate));
+            assert_eq!(pipe.stats().dropped_backpressure, u64::from(!rotate));
+        }
+    }
+
+    #[test]
+    fn full_or_dropped_frame_does_not_start_an_empty_segment() {
+        for policy in [
+            BackpressurePolicy::FailClosed,
+            BackpressurePolicy::DropNewest,
+        ] {
+            let pipe = AuditSinkPipeline::new(
+                MemorySegmentSink::new(AUDIT_FRAME_SIZE),
+                AuditRotationConfig {
+                    max_segment_bytes: AUDIT_FRAME_SIZE as u64,
+                    max_retained_segments: 2,
+                    backpressure: policy,
+                },
+            );
+            pipe.export_event(&make_chained_event(1, [0; 32])).unwrap();
+            let before = pipe.backend().snapshot_segments();
+            let result = pipe.export_event(&make_chained_event(2, [0; 32]));
+            assert_eq!(result.is_ok(), policy == BackpressurePolicy::DropNewest);
+            assert_eq!(pipe.backend().snapshot_segments(), before);
+            assert_eq!(pipe.backend().base_offset(), 0);
+            let stats = pipe.stats();
+            assert_eq!((stats.current_segment_id, stats.rotations), (1, 0));
+            assert_eq!((stats.records_exported, stats.dropped_backpressure), (1, 1));
+        }
+    }
+
+    #[test]
+    fn transient_io_error_rearms_background_export_for_events_and_gaps() {
+        let _guard = crate::tests::PER_CPU_TEST_LOCK.lock();
+        for gap in [false, true] {
+            let latest = crate::LATEST_FINALIZED_AUDIT_ID.load(Ordering::Acquire);
+            let mut ring = crate::AuditRing::with_capacity(8).unwrap();
+            ring.set_key(&[0x52; 32]).unwrap();
+            ring.push(make_chained_event(1, [0; 32]));
+            if gap {
+                ring.drain_into(&mut Vec::with_capacity(1)).unwrap();
+            }
+            let sink = MemorySegmentSink::new(2 * AUDIT_FRAME_SIZE);
+            sink.fail_next_write.store(true, Ordering::Relaxed);
+            let pipe = AuditSinkPipeline::new(sink, AuditRotationConfig::default());
+            let old_ring = crate::AUDIT_RING.lock().replace(ring);
+            let old_sink = GLOBAL_DURABLE_SINK.lock().replace(pipe);
+            let enabled = DURABLE_SINK_ENABLED.swap(true, Ordering::AcqRel);
+            let active = crate::AUDIT_ACTIVE.swap(true, Ordering::AcqRel);
+            let cursor = crate::NEXT_UNEXPORTED_AUDIT_ID.swap(0, Ordering::AcqRel);
+            let retries = crate::DURABLE_FLUSH_CONTEND_RETRIES.swap(0, Ordering::AcqRel);
+            let requested = crate::BACKGROUND_DRAIN_REQUESTED.swap(false, Ordering::AcqRel);
+            let deferred = crate::DURABLE_EXPORT_DEFERRED.swap(false, Ordering::AcqRel);
+
+            crate::flush_new_events_to_durable_sink();
+            let after_failure = crate::NEXT_UNEXPORTED_AUDIT_ID.load(Ordering::Acquire);
+            let scheduled = crate::has_background_drain_requested();
+            let retry_count = crate::DURABLE_FLUSH_CONTEND_RETRIES.load(Ordering::Acquire);
+            if scheduled {
+                // No producer or explicit wake after the failure.
+                crate::try_background_drain();
+            }
+            let after_retry = crate::NEXT_UNEXPORTED_AUDIT_ID.swap(cursor, Ordering::AcqRel);
+            let stats = global_durable_sink_stats().unwrap();
+            DURABLE_SINK_ENABLED.store(enabled, Ordering::Release);
+            crate::AUDIT_ACTIVE.store(active, Ordering::Release);
+            crate::LATEST_FINALIZED_AUDIT_ID.store(latest, Ordering::Release);
+            crate::DURABLE_FLUSH_CONTEND_RETRIES.store(retries, Ordering::Release);
+            crate::BACKGROUND_DRAIN_REQUESTED.store(requested, Ordering::Release);
+            crate::DURABLE_EXPORT_DEFERRED.store(deferred, Ordering::Release);
+            *GLOBAL_DURABLE_SINK.lock() = old_sink;
+            *crate::AUDIT_RING.lock() = old_ring;
+
+            assert_eq!(after_failure, 0);
+            assert!(scheduled);
+            assert_eq!(retry_count, 1);
+            assert_eq!(after_retry, 1);
+            assert_eq!(stats.records_exported, u64::from(!gap));
+            assert_eq!(stats.gap_records, u64::from(gap));
+            assert_eq!(stats.bytes_written, AUDIT_FRAME_SIZE as u64);
+        }
     }
 
     #[test]
