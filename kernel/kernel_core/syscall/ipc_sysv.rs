@@ -96,7 +96,9 @@ fn current_ipc_auth() -> Result<CallerIpcAuth, SyscallError> {
             has_cap_ipc_owner: root_ns && creds.has_cap(CAP_IPC_OWNER),
             has_cap_sys_admin: root_ns && creds.has_cap(CAP_SYS_ADMIN_IPC),
             has_cap_sys_resource: root_ns && creds.has_cap(crate::process::CAP_SYS_RESOURCE),
-            rlimit_msgqueue: proc.rlimits[crate::process::RLIMIT_MSGQUEUE].rlim_cur,
+            rlimit_msgqueue: proc
+                .effective_rlimit(crate::process::RLIMIT_MSGQUEUE)
+                .rlim_cur,
             user_ns: alloc::sync::Arc::clone(&proc.user_ns),
             lsm_ctx,
         })

@@ -150,6 +150,11 @@ pub const TCP_LOOPBACK_MSS: u16 = 16_384;
 /// Default receive window size (unscaled, for compatibility)
 pub const TCP_DEFAULT_WINDOW: u16 = 65535;
 
+/// Per-socket minimum interval (ms) between ACKs emitted for out-of-window,
+/// PAWS-failing, or unacceptable-ACK segments (matches Linux
+/// `tcp_invalid_ratelimit = 500 ms`).
+pub const TCP_OOW_ACK_RATELIMIT_MS: u64 = 500;
+
 // ============================================================================
 // SYN Cookie Constants (RFC 4987)
 // ============================================================================
@@ -1446,6 +1451,11 @@ pub struct TcpControlBlock {
     pub time_wait_start: u64,
     /// FIN_WAIT_2 start timestamp (for idle timeout)
     pub fin_wait2_start: u64,
+    /// Timestamp (ms) of the most recent ACK emitted for an out-of-window,
+    /// PAWS-failing, or unacceptable-ACK segment (`None` before the first).
+    /// Rate-limited to at most one per `TCP_OOW_ACK_RATELIMIT_MS` (500 ms) per
+    /// socket (Linux `tcp_invalid_ratelimit`) to prevent reflection and ACK loops.
+    pub last_oow_ack_ms: Option<u64>,
 
     // === R148-I3 FIX: TCP Keepalive ===
     /// Whether keepalive probes are enabled for this connection.
@@ -2174,6 +2184,7 @@ impl TcpControlBlock {
             last_activity: 0,
             time_wait_start: 0,
             fin_wait2_start: 0,
+            last_oow_ack_ms: None,
             // TCP keepalive defaults per RFC 1122 §4.2.3.6.
             // Disabled by default; applications opt in via socket option.
             keepalive_enabled: false,
@@ -2200,6 +2211,23 @@ impl TcpControlBlock {
             tlp_probes_sent: 0,
             rack_retransmits: 0,
         }
+    }
+
+    /// Check whether a per-socket OOW/PAWS/invalid-ACK reply may be emitted
+    /// at `now_ms`, advancing `last_oow_ack_ms` when admitted.
+    ///
+    /// Mirrors Linux `tcp_invalid_ratelimit` (500 ms per socket): segments
+    /// carrying new in-window data bypass this helper, while unacceptable/OOW/
+    /// PAWS-failing segments emit at most one ACK per 500 ms per socket.
+    #[inline]
+    pub fn allow_oow_ack(&mut self, now_ms: u64) -> bool {
+        if let Some(prev) = self.last_oow_ack_ms {
+            if now_ms.saturating_sub(prev) < TCP_OOW_ACK_RATELIMIT_MS {
+                return false;
+            }
+        }
+        self.last_oow_ack_ms = Some(now_ms);
+        true
     }
 
     /// Create a new TCB for an incoming connection (server)

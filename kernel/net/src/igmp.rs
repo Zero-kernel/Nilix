@@ -239,7 +239,10 @@ pub fn join_group(net_ns_id: u64, group: Ipv4Addr, ifindex: u32) -> Result<bool,
         *refcnt = refcnt.saturating_add(1);
         return Ok(false);
     }
-    let ns_count = tbl.entries.iter().filter(|(k, _)| k.0 == net_ns_id).count();
+    let ns_count = tbl
+        .entries
+        .range((net_ns_id, 0, 0)..=(net_ns_id, u32::MAX, u32::MAX))
+        .count();
     if ns_count >= MAX_MULTICAST_GROUPS_PER_NS {
         return Err(MulticastError::NoMemory);
     }
@@ -288,8 +291,9 @@ pub fn is_member(net_ns_id: u64, group: Ipv4Addr) -> bool {
     let tbl = MULTICAST_TABLE.lock();
     let found = tbl
         .entries
-        .iter()
-        .any(|(k, _)| k.0 == net_ns_id && k.1 == group_be);
+        .range((net_ns_id, group_be, 0)..=(net_ns_id, group_be, u32::MAX))
+        .next()
+        .is_some();
     found
 }
 
@@ -304,8 +308,9 @@ pub fn is_explicit_member(net_ns_id: u64, group: Ipv4Addr) -> bool {
     let tbl = MULTICAST_TABLE.lock();
     let found = tbl
         .entries
-        .iter()
-        .any(|(k, _)| k.0 == net_ns_id && k.1 == group_be);
+        .range((net_ns_id, group_be, 0)..=(net_ns_id, group_be, u32::MAX))
+        .next()
+        .is_some();
     found
 }
 
@@ -314,10 +319,10 @@ pub fn is_explicit_member(net_ns_id: u64, group: Ipv4Addr) -> bool {
 pub fn joined_groups_for_ns(net_ns_id: u64, out: &mut [Ipv4Addr]) -> usize {
     let tbl = MULTICAST_TABLE.lock();
     let mut count = 0usize;
-    for (k, _) in tbl.entries.iter() {
-        if k.0 != net_ns_id {
-            continue;
-        }
+    for (k, _) in tbl
+        .entries
+        .range((net_ns_id, 0, 0)..=(net_ns_id, u32::MAX, u32::MAX))
+    {
         let addr = Ipv4Addr(k.1.to_be_bytes());
         if addr == Ipv4Addr::ALL_HOSTS_MULTICAST {
             continue;

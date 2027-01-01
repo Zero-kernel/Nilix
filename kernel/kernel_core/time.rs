@@ -1073,10 +1073,73 @@ pub fn poll_net_rx_ingress() {
 pub const MAX_POSIX_TIMERS_PER_PROCESS: usize = 256;
 /// Global safety cap on POSIX `timer_create` timers across all processes.
 const MAX_GLOBAL_POSIX_TIMERS: usize = 4096;
+/// Global POSIX timer slots reserved exclusively for initial-`user_ns` host root.
+const POSIX_TIMER_ROOT_RESERVE: usize = 256;
+/// Per-unprivileged-host-UID POSIX timer cap (1/4 share, further bounded by `RLIMIT_SIGPENDING`).
+const MAX_POSIX_TIMERS_PER_UID: usize = MAX_GLOBAL_POSIX_TIMERS / 4;
 /// Global safety cap on `ITIMER_REAL` entries to prevent unbounded kernel heap growth.
 const MAX_GLOBAL_ITIMERS: usize = 4096;
+/// Global `ITIMER_REAL` slots reserved exclusively for initial-`user_ns` host root.
+const ITIMER_ROOT_RESERVE: usize = 256;
+/// Per-unprivileged-host-UID `ITIMER_REAL` cap (1/4 share).
+const MAX_ITIMERS_PER_UID: usize = MAX_GLOBAL_ITIMERS / 4;
 /// Maximum expired timers dispatched per single deferred-drain pass (stack-allocated).
 const TIMER_DRAIN_BATCH: usize = 16;
+/// Sentinel `heap_idx` for a disarmed timer not present in an expiry min-heap.
+const HEAP_IDX_NONE: usize = usize::MAX;
+
+/// Shared S7 per-UID / global ledgers for POSIX timers and `ITIMER_REAL` (#450 `kc-syscall-core-6`).
+static POSIX_TIMER_LEDGER: mm::ResourceLedger =
+    mm::ResourceLedger::new(mm::ResourceClass::PosixTimer, mm::HeapClass::CoreProcess);
+static REAL_ITIMER_LEDGER: mm::ResourceLedger =
+    mm::ResourceLedger::new(mm::ResourceClass::RealItimer, mm::HeapClass::CoreProcess);
+
+const REAL_ITIMER_QUOTA_POLICY: mm::QuotaPolicy = mm::QuotaPolicy::global_with_root_reserve(
+    MAX_GLOBAL_ITIMERS as u64,
+    ITIMER_ROOT_RESERVE as u64,
+    MAX_ITIMERS_PER_UID as u64,
+);
+
+#[inline]
+fn posix_timer_quota_policy(rlimit_sigpending: u64) -> mm::QuotaPolicy {
+    let per_uid_cap = rlimit_sigpending.min(MAX_POSIX_TIMERS_PER_UID as u64);
+    mm::QuotaPolicy::global_with_root_reserve(
+        MAX_GLOBAL_POSIX_TIMERS as u64,
+        POSIX_TIMER_ROOT_RESERVE as u64,
+        per_uid_cap,
+    )
+}
+
+#[inline]
+fn map_posix_timer_ledger_err(err: mm::LedgerError) -> crate::syscall::SyscallError {
+    match err {
+        mm::LedgerError::OutOfMemory => crate::syscall::SyscallError::ENOMEM,
+        _ => crate::syscall::SyscallError::EAGAIN,
+    }
+}
+
+#[inline]
+fn map_itimer_ledger_err(_err: mm::LedgerError) -> crate::syscall::SyscallError {
+    crate::syscall::SyscallError::ENOMEM
+}
+
+/// Resolve the S7 charging principal (real host UID) and soft `RLIMIT_SIGPENDING`
+/// for `tgid` strictly BEFORE acquiring `TIMER_REGISTRY`.
+fn resolve_timer_owner_and_rlimit(tgid: crate::process::ProcessId) -> (mm::ResourcePrincipal, u64) {
+    if let Some(proc_arc) = crate::process::get_process(tgid) {
+        let principal = crate::resource_owner::resolve_real_host_principal(&proc_arc);
+        let rlim_sigpending = proc_arc
+            .lock()
+            .effective_rlimit(crate::process::RLIMIT_SIGPENDING)
+            .rlim_cur;
+        (principal, rlim_sigpending)
+    } else {
+        (
+            crate::resource_owner::current_real_host_principal(),
+            MAX_POSIX_TIMERS_PER_UID as u64,
+        )
+    }
+}
 
 /// How a POSIX timer notifies its owning process/thread on expiry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1105,7 +1168,23 @@ pub enum TimerClock {
     Boottime,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ExpiryHeapNode {
+    expiry_ns: u64,
+    /// Monotonic arm/re-arm sequence for FIFO tie-breaking on equal deadlines.
+    seq: u64,
+    /// Index of the owning entry inside `TimerRegistry::itimers` or `posix`.
+    entry_idx: usize,
+}
+
+impl ExpiryHeapNode {
+    #[inline]
+    const fn comes_before(self, other: Self) -> bool {
+        self.expiry_ns < other.expiry_ns
+            || (self.expiry_ns == other.expiry_ns && self.seq < other.seq)
+    }
+}
+
 struct RealITimerEntry {
     tgid: crate::process::ProcessId,
     group_id: u64,
@@ -1113,9 +1192,12 @@ struct RealITimerEntry {
     expiry_ns: Option<u64>,
     /// Periodic reload interval in ns (`0` for one-shot).
     interval_ns: u64,
+    /// Index in `TimerRegistry::real_heap` (`HEAP_IDX_NONE` when disarmed).
+    heap_idx: usize,
+    /// S7 per-UID / global `ITIMER_REAL` quota reservation (`None` in standalone unit fixtures).
+    _quota: Option<mm::LedgerGuard<'static>>,
 }
 
-#[derive(Debug, Clone, Copy)]
 struct PosixTimerEntry {
     tgid: crate::process::ProcessId,
     group_id: u64,
@@ -1136,6 +1218,10 @@ struct PosixTimerEntry {
     /// Monotonic generation bumped on every `timer_settime` so a stale
     /// `QueueFull` callback never corrupts a rearmed timer's overrun count.
     rearm_gen: u32,
+    /// Index in `TimerRegistry::posix_heap` (`HEAP_IDX_NONE` when disarmed).
+    heap_idx: usize,
+    /// S7 per-UID / global POSIX timer quota reservation (`None` in standalone unit fixtures).
+    _quota: Option<mm::LedgerGuard<'static>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1162,9 +1248,16 @@ enum TimerFireEvent {
 struct TimerRegistry {
     itimers: mm::AdmittedVec<RealITimerEntry>,
     posix: mm::AdmittedVec<PosixTimerEntry>,
+    /// O(log N) lookup from `tgid` to index in `itimers`.
+    real_by_tgid: mm::AdmittedMap<crate::process::ProcessId, usize>,
+    /// O(log N) lookup from `(tgid, timer_id)` to index in `posix`.
+    posix_by_key: mm::AdmittedMap<(crate::process::ProcessId, i32), usize>,
+    /// Indexed binary min-heap of armed `ITIMER_REAL` deadlines (O(1) peek, O(log N) update).
+    real_heap: mm::AdmittedVec<ExpiryHeapNode>,
+    /// Indexed binary min-heap of armed POSIX timer deadlines (O(1) peek, O(log N) update).
+    posix_heap: mm::AdmittedVec<ExpiryHeapNode>,
     next_timer_id: i32,
-    next_real: usize,
-    next_posix: usize,
+    next_heap_seq: u64,
 }
 
 impl TimerRegistry {
@@ -1172,58 +1265,410 @@ impl TimerRegistry {
         Self {
             itimers: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
             posix: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+            real_by_tgid: mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
+            posix_by_key: mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
+            real_heap: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+            posix_heap: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
             next_timer_id: 1,
-            next_real: 0,
-            next_posix: 0,
+            next_heap_seq: 1,
         }
     }
 
-    // Wrap at the end of a batch or deletion, before a subsequent append
-    // can put a new timer in front of the waiting head.
-    fn wrap_cursors(&mut self) {
-        if self.next_real >= self.itimers.len() {
-            self.next_real = 0;
+    #[inline]
+    fn alloc_heap_seq(&mut self) -> u64 {
+        let seq = self.next_heap_seq;
+        self.next_heap_seq = self.next_heap_seq.wrapping_add(1).max(1);
+        seq
+    }
+
+    fn real_heap_swap(&mut self, a: usize, b: usize) {
+        if a == b {
+            return;
         }
-        if self.next_posix >= self.posix.len() {
-            self.next_posix = 0;
+        let heap = self.real_heap.as_mut_slice();
+        heap.swap(a, b);
+        let idx_a = heap[a].entry_idx;
+        let idx_b = heap[b].entry_idx;
+        self.itimers.as_mut_slice()[idx_a].heap_idx = a;
+        self.itimers.as_mut_slice()[idx_b].heap_idx = b;
+    }
+
+    fn real_heap_sift_up(&mut self, mut pos: usize) {
+        while pos > 0 {
+            let parent = (pos - 1) / 2;
+            let heap = self.real_heap.as_slice();
+            if heap[pos].comes_before(heap[parent]) {
+                self.real_heap_swap(pos, parent);
+                pos = parent;
+            } else {
+                break;
+            }
         }
+    }
+
+    fn real_heap_sift_down(&mut self, mut pos: usize) {
+        let len = self.real_heap.len();
+        loop {
+            let left = pos * 2 + 1;
+            if left >= len {
+                break;
+            }
+            let right = left + 1;
+            let heap = self.real_heap.as_slice();
+            let smallest = if right < len && heap[right].comes_before(heap[left]) {
+                right
+            } else {
+                left
+            };
+            if heap[smallest].comes_before(heap[pos]) {
+                self.real_heap_swap(pos, smallest);
+                pos = smallest;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn real_heap_remove_at(&mut self, hpos: usize) {
+        let last = self.real_heap.len() - 1;
+        let removed_entry = self.real_heap.as_slice()[hpos].entry_idx;
+        self.itimers.as_mut_slice()[removed_entry].heap_idx = HEAP_IDX_NONE;
+        if hpos == last {
+            let _ = self.real_heap.pop();
+            return;
+        }
+        self.real_heap.as_mut_slice().swap(hpos, last);
+        let _ = self.real_heap.pop();
+        let moved_entry = self.real_heap.as_slice()[hpos].entry_idx;
+        self.itimers.as_mut_slice()[moved_entry].heap_idx = hpos;
+        if hpos > 0 {
+            let parent = (hpos - 1) / 2;
+            let heap = self.real_heap.as_slice();
+            if heap[hpos].comes_before(heap[parent]) {
+                self.real_heap_sift_up(hpos);
+                return;
+            }
+        }
+        self.real_heap_sift_down(hpos);
+    }
+
+    fn real_set_expiry(
+        &mut self,
+        entry_idx: usize,
+        new_expiry: Option<u64>,
+    ) -> Result<(), crate::syscall::SyscallError> {
+        let cur_hpos = self.itimers.as_slice()[entry_idx].heap_idx;
+        match (cur_hpos != HEAP_IDX_NONE, new_expiry) {
+            (false, None) => {
+                self.itimers.as_mut_slice()[entry_idx].expiry_ns = None;
+            }
+            (true, None) => {
+                self.itimers.as_mut_slice()[entry_idx].expiry_ns = None;
+                self.real_heap_remove_at(cur_hpos);
+            }
+            (true, Some(exp)) => {
+                let seq = self.alloc_heap_seq();
+                self.itimers.as_mut_slice()[entry_idx].expiry_ns = Some(exp);
+                let old_node = self.real_heap.as_slice()[cur_hpos];
+                let new_node = ExpiryHeapNode {
+                    expiry_ns: exp,
+                    seq,
+                    entry_idx,
+                };
+                self.real_heap.as_mut_slice()[cur_hpos] = new_node;
+                if new_node.comes_before(old_node) {
+                    self.real_heap_sift_up(cur_hpos);
+                } else {
+                    self.real_heap_sift_down(cur_hpos);
+                }
+            }
+            (false, Some(exp)) => {
+                self.real_heap
+                    .try_reserve(1)
+                    .map_err(|_| crate::syscall::SyscallError::ENOMEM)?;
+                let seq = self.alloc_heap_seq();
+                let hpos = self.real_heap.len();
+                let _ = self.real_heap.push_reserved(ExpiryHeapNode {
+                    expiry_ns: exp,
+                    seq,
+                    entry_idx,
+                });
+                let e = &mut self.itimers.as_mut_slice()[entry_idx];
+                e.expiry_ns = Some(exp);
+                e.heap_idx = hpos;
+                self.real_heap_sift_up(hpos);
+            }
+        }
+        Ok(())
+    }
+
+    fn posix_heap_swap(&mut self, a: usize, b: usize) {
+        if a == b {
+            return;
+        }
+        let heap = self.posix_heap.as_mut_slice();
+        heap.swap(a, b);
+        let idx_a = heap[a].entry_idx;
+        let idx_b = heap[b].entry_idx;
+        self.posix.as_mut_slice()[idx_a].heap_idx = a;
+        self.posix.as_mut_slice()[idx_b].heap_idx = b;
+    }
+
+    fn posix_heap_sift_up(&mut self, mut pos: usize) {
+        while pos > 0 {
+            let parent = (pos - 1) / 2;
+            let heap = self.posix_heap.as_slice();
+            if heap[pos].comes_before(heap[parent]) {
+                self.posix_heap_swap(pos, parent);
+                pos = parent;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn posix_heap_sift_down(&mut self, mut pos: usize) {
+        let len = self.posix_heap.len();
+        loop {
+            let left = pos * 2 + 1;
+            if left >= len {
+                break;
+            }
+            let right = left + 1;
+            let heap = self.posix_heap.as_slice();
+            let smallest = if right < len && heap[right].comes_before(heap[left]) {
+                right
+            } else {
+                left
+            };
+            if heap[smallest].comes_before(heap[pos]) {
+                self.posix_heap_swap(pos, smallest);
+                pos = smallest;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn posix_heap_remove_at(&mut self, hpos: usize) {
+        let last = self.posix_heap.len() - 1;
+        let removed_entry = self.posix_heap.as_slice()[hpos].entry_idx;
+        self.posix.as_mut_slice()[removed_entry].heap_idx = HEAP_IDX_NONE;
+        if hpos == last {
+            let _ = self.posix_heap.pop();
+            return;
+        }
+        self.posix_heap.as_mut_slice().swap(hpos, last);
+        let _ = self.posix_heap.pop();
+        let moved_entry = self.posix_heap.as_slice()[hpos].entry_idx;
+        self.posix.as_mut_slice()[moved_entry].heap_idx = hpos;
+        if hpos > 0 {
+            let parent = (hpos - 1) / 2;
+            let heap = self.posix_heap.as_slice();
+            if heap[hpos].comes_before(heap[parent]) {
+                self.posix_heap_sift_up(hpos);
+                return;
+            }
+        }
+        self.posix_heap_sift_down(hpos);
+    }
+
+    fn posix_set_expiry(
+        &mut self,
+        entry_idx: usize,
+        new_expiry: Option<u64>,
+    ) -> Result<(), crate::syscall::SyscallError> {
+        let cur_hpos = self.posix.as_slice()[entry_idx].heap_idx;
+        match (cur_hpos != HEAP_IDX_NONE, new_expiry) {
+            (false, None) => {
+                self.posix.as_mut_slice()[entry_idx].expiry_ns = None;
+            }
+            (true, None) => {
+                self.posix.as_mut_slice()[entry_idx].expiry_ns = None;
+                self.posix_heap_remove_at(cur_hpos);
+            }
+            (true, Some(exp)) => {
+                let seq = self.alloc_heap_seq();
+                self.posix.as_mut_slice()[entry_idx].expiry_ns = Some(exp);
+                let old_node = self.posix_heap.as_slice()[cur_hpos];
+                let new_node = ExpiryHeapNode {
+                    expiry_ns: exp,
+                    seq,
+                    entry_idx,
+                };
+                self.posix_heap.as_mut_slice()[cur_hpos] = new_node;
+                if new_node.comes_before(old_node) {
+                    self.posix_heap_sift_up(cur_hpos);
+                } else {
+                    self.posix_heap_sift_down(cur_hpos);
+                }
+            }
+            (false, Some(exp)) => {
+                self.posix_heap
+                    .try_reserve(1)
+                    .map_err(|_| crate::syscall::SyscallError::ENOMEM)?;
+                let seq = self.alloc_heap_seq();
+                let hpos = self.posix_heap.len();
+                let _ = self.posix_heap.push_reserved(ExpiryHeapNode {
+                    expiry_ns: exp,
+                    seq,
+                    entry_idx,
+                });
+                let e = &mut self.posix.as_mut_slice()[entry_idx];
+                e.expiry_ns = Some(exp);
+                e.heap_idx = hpos;
+                self.posix_heap_sift_up(hpos);
+            }
+        }
+        Ok(())
+    }
+
+    fn insert_real_entry(
+        &mut self,
+        mut entry: RealITimerEntry,
+    ) -> Result<usize, crate::syscall::SyscallError> {
+        let initial_exp = entry.expiry_ns;
+        entry.expiry_ns = None;
+        entry.heap_idx = HEAP_IDX_NONE;
+        self.itimers
+            .try_reserve(1)
+            .map_err(|_| crate::syscall::SyscallError::ENOMEM)?;
+        self.real_by_tgid
+            .ensure_capacity_for(1)
+            .map_err(|_| crate::syscall::SyscallError::ENOMEM)?;
+        if initial_exp.is_some() {
+            self.real_heap
+                .try_reserve(1)
+                .map_err(|_| crate::syscall::SyscallError::ENOMEM)?;
+        }
+        let idx = self.itimers.len();
+        let tgid = entry.tgid;
+        let _ = self.itimers.push_reserved(entry);
+        let _ = self.real_by_tgid.try_insert(tgid, idx);
+        if let Some(exp) = initial_exp {
+            let _ = self.real_set_expiry(idx, Some(exp));
+        }
+        Ok(idx)
+    }
+
+    fn insert_posix_entry(
+        &mut self,
+        mut entry: PosixTimerEntry,
+    ) -> Result<usize, crate::syscall::SyscallError> {
+        let initial_exp = entry.expiry_ns;
+        entry.expiry_ns = None;
+        entry.heap_idx = HEAP_IDX_NONE;
+        self.posix
+            .try_reserve(1)
+            .map_err(|_| crate::syscall::SyscallError::ENOMEM)?;
+        self.posix_by_key
+            .ensure_capacity_for(1)
+            .map_err(|_| crate::syscall::SyscallError::ENOMEM)?;
+        if initial_exp.is_some() {
+            self.posix_heap
+                .try_reserve(1)
+                .map_err(|_| crate::syscall::SyscallError::ENOMEM)?;
+        }
+        let idx = self.posix.len();
+        let key = (entry.tgid, entry.timer_id);
+        let _ = self.posix.push_reserved(entry);
+        let _ = self.posix_by_key.try_insert(key, idx);
+        if let Some(exp) = initial_exp {
+            let _ = self.posix_set_expiry(idx, Some(exp));
+        }
+        Ok(idx)
     }
 
     fn remove_real(&mut self, index: usize) {
-        let _ = self.itimers.remove(index);
-        if index < self.next_real {
-            self.next_real -= 1;
+        let hpos = self.itimers.as_slice()[index].heap_idx;
+        if hpos != HEAP_IDX_NONE {
+            self.real_heap_remove_at(hpos);
         }
-        self.wrap_cursors();
+        let removed_tgid = self.itimers.as_slice()[index].tgid;
+        let _ = self.real_by_tgid.remove(&removed_tgid);
+        let last = self.itimers.len() - 1;
+        if index != last {
+            self.itimers.as_mut_slice().swap(index, last);
+            let moved_tgid = self.itimers.as_slice()[index].tgid;
+            let moved_hpos = self.itimers.as_slice()[index].heap_idx;
+            if let Some(slot) = self.real_by_tgid.get_mut(&moved_tgid) {
+                *slot = index;
+            }
+            if moved_hpos != HEAP_IDX_NONE {
+                self.real_heap.as_mut_slice()[moved_hpos].entry_idx = index;
+            }
+        }
+        let _ = self.itimers.pop();
+    }
+
+    fn remove_posix_at(&mut self, index: usize) {
+        let hpos = self.posix.as_slice()[index].heap_idx;
+        if hpos != HEAP_IDX_NONE {
+            self.posix_heap_remove_at(hpos);
+        }
+        let removed_key = (
+            self.posix.as_slice()[index].tgid,
+            self.posix.as_slice()[index].timer_id,
+        );
+        let _ = self.posix_by_key.remove(&removed_key);
+        let last = self.posix.len() - 1;
+        if index != last {
+            self.posix.as_mut_slice().swap(index, last);
+            let moved_key = (
+                self.posix.as_slice()[index].tgid,
+                self.posix.as_slice()[index].timer_id,
+            );
+            let moved_hpos = self.posix.as_slice()[index].heap_idx;
+            if let Some(slot) = self.posix_by_key.get_mut(&moved_key) {
+                *slot = index;
+            }
+            if moved_hpos != HEAP_IDX_NONE {
+                self.posix_heap.as_mut_slice()[moved_hpos].entry_idx = index;
+            }
+        }
+        let _ = self.posix.pop();
     }
 
     fn remove_posix_group(&mut self, tgid: crate::process::ProcessId) {
-        let before = self.posix.as_slice()[..self.next_posix]
-            .iter()
-            .filter(|t| t.tgid == tgid)
-            .count();
-        self.posix.retain(|t| t.tgid != tgid);
-        self.next_posix -= before;
-        self.wrap_cursors();
+        // Bounded per-process count (`<= MAX_POSIX_TIMERS_PER_PROCESS = 256`):
+        // drain matching keys via O(log N + K) ordered range lookup instead of
+        // scanning all global POSIX timers.
+        let mut batch_ids = [0i32; 32];
+        loop {
+            let mut n = 0usize;
+            for (&(_, timer_id), _) in self.posix_by_key.range((tgid, i32::MIN)..=(tgid, i32::MAX))
+            {
+                batch_ids[n] = timer_id;
+                n += 1;
+                if n == batch_ids.len() {
+                    break;
+                }
+            }
+            if n == 0 {
+                break;
+            }
+            for &timer_id in &batch_ids[..n] {
+                if let Some(&idx) = self.posix_by_key.get(&(tgid, timer_id)) {
+                    self.remove_posix_at(idx);
+                }
+            }
+        }
     }
 
+    /// O(1) earliest deadline across both expiry min-heaps (#450 `kc-syscall-core-6`).
+    #[inline]
     fn recompute_next_expiry(&self) -> u64 {
-        let mut min_ns = u64::MAX;
-        for t in self.itimers.iter() {
-            if let Some(exp) = t.expiry_ns {
-                if exp < min_ns {
-                    min_ns = exp;
-                }
-            }
-        }
-        for t in self.posix.iter() {
-            if let Some(exp) = t.expiry_ns {
-                if exp < min_ns {
-                    min_ns = exp;
-                }
-            }
-        }
-        min_ns
+        let min_real = self
+            .real_heap
+            .as_slice()
+            .first()
+            .map_or(u64::MAX, |n| n.expiry_ns);
+        let min_posix = self
+            .posix_heap
+            .as_slice()
+            .first()
+            .map_or(u64::MAX, |n| n.expiry_ns);
+        min_real.min(min_posix)
     }
 
     fn publish_next_expiry(&self) {
@@ -1282,8 +1727,11 @@ pub(crate) fn get_real_itimer(tgid: crate::process::ProcessId) -> (u64, u64) {
     }
     let now = monotonic_ns();
     let reg = TIMER_REGISTRY.lock();
-    match reg.itimers.iter().find(|e| e.tgid == tgid) {
-        Some(e) => remaining_pair(e.expiry_ns, e.interval_ns, now),
+    match reg.real_by_tgid.get(&tgid).copied() {
+        Some(idx) => {
+            let e = &reg.itimers.as_slice()[idx];
+            remaining_pair(e.expiry_ns, e.interval_ns, now)
+        }
         None => (0, 0),
     }
 }
@@ -1311,12 +1759,15 @@ pub(crate) fn set_real_itimer_with_group(
         return Ok((0, 0));
     }
     let now = monotonic_ns();
-    // Only resolve thread-group identity when arming (`value_ns != 0`), and
-    // never acquire `MmLock` (ITIMER_REAL survives execve and pins group_id only).
-    let group_id = if value_ns == 0 {
-        0
+    // Resolve thread-group identity and S7 charging principal BEFORE acquiring
+    // `TIMER_REGISTRY` (never acquire PCB or credential locks under `TIMER_REGISTRY`).
+    let (group_id, owner_principal) = if value_ns == 0 {
+        (0, None)
     } else {
-        group_id_opt.unwrap_or_else(|| crate::process::process_group_id(tgid).unwrap_or(0))
+        let gid =
+            group_id_opt.unwrap_or_else(|| crate::process::process_group_id(tgid).unwrap_or(0));
+        let (principal, _) = resolve_timer_owner_and_rlimit(tgid);
+        (gid, Some(principal))
     };
     let new_expiry = if value_ns == 0 {
         None
@@ -1324,7 +1775,7 @@ pub(crate) fn set_real_itimer_with_group(
         Some(now.saturating_add(value_ns))
     };
     let mut reg = TIMER_REGISTRY.lock();
-    let prev = if let Some(pos) = reg.itimers.iter().position(|e| e.tgid == tgid) {
+    let prev = if let Some(pos) = reg.real_by_tgid.get(&tgid).copied() {
         let old = remaining_pair(
             reg.itimers.as_slice()[pos].expiry_ns,
             reg.itimers.as_slice()[pos].interval_ns,
@@ -1333,10 +1784,12 @@ pub(crate) fn set_real_itimer_with_group(
         if new_expiry.is_none() {
             reg.remove_real(pos);
         } else {
-            let entry = &mut reg.itimers.as_mut_slice()[pos];
-            entry.group_id = group_id;
-            entry.expiry_ns = new_expiry;
-            entry.interval_ns = interval_ns;
+            {
+                let entry = &mut reg.itimers.as_mut_slice()[pos];
+                entry.group_id = group_id;
+                entry.interval_ns = interval_ns;
+            }
+            reg.real_set_expiry(pos, new_expiry)?;
         }
         old
     } else {
@@ -1344,15 +1797,19 @@ pub(crate) fn set_real_itimer_with_group(
             if reg.itimers.len() >= MAX_GLOBAL_ITIMERS {
                 return Err(crate::syscall::SyscallError::ENOMEM);
             }
-            reg.itimers
-                .try_reserve(1)
-                .map_err(|_| crate::syscall::SyscallError::ENOMEM)?;
-            let _ = reg.itimers.push_reserved(RealITimerEntry {
+            let principal =
+                owner_principal.unwrap_or_else(crate::resource_owner::current_real_host_principal);
+            let quota = REAL_ITIMER_LEDGER
+                .try_reserve(principal, 1, REAL_ITIMER_QUOTA_POLICY)
+                .map_err(map_itimer_ledger_err)?;
+            reg.insert_real_entry(RealITimerEntry {
                 tgid,
                 group_id,
                 expiry_ns: Some(exp),
                 interval_ns,
-            });
+                heap_idx: HEAP_IDX_NONE,
+                _quota: Some(quota),
+            })?;
         }
         (0, 0)
     };
@@ -1382,18 +1839,25 @@ pub(crate) fn create_posix_timer_with_identity(
     clock: TimerClock,
     notify_opt: Option<PosixTimerNotify>,
 ) -> Result<i32, crate::syscall::SyscallError> {
+    // Snapshot owner principal and `RLIMIT_SIGPENDING` strictly BEFORE `TIMER_REGISTRY`.
+    let (principal, rlim_sigpending) = resolve_timer_owner_and_rlimit(tgid);
+    let policy = posix_timer_quota_policy(rlim_sigpending);
+
     let mut reg = TIMER_REGISTRY.lock();
-    let owned = reg.posix.iter().filter(|e| e.tgid == tgid).count();
+    let owned = reg
+        .posix_by_key
+        .range((tgid, i32::MIN)..=(tgid, i32::MAX))
+        .count();
     if owned >= MAX_POSIX_TIMERS_PER_PROCESS || reg.posix.len() >= MAX_GLOBAL_POSIX_TIMERS {
         return Err(crate::syscall::SyscallError::EAGAIN);
     }
-    reg.posix
-        .try_reserve(1)
-        .map_err(|_| crate::syscall::SyscallError::ENOMEM)?;
+    let quota = POSIX_TIMER_LEDGER
+        .try_reserve(principal, 1, policy)
+        .map_err(map_posix_timer_ledger_err)?;
 
     // Allocate a unique positive timer_id not currently held by `tgid`.
     let mut id = reg.next_timer_id.max(1);
-    while reg.posix.iter().any(|e| e.tgid == tgid && e.timer_id == id) {
+    while reg.posix_by_key.contains_key(&(tgid, id)) {
         id = id.checked_add(1).unwrap_or(1);
     }
     reg.next_timer_id = id.checked_add(1).unwrap_or(1);
@@ -1402,7 +1866,7 @@ pub(crate) fn create_posix_timer_with_identity(
         sig: crate::signal::Signal::SIGALRM,
         sival: id as u64,
     });
-    let _ = reg.posix.push_reserved(PosixTimerEntry {
+    reg.insert_posix_entry(PosixTimerEntry {
         tgid,
         group_id,
         mm_exec_gen,
@@ -1414,7 +1878,9 @@ pub(crate) fn create_posix_timer_with_identity(
         overrun: 0,
         pending_overrun: 0,
         rearm_gen: 0,
-    });
+        heap_idx: HEAP_IDX_NONE,
+        _quota: Some(quota),
+    })?;
     ACTIVE_TIMERS.store(reg.itimers.len() + reg.posix.len(), Ordering::Release);
     Ok(id)
 }
@@ -1437,22 +1903,26 @@ pub(crate) fn settime_posix_timer(
         None
     };
     let mut reg = TIMER_REGISTRY.lock();
-    let entry = reg
-        .posix
-        .iter_mut()
-        .find(|e| e.tgid == tgid && e.timer_id == timer_id)
+    let idx = reg
+        .posix_by_key
+        .get(&(tgid, timer_id))
+        .copied()
         .ok_or(crate::syscall::SyscallError::EINVAL)?;
-    let prev = remaining_pair(entry.expiry_ns, entry.interval_ns, now);
+    let (prev, clock) = {
+        let entry = &reg.posix.as_slice()[idx];
+        (
+            remaining_pair(entry.expiry_ns, entry.interval_ns, now),
+            entry.clock,
+        )
+    };
     // Check `value_ns == 0` (disarm) BEFORE unapplying the TimeNamespace offset
     // so a non-zero past absolute deadline in a positive-offset TimeNamespace
     // arms `Some(0)` for immediate expiry rather than silently disarming.
-    entry.expiry_ns = if value_ns == 0 {
+    let new_expiry = if value_ns == 0 {
         None
     } else if abstime {
-        match entry.clock {
-            TimerClock::Realtime => {
-                compute_timer_deadline_ns(value_ns, true, entry.clock, now, offset)
-            }
+        match clock {
+            TimerClock::Realtime => compute_timer_deadline_ns(value_ns, true, clock, now, offset),
             TimerClock::Monotonic => Some(
                 caller_time_ns
                     .as_ref()
@@ -1465,16 +1935,20 @@ pub(crate) fn settime_posix_timer(
             ),
         }
     } else {
-        compute_timer_deadline_ns(value_ns, false, entry.clock, now, offset)
+        compute_timer_deadline_ns(value_ns, false, clock, now, offset)
     };
-    entry.interval_ns = if entry.expiry_ns.is_some() {
-        interval_ns
-    } else {
-        0
-    };
-    entry.overrun = 0;
-    entry.pending_overrun = 0;
-    entry.rearm_gen = entry.rearm_gen.wrapping_add(1);
+    reg.posix_set_expiry(idx, new_expiry)?;
+    {
+        let entry = &mut reg.posix.as_mut_slice()[idx];
+        entry.interval_ns = if entry.expiry_ns.is_some() {
+            interval_ns
+        } else {
+            0
+        };
+        entry.overrun = 0;
+        entry.pending_overrun = 0;
+        entry.rearm_gen = entry.rearm_gen.wrapping_add(1);
+    }
     reg.publish_next_expiry();
     Ok(prev)
 }
@@ -1486,11 +1960,12 @@ pub(crate) fn gettime_posix_timer(
 ) -> Result<(u64, u64), crate::syscall::SyscallError> {
     let (expiry_ns, interval_ns) = {
         let reg = TIMER_REGISTRY.lock();
-        let entry = reg
-            .posix
-            .iter()
-            .find(|e| e.tgid == tgid && e.timer_id == timer_id)
+        let idx = reg
+            .posix_by_key
+            .get(&(tgid, timer_id))
+            .copied()
             .ok_or(crate::syscall::SyscallError::EINVAL)?;
+        let entry = &reg.posix.as_slice()[idx];
         (entry.expiry_ns, entry.interval_ns)
     };
     if expiry_ns.is_none() {
@@ -1506,12 +1981,12 @@ pub(crate) fn getoverrun_posix_timer(
     timer_id: i32,
 ) -> Result<i32, crate::syscall::SyscallError> {
     let reg = TIMER_REGISTRY.lock();
-    let entry = reg
-        .posix
-        .iter()
-        .find(|e| e.tgid == tgid && e.timer_id == timer_id)
+    let idx = reg
+        .posix_by_key
+        .get(&(tgid, timer_id))
+        .copied()
         .ok_or(crate::syscall::SyscallError::EINVAL)?;
-    Ok(entry.overrun)
+    Ok(reg.posix.as_slice()[idx].overrun)
 }
 
 /// Delete a POSIX timer owned by `tgid`.
@@ -1521,15 +1996,11 @@ pub(crate) fn delete_posix_timer(
 ) -> Result<(), crate::syscall::SyscallError> {
     let mut reg = TIMER_REGISTRY.lock();
     let pos = reg
-        .posix
-        .iter()
-        .position(|e| e.tgid == tgid && e.timer_id == timer_id)
+        .posix_by_key
+        .get(&(tgid, timer_id))
+        .copied()
         .ok_or(crate::syscall::SyscallError::EINVAL)?;
-    let _ = reg.posix.remove(pos);
-    if pos < reg.next_posix {
-        reg.next_posix -= 1;
-    }
-    reg.wrap_cursors();
+    reg.remove_posix_at(pos);
     reg.publish_next_expiry();
     Ok(())
 }
@@ -1579,7 +2050,7 @@ pub(crate) fn cleanup_all_timers_for_process(tgid: crate::process::ProcessId) {
     let mut reg = TIMER_REGISTRY.lock();
     let before_i = reg.itimers.len();
     let before_p = reg.posix.len();
-    if let Some(pos) = reg.itimers.iter().position(|e| e.tgid == tgid) {
+    if let Some(pos) = reg.real_by_tgid.get(&tgid).copied() {
         reg.remove_real(pos);
     }
     reg.remove_posix_group(tgid);
@@ -1613,95 +2084,103 @@ pub(crate) fn notify_cpu_itimer_deferred() {
     crate::scheduler_hook::notify_deferred_work(crate::scheduler_hook::DEFERRED_BIT_PROCESS_TIMERS);
 }
 
-// #450: alternate the two queues and resume after the last examined
-// entry. Each pass examines each timer at most once, even if all timers
-// are periodic. A queue without due signals donates its entire balance.
+// #450 (`kc-syscall-core-1` + `kc-syscall-core-6`): pop earliest expired
+// entries from both O(log N) expiry min-heaps in alternating order. Re-armed
+// periodic timers advance strictly past `now` with a fresh FIFO tie-break
+// sequence, so older expired timers always drain first and neither queue can
+// starve the other. Non-expired future timers are never scanned.
 fn collect_due_timers(
     reg: &mut TimerRegistry,
     now: u64,
     batch: &mut [Option<TimerFireEvent>; TIMER_DRAIN_BATCH],
 ) -> usize {
-    let mut count = 0;
-    let mut real_left = reg.itimers.len();
-    let mut posix_left = reg.posix.len();
-    while count < batch.len() && (real_left != 0 || posix_left != 0) {
-        while real_left != 0 {
-            real_left -= 1;
-            if reg.next_real == reg.itimers.len() {
-                reg.next_real = 0;
+    let mut count = 0usize;
+    // Safety cap against `now == u64::MAX` saturating re-arm or `SIGEV_NONE` bursts.
+    let mut steps_left = reg
+        .real_heap
+        .len()
+        .saturating_add(reg.posix_heap.len())
+        .max(1);
+    while count < batch.len() && steps_left != 0 {
+        let mut progressed = false;
+
+        if let Some(&top) = reg.real_heap.as_slice().first() {
+            if top.expiry_ns <= now {
+                steps_left -= 1;
+                progressed = true;
+                let idx = top.entry_idx;
+                let (tgid, group_id, interval_ns) = {
+                    let e = &reg.itimers.as_slice()[idx];
+                    (e.tgid, e.group_id, e.interval_ns)
+                };
+                let (next_exp, _overrun) = advance_expired_timer(top.expiry_ns, interval_ns, now);
+                batch[count] = Some(TimerFireEvent::Process {
+                    tgid,
+                    group_id,
+                    // POSIX: ITIMER_REAL survives execve(2), so pin thread-group
+                    // identity (blocks PID reuse) without pinning mm_exec_gen.
+                    mm_exec_gen: None,
+                    rearm_gen: 0,
+                    sig: crate::signal::Signal::SIGALRM,
+                    info: crate::signal::SigInfo::from_sender(
+                        crate::signal::Signal::SIGALRM,
+                        crate::signal::SI_KERNEL,
+                        0,
+                        0,
+                    ),
+                });
+                count += 1;
+                if let Some(next) = next_exp {
+                    let _ = reg.real_set_expiry(idx, Some(next));
+                } else {
+                    reg.remove_real(idx);
+                }
             }
-            let idx = reg.next_real;
-            let Some(exp) = reg.itimers.as_slice()[idx].expiry_ns else {
-                reg.remove_real(idx);
-                continue;
-            };
-            if now < exp {
-                reg.next_real += 1;
-                continue;
-            }
-            let tgid = reg.itimers.as_slice()[idx].tgid;
-            let group_id = reg.itimers.as_slice()[idx].group_id;
-            let interval_ns = reg.itimers.as_slice()[idx].interval_ns;
-            let (next_exp, _overrun) = advance_expired_timer(exp, interval_ns, now);
-            batch[count] = Some(TimerFireEvent::Process {
-                tgid,
-                group_id,
-                // POSIX: ITIMER_REAL survives execve(2), so pin thread-group
-                // identity (blocks PID reuse) without pinning mm_exec_gen.
-                mm_exec_gen: None,
-                rearm_gen: 0,
-                sig: crate::signal::Signal::SIGALRM,
-                info: crate::signal::SigInfo::from_sender(
-                    crate::signal::Signal::SIGALRM,
-                    crate::signal::SI_KERNEL,
-                    0,
-                    0,
-                ),
-            });
-            count += 1;
-            if let Some(next) = next_exp {
-                reg.itimers.as_mut_slice()[idx].expiry_ns = Some(next);
-                reg.next_real += 1;
-            } else {
-                reg.remove_real(idx);
-            }
-            break;
         }
-        while posix_left != 0 && count < batch.len() {
-            posix_left -= 1;
-            if reg.next_posix == reg.posix.len() {
-                reg.next_posix = 0;
-            }
-            let index = reg.next_posix;
-            reg.next_posix += 1;
-            let t = &mut reg.posix.as_mut_slice()[index];
-            let Some(exp) = t.expiry_ns else {
-                continue;
+
+        while count < batch.len() && steps_left != 0 {
+            let Some(&top) = reg.posix_heap.as_slice().first() else {
+                break;
             };
-            if now < exp {
-                continue;
+            if top.expiry_ns > now {
+                break;
             }
-            let (next_exp, overrun) = advance_expired_timer(exp, t.interval_ns, now);
-            t.expiry_ns = next_exp;
-            let total_overrun = t.pending_overrun.saturating_add(overrun);
-            t.pending_overrun = 0;
-            t.overrun = total_overrun;
-            let rearm_gen = t.rearm_gen;
-            match t.notify {
+            steps_left -= 1;
+            progressed = true;
+            let idx = top.entry_idx;
+            let (next_exp, overrun, tgid, group_id, mm_exec_gen, timer_id, rearm_gen, notify) = {
+                let t = &mut reg.posix.as_mut_slice()[idx];
+                let (next_exp, overrun) = advance_expired_timer(top.expiry_ns, t.interval_ns, now);
+                let total_overrun = t.pending_overrun.saturating_add(overrun);
+                t.pending_overrun = 0;
+                t.overrun = total_overrun;
+                (
+                    next_exp,
+                    total_overrun,
+                    t.tgid,
+                    t.group_id,
+                    t.mm_exec_gen,
+                    t.timer_id,
+                    t.rearm_gen,
+                    t.notify,
+                )
+            };
+            let _ = reg.posix_set_expiry(idx, next_exp);
+            match notify {
                 PosixTimerNotify::None => continue,
                 PosixTimerNotify::Signal { sig, sival } => {
                     batch[count] = Some(TimerFireEvent::Process {
-                        tgid: t.tgid,
-                        group_id: t.group_id,
-                        mm_exec_gen: t.mm_exec_gen,
+                        tgid,
+                        group_id,
+                        mm_exec_gen,
                         rearm_gen,
                         sig,
                         info: crate::signal::SigInfo {
                             signo: sig.as_i32(),
                             errno: 0,
                             code: crate::signal::SI_TIMER,
-                            pid: t.timer_id,
-                            uid: total_overrun as u32,
+                            pid: timer_id,
+                            uid: overrun as u32,
                             value: sival,
                             addr: 0,
                         },
@@ -1716,17 +2195,17 @@ fn collect_due_timers(
                 } => {
                     batch[count] = Some(TimerFireEvent::Thread {
                         tid,
-                        group_id: t.group_id,
+                        group_id,
                         tid_generation,
-                        mm_exec_gen: t.mm_exec_gen,
+                        mm_exec_gen,
                         rearm_gen,
                         sig,
                         info: crate::signal::SigInfo {
                             signo: sig.as_i32(),
                             errno: 0,
                             code: crate::signal::SI_TIMER,
-                            pid: t.timer_id,
-                            uid: total_overrun as u32,
+                            pid: timer_id,
+                            uid: overrun as u32,
                             value: sival,
                             addr: 0,
                         },
@@ -1736,8 +2215,11 @@ fn collect_due_timers(
             }
             break;
         }
+
+        if !progressed {
+            break;
+        }
     }
-    reg.wrap_cursors();
     count
 }
 
@@ -1811,15 +2293,13 @@ pub fn drain_deferred_process_timers() {
                         && res == Err(crate::signal::SignalError::QueueFull)
                     {
                         let mut reg = TIMER_REGISTRY.lock();
-                        if let Some(t) = reg.posix.iter_mut().find(|t| {
-                            t.tgid == tgid
-                                && t.group_id == group_id
-                                && t.timer_id == info.pid
-                                && t.rearm_gen == rearm_gen
-                        }) {
-                            let missed = (info.uid as i32).saturating_add(1);
-                            t.pending_overrun = t.pending_overrun.saturating_add(missed);
-                            t.overrun = t.pending_overrun;
+                        if let Some(&idx) = reg.posix_by_key.get(&(tgid, info.pid)) {
+                            let t = &mut reg.posix.as_mut_slice()[idx];
+                            if t.group_id == group_id && t.rearm_gen == rearm_gen {
+                                let missed = (info.uid as i32).saturating_add(1);
+                                t.pending_overrun = t.pending_overrun.saturating_add(missed);
+                                t.overrun = t.pending_overrun;
+                            }
                         }
                     }
                 }
@@ -1983,34 +2463,38 @@ mod tsc_timekeeper_tests {
         mm::publish_heap_budgets();
         let mut reg = TimerRegistry::new();
         for id in 0..TIMER_DRAIN_BATCH + 1 {
-            reg.itimers
-                .try_push(RealITimerEntry {
-                    tgid: id + 1,
-                    group_id: 1,
-                    expiry_ns: Some(5),
-                    interval_ns: if id == 0 { 0 } else { 1 },
-                })
-                .unwrap();
-            reg.posix
-                .try_push(PosixTimerEntry {
-                    tgid: 100 + id,
-                    group_id: 2,
-                    mm_exec_gen: Some(3),
-                    timer_id: id as i32,
-                    clock: TimerClock::Monotonic,
-                    notify: PosixTimerNotify::Signal {
-                        sig: crate::signal::Signal::SIGUSR1,
-                        sival: 0,
-                    },
-                    expiry_ns: Some(5),
-                    interval_ns: 1,
-                    overrun: 0,
-                    pending_overrun: 0,
-                    rearm_gen: 4,
-                })
-                .unwrap();
+            reg.insert_real_entry(RealITimerEntry {
+                tgid: id + 1,
+                group_id: 1,
+                expiry_ns: Some(5),
+                interval_ns: if id == 0 { 0 } else { 1 },
+                heap_idx: HEAP_IDX_NONE,
+                _quota: None,
+            })
+            .unwrap();
+            reg.insert_posix_entry(PosixTimerEntry {
+                tgid: 100 + id,
+                group_id: 2,
+                mm_exec_gen: Some(3),
+                timer_id: id as i32,
+                clock: TimerClock::Monotonic,
+                notify: PosixTimerNotify::Signal {
+                    sig: crate::signal::Signal::SIGUSR1,
+                    sival: 0,
+                },
+                expiry_ns: Some(5),
+                interval_ns: 1,
+                overrun: 0,
+                pending_overrun: 0,
+                rearm_gen: 4,
+                heap_idx: HEAP_IDX_NONE,
+                _quota: None,
+            })
+            .unwrap();
         }
         let mut batch = [None; TIMER_DRAIN_BATCH];
+        // All 17 timers start at expiry=5: passes at now=5, 6, 7 drain earliest
+        // deadlines first and alternate real/posix without starving the 17th timer.
         for now in 5..=7 {
             assert_eq!(
                 collect_due_timers(&mut reg, now, &mut batch),
@@ -2025,25 +2509,338 @@ mod tsc_timekeeper_tests {
             );
             if now == 5 {
                 assert_eq!(reg.itimers.len(), TIMER_DRAIN_BATCH);
-                reg.remove_real(0);
+                // Remove already-rearmed tgid 2 and posix group 100 cleanly.
+                let idx2 = reg.real_by_tgid.get(&2).copied().unwrap();
+                reg.remove_real(idx2);
                 reg.remove_posix_group(100);
             }
         }
-        assert_eq!(reg.posix.as_slice().last().unwrap().overrun, 2);
-        // Deleting the next (last) timer must wrap before a new append.
-        let last = reg.itimers.len() - 1;
-        let tail = reg.itimers.as_slice()[last];
-        reg.next_real = last;
-        reg.remove_real(last);
-        reg.itimers.try_push(tail).unwrap();
-        assert_eq!(reg.next_real, 0);
-        for t in reg.posix.iter_mut() {
-            t.expiry_ns = None;
+        let last_posix_idx = reg
+            .posix_by_key
+            .get(&(100 + TIMER_DRAIN_BATCH, TIMER_DRAIN_BATCH as i32))
+            .copied()
+            .unwrap();
+        assert_eq!(reg.posix.as_slice()[last_posix_idx].overrun, 2);
+
+        // Disarm all POSIX timers via the heap index; remaining real timers drain cleanly.
+        for idx in 0..reg.posix.len() {
+            reg.posix_set_expiry(idx, None).unwrap();
         }
+        assert!(reg.posix_heap.is_empty());
         assert_eq!(
             collect_due_timers(&mut reg, 8, &mut batch),
             reg.itimers.len()
         );
+    }
+
+    #[test]
+    fn kc_syscall_core_6_per_uid_timer_quota_prevents_cross_uid_and_root_starvation() {
+        use crate::process::{Process, ProcessNameSnapshot, RLimit, RLIMIT_SIGPENDING};
+        use mm::resource_ledger::{OwnerKey, ResourcePrincipal};
+
+        mm::publish_heap_budgets();
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+
+        // 1. Verify S7 ResourceLedger policy math for both POSIX timers & ITIMER_REAL:
+        //    unprivileged UIDs cannot exceed per-UID share or exhaust the root reserve.
+        let unpriv_a = ResourcePrincipal::real_host_uid(3001, true);
+        let unpriv_b = ResourcePrincipal::real_host_uid(3002, true);
+        let root_init = ResourcePrincipal::real_host_uid(0, true);
+        let nonroot_ceil_posix = (MAX_GLOBAL_POSIX_TIMERS - POSIX_TIMER_ROOT_RESERVE) as u64;
+        let posix_pol = posix_timer_quota_policy(MAX_POSIX_TIMERS_PER_UID as u64);
+        assert!(mm::ResourceLedger::check_policy_only(
+            nonroot_ceil_posix,
+            0,
+            unpriv_b,
+            1,
+            posix_pol
+        )
+        .is_err());
+        assert!(mm::ResourceLedger::check_policy_only(
+            nonroot_ceil_posix,
+            0,
+            root_init,
+            1,
+            posix_pol
+        )
+        .is_ok());
+
+        let nonroot_ceil_itimer = (MAX_GLOBAL_ITIMERS - ITIMER_ROOT_RESERVE) as u64;
+        assert!(mm::ResourceLedger::check_policy_only(
+            nonroot_ceil_itimer,
+            0,
+            unpriv_b,
+            1,
+            REAL_ITIMER_QUOTA_POLICY
+        )
+        .is_err());
+        assert!(mm::ResourceLedger::check_policy_only(
+            nonroot_ceil_itimer,
+            0,
+            root_init,
+            1,
+            REAL_ITIMER_QUOTA_POLICY
+        )
+        .is_ok());
+        assert!(mm::ResourceLedger::check_policy_only(
+            MAX_ITIMERS_PER_UID as u64,
+            MAX_ITIMERS_PER_UID as u64,
+            unpriv_a,
+            1,
+            REAL_ITIMER_QUOTA_POLICY
+        )
+        .is_err());
+        assert!(mm::ResourceLedger::check_policy_only(
+            MAX_ITIMERS_PER_UID as u64,
+            0,
+            unpriv_b,
+            1,
+            REAL_ITIMER_QUOTA_POLICY
+        )
+        .is_ok());
+
+        // 2. End-to-end process-level POSIX timer & ITIMER_REAL quota test:
+        //    UID 3001 with RLIMIT_SIGPENDING=4 hits EAGAIN on its 5th timer, while
+        //    UID 3002 and initial-user_ns root both succeed; deleting refunds UID 3001.
+        let base = {
+            let mut table = crate::process::PROCESS_TABLE.lock();
+            let b = (900..1020)
+                .step_by(3)
+                .find(|&p| (p..p + 3).all(|s| table.get(s).is_none_or(Option::is_none)))
+                .expect("3 unused pid slots");
+            if table.len() < b + 3 {
+                let missing = b + 3 - table.len();
+                table.try_reserve_exact(missing).unwrap();
+                while table.len() < b + 3 {
+                    table.push_reserved(None).unwrap();
+                }
+            }
+            b
+        };
+        let pid_a = base;
+        let pid_b = base + 1;
+        let pid_root = base + 2;
+
+        let make_proc = |pid: usize, uid: u32, sigpending: u64| {
+            let p = Process::try_new_pcb(
+                pid,
+                0,
+                ProcessNameSnapshot::from_parts("timer-quota", ""),
+                120,
+            )
+            .expect("pcb");
+            {
+                let mut g = p.lock();
+                g.shared_credentials()
+                    .mutate(|c| {
+                        c.uid = uid;
+                        c.euid = uid;
+                        Ok(crate::process::CredentialMutation::Changed(()))
+                    })
+                    .unwrap();
+                g.set_rlimit(
+                    RLIMIT_SIGPENDING,
+                    RLimit {
+                        rlim_cur: sigpending,
+                        rlim_max: sigpending,
+                    },
+                );
+            }
+            p
+        };
+
+        let proc_a = make_proc(pid_a, 3001, 4);
+        let proc_b = make_proc(pid_b, 3002, 16);
+        let proc_r = make_proc(pid_root, 0, 16);
+        {
+            let mut table = crate::process::PROCESS_TABLE.lock();
+            table[pid_a] = Some(proc_a);
+            table[pid_b] = Some(proc_b);
+            table[pid_root] = Some(proc_r);
+        }
+
+        struct Cleanup([usize; 3]);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                for pid in self.0 {
+                    cleanup_all_timers_for_process(pid);
+                    let mut table = crate::process::PROCESS_TABLE.lock();
+                    if let Some(slot) = table.get_mut(pid) {
+                        *slot = None;
+                    }
+                }
+            }
+        }
+        let _cleanup = Cleanup([pid_a, pid_b, pid_root]);
+
+        let mut ids_a = [0i32; 4];
+        for slot in &mut ids_a {
+            *slot = create_posix_timer(pid_a, TimerClock::Monotonic, None)
+                .expect("UID A within RLIMIT_SIGPENDING");
+        }
+        assert_eq!(
+            POSIX_TIMER_LEDGER.owner_used(OwnerKey::RealHostUid(3001)),
+            4
+        );
+        // 5th timer for UID A must fail with EAGAIN.
+        assert_eq!(
+            create_posix_timer(pid_a, TimerClock::Monotonic, None),
+            Err(crate::syscall::SyscallError::EAGAIN)
+        );
+        // UID B and root are unaffected by UID A's saturation.
+        let id_b = create_posix_timer(pid_b, TimerClock::Monotonic, None)
+            .expect("UID B must not be blocked by UID A");
+        let id_r = create_posix_timer(pid_root, TimerClock::Monotonic, None)
+            .expect("root must not be blocked by UID A");
+        assert!(set_real_itimer(pid_a, 0, 10_000_000_000).is_ok());
+        assert_eq!(
+            REAL_ITIMER_LEDGER.owner_used(OwnerKey::RealHostUid(3001)),
+            1
+        );
+        assert!(set_real_itimer(pid_b, 0, 10_000_000_000).is_ok());
+        assert!(set_real_itimer(pid_root, 0, 10_000_000_000).is_ok());
+
+        // Deleting one timer refunds UID A's S7 ledger and lets UID A create again.
+        delete_posix_timer(pid_a, ids_a[0]).unwrap();
+        assert_eq!(
+            POSIX_TIMER_LEDGER.owner_used(OwnerKey::RealHostUid(3001)),
+            3
+        );
+        let replacement = create_posix_timer(pid_a, TimerClock::Monotonic, None)
+            .expect("refunded UID A slot must allow creation");
+        delete_posix_timer(pid_a, replacement).unwrap();
+        delete_posix_timer(pid_b, id_b).unwrap();
+        delete_posix_timer(pid_root, id_r).unwrap();
+        cleanup_all_timers_for_process(pid_a);
+        assert_eq!(
+            POSIX_TIMER_LEDGER.owner_used(OwnerKey::RealHostUid(3001)),
+            0
+        );
+        assert_eq!(
+            REAL_ITIMER_LEDGER.owner_used(OwnerKey::RealHostUid(3001)),
+            0
+        );
+    }
+
+    #[test]
+    fn kc_syscall_core_6_expiry_heap_tracks_min_expiry_accurately_across_many_timers() {
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let mut reg = TimerRegistry::new();
+
+        let assert_heap_invariants = |r: &TimerRegistry| {
+            // Verify every armed real timer matches its heap back-pointer and heap order.
+            let mut armed_real = 0usize;
+            let mut expected_min = u64::MAX;
+            for (idx, e) in r.itimers.as_slice().iter().enumerate() {
+                assert_eq!(r.real_by_tgid.get(&e.tgid).copied(), Some(idx));
+                if let Some(exp) = e.expiry_ns {
+                    armed_real += 1;
+                    expected_min = expected_min.min(exp);
+                    assert_ne!(e.heap_idx, HEAP_IDX_NONE);
+                    let node = r.real_heap.as_slice()[e.heap_idx];
+                    assert_eq!(node.entry_idx, idx);
+                    assert_eq!(node.expiry_ns, exp);
+                } else {
+                    assert_eq!(e.heap_idx, HEAP_IDX_NONE);
+                }
+            }
+            assert_eq!(r.real_heap.len(), armed_real);
+            for i in 1..r.real_heap.len() {
+                let p = (i - 1) / 2;
+                assert!(!r.real_heap.as_slice()[i].comes_before(r.real_heap.as_slice()[p]));
+            }
+
+            let mut armed_posix = 0usize;
+            for (idx, e) in r.posix.as_slice().iter().enumerate() {
+                assert_eq!(
+                    r.posix_by_key.get(&(e.tgid, e.timer_id)).copied(),
+                    Some(idx)
+                );
+                if let Some(exp) = e.expiry_ns {
+                    armed_posix += 1;
+                    expected_min = expected_min.min(exp);
+                    assert_ne!(e.heap_idx, HEAP_IDX_NONE);
+                    let node = r.posix_heap.as_slice()[e.heap_idx];
+                    assert_eq!(node.entry_idx, idx);
+                    assert_eq!(node.expiry_ns, exp);
+                } else {
+                    assert_eq!(e.heap_idx, HEAP_IDX_NONE);
+                }
+            }
+            assert_eq!(r.posix_heap.len(), armed_posix);
+            for i in 1..r.posix_heap.len() {
+                let p = (i - 1) / 2;
+                assert!(!r.posix_heap.as_slice()[i].comes_before(r.posix_heap.as_slice()[p]));
+            }
+
+            assert_eq!(r.recompute_next_expiry(), expected_min);
+        };
+
+        // Insert 256 real itimers and 256 POSIX timers with scrambled deadlines.
+        for i in 0..256usize {
+            let exp_real = 10_000 + ((i * 73) % 256) as u64 * 10;
+            reg.insert_real_entry(RealITimerEntry {
+                tgid: 5000 + i,
+                group_id: 1,
+                expiry_ns: Some(exp_real),
+                interval_ns: 0,
+                heap_idx: HEAP_IDX_NONE,
+                _quota: None,
+            })
+            .unwrap();
+            let exp_posix = 10_005 + ((i * 131) % 256) as u64 * 10;
+            reg.insert_posix_entry(PosixTimerEntry {
+                tgid: 6000 + (i / 16),
+                group_id: 2,
+                mm_exec_gen: Some(1),
+                timer_id: (i % 16) as i32 + 1,
+                clock: TimerClock::Monotonic,
+                notify: PosixTimerNotify::Signal {
+                    sig: crate::signal::Signal::SIGALRM,
+                    sival: i as u64,
+                },
+                expiry_ns: Some(exp_posix),
+                interval_ns: 0,
+                overrun: 0,
+                pending_overrun: 0,
+                rearm_gen: 1,
+                heap_idx: HEAP_IDX_NONE,
+                _quota: None,
+            })
+            .unwrap();
+        }
+        assert_heap_invariants(&reg);
+        assert_eq!(reg.recompute_next_expiry(), 10_000);
+
+        // Re-arm a timer earlier (new global minimum) and later (sift down).
+        let idx_p = reg.posix_by_key.get(&(6005, 3)).copied().unwrap();
+        reg.posix_set_expiry(idx_p, Some(5_000)).unwrap();
+        assert_eq!(reg.recompute_next_expiry(), 5_000);
+        assert_heap_invariants(&reg);
+
+        reg.posix_set_expiry(idx_p, Some(99_999)).unwrap();
+        assert_eq!(reg.recompute_next_expiry(), 10_000);
+        assert_heap_invariants(&reg);
+
+        // Disarm the earliest real timer -> next expiry advances immediately to 10_005.
+        let min_real_idx = reg.real_heap.as_slice()[0].entry_idx;
+        reg.real_set_expiry(min_real_idx, None).unwrap();
+        assert_eq!(reg.recompute_next_expiry(), 10_005);
+        assert_heap_invariants(&reg);
+
+        // Drain a batch at now = 10_050 and verify heap stays exact.
+        let mut batch = [None; TIMER_DRAIN_BATCH];
+        let fired = collect_due_timers(&mut reg, 10_050, &mut batch);
+        assert!(fired > 0);
+        assert_heap_invariants(&reg);
+        assert!(reg.recompute_next_expiry() > 10_050);
+
+        // Bulk group removal preserves all remaining heap & map pointers.
+        for g in 6000..6008 {
+            reg.remove_posix_group(g);
+        }
+        assert_heap_invariants(&reg);
     }
 
     #[test]
@@ -2233,6 +3030,7 @@ mod tsc_timekeeper_tests {
 
     #[test]
     fn last_monotonic_ns_tracks_monotonic_reads_without_advancing_clock() {
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         let observed = monotonic_ns();
         let cached = last_monotonic_ns();
         assert!(

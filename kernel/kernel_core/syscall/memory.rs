@@ -3073,7 +3073,7 @@ fn may_expand_as(
     add_bytes: u64,
     sub_bytes: u64,
 ) -> bool {
-    let rlim_as = proc.rlimits[crate::process::RLIMIT_AS].rlim_cur;
+    let rlim_as = proc.effective_rlimit(crate::process::RLIMIT_AS).rlim_cur;
     if rlim_as == crate::process::RLIM_INFINITY {
         return true;
     }
@@ -3090,7 +3090,7 @@ fn brk_within_rlimit_data(
     mm: &crate::process::MmState,
     new_top: usize,
 ) -> bool {
-    let rlim_data = proc.rlimits[crate::process::RLIMIT_DATA].rlim_cur;
+    let rlim_data = proc.effective_rlimit(crate::process::RLIMIT_DATA).rlim_cur;
     if rlim_data == crate::process::RLIM_INFINITY {
         return true;
     }
@@ -3600,6 +3600,7 @@ pub(super) fn sys_brk(addr: usize) -> SyscallResult {
                 // growth. The DATA charge for these freed pages must still be released (the
                 // frames were already deallocated). reclaim stays armed; its Drop publishes
                 // the table frames to the buddy AFTER this ledger removal (free-after-remove).
+                mm.clear_madv_flags_range(new_top, old_top);
                 mm.vm_charged_bytes = mm.vm_charged_bytes.saturating_sub(shrink_size as u64);
                 let current_brk = mm.brk;
                 cgroup::uncharge_memory(cgroup_id, shrink_size as u64);
@@ -3609,6 +3610,7 @@ pub(super) fn sys_brk(addr: usize) -> SyscallResult {
                 return Ok(current_brk);
             }
             let _ = mm.sample_hiwater_rss();
+            mm.clear_madv_flags_range(new_top, old_top);
             mm.brk = addr;
             proc.bump_task_slow_event_seq();
             mm.vm_charged_bytes = mm.vm_charged_bytes.saturating_sub(shrink_size as u64);
@@ -3799,7 +3801,10 @@ fn try_demand_grow_user_stack_inner(
     }
 
     let cgroup_id = proc.cgroup_id;
-    let rlim_cur = proc.rlimits[crate::process::RLIMIT_STACK].rlim_cur;
+    let rlim_cur = proc
+        .try_effective_rlimit(crate::process::RLIMIT_STACK)
+        .ok_or_else(|| map_err(SyscallError::EAGAIN))?
+        .rlim_cur;
     let mm_arc = Arc::clone(&proc.mm);
     let mut mm = mm_arc
         .try_lock_mut_for_fault()
@@ -4112,7 +4117,7 @@ pub fn try_grow_user_stack(
     }
     let cgroup_id = proc.cgroup_id;
     let mm_arc = Arc::clone(&proc.mm);
-    let rlim_cur = proc.rlimits[crate::process::RLIMIT_STACK].rlim_cur;
+    let rlim_cur = proc.effective_rlimit(crate::process::RLIMIT_STACK).rlim_cur;
 
     let (old_floor, grow_size, mut grow_resv) = {
         let mut mm = mm_arc.lock();
@@ -9713,6 +9718,354 @@ mod mprotect_rss_tests {
     }
 }
 
+/// Check whether `[addr, end)` overlaps the immutable portions of
+/// `user_mapping_reserved_window()`: the vDSO/vvar window, the 1-page gap,
+/// the stack guard region `[stack_base, usable_base)`, or the `EXEC_STUB_VA`
+/// page at `[USER_STACK_TOP, USER_STACK_TOP + PAGE_SIZE)`.
+///
+/// Live user stack pages inside `[user_stack_usable_floor(), USER_STACK_TOP)`
+/// are allowed through so `mprotect(2)` and `madvise(2)` can validate them
+/// against `MmState`'s committed `[stack_floor_committed, stack_top)` range.
+#[inline]
+fn overlaps_immutable_reserved_window(addr: usize, end: usize) -> bool {
+    let (win_start, win_end) = crate::elf_loader::user_mapping_reserved_window();
+    if addr >= win_end || end <= win_start {
+        return false;
+    }
+    let usable_lo = crate::elf_loader::user_stack_usable_floor() as usize;
+    let usable_hi = crate::elf_loader::USER_STACK_TOP as usize;
+    !(addr >= usable_lo && end <= usable_hi)
+}
+
+/// Return the page-aligned committed `brk` heap range `[lo, hi)`, if active.
+#[inline]
+fn mm_brk_committed_range(mm: &crate::process::MmState) -> Option<(usize, usize)> {
+    if mm.brk_start == 0 || mm.brk <= mm.brk_start {
+        return None;
+    }
+    let lo = mm.brk_start & !(PAGE_SIZE - 1);
+    let hi = (mm.brk.saturating_add(PAGE_SIZE - 1)) & !(PAGE_SIZE - 1);
+    (hi > lo).then_some((lo, hi))
+}
+
+/// Return the page-aligned committed user `[stack]` range `[lo, hi)`, strictly
+/// bounded inside `[user_stack_usable_floor(), USER_STACK_TOP)`.
+#[inline]
+fn mm_stack_committed_range(mm: &crate::process::MmState) -> Option<(usize, usize)> {
+    let usable_lo = crate::elf_loader::user_stack_usable_floor() as usize;
+    let usable_hi = crate::elf_loader::USER_STACK_TOP as usize;
+    let lo = mm.stack_floor_committed & !(PAGE_SIZE - 1);
+    let hi = (mm.stack_top.saturating_add(PAGE_SIZE - 1) & !(PAGE_SIZE - 1)).min(usable_hi);
+    if lo >= usable_lo && hi > lo {
+        Some((lo, hi))
+    } else {
+        None
+    }
+}
+
+/// Zero committed anonymous `brk` heap or user `[stack]` pages in `[addr, addr + len_aligned)`
+/// for `madvise(MADV_DONTNEED | MADV_DONTNEED_LOCKED)` without unmapping them.
+///
+/// Neither `brk` heap pages nor committed stack pages are demand-repopulated on
+/// page fault if unmapped, and both are eagerly charged (`brk` / `elf_charged_bytes`).
+/// Keeping the mappings present while zeroing exclusive frames in place — and
+/// replacing CoW-shared frames with fresh zeroed private frames (with synchronous
+/// cross-CPU TLB shootdown before releasing old frames) — preserves exact Linux
+/// zero-fill semantics, CoW isolation, and accounting invariants.
+///
+/// Caller MUST hold `ForkInhibitGuard` and `SwapOutInhibitGuard`, and MUST NOT
+/// hold `Process` or `MmState` spinlocks so buddy allocation, cross-CPU TLB
+/// shootdowns, and `cond_resched()` between chunks never execute under spinlocks.
+#[cfg(feature = "host_harness")]
+fn zero_committed_anon_pages_in_place(
+    _mm_arc: &Arc<crate::process::MmLock>,
+    _is_brk: bool,
+    _pid: ProcessId,
+    _addr: usize,
+    _len_aligned: usize,
+) -> Result<(), SyscallError> {
+    Ok(())
+}
+
+#[cfg(not(feature = "host_harness"))]
+fn zero_committed_anon_pages_in_place(
+    mm_arc: &Arc<crate::process::MmLock>,
+    is_brk: bool,
+    pid: ProcessId,
+    addr: usize,
+    len_aligned: usize,
+) -> Result<(), SyscallError> {
+    use mm::page_table::with_current_manager;
+    use x86_64::structures::paging::{Page, PageTableFlags, PhysFrame};
+    use x86_64::{PhysAddr, VirtAddr};
+
+    const CHUNK_PAGES: usize = 32;
+    const CHUNK_BYTES: usize = CHUNK_PAGES * PAGE_SIZE;
+
+    enum DirectZeroStatus {
+        Committed,
+        Busy,
+        Sealed,
+        Shrunk,
+    }
+    let check_range_status =
+        |mm: &crate::process::MmState, c_lo: usize, c_hi: usize| -> DirectZeroStatus {
+            if mm.fork_in_progress || mm.swap_out_in_progress {
+                return DirectZeroStatus::Busy;
+            }
+            if is_brk {
+                if mm.brk_in_progress {
+                    return DirectZeroStatus::Busy;
+                }
+                if !mm_brk_committed_range(mm).is_some_and(|(lo, hi)| c_lo >= lo && c_hi <= hi) {
+                    return DirectZeroStatus::Shrunk;
+                }
+            } else {
+                if mm.stack_grow_in_progress {
+                    return DirectZeroStatus::Busy;
+                }
+                if !mm_stack_committed_range(mm).is_some_and(|(lo, hi)| c_lo >= lo && c_hi <= hi) {
+                    return DirectZeroStatus::Shrunk;
+                }
+            }
+            if mm.is_range_sealed(c_lo, c_hi) {
+                return DirectZeroStatus::Sealed;
+            }
+            DirectZeroStatus::Committed
+        };
+
+    let mut busy_retries = 0usize;
+    for chunk_off in (0..len_aligned).step_by(CHUNK_BYTES) {
+        if chunk_off > 0 {
+            if crate::signal::pending_fatal_signal(pid).is_some() {
+                return Err(SyscallError::EINTR);
+            }
+            crate::scheduler_hook::cond_resched();
+        }
+        let chunk_addr = addr + chunk_off;
+        let chunk_len = (len_aligned - chunk_off).min(CHUNK_BYTES);
+        let chunk_end = chunk_addr + chunk_len;
+        let mut attempts = 0usize;
+
+        loop {
+            let mut cow_targets: [(Page, PhysFrame); CHUNK_PAGES] = [(
+                Page::containing_address(VirtAddr::new(0)),
+                PhysFrame::containing_address(PhysAddr::new(0)),
+            ); CHUNK_PAGES];
+            let mut cow_count = 0usize;
+
+            // Phase 1: Under MmState -> AS PT lock, re-verify the chunk is still
+            // committed, unsealed, and not mid-brk/stack-grow, zero exclusive
+            // pages directly in place, and collect CoW/shared pages for lock-free
+            // buddy allocation.
+            let phase1_status = {
+                let mm_guard = mm_arc.lock();
+                let status = check_range_status(&mm_guard, chunk_addr, chunk_end);
+                if matches!(status, DirectZeroStatus::Committed) {
+                    unsafe {
+                        with_current_manager(VirtAddr::new(0), |manager| {
+                            for off in (0..chunk_len).step_by(PAGE_SIZE) {
+                                let vaddr = VirtAddr::new((chunk_addr + off) as u64);
+                                let Some((phys, flags)) = manager.translate_with_flags(vaddr)
+                                else {
+                                    continue;
+                                };
+                                let phys_usize = phys.as_u64() as usize;
+                                let is_shared = flags.contains(cow_flag())
+                                    || flags.contains(cow_readonly_flag())
+                                    || PAGE_REF_COUNT.count(phys_usize) > 1;
+                                if !is_shared {
+                                    let virt =
+                                        mm::page_table::phys_to_virt(phys).as_mut_ptr::<u8>();
+                                    core::ptr::write_bytes(virt, 0, PAGE_SIZE);
+                                } else {
+                                    cow_targets[cow_count] = (
+                                        Page::containing_address(vaddr),
+                                        PhysFrame::containing_address(phys),
+                                    );
+                                    cow_count += 1;
+                                }
+                            }
+                        });
+                    }
+                }
+                status
+            };
+            match phase1_status {
+                DirectZeroStatus::Committed => {}
+                DirectZeroStatus::Busy => {
+                    if crate::signal::pending_fatal_signal(pid).is_some() {
+                        return Err(SyscallError::EINTR);
+                    }
+                    busy_retries += 1;
+                    if busy_retries > 64 {
+                        return Err(SyscallError::EAGAIN);
+                    }
+                    crate::scheduler_hook::force_reschedule();
+                    continue;
+                }
+                DirectZeroStatus::Sealed => return Err(SyscallError::EPERM),
+                DirectZeroStatus::Shrunk => return Err(SyscallError::ENOMEM),
+            }
+
+            if cow_count == 0 {
+                break;
+            }
+
+            // Phase 2: Allocate and zero fresh physical frames with NO spinlocks held.
+            let mut new_frames = [PhysFrame::containing_address(PhysAddr::new(0)); CHUNK_PAGES];
+            let allocated =
+                mm::buddy_allocator::alloc_physical_pages_batch(&mut new_frames[..cow_count]);
+            if allocated < cow_count {
+                if allocated > 0 {
+                    mm::buddy_allocator::free_physical_pages_batch(&new_frames[..allocated]);
+                }
+                return Err(SyscallError::ENOMEM);
+            }
+            for frame in &new_frames[..cow_count] {
+                let virt = mm::page_table::phys_to_virt(frame.start_address()).as_mut_ptr::<u8>();
+                unsafe {
+                    core::ptr::write_bytes(virt, 0, PAGE_SIZE);
+                }
+            }
+
+            // Phase 3: Re-lock MmState -> AS PT lock, verify range still committed,
+            // derive new PTE flags from live PTE flags under PT lock (never
+            // clobbering concurrent CLONE_VM `sys_mprotect` permission updates),
+            // and swap CoW PTEs to the fresh private zeroed frames.
+            let mut old_frames = [PhysFrame::containing_address(PhysAddr::new(0)); CHUNK_PAGES];
+            let mut old_count = 0usize;
+            let mut unused_frames = [PhysFrame::containing_address(PhysAddr::new(0)); CHUNK_PAGES];
+            let mut unused_count = 0usize;
+            let mut needs_retry = false;
+
+            let phase3_status = {
+                let mm_guard = mm_arc.lock();
+                let status = check_range_status(&mm_guard, chunk_addr, chunk_end);
+                if matches!(status, DirectZeroStatus::Committed) {
+                    unsafe {
+                        with_current_manager(VirtAddr::new(0), |manager| {
+                            for i in 0..cow_count {
+                                let (page, expected_frame) = cow_targets[i];
+                                let new_frame = new_frames[i];
+                                match manager.translate_with_flags(page.start_address()) {
+                                    Some((live_phys, live_flags))
+                                        if live_phys == expected_frame.start_address() =>
+                                    {
+                                        let mut new_flags =
+                                            live_flags & !(cow_flag() | cow_readonly_flag());
+                                        if live_flags.contains(cow_flag()) {
+                                            new_flags.insert(PageTableFlags::WRITABLE);
+                                        }
+                                        match manager.replace_page(
+                                            page,
+                                            expected_frame,
+                                            new_frame,
+                                            new_flags,
+                                        ) {
+                                            Ok(()) => {
+                                                old_frames[old_count] = expected_frame;
+                                                old_count += 1;
+                                            }
+                                            Err(_) => {
+                                                unused_frames[unused_count] = new_frame;
+                                                unused_count += 1;
+                                                needs_retry = true;
+                                            }
+                                        }
+                                    }
+                                    Some((live_phys, live_flags)) => {
+                                        // A concurrent CLONE_VM thread resolved the CoW
+                                        // fault while PT locks were dropped. Free our
+                                        // unused frame and either zero the now-exclusive
+                                        // frame or retry.
+                                        unused_frames[unused_count] = new_frame;
+                                        unused_count += 1;
+                                        let live_shared = live_flags.contains(cow_flag())
+                                            || live_flags.contains(cow_readonly_flag())
+                                            || PAGE_REF_COUNT.count(live_phys.as_u64() as usize)
+                                                > 1;
+                                        if !live_shared {
+                                            let virt = mm::page_table::phys_to_virt(live_phys)
+                                                .as_mut_ptr::<u8>();
+                                            core::ptr::write_bytes(virt, 0, PAGE_SIZE);
+                                        } else {
+                                            needs_retry = true;
+                                        }
+                                    }
+                                    None => {
+                                        unused_frames[unused_count] = new_frame;
+                                        unused_count += 1;
+                                    }
+                                }
+                            }
+                        });
+                    }
+                }
+                status
+            };
+
+            match phase3_status {
+                DirectZeroStatus::Committed => {}
+                DirectZeroStatus::Busy => {
+                    mm::buddy_allocator::free_physical_pages_batch(&new_frames[..cow_count]);
+                    if crate::signal::pending_fatal_signal(pid).is_some() {
+                        return Err(SyscallError::EINTR);
+                    }
+                    busy_retries += 1;
+                    if busy_retries > 64 {
+                        return Err(SyscallError::EAGAIN);
+                    }
+                    crate::scheduler_hook::force_reschedule();
+                    continue;
+                }
+                DirectZeroStatus::Sealed => {
+                    mm::buddy_allocator::free_physical_pages_batch(&new_frames[..cow_count]);
+                    return Err(SyscallError::EPERM);
+                }
+                DirectZeroStatus::Shrunk => {
+                    mm::buddy_allocator::free_physical_pages_batch(&new_frames[..cow_count]);
+                    return Err(SyscallError::ENOMEM);
+                }
+            }
+
+            // Phase 4: Synchronously flush TLB across all CPUs sharing this AS
+            // BEFORE releasing old CoW frames, with NO spinlocks held.
+            if old_count > 0 {
+                mm::flush_current_as_range(VirtAddr::new(chunk_addr as u64), chunk_len);
+                let mut to_free = [PhysFrame::containing_address(PhysAddr::new(0)); CHUNK_PAGES];
+                let mut free_count = 0usize;
+                for &old_frame in &old_frames[..old_count] {
+                    if PAGE_REF_COUNT
+                        .release(old_frame.start_address().as_u64() as usize)
+                        .should_free_unmapped()
+                    {
+                        to_free[free_count] = old_frame;
+                        free_count += 1;
+                    }
+                }
+                if free_count > 0 {
+                    mm::buddy_allocator::free_physical_pages_batch(&to_free[..free_count]);
+                }
+            }
+            if unused_count > 0 {
+                mm::buddy_allocator::free_physical_pages_batch(&unused_frames[..unused_count]);
+            }
+
+            if !needs_retry {
+                break;
+            }
+            attempts += 1;
+            if attempts >= 4 {
+                return Err(SyscallError::EAGAIN);
+            }
+            crate::scheduler_hook::cond_resched();
+        }
+    }
+
+    Ok(())
+}
+
 #[inline(never)]
 pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult {
     use mm::page_table::with_current_manager;
@@ -9738,28 +10091,14 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
         return Err(SyscallError::EINVAL);
     }
 
-    // mprotect is the THIRD page-permission door. brk (sys_brk) and mmap
-    // (sys_mmap) both consume `user_stack_window()` to bar the reserved user-stack window
-    // [stack_base, USER_STACK_TOP) (guard-INCLUSIVE), but mprotect did NOT — its only stack
-    // protection was INCIDENTAL: the stack is mapped directly and intentionally never
-    // inserted into mmap_regions (R123-1 double-free avoidance), so the Phase-0 coverage
-    // loop below happens to hit coverage<end -> ENOMEM. That is an emergent side effect of
-    // two unrelated invariants, not an architectural guarantee — a future coverage
-    // relaxation, or any non-stack mmap_regions entry overlapping the window, would let
-    // mprotect flip stack/guard PTEs to PROT_EXEC-only or PROT_NONE (the W^X reject below
-    // blocks only literal W+X, not EXEC-only / PROT_NONE on the stack). Make stack/guard
-    // permission immutability STRUCTURAL via the SAME single-sourced half-open window
-    // sys_mmap refuses (its exact arm as occupied, a hint by falling back), with EINVAL:
-    // an architecturally-reserved invalid VA, never a missing-mapping ENOMEM. TOCTOU-free
-    // (a fixed VA range, not mmap_regions state); `addr` is page-aligned and
-    // `end == addr + len_aligned`, both computed above; `len == 0` already returned
-    // Ok(0). Complementary to (not redundant with) the Phase-0 coverage<end ENOMEM
-    // gap-reject below.
-    {
-        let (win_start, win_end) = crate::elf_loader::user_mapping_reserved_window();
-        if addr < win_end && end > win_start {
-            return Err(SyscallError::EINVAL);
-        }
+    // Reject immutable parts of `user_mapping_reserved_window()` (vDSO/vvar,
+    // 1-page gap, stack guard page `[stack_base, usable_base)`, and
+    // `EXEC_STUB_VA`) with EINVAL. Live committed `[stack]` pages inside
+    // `[user_stack_usable_floor(), USER_STACK_TOP)` are validated against
+    // `MmState` under lock below (and remain strictly non-executable and
+    // non-`PROT_NONE`).
+    if overlaps_immutable_reserved_window(addr, end) {
+        return Err(SyscallError::EINVAL);
     }
 
     // Reject unknown protection bits (matching Linux `mprotect(2)` EINVAL).
@@ -10106,21 +10445,29 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
             .checked_add(usize::from(preceding_overlaps))
             .ok_or(SyscallError::ENOMEM)?;
 
-        // Support in-place `mprotect(PT_GNU_RELRO, PROT_READ)` on loaded
-        // ELF `PT_LOAD` segments (main executable + `PT_INTERP` dynamic linker),
-        // as well as committed `brk` heap pages (`[brk_start_page, brk_aligned)`).
+        // Support in-place `mprotect` on loaded ELF `PT_LOAD` segments (e.g.
+        // `PT_GNU_RELRO`), committed `brk` heap pages (`[brk_start_page, brk_aligned)`),
+        // and committed live user `[stack]` pages (`[stack_floor_committed, stack_top)`).
         // Only non-PROT_NONE permission updates are allowed here so frame
-        // ownership and `elf_charged_bytes`/`brk` accounting stay invariant.
-        let brk_hi = (mm.brk.saturating_add(PAGE_SIZE - 1)) & !(PAGE_SIZE - 1);
-        let brk_lo = mm.brk_start & !(PAGE_SIZE - 1);
-        let covers_brk = mm.brk_start != 0 && brk_hi > brk_lo && addr >= brk_lo && end <= brk_hi;
+        // ownership and `elf_charged_bytes`/`brk` accounting stay invariant; user
+        // stack pages additionally remain strictly non-executable.
+        let covers_brk =
+            mm_brk_committed_range(&mm).is_some_and(|(lo, hi)| addr >= lo && end <= hi);
+        let covers_stack =
+            mm_stack_committed_range(&mm).is_some_and(|(lo, hi)| addr >= lo && end <= hi);
         let covers_elf = mm
             .elf_segments
             .as_deref()
             .is_some_and(|segs| elf_segments_cover(segs, addr, end));
-        if overlapping_region_count == 0 && !is_target_prot_none && (covers_elf || covers_brk) {
-            // Loaded ELF segments / brk heap always enforce W^X (returning EACCES
-            // under MDWE when !strict_wx, EPERM under strict W^X).
+        if overlapping_region_count == 0
+            && !is_target_prot_none
+            && (covers_elf || covers_brk || covers_stack)
+        {
+            if covers_stack && (prot & PROT_EXEC) != 0 {
+                return Err(SyscallError::EPERM);
+            }
+            // Loaded ELF segments / brk heap / stack always enforce W^X (returning
+            // EACCES under MDWE when !strict_wx, EPERM under strict W^X).
             check_mprotect_wx_policy(strict_wx, mdwe_flags, prot, covers_elf, covers_brk)?;
             let has_demand_elf = covers_elf && mm.elf_demand_segments.is_some();
             drop(mm);
@@ -10143,8 +10490,10 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
             // Hold `mm_arc` across PTE inspection/update (canonical MmState -> PT_LOCK
             // order) and re-verify every invariant checked before dropping `mm` so a
             // concurrent `CLONE_VM` sibling cannot swap a read-only `MAP_SHARED` file,
-            // sealed range, or in-flight fork/migration beneath this ELF/brk mprotect.
-            // Disarm armed source uprobes only after every fallible check succeeds.
+            // sealed range, or in-flight fork/migration/brk/stack-grow beneath this
+            // ELF/brk/stack mprotect. Disarm armed source uprobes only after every
+            // fallible check succeeds.
+            let mut direct_busy_retries = 0usize;
             let (mm_guard, live_mdwe_flags) = loop {
                 let mm_guard = mm_arc.lock();
                 if mm_guard.fork_in_progress || mm_guard.swap_out_in_progress {
@@ -10162,18 +10511,33 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                 {
                     return Err(SyscallError::ENOMEM);
                 }
-                let live_brk_hi = (mm_guard.brk.saturating_add(PAGE_SIZE - 1)) & !(PAGE_SIZE - 1);
-                let live_brk_lo = mm_guard.brk_start & !(PAGE_SIZE - 1);
-                let live_covers_brk = mm_guard.brk_start != 0
-                    && live_brk_hi > live_brk_lo
-                    && addr >= live_brk_lo
-                    && end <= live_brk_hi;
+                let live_covers_brk = mm_brk_committed_range(&mm_guard)
+                    .is_some_and(|(lo, hi)| addr >= lo && end <= hi);
+                let live_covers_stack = mm_stack_committed_range(&mm_guard)
+                    .is_some_and(|(lo, hi)| addr >= lo && end <= hi);
                 let live_covers_elf = mm_guard
                     .elf_segments
                     .as_deref()
                     .is_some_and(|segs| elf_segments_cover(segs, addr, end));
-                if !live_covers_elf && !live_covers_brk {
+                if !live_covers_elf && !live_covers_brk && !live_covers_stack {
                     return Err(SyscallError::ENOMEM);
+                }
+                if (live_covers_brk && mm_guard.brk_in_progress)
+                    || (live_covers_stack && mm_guard.stack_grow_in_progress)
+                {
+                    drop(mm_guard);
+                    if crate::signal::pending_fatal_signal(pid).is_some() {
+                        return Err(SyscallError::EINTR);
+                    }
+                    direct_busy_retries += 1;
+                    if direct_busy_retries > 64 {
+                        return Err(SyscallError::EAGAIN);
+                    }
+                    crate::scheduler_hook::force_reschedule();
+                    continue;
+                }
+                if live_covers_stack && (prot & PROT_EXEC) != 0 {
+                    return Err(SyscallError::EPERM);
                 }
                 let live_mdwe_flags = u64::from(mm_guard.mdwe_flags);
                 check_mprotect_wx_policy(
@@ -10198,95 +10562,111 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                 }
                 break (mm_guard, live_mdwe_flags);
             };
-            let _ = &mm_guard;
-            let mdwe_refuse_exec_gain = (live_mdwe_flags & PR_MDWE_REFUSE_EXEC_GAIN) != 0;
-            const MPROTECT_CHUNK_BYTES: usize = 512 * 0x1000;
-            let mut res: Result<(), SyscallError> = Ok(());
-            for chunk_off in (0..len_aligned).step_by(MPROTECT_CHUNK_BYTES) {
-                let chunk_end = (chunk_off + MPROTECT_CHUNK_BYTES).min(len_aligned);
-                let chunk_res: Result<(), SyscallError> = unsafe {
-                    with_current_manager(VirtAddr::new(0), |manager| {
-                        for offset in (chunk_off..chunk_end).step_by(0x1000) {
-                            let vaddr = VirtAddr::new((addr + offset) as u64);
-                            let page = Page::containing_address(vaddr);
-                            let mut prev_flags: Option<PageTableFlags> = None;
-                            let mut mdwe_denied = false;
-                            match manager.update_user_page_flags_no_flush(page, |current_flags| {
-                                if mdwe_refuse_exec_gain
-                                    && (prot & PROT_EXEC) != 0
-                                    && current_flags.contains(PageTableFlags::NO_EXECUTE)
-                                {
-                                    mdwe_denied = true;
-                                    return None;
-                                }
-                                let reconciled =
-                                    reconcile_cow_mprotect_flags(current_flags, elf_flags);
-                                if reconciled == current_flags {
-                                    return None;
-                                }
-                                prev_flags = Some(current_flags);
-                                Some(reconciled)
-                            }) {
-                                Ok(_) if mdwe_denied => {
-                                    return Err(SyscallError::EACCES);
-                                }
-                                Ok(_) => {
-                                    if let Some(cf) = prev_flags {
-                                        previous_pte_flags.push((page, cf));
+            #[cfg(feature = "host_harness")]
+            {
+                let _ = (&elf_flags, &previous_pte_flags, live_mdwe_flags);
+                drop(mm_guard);
+                return Ok(0);
+            }
+            #[cfg(not(feature = "host_harness"))]
+            {
+                let _ = &mm_guard;
+                let mdwe_refuse_exec_gain = (live_mdwe_flags & PR_MDWE_REFUSE_EXEC_GAIN) != 0;
+                const MPROTECT_CHUNK_BYTES: usize = 512 * 0x1000;
+                let mut res: Result<(), SyscallError> = Ok(());
+                for chunk_off in (0..len_aligned).step_by(MPROTECT_CHUNK_BYTES) {
+                    let chunk_end = (chunk_off + MPROTECT_CHUNK_BYTES).min(len_aligned);
+                    let chunk_res: Result<(), SyscallError> = unsafe {
+                        with_current_manager(VirtAddr::new(0), |manager| {
+                            for offset in (chunk_off..chunk_end).step_by(0x1000) {
+                                let vaddr = VirtAddr::new((addr + offset) as u64);
+                                let page = Page::containing_address(vaddr);
+                                let mut prev_flags: Option<PageTableFlags> = None;
+                                let mut mdwe_denied = false;
+                                match manager.update_user_page_flags_no_flush(
+                                    page,
+                                    |current_flags| {
+                                        if mdwe_refuse_exec_gain
+                                            && (prot & PROT_EXEC) != 0
+                                            && current_flags.contains(PageTableFlags::NO_EXECUTE)
+                                        {
+                                            mdwe_denied = true;
+                                            return None;
+                                        }
+                                        let reconciled =
+                                            reconcile_cow_mprotect_flags(current_flags, elf_flags);
+                                        if reconciled == current_flags {
+                                            return None;
+                                        }
+                                        prev_flags = Some(current_flags);
+                                        Some(reconciled)
+                                    },
+                                ) {
+                                    Ok(_) if mdwe_denied => {
+                                        return Err(SyscallError::EACCES);
+                                    }
+                                    Ok(_) => {
+                                        if let Some(cf) = prev_flags {
+                                            previous_pte_flags.push((page, cf));
+                                        }
+                                    }
+                                    Err(mm::page_table::UpdateFlagsError::PageNotMapped) => {
+                                        return Err(SyscallError::ENOMEM);
+                                    }
+                                    Err(_) => {
+                                        return Err(SyscallError::EFAULT);
                                     }
                                 }
-                                Err(mm::page_table::UpdateFlagsError::PageNotMapped) => {
-                                    return Err(SyscallError::ENOMEM);
-                                }
-                                Err(_) => {
-                                    return Err(SyscallError::EFAULT);
-                                }
                             }
-                        }
-                        Ok(())
-                    })
-                };
-                if let Err(err) = chunk_res {
-                    res = Err(err);
-                    break;
-                }
-            }
-            if res.is_err() && !previous_pte_flags.is_empty() {
-                let mut idx = previous_pte_flags.len();
-                while idx > 0 {
-                    let start = idx.saturating_sub(512);
-                    unsafe {
-                        with_current_manager(VirtAddr::new(0), |manager| {
-                            for &(rb_page, rb_flags) in previous_pte_flags[start..idx].iter().rev()
-                            {
-                                // Reconcile against live PTE flags so a concurrent CLONE_VM
-                                // CoW fault between chunks (which replaced a tracked CoW frame
-                                // with an untracked private frame) never gets stale COW bits
-                                // stamped back onto it.
-                                let mut desired_arch =
-                                    rb_flags & !(cow_flag() | cow_readonly_flag());
-                                if rb_flags.contains(cow_flag()) {
-                                    desired_arch.insert(PageTableFlags::WRITABLE);
-                                }
-                                let _ = manager.update_user_page_flags_no_flush(
-                                    rb_page,
-                                    |live_flags| {
-                                        Some(reconcile_cow_mprotect_flags(live_flags, desired_arch))
-                                    },
-                                );
-                            }
-                        });
+                            Ok(())
+                        })
+                    };
+                    if let Err(err) = chunk_res {
+                        res = Err(err);
+                        break;
                     }
-                    idx = start;
                 }
-            }
-            drop(mm_guard);
-            if let Err(err) = res {
+                if res.is_err() && !previous_pte_flags.is_empty() {
+                    let mut idx = previous_pte_flags.len();
+                    while idx > 0 {
+                        let start = idx.saturating_sub(512);
+                        unsafe {
+                            with_current_manager(VirtAddr::new(0), |manager| {
+                                for &(rb_page, rb_flags) in
+                                    previous_pte_flags[start..idx].iter().rev()
+                                {
+                                    // Reconcile against live PTE flags so a concurrent CLONE_VM
+                                    // CoW fault between chunks (which replaced a tracked CoW frame
+                                    // with an untracked private frame) never gets stale COW bits
+                                    // stamped back onto it.
+                                    let mut desired_arch =
+                                        rb_flags & !(cow_flag() | cow_readonly_flag());
+                                    if rb_flags.contains(cow_flag()) {
+                                        desired_arch.insert(PageTableFlags::WRITABLE);
+                                    }
+                                    let _ = manager.update_user_page_flags_no_flush(
+                                        rb_page,
+                                        |live_flags| {
+                                            Some(reconcile_cow_mprotect_flags(
+                                                live_flags,
+                                                desired_arch,
+                                            ))
+                                        },
+                                    );
+                                }
+                            });
+                        }
+                        idx = start;
+                    }
+                }
+                drop(mm_guard);
+                if let Err(err) = res {
+                    mm::flush_current_as_range(VirtAddr::new(addr as u64), len_aligned);
+                    return Err(err);
+                }
                 mm::flush_current_as_range(VirtAddr::new(addr as u64), len_aligned);
-                return Err(err);
+                return Ok(0);
             }
-            mm::flush_current_as_range(VirtAddr::new(addr as u64), len_aligned);
-            return Ok(0);
         }
         let classification_capacity = overlapping_region_count
             .checked_add(2)
@@ -14602,7 +14982,9 @@ pub(super) fn verify_current_mlock_within_limit(
     if privileged {
         return Ok(());
     }
-    let rlim = proc.rlimits[crate::process::RLIMIT_MEMLOCK].rlim_cur;
+    let rlim = proc
+        .effective_rlimit(crate::process::RLIMIT_MEMLOCK)
+        .rlim_cur;
     if rlim == crate::process::RLIM_INFINITY {
         return Ok(());
     }
@@ -14630,7 +15012,9 @@ fn check_mlock_limit(
     if privileged {
         return Ok(());
     }
-    let rlim = proc.rlimits[crate::process::RLIMIT_MEMLOCK].rlim_cur;
+    let rlim = proc
+        .effective_rlimit(crate::process::RLIMIT_MEMLOCK)
+        .rlim_cur;
     if rlim == crate::process::RLIM_INFINITY {
         return Ok(());
     }
@@ -14657,7 +15041,9 @@ pub(super) fn reserve_secretmem_memlock(
     let creds = proc.try_credentials_read().ok_or(SyscallError::EAGAIN)?;
     let privileged = proc.user_ns.is_root() && creds.has_cap(crate::process::CAP_IPC_LOCK);
     drop(creds);
-    let rlim = proc.rlimits[crate::process::RLIMIT_MEMLOCK].rlim_cur;
+    let rlim = proc
+        .effective_rlimit(crate::process::RLIMIT_MEMLOCK)
+        .rlim_cur;
 
     let mm_arc = Arc::clone(&proc.mm);
     let mut mm = mm_arc.lock();
@@ -17151,8 +17537,7 @@ pub(super) fn sys_madvise_on_cpu(
         .filter(|&e| e <= USER_SPACE_TOP)
         .ok_or(SyscallError::ENOMEM)?;
 
-    let (win_start, win_end) = crate::elf_loader::user_mapping_reserved_window();
-    if addr < win_end && end > win_start {
+    if overlaps_immutable_reserved_window(addr, end) {
         return Err(SyscallError::EINVAL);
     }
 
@@ -17685,7 +18070,7 @@ fn madvise_contention_rechecks_mapping_after_dropping_all_guards() {
                 blocked: 0,
                 pending: 0,
                 rt_sigqueue: crate::signal::RtSigQueue::new(),
-                rlimits: proc.rlimits,
+                rlimits: proc.effective_rlimits(),
                 nproc_observed_epoch: proc.nproc_observed_epoch(),
                 nproc_exceeded: proc.nproc_exceeded(),
                 allowed_cpus: proc.allowed_cpus,
@@ -18070,6 +18455,434 @@ fn madvise_contention_rechecks_mapping_after_dropping_all_guards() {
     assert_eq!((mm.fork_inhibit, mm.swap_out_inhibit), (0, 0));
 }
 
+#[cfg(all(test, feature = "host_harness"))]
+#[test]
+fn madvise_and_mprotect_support_committed_brk_and_stack_while_guarding_reserved_windows() {
+    use crate::process::{Process, ProcessNameSnapshot};
+    mm::publish_heap_budgets();
+
+    let (vdso_start, _vdso_end) = crate::elf_loader::vdso_reserved_window();
+    let (stack_base, stack_end) = crate::elf_loader::user_stack_window();
+    let usable_lo = crate::elf_loader::user_stack_usable_floor() as usize;
+    let usable_hi = crate::elf_loader::USER_STACK_TOP as usize;
+    assert_eq!(stack_end, usable_hi);
+
+    // Immutable reserved regions MUST remain rejected with EINVAL in both
+    // `sys_mprotect` and `sys_madvise_on_cpu`.
+    let immutable_ranges = [
+        (vdso_start, PAGE_SIZE),                // vDSO/vvar window
+        (stack_base - PAGE_SIZE, PAGE_SIZE),    // 1-page gap
+        (stack_base, PAGE_SIZE),                // stack guard page
+        (usable_lo - PAGE_SIZE, 2 * PAGE_SIZE), // straddles guard -> stack
+        (usable_hi, PAGE_SIZE),                 // EXEC_STUB_VA
+        (usable_hi - PAGE_SIZE, 2 * PAGE_SIZE), // straddles stack -> EXEC_STUB_VA
+    ];
+    for (bad_addr, bad_len) in immutable_ranges {
+        assert!(
+            overlaps_immutable_reserved_window(bad_addr, bad_addr + bad_len),
+            "expected immutable reserved overlap for [{:#x}, {:#x})",
+            bad_addr,
+            bad_addr + bad_len
+        );
+        assert_eq!(
+            sys_mprotect(bad_addr, bad_len, PROT_READ | PROT_WRITE),
+            Err(SyscallError::EINVAL)
+        );
+        assert_eq!(
+            sys_madvise_on_cpu(0, 9203, bad_addr, bad_len, MADV_DONTNEED),
+            Err(SyscallError::EINVAL)
+        );
+    }
+
+    // Live usable stack window MUST NOT be blocked by the pre-lock reserved check.
+    assert!(!overlaps_immutable_reserved_window(
+        usable_lo,
+        usable_lo + PAGE_SIZE
+    ));
+    assert!(!overlaps_immutable_reserved_window(
+        usable_hi - 2 * PAGE_SIZE,
+        usable_hi
+    ));
+
+    let pid = 9203;
+    let process = Process::try_new_pcb(
+        pid,
+        1,
+        ProcessNameSnapshot::from_parts("madv_brk_stk", ""),
+        10,
+    )
+    .unwrap();
+    let mm_arc = Arc::clone(&process.lock().mm);
+
+    let brk_base = 0x0060_0000usize;
+    let stack_floor = usable_hi - 4 * PAGE_SIZE;
+    {
+        let mut mm = mm_arc.lock();
+        mm.brk_start = brk_base;
+        mm.brk = brk_base + 3 * PAGE_SIZE;
+        mm.stack_floor_committed = stack_floor;
+        mm.stack_top = usable_hi;
+        assert_eq!(
+            mm_brk_committed_range(&mm),
+            Some((brk_base, brk_base + 3 * PAGE_SIZE))
+        );
+        assert_eq!(
+            mm_stack_committed_range(&mm),
+            Some((stack_floor, usable_hi))
+        );
+    }
+
+    // 1) Committed brk heap and committed live user stack support MADV_DONTNEED,
+    //    MADV_DONTNEED_LOCKED, hint advices, and VMA flag advices.
+    for (range_start, range_end) in [
+        (brk_base, brk_base + 2 * PAGE_SIZE),
+        (stack_floor, stack_floor + 2 * PAGE_SIZE),
+    ] {
+        for advice in [
+            MADV_DONTNEED,
+            MADV_DONTNEED_LOCKED,
+            MADV_FREE,
+            MADV_WILLNEED,
+            MADV_NORMAL,
+            MADV_RANDOM,
+            MADV_SEQUENTIAL,
+            MADV_DONTDUMP,
+            MADV_DODUMP,
+            MADV_DOFORK,
+            MADV_KEEPONFORK,
+        ] {
+            assert_eq!(
+                madvise_slow(
+                    Arc::clone(&process),
+                    pid,
+                    range_start,
+                    range_end,
+                    advice,
+                    || panic!("unexpected yield on stable brk/stack range"),
+                ),
+                Ok(0),
+                "advice {} failed on [{:#x}, {:#x})",
+                advice,
+                range_start,
+                range_end
+            );
+        }
+        // MADV_REMOVE is rejected on private anonymous brk/stack with EINVAL.
+        assert_eq!(
+            madvise_slow(
+                Arc::clone(&process),
+                pid,
+                range_start,
+                range_end,
+                MADV_REMOVE,
+                || panic!("unexpected yield on MADV_REMOVE"),
+            ),
+            Err(SyscallError::EINVAL)
+        );
+    }
+
+    // Verify MADV_DONTDUMP updates `madv_flags` for brk heap and stack, while
+    // MADV_DONTFORK / MADV_WIPEONFORK fail closed with EINVAL on direct ranges
+    // (fork does not split eager brk/stack segments into lazy-anon VMAs).
+    assert_eq!(
+        madvise_slow(
+            Arc::clone(&process),
+            pid,
+            brk_base,
+            brk_base + PAGE_SIZE,
+            MADV_DONTDUMP,
+            || {},
+        ),
+        Ok(0)
+    );
+    assert_ne!(
+        mm_arc.lock().query_madv_flags(brk_base) & crate::process::VMA_MADV_DONTDUMP,
+        0
+    );
+    for unsupported in [MADV_DONTFORK, MADV_WIPEONFORK] {
+        assert_eq!(
+            madvise_slow(
+                Arc::clone(&process),
+                pid,
+                brk_base,
+                brk_base + PAGE_SIZE,
+                unsupported,
+                || {},
+            ),
+            Err(SyscallError::EINVAL)
+        );
+        assert_eq!(
+            madvise_slow(
+                Arc::clone(&process),
+                pid,
+                stack_floor,
+                stack_floor + PAGE_SIZE,
+                unsupported,
+                || {},
+            ),
+            Err(SyscallError::EINVAL)
+        );
+    }
+    for noop_fork_advice in [MADV_DOFORK, MADV_KEEPONFORK] {
+        assert_eq!(
+            madvise_slow(
+                Arc::clone(&process),
+                pid,
+                brk_base,
+                brk_base + PAGE_SIZE,
+                noop_fork_advice,
+                || {},
+            ),
+            Ok(0)
+        );
+    }
+
+    // 2) Past-brk and uncommitted lazy stack below `stack_floor_committed` return ENOMEM.
+    assert_eq!(
+        madvise_slow(
+            Arc::clone(&process),
+            pid,
+            brk_base + 3 * PAGE_SIZE,
+            brk_base + 4 * PAGE_SIZE,
+            MADV_DONTNEED,
+            || {},
+        ),
+        Err(SyscallError::ENOMEM)
+    );
+    assert_eq!(
+        madvise_slow(
+            Arc::clone(&process),
+            pid,
+            stack_floor - PAGE_SIZE,
+            stack_floor,
+            MADV_DONTNEED,
+            || {},
+        ),
+        Err(SyscallError::ENOMEM)
+    );
+
+    // 3) Concurrent `brk_in_progress` and `stack_grow_in_progress` wait cleanly
+    //    without returning EBUSY and succeed once cleared.
+    {
+        mm_arc.lock().brk_in_progress = true;
+        let mut yields = 0usize;
+        assert_eq!(
+            madvise_slow(
+                Arc::clone(&process),
+                pid,
+                brk_base,
+                brk_base + PAGE_SIZE,
+                MADV_DONTNEED,
+                || {
+                    let _proc = process.try_lock().expect("process held across brk yield");
+                    {
+                        let mm = mm_arc.try_lock().expect("mm held across brk yield");
+                        assert_eq!((mm.fork_inhibit, mm.swap_out_inhibit), (0, 0));
+                    }
+                    yields += 1;
+                    mm_arc.lock().brk_in_progress = false;
+                },
+            ),
+            Ok(0)
+        );
+        assert_eq!(yields, 1);
+    }
+    {
+        mm_arc.lock().stack_grow_in_progress = true;
+        let mut yields = 0usize;
+        assert_eq!(
+            madvise_slow(
+                Arc::clone(&process),
+                pid,
+                stack_floor,
+                stack_floor + PAGE_SIZE,
+                MADV_DONTNEED,
+                || {
+                    let _proc = process.try_lock().expect("process held across stack yield");
+                    {
+                        let mm = mm_arc.try_lock().expect("mm held across stack yield");
+                        assert_eq!((mm.fork_inhibit, mm.swap_out_inhibit), (0, 0));
+                    }
+                    yields += 1;
+                    mm_arc.lock().stack_grow_in_progress = false;
+                },
+            ),
+            Ok(0)
+        );
+        assert_eq!(yields, 1);
+    }
+
+    // 4) Sealed brk/stack range returns EPERM for MADV_DONTNEED.
+    mm_arc
+        .lock()
+        .seal_range(brk_base, brk_base + PAGE_SIZE)
+        .expect("seal brk page");
+    assert_eq!(
+        madvise_slow(
+            Arc::clone(&process),
+            pid,
+            brk_base,
+            brk_base + PAGE_SIZE,
+            MADV_DONTNEED,
+            || {},
+        ),
+        Err(SyscallError::EPERM)
+    );
+
+    // Empty brk (`brk == brk_start`) is not considered committed.
+    {
+        let mut mm = mm_arc.lock();
+        mm.brk = mm.brk_start;
+        assert_eq!(mm_brk_committed_range(&mm), None);
+    }
+    assert_eq!(
+        madvise_slow(
+            Arc::clone(&process),
+            pid,
+            brk_base,
+            brk_base + PAGE_SIZE,
+            MADV_DONTNEED,
+            || {},
+        ),
+        Err(SyscallError::ENOMEM)
+    );
+
+    let mm = mm_arc.lock();
+    assert_eq!((mm.fork_inhibit, mm.swap_out_inhibit), (0, 0));
+}
+
+#[cfg(all(test, feature = "host_harness"))]
+#[test]
+fn mprotect_supports_committed_brk_heap_and_stack_with_guards() {
+    use crate::process::{
+        current_pid, force_init_current_pid, reserve_test_pids, set_current_pid, Process,
+        ProcessNameSnapshot, PROCESS_TABLE,
+    };
+
+    struct CurrentPidFixture {
+        pid: usize,
+        saved_pid: Option<usize>,
+    }
+    impl Drop for CurrentPidFixture {
+        fn drop(&mut self) {
+            set_current_pid(self.saved_pid);
+            let removed = {
+                let mut table = PROCESS_TABLE.lock();
+                if self.pid < table.len() {
+                    table[self.pid].take()
+                } else {
+                    None
+                }
+            };
+            drop(removed);
+        }
+    }
+
+    let _cpu_guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+    mm::publish_heap_budgets();
+    force_init_current_pid();
+    lsm::register_context_provider(
+        crate::lsm_get_pid,
+        crate::lsm_get_credentials,
+        crate::lsm_get_ticks,
+    );
+    lsm::register_tgid_provider(crate::lsm_get_tgid);
+    lsm::register_subject_provider(crate::lsm_get_subject);
+
+    let [pid] = reserve_test_pids::<1>();
+    let process = Process::try_new_pcb(
+        pid,
+        1,
+        ProcessNameSnapshot::from_parts("mprot_brk_stk", ""),
+        10,
+    )
+    .expect("mprotect brk/stack pcb");
+    let mm_arc = Arc::clone(&process.lock().mm);
+
+    let usable_hi = crate::elf_loader::USER_STACK_TOP as usize;
+    let brk_base = 0x0060_0000usize;
+    let stack_floor = usable_hi - 4 * PAGE_SIZE;
+    {
+        let mut mm = mm_arc.lock();
+        mm.brk_start = brk_base;
+        mm.brk = brk_base + 3 * PAGE_SIZE;
+        mm.stack_floor_committed = stack_floor;
+        mm.stack_top = usable_hi;
+    }
+
+    let _fixture = CurrentPidFixture {
+        pid,
+        saved_pid: current_pid(),
+    };
+    {
+        let mut table = PROCESS_TABLE.lock();
+        let prev = table[pid].replace(Arc::clone(&process));
+        drop(table);
+        drop(prev);
+    }
+    set_current_pid(Some(pid));
+
+    // 1) Committed brk heap and committed [stack] accept PROT_READ and PROT_READ|PROT_WRITE
+    //    (both single-page and multi-page ranges).
+    assert_eq!(sys_mprotect(brk_base, PAGE_SIZE, PROT_READ), Ok(0));
+    assert_eq!(
+        sys_mprotect(brk_base, 2 * PAGE_SIZE, PROT_READ | PROT_WRITE),
+        Ok(0)
+    );
+    assert_eq!(sys_mprotect(stack_floor, PAGE_SIZE, PROT_READ), Ok(0));
+    assert_eq!(
+        sys_mprotect(stack_floor, 2 * PAGE_SIZE, PROT_READ | PROT_WRITE),
+        Ok(0)
+    );
+
+    // 2) Committed [stack] stays strictly non-executable (EPERM).
+    assert_eq!(
+        sys_mprotect(stack_floor, PAGE_SIZE, PROT_READ | PROT_EXEC),
+        Err(SyscallError::EPERM)
+    );
+
+    // 3) PROT_NONE on committed brk/[stack] and uncommitted ranges return ENOMEM.
+    assert_eq!(
+        sys_mprotect(brk_base, PAGE_SIZE, PROT_NONE),
+        Err(SyscallError::ENOMEM)
+    );
+    assert_eq!(
+        sys_mprotect(stack_floor, PAGE_SIZE, PROT_NONE),
+        Err(SyscallError::ENOMEM)
+    );
+    assert_eq!(
+        sys_mprotect(stack_floor - PAGE_SIZE, PAGE_SIZE, PROT_READ | PROT_WRITE),
+        Err(SyscallError::ENOMEM)
+    );
+    assert_eq!(
+        sys_mprotect(brk_base + 3 * PAGE_SIZE, PAGE_SIZE, PROT_READ | PROT_WRITE),
+        Err(SyscallError::ENOMEM)
+    );
+
+    // 4) In-flight brk / stack-grow reservations return EAGAIN for the matching region.
+    {
+        mm_arc.lock().brk_in_progress = true;
+        assert_eq!(
+            sys_mprotect(brk_base, PAGE_SIZE, PROT_READ),
+            Err(SyscallError::EAGAIN)
+        );
+        assert_eq!(sys_mprotect(stack_floor, PAGE_SIZE, PROT_READ), Ok(0));
+        mm_arc.lock().brk_in_progress = false;
+    }
+    {
+        mm_arc.lock().stack_grow_in_progress = true;
+        assert_eq!(
+            sys_mprotect(stack_floor, PAGE_SIZE, PROT_READ),
+            Err(SyscallError::EAGAIN)
+        );
+        assert_eq!(sys_mprotect(brk_base, PAGE_SIZE, PROT_READ), Ok(0));
+        mm_arc.lock().stack_grow_in_progress = false;
+    }
+
+    let mm = mm_arc.lock();
+    assert_eq!((mm.fork_inhibit, mm.swap_out_inhibit), (0, 0));
+}
+
 fn madvise_slow(
     process: ProcessArc,
     pid: ProcessId,
@@ -18139,6 +18952,143 @@ fn madvise_slow(
         if mm.fork_in_progress || mm.swap_out_in_progress {
             return Err(SyscallError::EAGAIN);
         }
+
+        // Support `madvise(2)` on committed `brk` heap pages and committed live
+        // user `[stack]` pages, which are managed directly in `MmState` rather
+        // than `mmap_regions`.
+        let has_mmap_overlap = mm
+            .has_vma_overlap_checked(addr, end)
+            .map_err(|()| SyscallError::ENOMEM)?;
+        let covers_brk = !has_mmap_overlap
+            && mm_brk_committed_range(&mm).is_some_and(|(lo, hi)| addr >= lo && end <= hi);
+        let covers_stack = !has_mmap_overlap
+            && mm_stack_committed_range(&mm).is_some_and(|(lo, hi)| addr >= lo && end <= hi);
+        if covers_brk || covers_stack {
+            let direct_busy =
+                (covers_brk && mm.brk_in_progress) || (covers_stack && mm.stack_grow_in_progress);
+            if direct_busy {
+                if !is_dontneed {
+                    return Err(SyscallError::EAGAIN);
+                }
+                if madvise_abort_locked(&proc) {
+                    return Err(SyscallError::EINTR);
+                }
+                if rechecks == 0 || yields == 0 {
+                    return Err(SyscallError::EAGAIN);
+                }
+                rechecks -= 1;
+                prepared_sfps_stale_retry = false;
+                let waiting_brk = covers_brk && mm.brk_in_progress;
+                drop(mm);
+                drop(proc);
+                drop(retired_split_sfps);
+                drop(_swap_inhibit);
+                drop(_fork_inhibit);
+                prepared_split_sfps = PreparedSplitSfps::default();
+
+                while yields > 0 {
+                    yields -= 1;
+                    reschedule();
+                    if madvise_should_abort(&process) {
+                        return Err(SyscallError::EINTR);
+                    }
+                    if mm_arc.try_lock().is_some_and(|state| {
+                        if waiting_brk {
+                            !state.brk_in_progress
+                        } else {
+                            !state.stack_grow_in_progress
+                        }
+                    }) {
+                        break;
+                    }
+                }
+                continue;
+            }
+            if matches!(
+                advice,
+                MADV_DONTNEED
+                    | MADV_DONTNEED_LOCKED
+                    | MADV_FREE
+                    | MADV_REMOVE
+                    | MADV_DONTFORK
+                    | MADV_WIPEONFORK
+            ) && mm.is_range_sealed(addr, end)
+            {
+                return Err(SyscallError::EPERM);
+            }
+            if matches!(
+                advice,
+                MADV_DONTNEED
+                    | MADV_DONTNEED_LOCKED
+                    | MADV_FREE
+                    | MADV_REMOVE
+                    | MADV_DONTFORK
+                    | MADV_DOFORK
+                    | MADV_WIPEONFORK
+                    | MADV_KEEPONFORK
+                    | MADV_HUGEPAGE
+            ) && crate::probes::has_uprobe_xol_in_range(tgid, mm_root_phys, addr, end)
+            {
+                return Err(SyscallError::EBUSY);
+            }
+            if matches!(advice, MADV_REMOVE | MADV_DONTFORK | MADV_WIPEONFORK) {
+                // Direct `brk` heap and `[stack]` segments are eagerly mapped
+                // rather than `mmap_regions` VMAs; fail closed with EINVAL for
+                // `MADV_DONTFORK` / `MADV_WIPEONFORK` instead of silently
+                // claiming success while leaking contents across `fork(2)`.
+                return Err(SyscallError::EINVAL);
+            }
+            if matches!(advice, MADV_DOFORK | MADV_KEEPONFORK) {
+                return Ok(0);
+            }
+            if matches!(advice, MADV_DONTDUMP | MADV_DODUMP) {
+                let (set_bits, clear_bits) = match advice {
+                    MADV_DONTDUMP => (crate::process::VMA_MADV_DONTDUMP, 0),
+                    MADV_DODUMP => (0, crate::process::VMA_MADV_DONTDUMP),
+                    _ => unreachable!(),
+                };
+                mm.update_madv_flags(addr, end, set_bits, clear_bits)?;
+                return Ok(0);
+            }
+            if matches!(advice, MADV_POPULATE_READ | MADV_POPULATE_WRITE) {
+                let is_write = advice == MADV_POPULATE_WRITE;
+                drop(mm);
+                drop(proc);
+                drop(retired_split_sfps);
+                drop(_swap_inhibit);
+                drop(_fork_inhibit);
+                return madvise_populate_range(&mm_arc, pid, addr, end, is_write);
+            }
+            if is_dontneed {
+                if crate::probes::has_armed_uprobe_in_range(tgid, mm_root_phys, addr, end) {
+                    if rechecks == 0 {
+                        return Err(SyscallError::EAGAIN);
+                    }
+                    rechecks -= 1;
+                    drop(mm);
+                    drop(proc);
+                    drop(retired_split_sfps);
+                    drop(_swap_inhibit);
+                    drop(_fork_inhibit);
+                    prepared_split_sfps = PreparedSplitSfps::default();
+                    crate::probes::try_cleanup_uprobes_for_range(
+                        tgid,
+                        mm_root_phys,
+                        addr,
+                        end,
+                        true,
+                    )?;
+                    continue;
+                }
+                drop(mm);
+                drop(proc);
+                drop(retired_split_sfps);
+                zero_committed_anon_pages_in_place(&mm_arc, covers_brk, pid, addr, len_aligned)?;
+                return Ok(0);
+            }
+            return Ok(0);
+        }
+
         if let Some(base) = pending_vma_in_range(&mm, addr, end)? {
             if !is_dontneed {
                 return Err(SyscallError::EBUSY);
@@ -21107,15 +22057,22 @@ mod elf_bss_memory_tests {
         mm.elf_charged_bytes = 2 * 1024 * 1024; // 2 MiB ELF
 
         let limit_16m = 16 * 1024 * 1024u64;
-        proc.rlimits[crate::process::RLIMIT_AS].rlim_cur = limit_16m;
-        proc.rlimits[crate::process::RLIMIT_AS].rlim_max = limit_16m;
+        proc.set_rlimit(
+            crate::process::RLIMIT_AS,
+            crate::process::RLimit {
+                rlim_cur: limit_16m,
+                rlim_max: limit_16m,
+            },
+        );
 
         // 1) brk growth within 16 MiB succeeds; growth past 16 MiB is rejected.
         assert!(may_expand_as(&proc, &mm, 14 * 1024 * 1024, 0));
         assert!(!may_expand_as(&proc, &mm, 14 * 1024 * 1024 + 0x1000, 0));
 
         // 2) RLIMIT_DATA rejects brk growth past data ceiling even when RLIMIT_AS allows it.
-        proc.rlimits[crate::process::RLIMIT_DATA].rlim_cur = 4 * 1024 * 1024;
+        let mut data_lim = proc.effective_rlimit(crate::process::RLIMIT_DATA);
+        data_lim.rlim_cur = 4 * 1024 * 1024;
+        proc.set_rlimit(crate::process::RLIMIT_DATA, data_lim);
         assert!(brk_within_rlimit_data(
             &proc,
             &mm,
@@ -21137,7 +22094,9 @@ mod elf_bss_memory_tests {
 
         // If a larger PROT_NONE reservation existed before lowering RLIMIT_AS,
         // mprotect Path A (`may_expand_as(&proc, &mm, 0, 0)`) rejects the upgrade.
-        proc.rlimits[crate::process::RLIMIT_AS].rlim_cur = 8 * 1024 * 1024;
+        let mut as_lim = proc.effective_rlimit(crate::process::RLIMIT_AS);
+        as_lim.rlim_cur = 8 * 1024 * 1024;
+        proc.set_rlimit(crate::process::RLIMIT_AS, as_lim);
         assert!(!may_expand_as(&proc, &mm, 0, 0));
     }
 }

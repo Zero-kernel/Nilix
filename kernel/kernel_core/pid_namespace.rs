@@ -822,7 +822,7 @@ pub struct PidNamespace {
     /// Parent namespace (None for root)
     parent: Option<PidNamespaceArc>,
 
-    /// Owning user namespace (Linux `struct pid_namespace::user_ns`).
+    /// Owning user namespace (Linux `pid_namespace::user_ns`).
     owner_user_ns: Arc<crate::user_namespace::UserNamespace>,
 
     /// Nesting level (0 = root)
@@ -934,7 +934,7 @@ impl PidNamespace {
         PidNamespace {
             id: NamespaceId::new(0),
             parent: None,
-            owner_user_ns: crate::user_namespace::ROOT_USER_NAMESPACE.clone(),
+            owner_user_ns: Arc::clone(&crate::user_namespace::ROOT_USER_NAMESPACE),
             level: 0,
             next_pid: Mutex::new(1),
             pid_by_ns: Mutex::new(AdmittedMap::new(HeapClass::CoreProcess)),
@@ -960,9 +960,9 @@ impl PidNamespace {
     ///
     /// New namespace or error if max depth exceeded
     pub fn new_child(parent: PidNamespaceArc) -> Result<PidNamespaceArc, PidNamespaceError> {
-        let owner_user_ns = Arc::clone(&parent.owner_user_ns);
         let charge_set =
             crate::mount_namespace::namespace_accounting::NamespaceChargeSet::for_current_task();
+        let owner_user_ns = Arc::clone(&parent.owner_user_ns);
         Self::new_child_with_fault_and_charge(
             parent,
             owner_user_ns,
@@ -1072,16 +1072,16 @@ impl PidNamespace {
         self.id
     }
 
+    /// Return the owning user namespace for this PID namespace.
+    #[inline]
+    pub fn owner_user_ns(&self) -> &Arc<crate::user_namespace::UserNamespace> {
+        &self.owner_user_ns
+    }
+
     /// Get the parent namespace.
     #[inline]
     pub fn parent(&self) -> Option<PidNamespaceArc> {
         self.parent.as_ref().map(Arc::clone)
-    }
-
-    /// Get the owning user namespace.
-    #[inline]
-    pub fn owner_user_ns(&self) -> &Arc<crate::user_namespace::UserNamespace> {
-        &self.owner_user_ns
     }
 
     /// Get the nesting level (0 = root).

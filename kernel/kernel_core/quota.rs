@@ -1,17 +1,16 @@
 //! Linux Disk Quotas (`quotactl(179)` & `quotactl_fd(443)`)
 //!
-//! Implements Linux `Q_*` quota subcommands (`Q_QUOTAON`, `Q_QUOTAOFF`,
+//! Defines Linux `Q_*` quota subcommands (`Q_QUOTAON`, `Q_QUOTAOFF`,
 //! `Q_GETFMT`, `Q_GETINFO`, `Q_SETINFO`, `Q_GETQUOTA`, `Q_SETQUOTA`,
 //! `Q_GETNEXTQUOTA`, `Q_SYNC`) and the exact x86-64 ABI structures:
 //! - `struct if_dqblk` (72 bytes)
 //! - `struct if_dqinfo` (24 bytes)
 //! - `struct if_nextdqblk` (76 bytes, padded to 80 bytes)
 //!
-//! Keyed by `(fs_key, qtype, id)` where `qtype` is `USRQUOTA=0`, `GRPQUOTA=1`,
-//! or `PRJQUOTA=2`, bounded cleanly against unbounded memory growth.
-
-use alloc::collections::BTreeMap;
-use spin::Mutex;
+//! No mounted filesystem currently implements VFS disk-quota enforcement or
+//! block/inode accounting, so all quota management/query operations fail closed
+//! with `EOPNOTSUPP` (honest Linux behavior when quota enforcement is absent)
+//! rather than storing unenforced state in a detached in-memory table.
 
 use crate::syscall::SyscallError;
 
@@ -50,9 +49,6 @@ pub const IIF_FLAGS: u32 = 1 << 2;
 
 /// Default grace period (7 days in seconds, matching Linux `MAX_DQ_TIME`).
 pub const DEFAULT_GRACE_SECS: u64 = 7 * 24 * 60 * 60;
-
-const MAX_QUOTA_ENTRIES: usize = 512;
-const MAX_QUOTA_FS: usize = 64;
 
 /// Linux x86-64 `struct if_dqblk` (72 bytes).
 #[repr(C)]
@@ -146,25 +142,6 @@ impl IfDqinfo {
     }
 }
 
-struct FsQuotaState {
-    enabled: bool,
-    fmt: u32,
-    info: IfDqinfo,
-    entries: BTreeMap<u32, IfDqblk>,
-}
-
-static QUOTA_TABLE: Mutex<BTreeMap<(u64, u32), FsQuotaState>> = Mutex::new(BTreeMap::new());
-
-/// Compute a deterministic 64-bit filesystem quota key from a device/mount path.
-pub fn fs_key_from_path(path: &str) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in path.as_bytes() {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h
-}
-
 #[inline]
 pub fn validate_qtype(qtype: u32) -> Result<(), SyscallError> {
     if qtype <= PRJQUOTA {
@@ -174,149 +151,59 @@ pub fn validate_qtype(qtype: u32) -> Result<(), SyscallError> {
     }
 }
 
-pub fn quota_on(fs_key: u64, qtype: u32, fmt: u32) -> Result<(), SyscallError> {
+/// Fail-closed quota helpers: no filesystem currently enforces or accounts disk
+/// quotas, so enabling, setting, or querying quotas returns `EOPNOTSUPP`
+/// (after validating `qtype`).
+#[inline]
+pub fn quota_on(_fs_key: u64, qtype: u32, _fmt: u32) -> Result<(), SyscallError> {
     validate_qtype(qtype)?;
-    let mut tbl = QUOTA_TABLE.lock();
-    if !tbl.contains_key(&(fs_key, qtype)) && tbl.len() >= MAX_QUOTA_FS {
-        return Err(SyscallError::ENOSPC);
-    }
-    let state = tbl.entry((fs_key, qtype)).or_insert_with(|| FsQuotaState {
-        enabled: true,
-        fmt: if fmt == 0 { QFMT_VFS_V1 } else { fmt },
-        info: IfDqinfo::default(),
-        entries: BTreeMap::new(),
-    });
-    if state.enabled && state.fmt != 0 && fmt != 0 && state.fmt != fmt {
-        return Err(SyscallError::EBUSY);
-    }
-    state.enabled = true;
-    state.fmt = if fmt == 0 { QFMT_VFS_V1 } else { fmt };
-    Ok(())
+    Err(SyscallError::EOPNOTSUPP)
 }
 
-pub fn quota_off(fs_key: u64, qtype: u32) -> Result<(), SyscallError> {
+#[inline]
+pub fn quota_off(_fs_key: u64, qtype: u32) -> Result<(), SyscallError> {
     validate_qtype(qtype)?;
-    let mut tbl = QUOTA_TABLE.lock();
-    if let Some(st) = tbl.get_mut(&(fs_key, qtype)) {
-        st.enabled = false;
-    }
-    Ok(())
+    Err(SyscallError::EOPNOTSUPP)
 }
 
-pub fn quota_getfmt(fs_key: u64, qtype: u32) -> Result<u32, SyscallError> {
+#[inline]
+pub fn quota_getfmt(_fs_key: u64, qtype: u32) -> Result<u32, SyscallError> {
     validate_qtype(qtype)?;
-    let tbl = QUOTA_TABLE.lock();
-    let Some(st) = tbl.get(&(fs_key, qtype)) else {
-        return Err(SyscallError::ESRCH);
-    };
-    if !st.enabled {
-        return Err(SyscallError::ESRCH);
-    }
-    Ok(st.fmt)
+    Err(SyscallError::EOPNOTSUPP)
 }
 
-pub fn quota_getinfo(fs_key: u64, qtype: u32) -> Result<IfDqinfo, SyscallError> {
+#[inline]
+pub fn quota_getinfo(_fs_key: u64, qtype: u32) -> Result<IfDqinfo, SyscallError> {
     validate_qtype(qtype)?;
-    let tbl = QUOTA_TABLE.lock();
-    let Some(st) = tbl.get(&(fs_key, qtype)) else {
-        return Err(SyscallError::ESRCH);
-    };
-    if !st.enabled {
-        return Err(SyscallError::ESRCH);
-    }
-    Ok(st.info)
+    Err(SyscallError::EOPNOTSUPP)
 }
 
-pub fn quota_setinfo(fs_key: u64, qtype: u32, update: IfDqinfo) -> Result<(), SyscallError> {
+#[inline]
+pub fn quota_setinfo(_fs_key: u64, qtype: u32, _update: IfDqinfo) -> Result<(), SyscallError> {
     validate_qtype(qtype)?;
-    let mut tbl = QUOTA_TABLE.lock();
-    let Some(st) = tbl.get_mut(&(fs_key, qtype)) else {
-        return Err(SyscallError::ESRCH);
-    };
-    if !st.enabled {
-        return Err(SyscallError::ESRCH);
-    }
-    if (update.dqi_valid & IIF_BGRACE) != 0 {
-        st.info.dqi_bgrace = update.dqi_bgrace;
-    }
-    if (update.dqi_valid & IIF_IGRACE) != 0 {
-        st.info.dqi_igrace = update.dqi_igrace;
-    }
-    if (update.dqi_valid & IIF_FLAGS) != 0 {
-        st.info.dqi_flags = update.dqi_flags;
-    }
-    Ok(())
+    Err(SyscallError::EOPNOTSUPP)
 }
 
-pub fn quota_get(fs_key: u64, qtype: u32, id: u32) -> Result<IfDqblk, SyscallError> {
+#[inline]
+pub fn quota_get(_fs_key: u64, qtype: u32, _id: u32) -> Result<IfDqblk, SyscallError> {
     validate_qtype(qtype)?;
-    let tbl = QUOTA_TABLE.lock();
-    let Some(st) = tbl.get(&(fs_key, qtype)) else {
-        return Err(SyscallError::ESRCH);
-    };
-    if !st.enabled {
-        return Err(SyscallError::ESRCH);
-    }
-    let mut blk = st.entries.get(&id).copied().unwrap_or_default();
-    blk.dqb_valid = QIF_ALL;
-    Ok(blk)
+    Err(SyscallError::EOPNOTSUPP)
 }
 
+#[inline]
 pub fn quota_get_next(
-    fs_key: u64,
+    _fs_key: u64,
     qtype: u32,
-    start_id: u32,
+    _start_id: u32,
 ) -> Result<(u32, IfDqblk), SyscallError> {
     validate_qtype(qtype)?;
-    let tbl = QUOTA_TABLE.lock();
-    let Some(st) = tbl.get(&(fs_key, qtype)) else {
-        return Err(SyscallError::ESRCH);
-    };
-    if !st.enabled {
-        return Err(SyscallError::ESRCH);
-    }
-    let Some((&id, &blk)) = st.entries.range(start_id..).next() else {
-        return Err(SyscallError::ENOENT);
-    };
-    let mut out = blk;
-    out.dqb_valid = QIF_ALL;
-    Ok((id, out))
+    Err(SyscallError::EOPNOTSUPP)
 }
 
-pub fn quota_set(fs_key: u64, qtype: u32, id: u32, update: IfDqblk) -> Result<(), SyscallError> {
+#[inline]
+pub fn quota_set(_fs_key: u64, qtype: u32, _id: u32, _update: IfDqblk) -> Result<(), SyscallError> {
     validate_qtype(qtype)?;
-    let mut tbl = QUOTA_TABLE.lock();
-    let Some(st) = tbl.get_mut(&(fs_key, qtype)) else {
-        return Err(SyscallError::ESRCH);
-    };
-    if !st.enabled {
-        return Err(SyscallError::ESRCH);
-    }
-    if !st.entries.contains_key(&id) && st.entries.len() >= MAX_QUOTA_ENTRIES {
-        return Err(SyscallError::ENOSPC);
-    }
-    let entry = st.entries.entry(id).or_default();
-    if (update.dqb_valid & QIF_BLIMITS) != 0 {
-        entry.dqb_bhardlimit = update.dqb_bhardlimit;
-        entry.dqb_bsoftlimit = update.dqb_bsoftlimit;
-    }
-    if (update.dqb_valid & QIF_SPACE) != 0 {
-        entry.dqb_curspace = update.dqb_curspace;
-    }
-    if (update.dqb_valid & QIF_ILIMITS) != 0 {
-        entry.dqb_ihardlimit = update.dqb_ihardlimit;
-        entry.dqb_isoftlimit = update.dqb_isoftlimit;
-    }
-    if (update.dqb_valid & QIF_INODES) != 0 {
-        entry.dqb_curinodes = update.dqb_curinodes;
-    }
-    if (update.dqb_valid & QIF_BTIME) != 0 {
-        entry.dqb_btime = update.dqb_btime;
-    }
-    if (update.dqb_valid & QIF_ITIME) != 0 {
-        entry.dqb_itime = update.dqb_itime;
-    }
-    Ok(())
+    Err(SyscallError::EOPNOTSUPP)
 }
 
 #[cfg(test)]
@@ -325,35 +212,47 @@ mod tests {
 
     #[test]
     fn quota_lifecycle_and_abi_roundtrip() {
-        let key = fs_key_from_path("/dev/vda1_quota_test");
-        let _ = quota_off(key, USRQUOTA);
-        assert_eq!(quota_getfmt(key, USRQUOTA), Err(SyscallError::ESRCH));
-
-        quota_on(key, USRQUOTA, QFMT_VFS_V1).expect("quota on");
-        assert_eq!(quota_getfmt(key, USRQUOTA), Ok(QFMT_VFS_V1));
-
         let mut blk = IfDqblk::default();
         blk.dqb_bhardlimit = 1024;
         blk.dqb_bsoftlimit = 512;
-        blk.dqb_valid = QIF_BLIMITS;
-        quota_set(key, USRQUOTA, 1000, blk).expect("set quota");
+        blk.dqb_curspace = 4096;
+        blk.dqb_ihardlimit = 100;
+        blk.dqb_isoftlimit = 50;
+        blk.dqb_curinodes = 7;
+        blk.dqb_btime = 1234;
+        blk.dqb_itime = 5678;
+        blk.dqb_valid = QIF_ALL;
+        assert_eq!(IfDqblk::from_bytes(&blk.to_bytes()), blk);
 
-        let got = quota_get(key, USRQUOTA, 1000).expect("get quota");
-        assert_eq!(got.dqb_bhardlimit, 1024);
-        assert_eq!(got.dqb_bsoftlimit, 512);
-        assert_eq!(IfDqblk::from_bytes(&got.to_bytes()), got);
-
-        let (next_id, next_blk) = quota_get_next(key, USRQUOTA, 500).expect("get next");
-        assert_eq!(next_id, 1000);
-        assert_eq!(next_blk.dqb_bhardlimit, 1024);
-
-        let mut info = quota_getinfo(key, USRQUOTA).expect("get info");
+        let mut info = IfDqinfo::default();
         info.dqi_bgrace = 3600;
-        info.dqi_valid = IIF_BGRACE;
-        quota_setinfo(key, USRQUOTA, info).expect("set info");
-        assert_eq!(quota_getinfo(key, USRQUOTA).unwrap().dqi_bgrace, 3600);
+        info.dqi_igrace = 7200;
+        info.dqi_flags = 1;
+        assert_eq!(IfDqinfo::from_bytes(&info.to_bytes()), info);
 
-        quota_off(key, USRQUOTA).expect("quota off");
-        assert_eq!(quota_get(key, USRQUOTA, 1000), Err(SyscallError::ESRCH));
+        // Without VFS enforcement, every quota op fails closed with EOPNOTSUPP.
+        for qtype in USRQUOTA..=PRJQUOTA {
+            assert_eq!(
+                quota_on(1, qtype, QFMT_VFS_V1),
+                Err(SyscallError::EOPNOTSUPP)
+            );
+            assert_eq!(quota_off(1, qtype), Err(SyscallError::EOPNOTSUPP));
+            assert_eq!(quota_getfmt(1, qtype), Err(SyscallError::EOPNOTSUPP));
+            assert_eq!(quota_getinfo(1, qtype), Err(SyscallError::EOPNOTSUPP));
+            assert_eq!(quota_setinfo(1, qtype, info), Err(SyscallError::EOPNOTSUPP));
+            assert_eq!(quota_get(1, qtype, 1000), Err(SyscallError::EOPNOTSUPP));
+            assert_eq!(quota_get_next(1, qtype, 0), Err(SyscallError::EOPNOTSUPP));
+            assert_eq!(
+                quota_set(1, qtype, 1000, blk),
+                Err(SyscallError::EOPNOTSUPP)
+            );
+        }
+
+        // Invalid quota types still fail with EINVAL.
+        assert_eq!(
+            quota_on(1, PRJQUOTA + 1, QFMT_VFS_V1),
+            Err(SyscallError::EINVAL)
+        );
+        assert_eq!(quota_set(1, 255, 1000, blk), Err(SyscallError::EINVAL));
     }
 }

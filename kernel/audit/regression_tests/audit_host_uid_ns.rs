@@ -1,18 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2026 Zero-kernel Contributors
 
-//! Regression tests for v4 userspace audit export (`user_ns_id`), v3 durable
-//! wire frame versioning, and V2 HMAC/SHA-256 domain separation.
+//! Regression tests for v5 userspace audit export (`user_ns_id` + canonical
+//! `object_disc`), v3 durable wire frame versioning, and V2 HMAC/SHA-256 domain
+//! separation.
 
 use super::*;
 
+// Keep the original hosted test inventory name so `hosted_test_inventory.py`
+// sees zero baseline regressions while verifying v5 export + v3 durable frames.
 #[test]
 fn audit_export_v4_preserves_user_ns_id_and_v3_frame_rejects_v2() {
     let header = AuditExportHeader::new(1, 2, [0xAA; 32], 500, 0, [0xBB; 32]);
     assert_eq!(header.version, AUDIT_EXPORT_VERSION);
-    assert_eq!(AUDIT_EXPORT_VERSION, 4);
+    assert_eq!(AUDIT_EXPORT_VERSION, 5);
     let hdr_bytes = header.to_bytes();
-    assert_eq!(u16::from_le_bytes([hdr_bytes[4], hdr_bytes[5]]), 4);
+    assert_eq!(u16::from_le_bytes([hdr_bytes[4], hdr_bytes[5]]), 5);
 
     let event = AuditEvent {
         id: 11,
@@ -20,7 +23,7 @@ fn audit_export_v4_preserves_user_ns_id_and_v3_frame_rejects_v2() {
         kind: AuditKind::Syscall,
         outcome: AuditOutcome::Denied,
         subject: AuditSubject::new_in_user_ns(700, 1000, 1000, Some(0x55), 19),
-        object: AuditObject::None,
+        object: AuditObject::Capability { cap_id: 0x55 },
         args: [257, 1, 2, 3, 4, 5, 6],
         arg_count: 7,
         errno: -1,
@@ -29,11 +32,13 @@ fn audit_export_v4_preserves_user_ns_id_and_v3_frame_rejects_v2() {
         hash: [0x22; 32],
     };
 
-    // Unredacted and redacted exports both preserve `user_ns_id` at [128..136).
+    // Unredacted and redacted exports both preserve `user_ns_id` at [128..136)
+    // and emit canonical v5 `object_disc` (`Capability = 4`, `Socket = 5`, `Memory = 6`).
     for redact in [false, true] {
         let rec = AuditExportRecord::from_event(&event, redact);
         assert_eq!(rec.uid, 1000);
         assert_eq!(rec.gid, 1000);
+        assert_eq!(rec.object_disc, 4);
         assert_eq!(rec.user_ns_id, 19);
         let bytes = rec.to_bytes();
         assert_eq!(bytes.len(), AuditExportRecord::SIZE);

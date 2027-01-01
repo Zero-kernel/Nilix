@@ -1,12 +1,15 @@
 // Instrument production methods, not a manually maintained algorithm replica.
 use std::{env, fs, path::PathBuf};
-fn replace_once(source: &mut String, from: &str, to: &str) {
+fn replace_exact(source: &mut String, from: &str, to: &str, expected: usize) {
     assert_eq!(
         source.matches(from).count(),
-        1,
+        expected,
         "production seam drift: {from}"
     );
-    *source = source.replacen(from, to, 1);
+    *source = source.replace(from, to);
+}
+fn replace_once(source: &mut String, from: &str, to: &str) {
+    replace_exact(source, from, to, 1);
 }
 fn main() {
     let input = "../../kernel/kernel_core/steal_hint.rs";
@@ -29,6 +32,12 @@ fn main() {
     );
     replace_once(&mut source, "    const fn new()", "    fn new()");
     replace_once(&mut source, "    pub const fn new()", "    pub fn new()");
+    replace_exact(
+        &mut source,
+        "[const { Line(AtomicU64::new(0)) }; CPUS]",
+        "core::array::from_fn(|_| Line(AtomicU64::new(0)))",
+        3,
+    );
     for (from, to) in [
         (
             "[const { AtomicUsize::new(0) }; WAKE_HINT_SLOTS]",
@@ -39,12 +48,12 @@ fn main() {
             "core::array::from_fn(|_| AtomicU8::new(NO_QUEUE))",
         ),
         (
-            "[const { Line(AtomicU64::new(0)) }; CPUS]",
-            "core::array::from_fn(|_| Line(AtomicU64::new(0)))",
-        ),
-        (
             "[const { Line(WakeHintRing::new()) }; CPUS]",
             "core::array::from_fn(|_| Line(WakeHintRing::new()))",
+        ),
+        (
+            "[const { Line(AtomicBool::new(false)) }; CPUS]",
+            "core::array::from_fn(|_| Line(AtomicBool::new(false)))",
         ),
         (
             "[const { [const { AtomicU64::new(0) }; CPUS] }; CPUS]",

@@ -2273,10 +2273,10 @@ fn sys_clone_with_extra(
             parent.gs_base,
             parent.shared_credentials(),    // 获取凭证 Arc
             Arc::clone(&parent.fs),         // Handle; shared under CLONE_FS
-            parent.rlimits,                 // [RLimit; N] is Copy — snapshot under parent lock
+            parent.effective_rlimits(), // [RLimit; N] is Copy — snapshot from shared ThreadGroup
             Arc::clone(&parent.sigactions), // Handle; shared under CLONE_SIGHAND
-            parent.blocked,                 // M0 item 5: u64 mask
-            parent.sigaltstack,             // N4: inherit sigaltstack on CLONE_VM | CLONE_VFORK
+            parent.blocked,             // M0 item 5: u64 mask
+            parent.sigaltstack,         // N4: inherit sigaltstack on CLONE_VM | CLONE_VFORK
             parent
                 .seccomp_state
                 .try_clone()
@@ -3015,7 +3015,7 @@ fn sys_clone_with_extra(
                         }
                         displaced_private_group = Some(displaced);
                         // PROCESS_TABLE is held here.
-                        parent_thread_group.join_locked();
+                        parent_thread_group.join_member_locked(child_pid);
                     }
                 }
                 stale
@@ -3247,14 +3247,13 @@ fn sys_clone_with_extra(
         };
         // Inherit rlimits on the CLONE_VM/THREAD manual-construction path
         // (the non-CLONE_VM path goes through fork_inner, which copies them too).
-        // `RLIMIT_NPROC` is thread-group-shared in `ThreadGroup::nproc`;
-        // non-`CLONE_THREAD` children inherit the parent's snapshot into their
-        // own `ThreadGroup`.
-        child.rlimits = parent_rlimits;
+        // All POSIX rlimits are thread-group-shared (`kc-syscall-core-9`):
+        // `CLONE_THREAD` children already share `parent_thread_group` (so we
+        // must not overwrite concurrent sibling updates with a stale snapshot),
+        // while non-`CLONE_THREAD` children copy the parent's snapshot into
+        // their own independent `ThreadGroup`.
         if flags & CLONE_THREAD == 0 {
-            child
-                .thread_group
-                .set_rlimit_nproc(parent_rlimits[crate::process::RLIMIT_NPROC]);
+            child.thread_group.set_rlimits(parent_rlimits);
         }
 
         // CLONE_SIGHAND shares the parent's disposition table;
@@ -4244,7 +4243,8 @@ pub(super) fn sys_wait4(
     rusage: *mut u8,
     entry_proc: Option<ProcessArc>,
 ) -> SyscallResult {
-    let opts = wait4_validate_options(options)?;
+    let mut opts = wait4_validate_options(options)?;
+    opts.need_rusage = !rusage.is_null();
     let target = if pid_sel > 0 {
         WaitTarget::Pid(pid_sel as ProcessId)
     } else if pid_sel == -1 {
@@ -4341,6 +4341,7 @@ pub(super) fn wait4_validate_options(options: i32) -> Result<WaitOptions, Syscal
         continued: options & WCONTINUED != 0,
         clone_filter,
         no_thread: options & __WNOTHREAD != 0,
+        need_rusage: false,
     })
 }
 
@@ -4374,6 +4375,7 @@ pub(super) struct WaitOptions {
     pub(super) continued: bool,
     pub(super) clone_filter: WaitCloneFilter,
     pub(super) no_thread: bool,
+    pub(super) need_rusage: bool,
 }
 
 /// State transition reported by `wait4` / `waitid`.
@@ -4482,34 +4484,113 @@ impl WaitChildRusage {
     /// members + already-reaped members + reaped grandchildren) and refreshed
     /// resident high-water mark for `WUNTRACED`/`WCONTINUED`/ptrace-stop reports.
     /// Must be called with NO `PROCESS_TABLE` or PCB lock held.
+    ///
+    /// Uses `PROCESS_TABLE.read()` and the child group's tracked member list
+    /// (`kc-syscall-core-7`) so unrelated processes are neither scanned nor
+    /// locked.
     pub(super) fn refresh_live_group(child_pid: ProcessId, child_gen: u64, fallback: Self) -> Self {
-        let table = crate::process::PROCESS_TABLE.lock();
-        let Some(target_arc) = table.get(child_pid).and_then(|s| s.as_ref()) else {
-            return fallback;
-        };
-        let (child_tgid, group, self_rss) = {
+        #[cfg(all(test, feature = "host_harness", not(target_os = "none")))]
+        selective_wait_tests::REFRESH_LIVE_GROUP_CALLS.with(|n| n.set(n.get() + 1));
+        // First capture target's `(tgid, group, self_rss)` and check whether
+        // the group has >16 members so any heap buffer is allocated outside
+        // `PROCESS_TABLE.read()`.
+        let (child_tgid, group, self_rss, single_member, single_u, single_s, need_heap) = {
+            let table = crate::process::PROCESS_TABLE.read();
+            let Some(target_arc) = table.get(child_pid).and_then(|s| s.as_ref()) else {
+                return fallback;
+            };
             let child = target_arc.lock();
             if child.generation != child_gen {
                 return fallback;
             }
             let mm_peak = child.mm.lock().sample_hiwater_rss();
             child.thread_group.record_exit_maxrss_kb(mm_peak);
+            let rss = child.thread_group.exit_maxrss_kb();
+            let single = child.thread_group.members() <= 1;
+            let need_heap = if single {
+                0
+            } else {
+                match child.thread_group.try_snapshot_member_pids_inline() {
+                    crate::process::MemberPidSnapshot::NeedHeap(n) => n,
+                    _ => 0,
+                }
+            };
             (
                 child.tgid,
                 Arc::clone(&child.thread_group),
-                child.thread_group.exit_maxrss_kb(),
+                rss,
+                single,
+                child.user_ticks(),
+                child.sys_ticks_u64(),
+                need_heap,
             )
         };
+
+        if single_member {
+            let (exited_u, exited_s) = group.exited_member_ticks();
+            let (cu, cs, cmaxrss) = group.children_rusage();
+            return Self {
+                utime_ticks: single_u.saturating_add(exited_u).saturating_add(cu),
+                stime_ticks: single_s.saturating_add(exited_s).saturating_add(cs),
+                maxrss_kb: self_rss.max(cmaxrss),
+            };
+        }
+
+        let mut heap_pids: Vec<ProcessId> = Vec::new();
+        if need_heap > 0 {
+            let _ = heap_pids.try_reserve_exact(need_heap.saturating_add(4));
+        }
+
+        let table = crate::process::PROCESS_TABLE.read();
+        let expected_members = group.members();
         let mut live_u = 0u64;
         let mut live_s = 0u64;
-        for slot in table.iter() {
-            if let Some(arc) = slot {
-                let p = arc.lock();
-                if p.tgid == child_tgid && Arc::ptr_eq(&p.thread_group, &group) {
-                    let s = p.sys_ticks_u64();
-                    let u = p.user_ticks();
-                    live_u = live_u.saturating_add(u);
-                    live_s = live_s.saturating_add(s);
+        let mut matched = 0usize;
+
+        let fast_complete = match group.try_snapshot_member_pids_inline() {
+            crate::process::MemberPidSnapshot::Inline { pids, len } => {
+                for &mpid in &pids[..len] {
+                    if let Some(Some(arc)) = table.get(mpid) {
+                        let p = arc.lock();
+                        if p.tgid == child_tgid && Arc::ptr_eq(&p.thread_group, &group) {
+                            live_u = live_u.saturating_add(p.user_ticks());
+                            live_s = live_s.saturating_add(p.sys_ticks_u64());
+                            matched += 1;
+                        }
+                    }
+                }
+                matched == expected_members
+            }
+            crate::process::MemberPidSnapshot::NeedHeap(_)
+                if group.copy_member_pids_into(&mut heap_pids) =>
+            {
+                for &mpid in &heap_pids {
+                    if let Some(Some(arc)) = table.get(mpid) {
+                        let p = arc.lock();
+                        if p.tgid == child_tgid && Arc::ptr_eq(&p.thread_group, &group) {
+                            live_u = live_u.saturating_add(p.user_ticks());
+                            live_s = live_s.saturating_add(p.sys_ticks_u64());
+                            matched += 1;
+                        }
+                    }
+                }
+                matched == expected_members
+            }
+            _ => false,
+        };
+
+        if !fast_complete {
+            #[cfg(all(test, feature = "host_harness", not(target_os = "none")))]
+            selective_wait_tests::GROUP_WAIT_FALLBACK_SCANS.with(|n| n.set(n.get() + 1));
+            live_u = 0;
+            live_s = 0;
+            for slot in table.iter() {
+                if let Some(arc) = slot {
+                    let p = arc.lock();
+                    if p.tgid == child_tgid && Arc::ptr_eq(&p.thread_group, &group) {
+                        live_u = live_u.saturating_add(p.user_ticks());
+                        live_s = live_s.saturating_add(p.sys_ticks_u64());
+                    }
                 }
             }
         }
@@ -4577,6 +4658,28 @@ pub(super) fn prepare_child_wait_checked(
     children: &[ProcessId],
     namespace: &crate::pid_namespace::PidNamespaceArc,
     expected_child_events: Option<u64>,
+    lookup: impl FnMut(ProcessId) -> Option<crate::process::ProcessArc>,
+) -> Result<bool, SyscallError> {
+    prepare_child_wait_checked_inner(
+        parent,
+        pid,
+        target,
+        children,
+        namespace,
+        expected_child_events,
+        true,
+        lookup,
+    )
+}
+
+fn prepare_child_wait_checked_inner(
+    parent: &crate::process::ProcessArc,
+    pid: ProcessId,
+    target: WaitTarget,
+    children: &[ProcessId],
+    namespace: &crate::pid_namespace::PidNamespaceArc,
+    expected_child_events: Option<u64>,
+    allow_nonfatal_signal_eintr: bool,
     mut lookup: impl FnMut(ProcessId) -> Option<crate::process::ProcessArc>,
 ) -> Result<bool, SyscallError> {
     let parent_gen = if crate::process::active_ptrace_count() > 0 {
@@ -4618,7 +4721,16 @@ pub(super) fn prepare_child_wait_checked(
     let mut proc = parent.lock();
     // Signal/kill publishers take this same lock. Recheck immediately before
     // committing Blocked so an interrupt racing with identity resolution wins.
-    if crate::signal::should_abort_pending_block(&proc) {
+    // Under WNOHANG (`!allow_nonfatal_signal_eintr`), only fatal kills or exec
+    // handoffs abort with `EINTR`; non-fatal signals still permit publishing
+    // `Blocked` + `waiting_child` so an in-flight switch-out zombie settles via
+    // `wake_reaper_after_switch()` instead of busy-spinning in `Ready` state.
+    let abort_pending = if allow_nonfatal_signal_eintr {
+        crate::signal::should_abort_pending_block(&proc)
+    } else {
+        crate::process::wait_abort_locked(&proc)
+    };
+    if abort_pending {
         proc.enter_ready_at(crate::get_ticks());
         proc.waiting_child = None;
         return Err(SyscallError::EINTR);
@@ -4640,7 +4752,7 @@ pub(super) fn prepare_child_wait_checked(
 }
 
 #[cfg(all(test, feature = "host_harness", not(target_os = "none")))]
-mod selective_wait_tests {
+pub(in crate::syscall) mod selective_wait_tests {
     extern crate std;
 
     use super::*;
@@ -4662,6 +4774,22 @@ mod selective_wait_tests {
         static GROUP_WAIT_HOOK: std::cell::RefCell<Option<std::boxed::Box<dyn FnMut(GroupWaitPhase)>>> =
             const { std::cell::RefCell::new(None) };
         pub(super) static MEMBER_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static REFRESH_LIVE_GROUP_CALLS: std::cell::Cell<usize> =
+            const { std::cell::Cell::new(0) };
+        pub(super) static GROUP_WAIT_FALLBACK_SCANS: std::cell::Cell<usize> =
+            const { std::cell::Cell::new(0) };
+    }
+
+    pub(in crate::syscall) fn reset_kc7_wait_telemetry() {
+        REFRESH_LIVE_GROUP_CALLS.with(|n| n.set(0));
+        GROUP_WAIT_FALLBACK_SCANS.with(|n| n.set(0));
+    }
+
+    pub(in crate::syscall) fn kc7_wait_telemetry() -> (usize, usize) {
+        (
+            REFRESH_LIVE_GROUP_CALLS.with(|n| n.get()),
+            GROUP_WAIT_FALLBACK_SCANS.with(|n| n.get()),
+        )
     }
 
     pub(super) fn group_wait_phase(phase: GroupWaitPhase) {
@@ -5186,6 +5314,573 @@ mod selective_wait_tests {
         assert!(proc.wake_for_child_exit(200, 1));
         assert_eq!(proc.waiting_child, None);
     }
+
+    #[test]
+    fn wnohang_single_thread_settles_inflight_exiting_zombie_and_ignores_nonfatal_signals() {
+        let _serial = GROUP_FIXTURE_SERIAL.lock();
+        let _cpu_guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let base = {
+            let table = crate::process::PROCESS_TABLE.lock();
+            (2048..4096)
+                .step_by(2)
+                .find(|base| {
+                    (*base..*base + 2).all(|pid| table.get(pid).is_none_or(Option::is_none))
+                })
+                .expect("unused single-thread WNOHANG fixture slots")
+        };
+        let parent_pid = base;
+        let child_pid = base + 1;
+
+        let root_ns = crate::pid_namespace::ROOT_PID_NAMESPACE.clone();
+        let parent = Process::try_new_pcb(
+            parent_pid,
+            0,
+            ProcessNameSnapshot::from_parts("wnohang-parent", ""),
+            120,
+        )
+        .unwrap();
+        let child = Process::try_new_pcb(
+            child_pid,
+            parent_pid,
+            ProcessNameSnapshot::from_parts("wnohang-child", ""),
+            120,
+        )
+        .unwrap();
+        let child_gen = child.lock().generation;
+        {
+            let mut p = parent.lock();
+            p.pid_ns_chain.try_reserve(1).unwrap();
+            p.pid_ns_chain
+                .push_reserved(PidNamespaceMembership {
+                    ns: root_ns.clone(),
+                    pid: parent_pid,
+                })
+                .unwrap();
+            p.children.try_reserve_exact(1).unwrap();
+            p.children.push_reserved(child_pid).unwrap();
+        }
+        {
+            let mut c = child.lock();
+            c.pid_ns_chain.try_reserve(1).unwrap();
+            c.pid_ns_chain
+                .push_reserved(PidNamespaceMembership {
+                    ns: root_ns,
+                    pid: child_pid,
+                })
+                .unwrap();
+        }
+        {
+            let mut table = crate::process::PROCESS_TABLE.lock();
+            if table.len() < base + 2 {
+                let missing = base + 2 - table.len();
+                table.try_reserve_exact(missing).unwrap();
+                while table.len() < base + 2 {
+                    table.push_reserved(None).unwrap();
+                }
+            }
+            table[parent_pid] = Some(parent.clone());
+            table[child_pid] = Some(child.clone());
+        }
+
+        let pfd = crate::event_fd::create_pidfd(child_pid, child_gen, true).expect("pidfd");
+
+        struct CleanupGuard {
+            prev_pid: Option<ProcessId>,
+            parent_pid: ProcessId,
+            child_pid: ProcessId,
+            pfd_id: u64,
+            parent: ProcessArc,
+            child: ProcessArc,
+        }
+        impl Drop for CleanupGuard {
+            fn drop(&mut self) {
+                crate::event_fd::close_pidfd(self.pfd_id);
+                crate::process::set_current_pid(self.prev_pid);
+                let mut table = crate::process::PROCESS_TABLE.lock();
+                if table[self.parent_pid]
+                    .as_ref()
+                    .is_some_and(|e| Arc::ptr_eq(e, &self.parent))
+                {
+                    table[self.parent_pid] = None;
+                }
+                if table[self.child_pid]
+                    .as_ref()
+                    .is_some_and(|e| Arc::ptr_eq(e, &self.child))
+                {
+                    table[self.child_pid] = None;
+                }
+            }
+        }
+        let prev_pid = crate::process::current_pid();
+        crate::process::set_current_pid(Some(parent_pid));
+        let _cleanup = CleanupGuard {
+            prev_pid,
+            parent_pid,
+            child_pid,
+            pfd_id: pfd.id,
+            parent: parent.clone(),
+            child: child.clone(),
+        };
+
+        // Case 1 (`leave_live()` -> `publish_zombie_locked()` -> `teardown_done`
+        // contract for BOTH `pidfd` and `WNOHANG`):
+        // (a) `Running` with `live() == 0` (mid `cleanup_uprobes_for_tgid`),
+        // (b) `Zombie` with `teardown_done == false` (mid post-Zombie teardown).
+        // Neither may expose `pidfd` `POLLIN` nor block `WNOHANG`.
+        {
+            let mut c = child.lock();
+            c.state = ProcessState::Running;
+            assert!(c.thread_group.leave_live());
+            assert!(!is_exiting_zombie_in_flight(&c, child_pid));
+        }
+        assert!(!pfd.poll_readiness().readable);
+        assert!(wait_reap_core_with_parent(
+            WaitTarget::PidFd {
+                global_tgid: child_pid,
+                generation: child_gen,
+            },
+            true,
+            true,
+            |_| Ok(()),
+            Some(parent.clone()),
+        )
+        .unwrap()
+        .is_none());
+
+        {
+            let mut c = child.lock();
+            c.state = ProcessState::Zombie;
+            c.exit_code = Some(0);
+            c.teardown_done
+                .store(false, core::sync::atomic::Ordering::Release);
+            c.on_cpu.store(true, core::sync::atomic::Ordering::Release);
+            assert!(!is_exiting_zombie_in_flight(&c, child_pid));
+        }
+        assert!(!pfd.poll_readiness().readable);
+        assert!(wait_reap_core_with_parent(
+            WaitTarget::PidFd {
+                global_tgid: child_pid,
+                generation: child_gen,
+            },
+            true,
+            true,
+            |_| Ok(()),
+            Some(parent.clone()),
+        )
+        .unwrap()
+        .is_none());
+
+        // Case 2 (exact GNU `timeout` SIGCHLD / `poll(pidfd)` + `WNOHANG` race):
+        // Child published `Zombie && teardown_done && members()==1` (so both
+        // `SIGCHLD` and `pidfd` `POLLIN` are now observable) while `on_cpu=true`.
+        // `WNOHANG` must settle the post-switch handoff and report the child.
+        child
+            .lock()
+            .teardown_done
+            .store(true, core::sync::atomic::Ordering::Release);
+        assert!(pfd.poll_readiness().readable);
+        assert!(!pfd.poll_readiness().hup);
+        std::thread::scope(|threads| {
+            let parent_ref = &parent;
+            let child_ref = &child;
+            let finisher = threads.spawn(move || {
+                let deadline = Instant::now() + HANDOFF_TIMEOUT;
+                while {
+                    let p = parent_ref.lock();
+                    !(p.state == ProcessState::Blocked && p.waiting_child == Some(child_pid))
+                } {
+                    assert!(
+                        Instant::now() < deadline,
+                        "WNOHANG must wait for in-flight on_cpu zombie instead of returning 0"
+                    );
+                    std::thread::yield_now();
+                }
+                // Mirror `finish_pending_prev()` -> `wake_reaper_after_switch()`:
+                // hold parent and child locks together across clearing
+                // `switch_reap_pending` and waking the parent.
+                {
+                    let c = child_ref.lock();
+                    c.switch_reap_pending
+                        .store(true, core::sync::atomic::Ordering::Release);
+                    c.on_cpu.store(false, core::sync::atomic::Ordering::Release);
+                }
+                let mut p = parent_ref.lock();
+                let c = child_ref.lock();
+                c.switch_reap_pending
+                    .store(false, core::sync::atomic::Ordering::Release);
+                let _ = p.wake_for_child_exit(child_pid, 1);
+            });
+            let outcome = wait_reap_core_with_parent(
+                WaitTarget::PidFd {
+                    global_tgid: child_pid,
+                    generation: child_gen,
+                },
+                true,
+                true,
+                |_| Ok(()),
+                Some(parent.clone()),
+            )
+            .expect("WNOHANG must not fail")
+            .expect("WNOHANG must report exited child once on_cpu clears");
+            finisher.join().unwrap();
+            assert_eq!(outcome.global_pid, child_pid);
+            assert_eq!(outcome.event, WaitEventKind::Exited(0));
+            assert_eq!(parent.lock().state, ProcessState::Ready);
+            assert_eq!(parent.lock().waiting_child, None);
+        });
+
+        // Case 3: `switch_reap_pending=true` with an unmasked non-fatal signal
+        // (`SIGUSR1` handler) pending on parent. WNOHANG must still publish
+        // `Blocked` + `waiting_child` (never busy-spinning or failing `EINTR`)
+        // and settle via `wake_for_child_exit`.
+        {
+            let mut p = parent.lock();
+            let idx = (crate::signal::Signal::SIGUSR1.as_u8() - 1) as usize;
+            p.sigactions.lock()[idx].handler = 0x40_1000;
+            p.pending_signals.set(crate::signal::Signal::SIGUSR1);
+            p.bump_task_slow_event_seq();
+            assert!(crate::signal::has_deliverable_signal_locked(&p));
+        }
+        child
+            .lock()
+            .switch_reap_pending
+            .store(true, core::sync::atomic::Ordering::Release);
+        std::thread::scope(|threads| {
+            let parent_ref = &parent;
+            let child_ref = &child;
+            let finisher = threads.spawn(move || {
+                let deadline = Instant::now() + HANDOFF_TIMEOUT;
+                while {
+                    let p = parent_ref.lock();
+                    !(p.state == ProcessState::Blocked && p.waiting_child == Some(0))
+                } {
+                    assert!(
+                        Instant::now() < deadline,
+                        "WNOHANG with pending non-fatal signal must enter Blocked while settling"
+                    );
+                    std::thread::yield_now();
+                }
+                let mut p = parent_ref.lock();
+                let c = child_ref.lock();
+                c.switch_reap_pending
+                    .store(false, core::sync::atomic::Ordering::Release);
+                let _ = p.wake_for_child_exit(child_pid, 2);
+            });
+            let outcome = wait_reap_core_with_parent(
+                WaitTarget::Any,
+                true,
+                true,
+                |_| Ok(()),
+                Some(parent.clone()),
+            )
+            .expect("WNOHANG must not return EINTR for non-fatal pending signal")
+            .expect("WNOHANG must settle switch_reap_pending and report child");
+            finisher.join().unwrap();
+            assert_eq!(outcome.global_pid, child_pid);
+            assert_eq!(outcome.event, WaitEventKind::Exited(0));
+            assert_eq!(parent.lock().state, ProcessState::Ready);
+            assert_eq!(parent.lock().waiting_child, None);
+        });
+        {
+            let mut p = parent.lock();
+            p.pending_signals.clear(crate::signal::Signal::SIGUSR1);
+            p.bump_task_slow_event_seq();
+        }
+
+        // Case 4: Consuming (`nowait = false`) slow-path WNOHANG skips a
+        // sibling-claimed zombie (`wait_claimed == true`) without spinning,
+        // and rolls back `wait_claimed` cleanly on `publish` `EFAULT`.
+        child
+            .lock()
+            .wait_claimed
+            .store(true, core::sync::atomic::Ordering::Release);
+        assert!(wait_reap_core_with_parent(
+            WaitTarget::Any,
+            true,
+            false,
+            |_| Ok(()),
+            Some(parent.clone()),
+        )
+        .unwrap()
+        .is_none());
+        child
+            .lock()
+            .wait_claimed
+            .store(false, core::sync::atomic::Ordering::Release);
+        assert_eq!(
+            wait_reap_core_with_parent(
+                WaitTarget::Any,
+                true,
+                false,
+                |_| Err(SyscallError::EFAULT),
+                Some(parent.clone()),
+            )
+            .err(),
+            Some(SyscallError::EFAULT)
+        );
+        assert!(!child
+            .lock()
+            .wait_claimed
+            .load(core::sync::atomic::Ordering::Acquire));
+
+        // Case 5: Fatal `pending_kill` while settling an in-flight zombie
+        // aborts with `EINTR` and leaves parent `Ready` with no `waiting_child`.
+        child
+            .lock()
+            .on_cpu
+            .store(true, core::sync::atomic::Ordering::Release);
+        std::thread::scope(|threads| {
+            let parent_ref = &parent;
+            let killer = threads.spawn(move || {
+                let deadline = Instant::now() + HANDOFF_TIMEOUT;
+                while parent_ref.lock().state != ProcessState::Blocked {
+                    assert!(Instant::now() < deadline);
+                    std::thread::yield_now();
+                }
+                let mut p = parent_ref.lock();
+                p.pending_kill
+                    .store(true, core::sync::atomic::Ordering::Release);
+                p.enter_ready_at(3);
+                p.waiting_child = None;
+            });
+            assert_eq!(
+                wait_reap_core_with_parent(
+                    WaitTarget::Pid(child_pid),
+                    true,
+                    true,
+                    |_| Ok(()),
+                    Some(parent.clone()),
+                )
+                .err(),
+                Some(SyscallError::EINTR)
+            );
+            killer.join().unwrap();
+            assert_eq!(parent.lock().state, ProcessState::Ready);
+            assert_eq!(parent.lock().waiting_child, None);
+        });
+        parent
+            .lock()
+            .pending_kill
+            .store(false, core::sync::atomic::Ordering::Release);
+        child
+            .lock()
+            .on_cpu
+            .store(false, core::sync::atomic::Ordering::Release);
+
+        // Case 6: `WSTOPPED | WNOHANG` (`opts.exited == false`),
+        // `ptrace_exit_pending_reap=true`, or `members()==2` (whether
+        // `live()==1` or `live()==0` while a non-leader is still tearing down)
+        // must return `Ok(None)` immediately under WNOHANG, and both
+        // `ptrace_exit_pending_reap=true` and `members()==2` keep `pidfd`
+        // non-readable until the group leader is waitable.
+        {
+            let c = child.lock();
+            c.on_cpu.store(true, core::sync::atomic::Ordering::Release);
+            assert!(is_exiting_zombie_in_flight(&c, child_pid));
+        }
+        assert!(wait_reap_core_opts(
+            WaitTarget::Pid(child_pid),
+            WaitOptions {
+                nohang: true,
+                nowait: true,
+                exited: false,
+                stopped: true,
+                continued: false,
+                clone_filter: WaitCloneFilter::NonCloneOnly,
+                no_thread: false,
+                need_rusage: false,
+            },
+            |_| Ok(()),
+            Some(parent.clone()),
+        )
+        .unwrap()
+        .is_none());
+        child
+            .lock()
+            .on_cpu
+            .store(false, core::sync::atomic::Ordering::Release);
+
+        {
+            let mut c = child.lock();
+            c.ptrace_exit_pending_reap = true;
+            assert!(!is_exiting_zombie_in_flight(&c, child_pid));
+        }
+        assert!(!pfd.poll_readiness().readable);
+        assert!(wait_reap_core_with_parent(
+            WaitTarget::Pid(child_pid),
+            true,
+            true,
+            |_| Ok(()),
+            Some(parent.clone()),
+        )
+        .unwrap()
+        .is_none());
+        {
+            let mut c = child.lock();
+            c.ptrace_exit_pending_reap = false;
+            c.thread_group.join_locked();
+            assert_eq!(c.thread_group.members(), 2);
+            assert_eq!(c.thread_group.live(), 1);
+            assert!(!is_exiting_zombie_in_flight(&c, child_pid));
+        }
+        assert!(!pfd.poll_readiness().readable);
+        assert!(wait_reap_core_with_parent(
+            WaitTarget::Pid(child_pid),
+            true,
+            true,
+            |_| Ok(()),
+            Some(parent.clone()),
+        )
+        .unwrap()
+        .is_none());
+        // Drop live to 0 while `members()` is still 2 (non-leader tearing down):
+        // both `pidfd` and `WNOHANG` must remain non-ready / non-blocking.
+        assert!(child.lock().thread_group.leave_live());
+        assert!(!is_exiting_zombie_in_flight(&child.lock(), child_pid));
+        assert!(!pfd.poll_readiness().readable);
+        assert!(wait_reap_core_with_parent(
+            WaitTarget::Pid(child_pid),
+            true,
+            true,
+            |_| Ok(()),
+            Some(parent.clone()),
+        )
+        .unwrap()
+        .is_none());
+    }
+
+    #[test]
+    fn wnohang_group_wait_settles_inflight_exiting_zombie_and_waitid_all_dispatches_group() {
+        let fx = GroupFixture::new();
+        let _cpu_guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let prev_pid = crate::process::current_pid();
+        struct RestorePid(Option<ProcessId>);
+        impl Drop for RestorePid {
+            fn drop(&mut self) {
+                crate::process::set_current_pid(self.0);
+            }
+        }
+        let _restore = RestorePid(prev_pid);
+
+        // 1. Multi-threaded WNOHANG settles an in-flight post-teardown zombie
+        // (even with a non-fatal SIGUSR1 pending on caller), synchronized
+        // deterministically via `GroupWaitPhase::Scanned` (zero sleep).
+        {
+            let mut t = fx.target.lock();
+            t.state = ProcessState::Zombie;
+            t.exit_code = Some(22);
+            t.teardown_done
+                .store(true, core::sync::atomic::Ordering::Release);
+            t.on_cpu.store(true, core::sync::atomic::Ordering::Release);
+            t.switch_reap_pending
+                .store(true, core::sync::atomic::Ordering::Release);
+            assert!(t.thread_group.leave_live());
+        }
+        {
+            let mut c = fx.caller.lock();
+            let idx = (crate::signal::Signal::SIGUSR1.as_u8() - 1) as usize;
+            c.sigactions.lock()[idx].handler = 0x40_1000;
+            c.pending_signals.set(crate::signal::Signal::SIGUSR1);
+            c.bump_task_slow_event_seq();
+        }
+        let (scanned_tx, scanned_rx) = mpsc::channel();
+        let (cleared_tx, cleared_rx) = mpsc::channel();
+        std::thread::scope(|threads| {
+            let target_ref = &fx.target;
+            let finisher = threads.spawn(move || {
+                assert_eq!(
+                    scanned_rx.recv_timeout(HANDOFF_TIMEOUT).unwrap(),
+                    GroupWaitPhase::Scanned
+                );
+                let t = target_ref.lock();
+                t.on_cpu.store(false, core::sync::atomic::Ordering::Release);
+                t.switch_reap_pending
+                    .store(false, core::sync::atomic::Ordering::Release);
+                cleared_tx.send(()).unwrap();
+            });
+            let mut first_scan = true;
+            GROUP_WAIT_HOOK.with_borrow_mut(|slot| {
+                assert!(slot.is_none());
+                *slot = Some(std::boxed::Box::new(move |phase| {
+                    if phase == GroupWaitPhase::Scanned && first_scan {
+                        first_scan = false;
+                        pause_group_wait(phase, &scanned_tx, &cleared_rx);
+                    }
+                }));
+            });
+            let _hook = GroupWaitHook;
+            let res = wait_reap_group(
+                WaitTarget::Pid(4),
+                true,
+                true,
+                |_| Ok(()),
+                fx.base + 1,
+                &fx.caller,
+                &fx.group,
+            );
+            finisher.join().unwrap();
+            fx.assert_target(res);
+        });
+        {
+            let mut c = fx.caller.lock();
+            c.pending_signals.clear(crate::signal::Signal::SIGUSR1);
+            c.bump_task_slow_event_seq();
+        }
+
+        // 2. `sys_waitid(P_ALL, ..., WEXITED | WNOHANG | WNOWAIT)` invoked by
+        // sibling `caller` (whose own `children` list is empty while `owner`
+        // owns the zombie child) must dispatch to group wait rather than
+        // returning a spurious `ECHILD` from the single-thread shortcut.
+        crate::process::set_current_pid(Some(fx.base + 1));
+        assert!(fx.caller.lock().children.is_empty());
+        assert_eq!(
+            sys_waitid(
+                P_ALL,
+                0,
+                core::ptr::null_mut(),
+                WEXITED | WNOHANG | WNOWAIT,
+                core::ptr::null_mut(),
+            ),
+            Ok(0)
+        );
+
+        // 3. `teardown_done == false` and `members() == 2` must return
+        // `Ok(None)` immediately under multi-threaded WNOHANG.
+        fx.target
+            .lock()
+            .teardown_done
+            .store(false, core::sync::atomic::Ordering::Release);
+        assert!(wait_reap_group(
+            WaitTarget::Pid(4),
+            true,
+            true,
+            |_| Ok(()),
+            fx.base + 1,
+            &fx.caller,
+            &fx.group,
+        )
+        .unwrap()
+        .is_none());
+        {
+            let t = fx.target.lock();
+            t.teardown_done
+                .store(true, core::sync::atomic::Ordering::Release);
+            t.thread_group.join_locked();
+        }
+        assert!(wait_reap_group(
+            WaitTarget::Pid(4),
+            true,
+            true,
+            |_| Ok(()),
+            fx.base + 1,
+            &fx.caller,
+            &fx.group,
+        )
+        .unwrap()
+        .is_none());
+    }
 }
 
 /// Shared blocking reap loop behind `wait4(2)` and `waitid(2)`.
@@ -5234,6 +5929,7 @@ where
             continued: false,
             clone_filter: WaitCloneFilter::NonCloneOnly,
             no_thread: false,
+            need_rusage: false,
         },
         publish,
         entry_proc,
@@ -5264,6 +5960,33 @@ fn has_matching_ptrace_exit_report(
                 } => rep.global_pid == global_tgid && rep.tracee_generation == generation,
             }
     })
+}
+
+/// Returns `true` when a matched Zombie group leader has already published
+/// full exit teardown (`teardown_done == true`, `members() == 1`, not
+/// `autoreap`, not reserved for a non-child tracer) and is only awaiting the
+/// bounded post-switch handoff (`finish_pending_prev()` ->
+/// `wake_reaper_after_switch()` clearing `on_cpu` / `switch_reap_pending`)
+/// before becoming reapable.
+///
+/// Nilix publishes `SIGCHLD` and `pidfd` `POLLIN` strictly once
+/// `state == Zombie && teardown_done && members() == 1` (while `on_cpu` may
+/// still be clearing until the exiting task switches off CPU). Settling this
+/// bounded post-teardown switch-out window under `WNOHANG` guarantees that a
+/// parent woken by `SIGCHLD` or `pidfd` `POLLIN` (e.g., GNU `timeout`'s
+/// `waitpid(WNOHANG)` + `sigsuspend` loop) never observes a spurious `0` /
+/// `EAGAIN`, while never blocking on running user threads, in-progress
+/// teardown, or sleeping locks.
+#[inline]
+fn is_exiting_zombie_in_flight(child: &crate::process::Process, child_pid: ProcessId) -> bool {
+    child.state == ProcessState::Zombie
+        && child.tgid == child_pid
+        && !child.autoreap
+        && !child.ptrace_exit_pending_reap
+        && child.thread_group.members() == 1
+        && child
+            .teardown_done
+            .load(core::sync::atomic::Ordering::Acquire)
 }
 
 pub(super) fn wait_reap_core_opts<W>(
@@ -5298,7 +6021,9 @@ where
         let proc = parent.lock();
         if proc.thread_group.members() > 1 && !opts.no_thread {
             FastWaitCheck::MultiThread(Arc::clone(&proc.thread_group))
-        } else if crate::signal::should_abort_pending_block(&proc) {
+        } else if (!nohang && crate::signal::should_abort_pending_block(&proc))
+            || (nohang && crate::process::wait_abort_locked(&proc))
+        {
             FastWaitCheck::AbortEintr
         } else if opts.exited {
             if let WaitTarget::Pid(want) = target {
@@ -5362,6 +6087,7 @@ where
                     }
                     let event = zombie_wait_event_locked(&child);
                     let rusage = WaitChildRusage::from_child_locked(&child);
+                    let child_gen = child.generation;
                     let outcome = WaitOutcome {
                         global_pid: want,
                         view_pid: want,
@@ -5370,12 +6096,12 @@ where
                         rusage,
                     };
                     drop(child);
-                    Some((child_proc, outcome))
+                    Some((child_proc, child_gen, outcome))
                 } else {
                     None
                 }
             });
-            if let Some((child_proc, outcome)) = direct_zombie {
+            if let Some((child_proc, child_gen, outcome)) = direct_zombie {
                 if let Err(e) = publish(&outcome) {
                     if !nowait {
                         child_proc
@@ -5398,13 +6124,14 @@ where
                     );
                     proc.remove_child(want);
                 }
-                cleanup_zombie(want);
+                crate::process::cleanup_zombie_with_generation(want, child_gen);
                 return Ok(Some(outcome));
             }
         }
         FastWaitCheck::SlowPath => {}
     }
 
+    let mut unprepped_inflight_spins: u32 = 0;
     loop {
         // C3 repair 3 (#90): this CPU's wait sequence before the pass, for the
         // halt at the end of it.
@@ -5421,7 +6148,7 @@ where
         // sub-slice 1b: same EINTR cleanup for a deliverable handler signal — restore
         // Ready AND clear the waiting_child marker (the load-bearing cleanup; dropping it
         // strands a confused parent). SEPARATE from the kill gate (kill-first).
-        if crate::process::active_ptrace_count() > 0 {
+        if !nohang && crate::process::active_ptrace_count() > 0 {
             let needs_ptrace_in_wait = {
                 let proc = parent.lock();
                 proc.tracer_pid.is_some()
@@ -5443,7 +6170,7 @@ where
                 }
             }
         }
-        if crate::signal::has_deliverable_signal(pid) {
+        if !nohang && crate::signal::has_deliverable_signal(pid) {
             let mut proc = parent.lock();
             proc.enter_ready_at(crate::get_ticks());
             proc.waiting_child = None;
@@ -5818,18 +6545,21 @@ where
             child_list
         };
 
-        let prepared = match prepare_child_wait_checked(
+        let prepared = match prepare_child_wait_checked_inner(
             &parent,
             pid,
             target,
             child_list.as_slice(),
             &parent_namespace,
             Some(events_before_snapshot),
+            !nohang,
             get_process,
         ) {
             Ok(v) => v,
             Err(SyscallError::EINTR)
-                if crate::process::active_ptrace_count() > 0 && !wait_should_abort(pid) =>
+                if !nohang
+                    && crate::process::active_ptrace_count() > 0
+                    && !wait_should_abort(pid) =>
             {
                 match super::ptrace::maybe_handle_ptrace_stop_in_wait(pid) {
                     super::ptrace::WaitPtraceAction::ContinueWait => continue,
@@ -5850,6 +6580,14 @@ where
         // A selected zombie whose teardown/switch-out is still in flight: the
         // wake was genuine, only early (wake_reaper_after_switch follows).
         let mut selected_zombie_pending = false;
+        // Subset of `selected_zombie_pending` strictly bounded to a fully torn-down
+        // sole-member zombie awaiting post-switch `on_cpu`/`switch_reap_pending`
+        // handoff, which `WNOHANG` settles rather than returning `0` after
+        // `SIGCHLD` / `pidfd` `POLLIN`.
+        let mut nohang_zombie_in_flight = false;
+        // True if a reapable zombie was already claimed by a sibling waiter
+        // (possible under `__WNOTHREAD` from a multi-threaded parent).
+        let mut wait_claimed_contended = false;
         // `(child_pid, event, view_pid, is_ptrace_only, child_gen, uid)` —
         // `is_ptrace_only` is true for ptrace stops AND non-child ptrace exit reports (never reap).
         let mut claimed_ptrace_stop: Option<(ProcessId, u64, u64)> = None;
@@ -5956,6 +6694,26 @@ where
                         && child.tgid == *child_pid
                         && child.thread_group.members() == 1
                     {
+                        // Claim atomically under the child PCB lock (matching
+                        // `DirectCandidate` and `wait_reap_group_opts`) so a
+                        // recycled PID can never be claimed after lock drop and
+                        // `WNOHANG | __WNOTHREAD` skips sibling-claimed zombies
+                        // without spinning.
+                        if !nowait
+                            && child
+                                .wait_claimed
+                                .compare_exchange(
+                                    false,
+                                    true,
+                                    core::sync::atomic::Ordering::AcqRel,
+                                    core::sync::atomic::Ordering::Acquire,
+                                )
+                                .is_err()
+                        {
+                            selected_zombie_pending = true;
+                            wait_claimed_contended = true;
+                            continue;
+                        }
                         let event = zombie_wait_event_locked(&child);
                         let rusage = WaitChildRusage::from_child_locked(&child);
                         reported_child = Some((
@@ -5975,6 +6733,9 @@ where
                         && !child.ptrace_exit_pending_reap
                     {
                         selected_zombie_pending = true;
+                        if is_exiting_zombie_in_flight(&child, *child_pid) {
+                            nohang_zombie_in_flight = true;
+                        }
                     }
                     // Always report ptrace stops to the tracer even without WUNTRACED.
                     if !matches!(child.state, ProcessState::Zombie | ProcessState::Terminated)
@@ -6093,12 +6854,13 @@ where
                 proc.enter_ready_at(crate::get_ticks());
             }
 
-            let rusage = if matches!(
-                event,
-                WaitEventKind::Stopped(_)
-                    | WaitEventKind::Continued
-                    | WaitEventKind::PtraceEvent { .. }
-            ) {
+            let rusage = if opts.need_rusage
+                && matches!(
+                    event,
+                    WaitEventKind::Stopped(_)
+                        | WaitEventKind::Continued
+                        | WaitEventKind::PtraceEvent { .. }
+                ) {
                 WaitChildRusage::refresh_live_group(child_pid, child_gen, rusage)
             } else {
                 rusage
@@ -6198,20 +6960,14 @@ where
                         WaitEventKind::Signaled { sig, .. } => 128 + sig as i32,
                         _ => 0,
                     };
-                    // G8: the group may have gained a thread that waits too; one
-                    // waiter claims the zombie. A loser rescans once the winner's reap
-                    // has removed the child.
-                    if !nowait && !crate::process::claim_wait_reap(child_pid) {
-                        crate::force_reschedule();
-                        continue;
-                    }
-
                     // Report to the caller before committing the reap. Parent is
-                    // already Ready with `waiting_child == None`; a failure here
-                    // leaves the zombie reapable, matching Linux EFAULT semantics.
+                    // already Ready with `waiting_child == None`, and `wait_claimed`
+                    // was atomically acquired under the child PCB lock during the
+                    // scan; a failure here releases the exact generation so the
+                    // zombie stays reapable (Linux EFAULT semantics).
                     if let Err(e) = publish(&outcome) {
                         if !nowait {
-                            crate::process::release_wait_reap(child_pid);
+                            crate::process::release_wait_reap_with_generation(child_pid, child_gen);
                         }
                         return Err(e);
                     }
@@ -6232,8 +6988,8 @@ where
                         proc.remove_child(child_pid);
                     }
 
-                    // 清理僵尸进程资源
-                    cleanup_zombie(child_pid);
+                    // 清理僵尸进程资源 (generation-checked against PID reuse)
+                    crate::process::cleanup_zombie_with_generation(child_pid, child_gen);
 
                     kprintln!(
                         "sys_wait: reaped child {} (ns_pid={}) with exit code {}",
@@ -6268,19 +7024,45 @@ where
             return Err(SyscallError::ECHILD);
         }
 
-        // WNOHANG — nothing reapable right now, so
-        // undo the published Blocked state and report "nothing yet" instead of
-        // blocking. wait4 maps this to 0; waitid to a zeroed siginfo.
-        if nohang {
+        // WNOHANG — nothing reapable right now, so undo the published Blocked
+        // state and report "nothing yet" instead of blocking, EXCEPT when a
+        // matched torn-down sole-member zombie is still finishing its bounded
+        // post-switch handoff (`!on_cpu && !switch_reap_pending`). Returning 0
+        // after `SIGCHLD` or `pidfd` `POLLIN` was already delivered violates
+        // POSIX and strands `waitpid(..., WNOHANG)` + `sigsuspend` loops such
+        // as GNU `timeout`.
+        if nohang && !nohang_zombie_in_flight {
             let mut proc = parent.lock();
             proc.enter_ready_at(crate::get_ticks());
             proc.waiting_child = None;
             return Ok(None);
         }
 
+        if !nohang && wait_claimed_contended {
+            let mut proc = parent.lock();
+            proc.enter_ready_at(crate::get_ticks());
+            proc.waiting_child = None;
+            drop(proc);
+            crate::force_reschedule();
+            continue;
+        }
+
         if !prepared {
-            // A child may have been adopted between identity resolution and
-            // this scan. Resolve it again before sleeping; no broad filter.
+            // A child may have been adopted or `child_events` advanced between
+            // snapshot and `prepare_child_wait_checked_inner`; bound retries
+            // before halting so an un-prepared WNOHANG settle can never spin
+            // indefinitely on a single CPU.
+            if nohang && nohang_zombie_in_flight {
+                unprepped_inflight_spins = unprepped_inflight_spins.saturating_add(1);
+                if unprepped_inflight_spins <= 16 {
+                    crate::force_reschedule();
+                    for _ in 0..16 {
+                        core::hint::spin_loop();
+                    }
+                } else {
+                    yield_and_halt();
+                }
+            }
             continue;
         }
         // A real resume with no reportable target is an over-wake. Preserve
@@ -6300,6 +7082,21 @@ where
             // run here; halt until an interrupt instead of polling. A child's
             // exit after the snapshot moves it or kicks this CPU.
             crate::wait_kick::halt_blocked_wait(snapshot);
+            #[cfg(not(target_os = "none"))]
+            core::hint::spin_loop();
+            // Capture whether an external wake already transitioned us out of
+            // Blocked, then restore Ready + clear waiting_child BEFORE running
+            // `reschedule_if_needed()` or looping back into
+            // `run_blocked_wait_drains()` (whose preemptible zombie teardown
+            // must never switch this task off-CPU while still `Blocked`).
+            {
+                let mut proc = parent.lock();
+                resumed_from_block = proc.state != ProcessState::Blocked;
+                if !resumed_from_block {
+                    proc.enter_ready_at(crate::get_ticks());
+                }
+                proc.waiting_child = None;
+            }
             if crate::process::blocked_wait_work_pending()
                 || (cpu_local::deferred_work_bits_raw()
                     & (crate::scheduler_hook::DEFERRED_BIT_STDIN_WAKES
@@ -6309,7 +7106,6 @@ where
             {
                 crate::reschedule_if_needed();
             }
-            resumed_from_block = parent.lock().state != ProcessState::Blocked;
         }
 
         // 被唤醒后继续循环，检查是否有僵尸子进程
@@ -6321,7 +7117,7 @@ where
 /// G8: `wait_reap_core` for a caller whose thread group has more than one
 /// member. Children of every member are candidates (a full table scan, which
 /// also needs no `children_incomplete` fallback). One waiter claims a zombie
-/// before reporting it (`claim_wait_reap`).
+/// atomically under the child PCB lock (`wait_claimed`) before reporting it.
 ///
 /// Sleeping (review D3; it polled once per tick before): the caller counts
 /// itself as a group child waiter, reads the group's child-report count before
@@ -6353,6 +7149,7 @@ where
             continued: false,
             clone_filter: WaitCloneFilter::NonCloneOnly,
             no_thread: false,
+            need_rusage: false,
         },
         publish,
         pid,
@@ -6401,13 +7198,15 @@ where
     };
     group.note_child_waiter(true);
     let _waiter = ChildWaiter(group);
+    let mut child_cap_hint: usize = 16;
+    let mut inflight_spins: u32 = 0;
     loop {
         // C3 repair 3 (#90): this CPU's wait sequence before the pass.
         let snapshot = crate::wait_kick::snapshot();
         if wait_should_abort(pid) {
             return Err(SyscallError::EINTR);
         }
-        if crate::process::active_ptrace_count() > 0 {
+        if !nohang && crate::process::active_ptrace_count() > 0 {
             match super::ptrace::maybe_handle_ptrace_stop_in_wait(pid) {
                 super::ptrace::WaitPtraceAction::None => {}
                 super::ptrace::WaitPtraceAction::ContinueWait => continue,
@@ -6416,7 +7215,7 @@ where
                 }
             }
         }
-        if crate::signal::has_deliverable_signal(pid) {
+        if !nohang && crate::signal::has_deliverable_signal(pid) {
             return Err(SyscallError::EINTR);
         }
         // After the signal checks, so the scan reports a child this pass ends.
@@ -6427,11 +7226,28 @@ where
         members
             .try_reserve_exact(group.members().saturating_add(1))
             .map_err(|_| SyscallError::ENOMEM)?;
+        let mut heap_member_pids: Vec<ProcessId> = Vec::new();
+        if let crate::process::MemberPidSnapshot::NeedHeap(n) =
+            group.try_snapshot_member_pids_inline()
+        {
+            // Fall back to the zero-allocation `PROCESS_TABLE.read()` scan if
+            // the temporary PID scratch buffer cannot be reserved under memory
+            // pressure rather than failing `wait4`/`waitid` with `ENOMEM`.
+            let _ = heap_member_pids.try_reserve_exact(n.saturating_add(4));
+        }
+        let mut candidate_children: Vec<ProcessId> = Vec::new();
+        candidate_children
+            .try_reserve_exact(child_cap_hint)
+            .map_err(|_| SyscallError::ENOMEM)?;
         let mut selected_exists = false;
         let mut wake_pid = 0;
         let mut grew = false;
         // A candidate that becomes reapable without a report: poll for it.
         let mut transient = false;
+        // Unclaimed torn-down sole-member zombie awaiting post-switch
+        // `on_cpu`/`switch_reap_pending` clear, which `WNOHANG` settles
+        // rather than returning `0`.
+        let mut nohang_zombie_in_flight = false;
         // (child, event, view pid, ptrace_owner, child_gen, cached_uid)
         let mut claimed_ptrace_stop: Option<(ProcessId, u64, u64)> = None;
         let mut claimed_job_seq: Option<u64> = None;
@@ -6448,59 +7264,152 @@ where
         let mut cached_report: Option<(ProcessId, crate::process::PtraceExitReport)> = None;
         let ptrace_active = crate::process::active_ptrace_count() > 0;
         'scan: {
-            let table = crate::process::PROCESS_TABLE.lock();
-            for (slot_pid, slot) in table.iter().enumerate() {
-                let Some(arc) = slot else { continue };
+            let table = crate::process::PROCESS_TABLE.read();
+            let expected_members = group.members();
+            let mut any_children_incomplete = false;
+
+            // Collect members from the group's tracked member list (`kc-syscall-core-7`)
+            // in O(M), avoiding locking every PCB on the system. Fall back to a
+            // table scan under `PROCESS_TABLE.read()` only if the tracked list is
+            // incomplete (e.g. legacy synthetic test or OOM on member reserve).
+            let mut inspect_member = |slot_pid: ProcessId,
+                                      arc: &ProcessArc,
+                                      collect_children: bool,
+                                      members: &mut Vec<(ProcessId, u64)>,
+                                      candidate_children: &mut Vec<ProcessId>,
+                                      any_children_incomplete: &mut bool|
+             -> Result<bool, ()> {
                 let mut p = arc.lock();
-                if Arc::ptr_eq(&p.thread_group, group) {
-                    if opts.exited && ptrace_active && cached_report.is_none() {
-                        for rep in p.ptrace_exit_reports.iter_mut() {
-                            let matched = match target {
-                                WaitTarget::Any => true,
-                                WaitTarget::Pid(want) => rep.view_pid == want,
-                                WaitTarget::GlobalPgid(want_pgid) => rep.pgid == want_pgid,
-                                WaitTarget::LocalPgid(want_pgid) => rep.view_pgid == want_pgid,
-                                WaitTarget::PidFd {
-                                    global_tgid,
-                                    generation,
-                                } => {
-                                    rep.global_pid == global_tgid
-                                        && rep.tracee_generation == generation
-                                }
-                            };
-                            if !matched {
-                                continue;
+                if !Arc::ptr_eq(&p.thread_group, group) {
+                    return Ok(false);
+                }
+                if opts.exited && ptrace_active && cached_report.is_none() {
+                    for rep in p.ptrace_exit_reports.iter_mut() {
+                        let matched = match target {
+                            WaitTarget::Any => true,
+                            WaitTarget::Pid(want) => rep.view_pid == want,
+                            WaitTarget::GlobalPgid(want_pgid) => rep.pgid == want_pgid,
+                            WaitTarget::LocalPgid(want_pgid) => rep.view_pgid == want_pgid,
+                            WaitTarget::PidFd {
+                                global_tgid,
+                                generation,
+                            } => {
+                                rep.global_pid == global_tgid && rep.tracee_generation == generation
                             }
-                            if rep.claimed {
-                                // Sibling waiter is mid-copyout; keep waiting in case it rolls back.
-                                selected_exists = true;
-                                transient = true;
-                                continue;
+                        };
+                        if !matched {
+                            continue;
+                        }
+                        if rep.claimed {
+                            // Sibling waiter is mid-copyout; keep waiting in case it rolls back.
+                            selected_exists = true;
+                            transient = true;
+                            continue;
+                        }
+                        if !nowait {
+                            rep.claimed = true;
+                        }
+                        cached_report = Some((slot_pid, *rep));
+                        return Err(());
+                    }
+                }
+                if members.len() == members.capacity() {
+                    // The group grew since the reserve; size again.
+                    grew = true;
+                    return Err(());
+                }
+                // lint-fallible: PREALLOCATED(checked members.len() < members.capacity() above)
+                members.push((slot_pid, p.generation));
+                if collect_children {
+                    if p.children_incomplete {
+                        *any_children_incomplete = true;
+                    } else if !*any_children_incomplete && !ptrace_active {
+                        for &cpid in p.children.as_slice() {
+                            if candidate_children.len() == candidate_children.capacity() {
+                                child_cap_hint = child_cap_hint
+                                    .saturating_mul(2)
+                                    .max(candidate_children.len().saturating_add(p.children.len()));
+                                grew = true;
+                                return Err(());
                             }
-                            if !nowait {
-                                rep.claimed = true;
-                            }
-                            cached_report = Some((slot_pid, *rep));
+                            // lint-fallible: PREALLOCATED(checked candidate_children.len() < capacity above)
+                            candidate_children.push(cpid);
+                        }
+                    }
+                }
+                Ok(true)
+            };
+
+            let fast_members_ok = match group.try_snapshot_member_pids_inline() {
+                crate::process::MemberPidSnapshot::Inline { pids, len } => {
+                    for &slot_pid in &pids[..len] {
+                        let Some(Some(arc)) = table.get(slot_pid) else {
+                            continue;
+                        };
+                        if inspect_member(
+                            slot_pid,
+                            arc,
+                            true,
+                            &mut members,
+                            &mut candidate_children,
+                            &mut any_children_incomplete,
+                        )
+                        .is_err()
+                        {
                             break 'scan;
                         }
                     }
-                    if members.len() == members.capacity() {
-                        // The group grew since the reserve; size again.
-                        grew = true;
+                    members.len() == expected_members
+                }
+                crate::process::MemberPidSnapshot::NeedHeap(_)
+                    if group.copy_member_pids_into(&mut heap_member_pids) =>
+                {
+                    for &slot_pid in &heap_member_pids {
+                        let Some(Some(arc)) = table.get(slot_pid) else {
+                            continue;
+                        };
+                        if inspect_member(
+                            slot_pid,
+                            arc,
+                            true,
+                            &mut members,
+                            &mut candidate_children,
+                            &mut any_children_incomplete,
+                        )
+                        .is_err()
+                        {
+                            break 'scan;
+                        }
+                    }
+                    members.len() == expected_members
+                }
+                _ => false,
+            };
+
+            if !fast_members_ok {
+                #[cfg(all(test, feature = "host_harness", not(target_os = "none")))]
+                selective_wait_tests::GROUP_WAIT_FALLBACK_SCANS.with(|n| n.set(n.get() + 1));
+                members.clear();
+                candidate_children.clear();
+                any_children_incomplete = true;
+                for (slot_pid, slot) in table.iter().enumerate() {
+                    let Some(arc) = slot else { continue };
+                    if inspect_member(
+                        slot_pid,
+                        arc,
+                        false,
+                        &mut members,
+                        &mut candidate_children,
+                        &mut any_children_incomplete,
+                    )
+                    .is_err()
+                    {
                         break 'scan;
                     }
-                    members.push((slot_pid, p.generation));
                 }
             }
-            // Both passes walk the same locked table in slot order. Skip
-            // members with a single forward cursor. Parent and tracer PIDs
-            // are unordered, so look them up in the full snapshot.
-            let mut remaining = members.iter().peekable();
-            for (child_pid, slot) in table.iter().enumerate() {
-                let Some(arc) = slot else { continue };
-                if remaining.next_if(|&&(pid, _)| pid == child_pid).is_some() {
-                    continue;
-                }
+
+            let mut evaluate_candidate = |child_pid: ProcessId, arc: &ProcessArc| -> bool {
                 let mut child = arc.lock();
                 let is_natural_child = wait_member_generation(&members, child.ppid).is_some();
                 let ptrace_live_owner = if ptrace_active {
@@ -6519,37 +7428,37 @@ where
                     None
                 };
                 if !is_natural_child && ptrace_live_owner.is_none() && ptrace_exit_owner.is_none() {
-                    continue;
+                    return false;
                 }
                 if child.autoreap && ptrace_live_owner.is_none() && ptrace_exit_owner.is_none() {
-                    continue;
+                    return false;
                 }
                 if ptrace_live_owner.is_none()
                     && ptrace_exit_owner.is_none()
                     && !(is_natural_child && child.ptrace_exited_to_parent)
                     && !matches_clone_filter(opts.clone_filter, child.exit_signal)
                 {
-                    continue;
+                    return false;
                 }
                 let Some(view_pid) = child.wait_pid_in_namespace(&parent_namespace) else {
-                    continue;
+                    return false;
                 };
                 match target {
                     WaitTarget::Any => {}
                     WaitTarget::Pid(want) => {
                         if view_pid != want {
-                            continue;
+                            return false;
                         }
                         wake_pid = child_pid;
                     }
                     WaitTarget::GlobalPgid(want_pgid) => {
                         if child.thread_group.pgid() != want_pgid {
-                            continue;
+                            return false;
                         }
                     }
                     WaitTarget::LocalPgid(want_pgid) => {
                         if !child.matches_wait_local_pgid(&parent_namespace, want_pgid) {
-                            continue;
+                            return false;
                         }
                     }
                     WaitTarget::PidFd {
@@ -6557,7 +7466,7 @@ where
                         generation,
                     } => {
                         if child_pid != global_tgid || child.generation != generation {
-                            continue;
+                            return false;
                         }
                         wake_pid = child_pid;
                     }
@@ -6573,7 +7482,7 @@ where
                     && child.state == ProcessState::Zombie
                 {
                     transient = true;
-                    continue;
+                    return false;
                 }
                 // A zombie leader whose group is empty is reported once its
                 // teardown is published and it has switched out for good.
@@ -6581,6 +7490,7 @@ where
                     let reportable = child.tgid == child_pid
                         && child.thread_group.members() == 1
                         && !child.ptrace_exit_pending_reap;
+                    let in_flight = is_exiting_zombie_in_flight(&child, child_pid);
                     let reapable = reportable
                         && child
                             .teardown_done
@@ -6591,8 +7501,9 @@ where
                             .load(core::sync::atomic::Ordering::Acquire);
                     if !reapable {
                         transient |= reportable;
+                        nohang_zombie_in_flight |= in_flight;
                         if child.thread_group.live() == 0 {
-                            continue;
+                            return false;
                         }
                     } else {
                         if !nowait
@@ -6607,7 +7518,7 @@ where
                                 .is_err()
                         {
                             transient = true;
-                            continue;
+                            return false;
                         }
                         let event = zombie_wait_event_locked(&child);
                         let rusage = WaitChildRusage::from_child_locked(&child);
@@ -6620,7 +7531,7 @@ where
                             Some(child.exit_uid),
                             rusage,
                         ));
-                        break;
+                        return true;
                     }
                 }
                 // Report ptrace stops on any tracee owned by this thread group.
@@ -6652,7 +7563,7 @@ where
                             None,
                             rusage,
                         ));
-                        break;
+                        return true;
                     }
                 }
                 if child.state != ProcessState::Terminated
@@ -6681,7 +7592,7 @@ where
                                 None,
                                 rusage,
                             ));
-                            break;
+                            return true;
                         }
                     }
                     if opts.continued {
@@ -6702,8 +7613,41 @@ where
                                 None,
                                 rusage,
                             ));
-                            break;
+                            return true;
                         }
+                    }
+                }
+                false
+            };
+
+            if fast_members_ok && !any_children_incomplete && !ptrace_active {
+                candidate_children.sort_unstable();
+                candidate_children.dedup();
+                for &child_pid in &candidate_children {
+                    if wait_member_generation(&members, child_pid).is_some() {
+                        continue;
+                    }
+                    let Some(Some(arc)) = table.get(child_pid) else {
+                        continue;
+                    };
+                    if evaluate_candidate(child_pid, arc) {
+                        break;
+                    }
+                }
+            } else {
+                #[cfg(all(test, feature = "host_harness", not(target_os = "none")))]
+                selective_wait_tests::GROUP_WAIT_FALLBACK_SCANS.with(|n| n.set(n.get() + 1));
+                // Both passes walk the same locked table in slot order. Skip
+                // members with a single forward cursor. Parent and tracer PIDs
+                // are unordered, so look them up in the full snapshot.
+                let mut remaining = members.iter().peekable();
+                for (child_pid, slot) in table.iter().enumerate() {
+                    let Some(arc) = slot else { continue };
+                    if remaining.next_if(|&&(pid, _)| pid == child_pid).is_some() {
+                        continue;
+                    }
+                    if evaluate_candidate(child_pid, arc) {
+                        break;
                     }
                 }
             }
@@ -6780,12 +7724,13 @@ where
         if let Some((child_pid, event, view_pid, ptrace_owner, child_gen, _cached_uid, rusage)) =
             found
         {
-            let rusage = if matches!(
-                event,
-                WaitEventKind::Stopped(_)
-                    | WaitEventKind::Continued
-                    | WaitEventKind::PtraceEvent { .. }
-            ) {
+            let rusage = if opts.need_rusage
+                && matches!(
+                    event,
+                    WaitEventKind::Stopped(_)
+                        | WaitEventKind::Continued
+                        | WaitEventKind::PtraceEvent { .. }
+                ) {
                 WaitChildRusage::refresh_live_group(child_pid, child_gen, rusage)
             } else {
                 rusage
@@ -6881,7 +7826,7 @@ where
                 WaitEventKind::Exited(_) | WaitEventKind::Signaled { .. } => {
                     if let Err(e) = publish(&outcome) {
                         if !nowait {
-                            crate::process::release_wait_reap(child_pid);
+                            crate::process::release_wait_reap_with_generation(child_pid, child_gen);
                         }
                         return Err(e);
                     }
@@ -6898,17 +7843,21 @@ where
                     // parent; reparenting runs under the same table lock.
                     {
                         let table = crate::process::PROCESS_TABLE.lock();
-                        let parent_pid = table
-                            .get(child_pid)
-                            .and_then(Option::as_ref)
-                            .map(|child| child.lock().ppid);
+                        let parent_pid =
+                            table
+                                .get(child_pid)
+                                .and_then(Option::as_ref)
+                                .and_then(|child| {
+                                    let g = child.lock();
+                                    (g.generation == child_gen).then_some(g.ppid)
+                                });
                         if let Some(parent) =
                             parent_pid.and_then(|p| table.get(p).and_then(Option::as_ref))
                         {
                             parent.lock().remove_child(child_pid);
                         }
                     }
-                    cleanup_zombie(child_pid);
+                    crate::process::cleanup_zombie_with_generation(child_pid, child_gen);
                     return Ok(Some(outcome));
                 }
             }
@@ -6916,11 +7865,19 @@ where
         if !selected_exists {
             return Err(SyscallError::ECHILD);
         }
-        if nohang {
+        if nohang && !nohang_zombie_in_flight {
             return Ok(None);
         }
-        if transient {
-            yield_and_halt();
+        if transient || nohang_zombie_in_flight {
+            if nohang && nohang_zombie_in_flight && inflight_spins < 16 {
+                inflight_spins += 1;
+                crate::force_reschedule();
+                for _ in 0..16 {
+                    core::hint::spin_loop();
+                }
+            } else {
+                yield_and_halt();
+            }
             continue;
         }
         let mut pre_block_abort = false;
@@ -8255,7 +9212,7 @@ pub(super) fn sys_setreuid(ruid: u32, euid: u32) -> SyscallResult {
 pub(super) fn sys_setregid(rgid: u32, egid: u32) -> SyscallResult {
     if !lsm::is_permissive_noop() {
         let ctx = lsm_current_process_ctx().ok_or(SyscallError::EPERM)?;
-        lsm::hook_task_setresuid(&ctx, rgid, egid, u32::MAX).map_err(lsm_error_to_syscall)?;
+        lsm::hook_task_setresgid(&ctx, rgid, egid, u32::MAX).map_err(lsm_error_to_syscall)?;
     }
     let (shared, mm_arc, user_ns, _) = current_creds_and_mm()?;
     validate_mapped_gid(&user_ns, rgid)?;
@@ -8395,7 +9352,7 @@ pub(super) fn sys_getresuid(
 pub(super) fn sys_setresgid(rgid: u32, egid: u32, sgid: u32) -> SyscallResult {
     if !lsm::is_permissive_noop() {
         let ctx = lsm_current_process_ctx().ok_or(SyscallError::EPERM)?;
-        lsm::hook_task_setresuid(&ctx, rgid, egid, sgid).map_err(lsm_error_to_syscall)?;
+        lsm::hook_task_setresgid(&ctx, rgid, egid, sgid).map_err(lsm_error_to_syscall)?;
     }
     if rgid == u32::MAX && egid == u32::MAX && sgid == u32::MAX {
         return Ok(0);
@@ -8730,8 +9687,7 @@ pub(super) fn sys_setgroups(size: usize, list: *const u32) -> SyscallResult {
                 let proc = proc_arc.lock();
                 if let Some(c) = proc.try_credentials_read() {
                     let has_cap_setgid = (c.cap_effective & (1u64 << 6)) != 0;
-                    if !c.setgroups_denied
-                        && proc.user_ns.may_setgroups()
+                    if proc.user_ns.is_setgroups_allowed()
                         && has_cap_setgid
                         && c.supplementary_groups.is_empty()
                     {
@@ -8868,14 +9824,23 @@ pub(super) fn sys_capget(
         let caller = get_process(caller_pid).ok_or(SyscallError::ESRCH)?;
         let target_global = {
             let p = caller.lock();
-            if p.tgid == pid_arg as usize || p.pid == pid_arg as usize {
-                caller_pid
-            } else {
-                match crate::pid_namespace::owning_namespace(&p.pid_ns_chain) {
-                    Some(ns) => ns
-                        .lookup_global(pid_arg as usize)
-                        .ok_or(SyscallError::ESRCH)?,
-                    None => pid_arg as usize,
+            match crate::pid_namespace::owning_namespace(&p.pid_ns_chain) {
+                Some(ns) if !ns.is_root() => {
+                    if crate::pid_namespace::pid_in_owning_namespace(&p.pid_ns_chain)
+                        == Some(pid_arg as usize)
+                    {
+                        caller_pid
+                    } else {
+                        crate::pid_namespace::resolve_pid_in_namespace(&ns, pid_arg as usize)
+                            .ok_or(SyscallError::ESRCH)?
+                    }
+                }
+                _ => {
+                    if p.pid == pid_arg as usize {
+                        caller_pid
+                    } else {
+                        pid_arg as usize
+                    }
                 }
             }
         };
@@ -8948,6 +9913,11 @@ pub(super) fn sys_capset(hdrp: *const u8, datap: *const u8) -> SyscallResult {
     let new_eff = eff_lo | (eff_hi << 32);
     let new_perm = perm_lo | (perm_hi << 32);
     let new_inh = inh_lo | (inh_hi << 32);
+
+    if !lsm::is_permissive_noop() {
+        let ctx = lsm_current_process_ctx().ok_or(SyscallError::EPERM)?;
+        lsm::hook_task_capset(&ctx, new_eff, new_perm, new_inh).map_err(lsm_error_to_syscall)?;
+    }
 
     let shared = crate::process::current_shared_credentials().ok_or(SyscallError::ESRCH)?;
     let mut inner_err = None;
@@ -9364,22 +10334,7 @@ fn setpgid_for_caller(caller: ProcessId, pid: i32, pgid: i32) -> SyscallResult {
         if current.pgid == new_pgid {
             existing = Some((current, current_identity));
         } else {
-            for arc in table.iter().flatten() {
-                let p = arc.lock();
-                if matches!(p.state, ProcessState::Zombie | ProcessState::Terminated) {
-                    continue;
-                }
-                let (job, id) = p.thread_group.job_and_pgid_ns_identity();
-                if job.pgid == new_pgid && job.same_session(caller_job) {
-                    let id = if p.tgid == new_pgid && p.pid == p.tgid && id.is_empty() {
-                        p.try_capture_pid_ns_identity()?
-                    } else {
-                        id
-                    };
-                    existing = Some((job, id));
-                    break;
-                }
-            }
+            existing = crate::process::find_job_in_session_locked(&table, new_pgid, caller_job)?;
         }
     }
 
@@ -9512,6 +10467,7 @@ pub(super) fn waitid_validate_args(
         continued: options & WCONTINUED != 0,
         clone_filter,
         no_thread: false,
+        need_rusage: false,
     };
     Ok((target, opts))
 }
@@ -9545,7 +10501,8 @@ pub(super) fn sys_waitid(
     options: i32,
     rusage: *mut u8,
 ) -> Result<usize, SyscallError> {
-    let (mut target, opts) = waitid_validate_args(idtype, id, options)?;
+    let (mut target, mut opts) = waitid_validate_args(idtype, id, options)?;
+    opts.need_rusage = !rusage.is_null();
     let mut pidfd_nonblock = false;
     if idtype == P_PIDFD {
         let pfd = super::event_fd::resolve_pidfd(id)?;
@@ -9555,13 +10512,16 @@ pub(super) fn sys_waitid(
             generation: pfd.target_generation,
         };
     }
-    // Fast path: `waitid(P_ALL, ..., WNOHANG)` when caller has zero children and
-    // zero ptrace tracees immediately returns `ECHILD` without locking `PROCESS_TABLE`.
+    // Fast path: `waitid(P_ALL, ..., WNOHANG)` when a single-threaded caller
+    // (or `__WNOTHREAD`) has a complete empty child list and zero ptrace
+    // tracees immediately returns `ECHILD` without locking `PROCESS_TABLE`.
     if matches!(target, WaitTarget::Any) && opts.nohang {
         if let Some(caller_pid) = current_pid() {
             if let Some(no_children) = crate::process::with_process_ref(caller_pid, |p| {
                 let g = p.lock();
                 g.children.is_empty()
+                    && !g.children_incomplete
+                    && (g.thread_group.members() <= 1 || opts.no_thread)
                     && g.ptrace_attached_count == 0
                     && g.ptrace_exit_reports.is_empty()
             }) {
@@ -11219,6 +12179,7 @@ mod waitid_oracle_tests {
                 nowait: true,
                 clone_filter: WaitCloneFilter::All,
                 no_thread: false,
+                need_rusage: false,
             },
             |outcome| {
                 assert_not_blocked_in_publish(&parent);
@@ -11244,6 +12205,7 @@ mod waitid_oracle_tests {
                 nowait: true,
                 clone_filter: WaitCloneFilter::All,
                 no_thread: false,
+                need_rusage: false,
             },
             |_outcome| {
                 assert_not_blocked_in_publish(&parent);
@@ -11273,6 +12235,7 @@ mod waitid_oracle_tests {
                 nowait: true,
                 clone_filter: WaitCloneFilter::All,
                 no_thread: false,
+                need_rusage: false,
             },
             |outcome| {
                 assert_not_blocked_in_publish(&parent);
@@ -11306,6 +12269,7 @@ mod waitid_oracle_tests {
                 nowait: true,
                 clone_filter: WaitCloneFilter::All,
                 no_thread: false,
+                need_rusage: false,
             },
             |outcome| {
                 assert_not_blocked_in_publish(&parent);
@@ -11342,6 +12306,7 @@ mod waitid_oracle_tests {
                 nowait: true,
                 clone_filter: WaitCloneFilter::All,
                 no_thread: false,
+                need_rusage: false,
             },
             |outcome| {
                 assert_not_blocked_in_publish(&parent);
@@ -11394,6 +12359,7 @@ mod waitid_oracle_tests {
                 nowait: true,
                 clone_filter: WaitCloneFilter::All,
                 no_thread: false,
+                need_rusage: false,
             },
             |outcome| {
                 assert_not_blocked_in_publish(&parent);
@@ -11746,6 +12712,7 @@ mod waitid_oracle_tests {
             nowait: true,
             clone_filter: WaitCloneFilter::All,
             no_thread: false,
+            need_rusage: false,
         };
 
         // B2: non-leader child with local PID 7 (in PGID 5) must NOT match LocalPgid(7).
@@ -12246,5 +13213,425 @@ mod waitid_oracle_tests {
         // Restore original chain on `member` so `FixtureGuard` detaches cleanly.
         member.lock().pid_ns_chain = stale_member_chain;
         crate::process::PROCESS_TABLE.lock()[member_pid] = Some(member);
+    }
+
+    #[test]
+    fn kc_syscall_core_11_setregid_setresgid_and_capset_use_dedicated_lsm_hooks() {
+        extern crate std;
+        use crate::process::{Process, ProcessNameSnapshot};
+
+        mm::publish_heap_budgets();
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        lsm::init();
+
+        std::thread_local! {
+            static UID_HOOK_CALLS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+            static GID_HOOK_CALLS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+            static CAPSET_HOOK_CALLS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+            static LAST_GIDS: core::cell::Cell<(u32, u32, u32)> =
+                const { core::cell::Cell::new((0, 0, 0)) };
+            static LAST_CAPS: core::cell::Cell<(u64, u64, u64)> =
+                const { core::cell::Cell::new((0, 0, 0)) };
+        }
+
+        struct Audit450Policy;
+        impl lsm::LsmPolicy for Audit450Policy {
+            fn name(&self) -> &'static str {
+                "audit-450-gid-capset-policy"
+            }
+
+            fn task_setresuid(
+                &self,
+                _task: &lsm::ProcessCtx,
+                _ruid: u32,
+                _euid: u32,
+                _suid: u32,
+            ) -> lsm::LsmResult {
+                UID_HOOK_CALLS.with(|c| c.set(c.get() + 1));
+                Ok(())
+            }
+
+            fn task_setresgid(
+                &self,
+                _task: &lsm::ProcessCtx,
+                rgid: u32,
+                egid: u32,
+                sgid: u32,
+            ) -> lsm::LsmResult {
+                GID_HOOK_CALLS.with(|c| c.set(c.get() + 1));
+                LAST_GIDS.with(|g| g.set((rgid, egid, sgid)));
+                Err(lsm::LsmError::Denied)
+            }
+
+            fn task_capset(
+                &self,
+                _task: &lsm::ProcessCtx,
+                effective: u64,
+                permitted: u64,
+                inheritable: u64,
+            ) -> lsm::LsmResult {
+                CAPSET_HOOK_CALLS.with(|c| c.set(c.get() + 1));
+                LAST_CAPS.with(|v| v.set((effective, permitted, inheritable)));
+                Err(lsm::LsmError::Denied)
+            }
+        }
+
+        static AUDIT_POLICY: Audit450Policy = Audit450Policy;
+
+        let pid = {
+            let mut table = crate::process::PROCESS_TABLE.lock();
+            let slot = (920..1024)
+                .find(|&p| table.get(p).is_none_or(Option::is_none))
+                .expect("unused pid slot");
+            if table.len() <= slot {
+                let missing = slot + 1 - table.len();
+                table.try_reserve_exact(missing).unwrap();
+                while table.len() <= slot {
+                    table.push_reserved(None).unwrap();
+                }
+            }
+            let proc_arc = Process::try_new_pcb(
+                slot,
+                0,
+                ProcessNameSnapshot::from_parts("lsm-gid-cap", ""),
+                120,
+            )
+            .expect("pcb");
+            {
+                let p = proc_arc.lock();
+                let creds = p.shared_credentials();
+                creds
+                    .mutate(|c| {
+                        c.uid = 0;
+                        c.euid = 0;
+                        c.gid = 1000;
+                        c.egid = 1000;
+                        c.sgid = 1000;
+                        c.cap_effective = 0x3;
+                        c.cap_permitted = 0x3;
+                        c.cap_inheritable = 0;
+                        Ok(crate::process::CredentialMutation::Changed(()))
+                    })
+                    .unwrap();
+            }
+            table[slot] = Some(proc_arc);
+            slot
+        };
+
+        struct Cleanup {
+            prev_pid: Option<ProcessId>,
+            prev_cr3: u64,
+            prev_boot_cr3: u64,
+            pid: ProcessId,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                lsm::init();
+                mm::tlb_shootdown::track_cr3_switch(self.prev_cr3);
+                crate::process::swap_boot_cr3_phys_for_test(self.prev_boot_cr3);
+                crate::process::set_current_pid(self.prev_pid);
+                let mut table = crate::process::PROCESS_TABLE.lock();
+                if let Some(slot) = table.get_mut(self.pid) {
+                    *slot = None;
+                }
+            }
+        }
+        let _cleanup = Cleanup {
+            prev_pid: current_pid(),
+            prev_cr3: mm::tlb_shootdown::current_cpu_cr3(),
+            prev_boot_cr3: crate::process::swap_boot_cr3_phys_for_test(0x1000_0000),
+            pid,
+        };
+        mm::tlb_shootdown::track_cr3_switch(0x2000_0000);
+        crate::register_lsm_providers();
+
+        crate::process::set_current_pid(Some(pid));
+        UID_HOOK_CALLS.with(|c| c.set(0));
+        GID_HOOK_CALLS.with(|c| c.set(0));
+        CAPSET_HOOK_CALLS.with(|c| c.set(0));
+        lsm::set_policy(&AUDIT_POLICY);
+
+        // setregid MUST invoke task_setresgid (NOT task_setresuid) and deny.
+        assert_eq!(sys_setregid(2000, 2001), Err(SyscallError::EPERM));
+        assert_eq!(UID_HOOK_CALLS.with(|c| c.get()), 0);
+        assert_eq!(GID_HOOK_CALLS.with(|c| c.get()), 1);
+        assert_eq!(LAST_GIDS.with(|g| g.get()), (2000, 2001, u32::MAX));
+
+        // setresgid MUST invoke task_setresgid (NOT task_setresuid) and deny.
+        assert_eq!(sys_setresgid(3000, 3001, 3002), Err(SyscallError::EPERM));
+        assert_eq!(UID_HOOK_CALLS.with(|c| c.get()), 0);
+        assert_eq!(GID_HOOK_CALLS.with(|c| c.get()), 2);
+        assert_eq!(LAST_GIDS.with(|g| g.get()), (3000, 3001, 3002));
+
+        // capset MUST invoke task_capset and deny without altering capability sets.
+        let mut hdr = [0u8; CAP_HEADER_SIZE];
+        hdr[0..4].copy_from_slice(&LINUX_CAPABILITY_VERSION_3.to_ne_bytes());
+        hdr[4..8].copy_from_slice(&0i32.to_ne_bytes());
+        let mut data = [0u8; CAP_DATA_SIZE * 2];
+        data[0..4].copy_from_slice(&1u32.to_ne_bytes()); // effective = 1
+        data[4..8].copy_from_slice(&1u32.to_ne_bytes()); // permitted = 1
+        data[8..12].copy_from_slice(&0u32.to_ne_bytes()); // inheritable = 0
+        assert_eq!(
+            sys_capset(hdr.as_ptr(), data.as_ptr()),
+            Err(SyscallError::EPERM)
+        );
+        assert_eq!(CAPSET_HOOK_CALLS.with(|c| c.get()), 1);
+        assert_eq!(LAST_CAPS.with(|v| v.get()), (1, 1, 0));
+        let unchanged = crate::process::current_full_credentials().expect("creds");
+        assert_eq!(unchanged.cap_effective, 0x3);
+        assert_eq!(unchanged.cap_permitted, 0x3);
+    }
+
+    #[test]
+    fn kc_syscall_core_12_capget_translates_pid_through_caller_pid_ns() {
+        use crate::process::{Process, ProcessNameSnapshot};
+
+        mm::publish_heap_budgets();
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        lsm::init();
+
+        let ns = crate::pid_namespace::PidNamespace::new_child(
+            crate::pid_namespace::ROOT_PID_NAMESPACE.clone(),
+        )
+        .expect("child pid ns");
+
+        let base = {
+            let mut table = crate::process::PROCESS_TABLE.lock();
+            let b = (940..1020)
+                .step_by(2)
+                .find(|&p| (p..p + 2).all(|s| table.get(s).is_none_or(Option::is_none)))
+                .expect("two unused pid slots");
+            if table.len() < b + 2 {
+                let missing = b + 2 - table.len();
+                table.try_reserve_exact(missing).unwrap();
+                while table.len() < b + 2 {
+                    table.push_reserved(None).unwrap();
+                }
+            }
+            b
+        };
+        let caller_global = base;
+        let peer_global = base + 1;
+
+        let caller = Process::try_new_pcb(
+            caller_global,
+            0,
+            ProcessNameSnapshot::from_parts("capget-caller", ""),
+            120,
+        )
+        .expect("caller");
+        let peer = Process::try_new_pcb(
+            peer_global,
+            caller_global,
+            ProcessNameSnapshot::from_parts("capget-peer", ""),
+            120,
+        )
+        .expect("peer");
+
+        caller.lock().pid_ns_chain =
+            crate::pid_namespace::assign_pid_chain_with_requested(ns.clone(), caller_global, &[1])
+                .expect("caller ns pid 1");
+        caller
+            .lock()
+            .shared_credentials()
+            .mutate(|c| {
+                c.cap_effective = 0x11;
+                c.cap_permitted = 0x11;
+                c.cap_inheritable = 0x01;
+                Ok(crate::process::CredentialMutation::Changed(()))
+            })
+            .unwrap();
+
+        peer.lock().pid_ns_chain =
+            crate::pid_namespace::assign_pid_chain_with_requested(ns.clone(), peer_global, &[2])
+                .expect("peer ns pid 2");
+        peer.lock()
+            .shared_credentials()
+            .mutate(|c| {
+                c.cap_effective = 0x22;
+                c.cap_permitted = 0x22;
+                c.cap_inheritable = 0x02;
+                Ok(crate::process::CredentialMutation::Changed(()))
+            })
+            .unwrap();
+
+        {
+            let mut table = crate::process::PROCESS_TABLE.lock();
+            table[caller_global] = Some(caller.clone());
+            table[peer_global] = Some(peer.clone());
+        }
+
+        struct Cleanup {
+            prev_pid: Option<ProcessId>,
+            prev_cr3: u64,
+            prev_boot_cr3: u64,
+            caller: ProcessArc,
+            peer: ProcessArc,
+            caller_global: ProcessId,
+            peer_global: ProcessId,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                mm::tlb_shootdown::track_cr3_switch(self.prev_cr3);
+                crate::process::swap_boot_cr3_phys_for_test(self.prev_boot_cr3);
+                crate::process::set_current_pid(self.prev_pid);
+                for (arc, pid) in [
+                    (&self.caller, self.caller_global),
+                    (&self.peer, self.peer_global),
+                ] {
+                    let chain = core::mem::replace(
+                        &mut arc.lock().pid_ns_chain,
+                        mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+                    );
+                    crate::pid_namespace::detach_pid_chain(&chain, pid);
+                    crate::process::PROCESS_TABLE.lock()[pid] = None;
+                }
+            }
+        }
+        let _cleanup = Cleanup {
+            prev_pid: current_pid(),
+            prev_cr3: mm::tlb_shootdown::current_cpu_cr3(),
+            prev_boot_cr3: crate::process::swap_boot_cr3_phys_for_test(0x1000_0000),
+            caller: caller.clone(),
+            peer: peer.clone(),
+            caller_global,
+            peer_global,
+        };
+        mm::tlb_shootdown::track_cr3_switch(0x2000_0000);
+
+        crate::process::set_current_pid(Some(caller_global));
+
+        let call_capget = |pid_arg: i32| -> Result<(u32, u32, u32), SyscallError> {
+            let mut hdr = [0u8; CAP_HEADER_SIZE];
+            hdr[0..4].copy_from_slice(&LINUX_CAPABILITY_VERSION_3.to_ne_bytes());
+            hdr[4..8].copy_from_slice(&pid_arg.to_ne_bytes());
+            let mut data = [0u8; CAP_DATA_SIZE * 2];
+            sys_capget(hdr.as_mut_ptr(), data.as_mut_ptr(), None)?;
+            Ok((
+                u32::from_ne_bytes([data[0], data[1], data[2], data[3]]),
+                u32::from_ne_bytes([data[4], data[5], data[6], data[7]]),
+                u32::from_ne_bytes([data[8], data[9], data[10], data[11]]),
+            ))
+        };
+
+        // Host/global PID is NOT visible in child PID namespace -> MUST return ESRCH.
+        assert_eq!(call_capget(caller_global as i32), Err(SyscallError::ESRCH));
+        assert_eq!(call_capget(peer_global as i32), Err(SyscallError::ESRCH));
+
+        // Namespace-local PIDs 1 (self) and 2 (peer) MUST succeed with exact caps.
+        assert_eq!(call_capget(1), Ok((0x11, 0x11, 0x01)));
+        assert_eq!(call_capget(2), Ok((0x22, 0x22, 0x02)));
+    }
+
+    #[test]
+    fn kc_syscall_core_13_setgroups_rejects_unset_gid_map_in_child_user_ns() {
+        use crate::process::{Process, ProcessNameSnapshot, CAP_SETGID};
+        use crate::user_namespace::{UidGidMapping, UserNamespace, ROOT_USER_NAMESPACE};
+
+        mm::publish_heap_budgets();
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        lsm::init();
+
+        let child_uns =
+            UserNamespace::new_child(Arc::clone(&ROOT_USER_NAMESPACE)).expect("child user_ns");
+        assert!(!child_uns.is_root());
+        assert!(!child_uns.gid_map_is_set());
+        assert!(!child_uns.is_setgroups_denied());
+
+        let pid = {
+            let mut table = crate::process::PROCESS_TABLE.lock();
+            let slot = (960..1024)
+                .find(|&p| table.get(p).is_none_or(Option::is_none))
+                .expect("unused pid slot");
+            if table.len() <= slot {
+                let missing = slot + 1 - table.len();
+                table.try_reserve_exact(missing).unwrap();
+                while table.len() <= slot {
+                    table.push_reserved(None).unwrap();
+                }
+            }
+            let proc_arc = Process::try_new_pcb(
+                slot,
+                0,
+                ProcessNameSnapshot::from_parts("setgroups-uns", ""),
+                120,
+            )
+            .expect("pcb");
+            {
+                let mut p = proc_arc.lock();
+                p.user_ns = Arc::clone(&child_uns);
+                let creds = p.shared_credentials();
+                creds
+                    .mutate(|c| {
+                        c.cap_effective |= 1u64 << CAP_SETGID;
+                        c.cap_permitted |= 1u64 << CAP_SETGID;
+                        c.supplementary_groups.clear();
+                        Ok(crate::process::CredentialMutation::Changed(()))
+                    })
+                    .unwrap();
+            }
+            table[slot] = Some(proc_arc);
+            slot
+        };
+
+        struct Cleanup {
+            prev_pid: Option<ProcessId>,
+            prev_cr3: u64,
+            prev_boot_cr3: u64,
+            pid: ProcessId,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                mm::tlb_shootdown::track_cr3_switch(self.prev_cr3);
+                crate::process::swap_boot_cr3_phys_for_test(self.prev_boot_cr3);
+                crate::process::set_current_pid(self.prev_pid);
+                let mut table = crate::process::PROCESS_TABLE.lock();
+                if let Some(slot) = table.get_mut(self.pid) {
+                    *slot = None;
+                }
+            }
+        }
+        let _cleanup = Cleanup {
+            prev_pid: current_pid(),
+            prev_cr3: mm::tlb_shootdown::current_cpu_cr3(),
+            prev_boot_cr3: crate::process::swap_boot_cr3_phys_for_test(0x1000_0000),
+            pid,
+        };
+        mm::tlb_shootdown::track_cr3_switch(0x2000_0000);
+
+        crate::process::set_current_pid(Some(pid));
+
+        // Before gid_map is set (even with setgroups="allow" and CAP_SETGID):
+        // BOTH size==0 fast path AND size==1 MUST return EPERM.
+        assert_eq!(
+            sys_setgroups(0, core::ptr::null()),
+            Err(SyscallError::EPERM)
+        );
+        let gids = [0u32];
+        assert_eq!(sys_setgroups(1, gids.as_ptr()), Err(SyscallError::EPERM));
+
+        // Once gid_map maps ns gid 0 -> host gid 1000:
+        // size==0 and mapped gid 0 succeed, while unmapped gid 99 returns EINVAL.
+        child_uns
+            .set_gid_map_from_parent(
+                alloc::vec![UidGidMapping {
+                    ns_id: 0,
+                    host_id: 1000,
+                    count: 1,
+                }],
+                &ROOT_USER_NAMESPACE,
+                0,
+                true,
+                true,
+            )
+            .expect("set gid_map");
+        assert!(child_uns.gid_map_is_set());
+        assert_eq!(sys_setgroups(0, core::ptr::null()), Ok(0));
+        assert_eq!(sys_setgroups(1, gids.as_ptr()), Ok(0));
+        let unmapped = [99u32];
+        assert_eq!(
+            sys_setgroups(1, unmapped.as_ptr()),
+            Err(SyscallError::EINVAL)
+        );
     }
 }

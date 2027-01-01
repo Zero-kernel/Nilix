@@ -20,14 +20,15 @@ impl WatchId {
 }
 
 /// The exact ctl identity, independent of interest, user data and owner tgid.
-/// The wait key distinguishes reused fds, except that evdev clients share a
-/// wake source and split endpoints may share their underlying object.
+/// The wait key distinguishes reused fds, except that evdev clients and
+/// independent pidfds targeting the same thread group share a wake source and
+/// split endpoints may share their underlying object.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct WatchKey {
     pub(super) fd: i32,
     pub(super) wait_key: WaitKey,
     pub(super) write_end: bool,
-    pub(super) evdev_client_id: Option<u64>,
+    pub(super) instance_id: Option<u64>,
 }
 
 impl EpollWatch {
@@ -36,7 +37,7 @@ impl EpollWatch {
             fd: self.fd,
             wait_key: self.wait_key,
             write_end: self.target.is_write_end(),
-            evdev_client_id: self.target.evdev_client_id(),
+            instance_id: self.target.watch_instance_id(),
         }
     }
 }
@@ -47,15 +48,15 @@ impl WatchKey {
     /// single fd both branch early. The other words retain both IDs in full.
     fn route(self) -> [u64; 3] {
         let (tag, id) = self.wait_key.encode_tag_id();
-        let client = self.evdev_client_id.unwrap_or(0);
+        let instance = self.instance_id.unwrap_or(0);
         let flags = u64::from(self.fd as u32)
             | (u64::from(tag) << 32)
             | (u64::from(self.write_end) << 40)
-            | (u64::from(self.evdev_client_id.is_some()) << 41);
+            | (u64::from(self.instance_id.is_some()) << 41);
         [
-            flags ^ id.rotate_left(1) ^ client.rotate_left(2),
+            flags ^ id.rotate_left(1) ^ instance.rotate_left(2),
             id,
-            client,
+            instance,
         ]
     }
 }

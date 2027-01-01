@@ -10,7 +10,9 @@ use spin::Mutex;
 use x86_64::PhysAddr;
 
 use crate::{DEFAULT_HEADROOM, DEFAULT_MTU, DEFAULT_TAILROOM};
-use mm::dma::{alloc_dma_buffer, DmaBuffer, DmaError, DMA_PAGE_SIZE};
+use mm::dma::{
+    alloc_dma_buffer_for_domain, DmaBuffer, DmaDirection, DmaError, DomainId, DMA_PAGE_SIZE,
+};
 
 // ============================================================================
 // NetBuf - Network Packet Buffer
@@ -855,6 +857,26 @@ impl BufPool {
         headroom: usize,
         tailroom: usize,
     ) -> Option<Self> {
+        Self::with_layout_for_domain(
+            pool_size,
+            mtu,
+            headroom,
+            tailroom,
+            0,
+            DmaDirection::FromDevice,
+        )
+    }
+
+    /// Create a pool with custom layout whose DMA pages are mapped exclusively
+    /// into `domain_id` with `direction` permissions.
+    pub fn with_layout_for_domain(
+        pool_size: usize,
+        mtu: usize,
+        headroom: usize,
+        tailroom: usize,
+        domain_id: DomainId,
+        direction: DmaDirection,
+    ) -> Option<Self> {
         // Validate layout fits in a page
         // Use checked arithmetic to prevent integer overflow from
         // bypassing the DMA_PAGE_SIZE bound check below.
@@ -863,46 +885,24 @@ impl BufPool {
             return None;
         }
 
-        let mut buffers: Vec<NetBuf> = Vec::new();
-        if buffers.try_reserve_exact(pool_size).is_err() {
-            return None;
-        }
-        let mut allocated = 0;
-
+        let mut buffers = Vec::new();
+        buffers.try_reserve_exact(pool_size).ok()?;
+        let mut home = Vec::new();
+        home.try_reserve_exact(pool_size).ok()?;
         for _ in 0..pool_size {
-            if let Ok(dma) = alloc_frame() {
-                // SAFETY: We validated the layout fits in a page above
-                if let Some(buf) = NetBuf::new(dma, mtu, headroom, tailroom) {
-                    buffers.push(buf);
-                    allocated += 1;
+            match alloc_frame_for_domain(domain_id, direction) {
+                Ok(dma) => {
+                    let phys = dma.phys();
+                    if let Some(buf) = NetBuf::new(dma, mtu, headroom, tailroom) {
+                        buffers.push(buf);
+                        home.push(phys);
+                    }
                 }
-            } else {
-                // Allocation failed, stop allocating
-                break;
+                Err(_) => break,
             }
         }
-
-        if allocated < pool_size {
-            // Log warning about partial allocation
-            kprintln!(
-                "[net] BufPool: only allocated {}/{} buffers",
-                allocated,
-                pool_size
-            );
-        }
-
-        // Provenance set (see the field doc): sorted base phys addrs.
-        // Fallible for the same reason as `buffers` above; the DMA pages in
-        // `buffers` free normally on this early return.
-        let mut home: Vec<u64> = Vec::new();
-        if home.try_reserve_exact(buffers.len()).is_err() {
-            return None;
-        }
-        for buf in &buffers {
-            home.push(buf.buffer_phys_addr().as_u64());
-        }
         home.sort_unstable();
-
+        let total_allocated = buffers.len();
         Some(BufPool {
             buffers: Mutex::new(buffers),
             home,
@@ -910,7 +910,7 @@ impl BufPool {
             mtu,
             headroom,
             tailroom,
-            total_allocated: allocated,
+            total_allocated,
         })
     }
 
@@ -1009,12 +1009,12 @@ impl BufPool {
 // Helper Functions
 // ============================================================================
 
-/// Allocate a DMA-mapped page for packet buffers.
-///
-/// This ensures proper IOMMU mapping when IOMMU is enabled, preventing
-/// IOMMU fault storms when devices perform DMA to these buffers.
-fn alloc_frame() -> Result<DmaBuffer, DmaError> {
-    alloc_dma_buffer(DMA_PAGE_SIZE)
+/// Allocate a DMA-mapped page for packet buffers in a specific IOMMU domain.
+fn alloc_frame_for_domain(
+    domain_id: DomainId,
+    direction: DmaDirection,
+) -> Result<DmaBuffer, DmaError> {
+    alloc_dma_buffer_for_domain(domain_id, DMA_PAGE_SIZE, direction)
 }
 
 #[cfg(test)]

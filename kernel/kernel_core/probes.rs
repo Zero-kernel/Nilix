@@ -1505,9 +1505,14 @@ fn decode_boundary_insn_len(bytes: &[u8]) -> Option<usize> {
         return None;
     }
     let mut idx = 0usize;
+    let mut has_66 = false;
     while idx < bytes.len() && idx < 4 {
         match bytes[idx] {
-            0xF2 | 0xF3 | 0x2E | 0x36 | 0x3E | 0x26 | 0x64 | 0x65 | 0x66 => idx += 1,
+            0xF2 | 0xF3 | 0x2E | 0x36 | 0x3E | 0x26 | 0x64 | 0x65 => idx += 1,
+            0x66 => {
+                has_66 = true;
+                idx += 1;
+            }
             _ => break,
         }
     }
@@ -1517,15 +1522,31 @@ fn decode_boundary_insn_len(bytes: &[u8]) -> Option<usize> {
     let &op = bytes.get(idx)?;
     let end = match op {
         // RET (`C3`), NOP/PAUSE already handled; RET imm16 (`C2`)
-        0xC3 => idx + 1,
-        0xC2 => idx + 3,
+        0xC3 => {
+            if has_66 {
+                return None;
+            }
+            idx + 1
+        }
+        0xC2 => {
+            if has_66 {
+                return None;
+            }
+            idx + 3
+        }
         // Short Jcc (`70..=7F`), short JMP (`EB`), LOOP*/JRCXZ (`E0..=E3`)
         0x70..=0x7F | 0xE0..=0xE3 | 0xEB => idx + 2,
-        // Near CALL rel32 (`E8`), near JMP rel32 (`E9`)
-        0xE8 | 0xE9 => idx + 5,
-        // Near Jcc rel32 (`0F 80..=8F`)
+        // Near CALL rel32 (`E8`), near JMP rel32 (`E9`): fail closed on `0x66`
+        // operand-size override (`rel16` vs `rel32` width divergence).
+        0xE8 | 0xE9 => {
+            if has_66 {
+                return None;
+            }
+            idx + 5
+        }
+        // Near Jcc rel32 (`0F 80..=8F`): fail closed on `0x66` prefix.
         0x0F => match bytes.get(idx + 1).copied()? {
-            0x80..=0x8F => idx + 6,
+            0x80..=0x8F if !has_66 => idx + 6,
             _ => return None,
         },
         _ => return None,
@@ -1578,14 +1599,23 @@ fn read_kprobe_walk_window(addr: u64, text_end: u64, out: &mut [u8; MAX_X86_INSN
 }
 
 /// Walk x86_64 instructions forward from function symbol entry `base` to
-/// `target_addr` and reject any mid-instruction or undecodable offset with
-/// `EINVAL` (#441 `kc-ebpf-probes-kexec-8`).
+/// `target_addr` and reject any mid-instruction, out-of-symbol, or undecodable
+/// offset with `EINVAL` (#441 `kc-ebpf-probes-kexec-8`).
 /// Caller MUST hold `KPROBE_ADMIN_LOCK`.
-fn verify_kprobe_instruction_boundary(base: u64, target_addr: u64) -> Result<(), SyscallError> {
+fn verify_kprobe_instruction_boundary(
+    base: u64,
+    target_addr: u64,
+    max_symbol_size: Option<u64>,
+) -> Result<(), SyscallError> {
     if target_addr < base {
         return Err(SyscallError::EINVAL);
     }
     let offset = target_addr - base;
+    if let Some(limit) = max_symbol_size {
+        if offset >= limit {
+            return Err(SyscallError::EINVAL);
+        }
+    }
     if offset == 0 {
         return Ok(());
     }
@@ -1653,11 +1683,33 @@ pub fn install_int3_kprobe(
         }
     }
 
+    let sym_bound = match trace::probes::resolve_kernel_symbol_bounds(symbol) {
+        Some((resolved_base, bound)) => {
+            if resolved_base != sym_base {
+                return Err(SyscallError::EINVAL);
+            }
+            bound
+        }
+        None => None,
+    };
+    if let Some(limit) = sym_bound {
+        if symbol_offset >= limit {
+            return Err(SyscallError::EINVAL);
+        }
+    }
     if symbol_offset > 0 {
-        verify_kprobe_instruction_boundary(sym_base, addr)?;
+        verify_kprobe_instruction_boundary(sym_base, addr, sym_bound)?;
     }
 
     let (text_phys, insn_buf, insn_len) = validate_and_decode_kprobe_target(addr)?;
+    if let Some(limit) = sym_bound {
+        let Some(insn_end) = symbol_offset.checked_add(insn_len as u64) else {
+            return Err(SyscallError::EINVAL);
+        };
+        if insn_end > limit {
+            return Err(SyscallError::EINVAL);
+        }
+    }
     let orig_byte = insn_buf[0];
     let slot_id = next_probe_slot_id()?;
 
@@ -2764,7 +2816,7 @@ fn map_uprobe_xol(
                 .vm_charged_bytes
                 .saturating_add(mm.elf_charged_bytes)
                 .saturating_add(4096)
-                > proc.rlimits[process::RLIMIT_AS].rlim_cur
+                > proc.effective_rlimit(process::RLIMIT_AS).rlim_cur
         {
             return Err(SyscallError::ENOMEM);
         }
@@ -5853,6 +5905,75 @@ mod tests {
         assert_eq!(code[0], 0x48);
         assert_eq!(code[4], 0x48);
         assert_eq!(code[12], 0x90);
+
+        // `0x66` operand-size override on near CALL/JMP/Jcc/RET must fail closed.
+        assert_eq!(
+            decode_boundary_insn_len(&[0x66, 0xE8, 0x00, 0x00, 0x00, 0x00]),
+            None
+        );
+        assert_eq!(
+            decode_boundary_insn_len(&[0x66, 0xE9, 0x00, 0x00, 0x00, 0x00]),
+            None
+        );
+        assert_eq!(
+            decode_boundary_insn_len(&[0x66, 0x0F, 0x84, 0x00, 0x00, 0x00, 0x00]),
+            None
+        );
+        assert_eq!(decode_boundary_insn_len(&[0x66, 0xC3]), None);
+        assert_eq!(decode_boundary_insn_len(&[0x66, 0xC2, 0x08, 0x00]), None);
+
+        // Explicit symbol size upper bound prevents walking past a function end
+        // into adjacent code even when bytes are decodable, and next-symbol
+        // clamping rejects offsets reaching an adjacent registered symbol.
+        trace::probes::register_kernel_symbol_with_size("test_fn_bounded", base, Some(12));
+        trace::probes::register_kernel_symbol("test_fn_next_neighbor", base + 7);
+        assert_eq!(
+            install_int3_kprobe(
+                "oob_sym",
+                "test_fn_bounded",
+                12,
+                base + 12,
+                ProbeKind::Entry,
+                0
+            ),
+            Err(SyscallError::EINVAL)
+        );
+        // Clamped by `test_fn_next_neighbor` at base + 7 (offset +4 is 3-byte MOV [4..7], valid;
+        // offset +7 reaches neighbor, rejected).
+        assert_eq!(
+            install_int3_kprobe(
+                "oob_neighbor",
+                "test_fn_bounded",
+                7,
+                base + 7,
+                ProbeKind::Entry,
+                0
+            ),
+            Err(SyscallError::EINVAL)
+        );
+        // Mismatched base address for a registered symbol is rejected fail-closed.
+        assert_eq!(
+            install_int3_kprobe(
+                "bad_base",
+                "test_fn_bounded",
+                0,
+                base + 4,
+                ProbeKind::Entry,
+                0
+            ),
+            Err(SyscallError::EINVAL)
+        );
+        let id_in = install_int3_kprobe(
+            "in_sym",
+            "test_fn_bounded",
+            4,
+            base + 4,
+            ProbeKind::Entry,
+            0,
+        )
+        .expect("in-bounds offset +4 succeeds");
+        remove_int3_kprobe(id_in).expect("remove bounded +4");
+
         *HOSTED_TEXT_RANGE.lock() = None;
     }
 }
