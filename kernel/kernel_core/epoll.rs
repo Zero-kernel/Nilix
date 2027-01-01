@@ -150,6 +150,12 @@ pub enum EpollTarget {
         probe: OwnedPollProbe,
         write_end: bool,
     },
+    // A weak map supplies readiness without pinning the file description
+    // or growing every watch by storing an open ID alongside OwnedPollProbe.
+    BpfRingBuf {
+        map: alloc::sync::Weak<crate::syscall::uring_security::BpfMapState>,
+        open_id: u64,
+    },
     InetSocket {
         socket_id: u64,
         caller_ns_id: cap::NamespaceId,
@@ -223,8 +229,10 @@ impl EpollTarget {
     }
 
     /// Return the per-open-file-description instance ID for targets that share
-    /// a `WaitKey` across distinct open file descriptions. This includes evdev
-    /// clients, pidfds for one process, and slave opens on one PTY pair.
+    /// a `WaitKey` across distinct open file descriptions (`Evdev` clients share
+    /// `WaitKey::Evdev(0)`; independent `PidFd`s for the same process share
+    /// `WaitKey::PidFd(target_tgid)`; PTY/POSIX MQ/BPF ringbuf opens share a
+    /// target wait key across distinct open descriptions).
     #[inline]
     pub const fn watch_instance_id(&self) -> Option<u64> {
         match self {
@@ -232,6 +240,7 @@ impl EpollTarget {
             Self::PidFd { pidfd_id } => Some(*pidfd_id),
             Self::Pty(ep) => Some(ep.open_id),
             Self::PosixMq { open_id, .. } => Some(*open_id),
+            Self::BpfRingBuf { open_id, .. } => Some(*open_id),
             _ => None,
         }
     }
@@ -467,6 +476,9 @@ fn probe_epoll_target_visited(
             }
             bits
         }
+        EpollTarget::BpfRingBuf { map, .. } => poll_status_to_epoll_bits(
+            &crate::syscall::uring_security::BpfMapState::ringbuf_poll_status(map),
+        ),
         EpollTarget::Dyn { probe, write_end } => {
             let st = if *write_end {
                 probe.poll_status_write()
@@ -4332,6 +4344,17 @@ pub fn detach_watches_for_pidfd(pidfd_id: u64, target_tgid: ProcessId) {
         WaitKey::PidFd(target_tgid as u64),
         &mut |w| matches!(w.target, EpollTarget::PidFd { pidfd_id: id } if id == pidfd_id),
     );
+}
+
+/// Independent opens of a pinned ring share a wake key. Only the final
+/// dup/fork alias of this open description owns its watch detachment.
+pub(crate) fn detach_watches_for_bpf_ringbuf(map_id: u32, open_id: u64) {
+    if has_active_watches() {
+        let key = WaitKey::BpfRingBuf(u64::from(map_id));
+        detach_watches_for_key_matching(key, &mut |w| {
+            w.wait_key == key && w.target.watch_instance_id() == Some(open_id)
+        });
+    }
 }
 
 /// Only stateless console descriptors lack an open-description destructor.

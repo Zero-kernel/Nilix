@@ -8,6 +8,7 @@
 //!   `userfaultfd(323)`, `perf_event_open(298)`, `bpf(321)`
 
 use super::*;
+use crate::pid_namespace::{self, PidNamespaceArc};
 use core::sync::atomic::{
     AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
 };
@@ -1378,7 +1379,7 @@ fn pop_provided_or_pbuf_ring(
 
 #[inline]
 fn restore_provided_or_pbuf_ring(state: &IoUringState, bgid: u16, picked: PickedProvidedBuf) {
-    if state.closing.load(Ordering::Acquire) || state.disabled.load(Ordering::Acquire) {
+    if state.closing.load(Ordering::Acquire) || state.is_disabled() {
         return;
     }
     state.provided_buffers.lock().restore_picked(bgid, picked);
@@ -5143,6 +5144,10 @@ impl ActiveDeferredClaims {
     }
 }
 
+const URING_ACTIVE: u8 = 0;
+const URING_START_DISABLED: u8 = 1;
+const URING_REVOKED: u8 = 2;
+
 pub struct IoUringState {
     pub id: u64,
     pub sq_entries: u32,
@@ -5152,7 +5157,8 @@ pub struct IoUringState {
     pub sq_thread_idle_ms: u32,
     pub ring_pages: Arc<crate::fork::SharedAnonPages>,
     pub sqe_pages: Arc<crate::fork::SharedAnonPages>,
-    pub disabled: AtomicBool,
+    /// Only SETUP_R_DISABLED can transition to active. Revocation is terminal.
+    submission_state: AtomicU8,
     pub submit_lock: spin::Mutex<()>,
     pub inflight_sqes: AtomicU32,
     pub registered_files: spin::Mutex<mm::AdmittedVec<Option<FileDescriptor>>>,
@@ -5346,6 +5352,59 @@ impl Drop for IoUringState {
 }
 
 impl IoUringState {
+    #[inline]
+    fn is_disabled(&self) -> bool {
+        self.submission_state.load(Ordering::Acquire) != URING_ACTIVE
+    }
+
+    #[inline]
+    fn is_revoked(&self) -> bool {
+        self.submission_state.load(Ordering::Acquire) == URING_REVOKED
+    }
+
+    fn revoke_ring(&self) {
+        // Serialize against SQ head advancement. A concurrent ENABLE can
+        // only win before this store, never after it.
+        {
+            let _submit = self.submit_lock.lock();
+            self.submission_state
+                .store(URING_REVOKED, Ordering::Release);
+        }
+        // REGISTER_FILES, REGISTER_BUFFERS and REGISTER_EVENTFD all recheck
+        // revocation under their respective locks. Drop retired descriptors
+        // and eventfd instances strictly outside all ring locks.
+        let retired_files = {
+            let mut files = self.registered_files.lock();
+            core::mem::replace(
+                &mut *files,
+                mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+            )
+        };
+        let retired_buffers = {
+            let mut bufs = self.registered_buffers.lock();
+            core::mem::replace(&mut *bufs, mm::AdmittedVec::new(mm::HeapClass::CoreProcess))
+        };
+        let retired_eventfd = {
+            let mut slot = self.registered_eventfd.lock();
+            self.eventfd_async.store(false, Ordering::Release);
+            slot.take()
+        };
+        let retired_provided = {
+            let mut tbl = self.provided_buffers.lock();
+            core::mem::replace(&mut *tbl, IoUringProvidedBufTable::new())
+        };
+        drop(retired_files);
+        drop(retired_buffers);
+        drop(retired_eventfd);
+        drop(retired_provided);
+        // Wake enter(GETEVENTS) and DRAIN waiters even if the sweep produces no CQE.
+        crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::IoUring(self.id));
+        if let Some(ctrl) = &self.sqpoll_ctrl {
+            ctrl.closing.store(true, Ordering::Release);
+            ctrl.waitq.wake_all();
+        }
+    }
+
     fn refresh_sqpoll_owner(&self) -> Option<IoUringOwnerCtx> {
         let base = self.owner.as_ref()?;
         let mut guard = self.sqpoll_last_audit.lock();
@@ -5690,7 +5749,7 @@ fn cq_has_backed_completion_slot(state: &IoUringState) -> bool {
 #[inline]
 fn ring_or_owner_revoked(state: &IoUringState, owner_ctx: Option<&IoUringOwnerCtx>) -> bool {
     state.closing.load(Ordering::Acquire)
-        || state.disabled.load(Ordering::Acquire)
+        || state.is_disabled()
         || owner_ctx.is_some_and(|o| o.verify_live().is_err())
 }
 
@@ -6857,7 +6916,7 @@ fn execute_deferred_chain(
     };
 
     let closing = state.closing.load(Ordering::Acquire);
-    let disabled = state.disabled.load(Ordering::Acquire);
+    let disabled = state.is_disabled();
     let owner_dead = chain
         .owner
         .as_ref()
@@ -10523,7 +10582,7 @@ fn sweep_io_uring_state_for_exec(
     if published_any_cqe
         && !ring_owned_by_exec
         && !state.closing.load(Ordering::Acquire)
-        && !state.disabled.load(Ordering::Acquire)
+        && !state.is_disabled()
     {
         drain_ring_completions(state);
     }
@@ -10535,6 +10594,65 @@ fn sweep_io_uring_state_for_exec(
 /// Called from `exec.rs` immediately after `mm_exec_gen` has been incremented
 /// (and outside `proc.lock()`) so pre-exec multishot accept/recv/io-wq work
 /// cannot inject file descriptors or copy into the post-exec process image.
+fn sweep_and_quiesce_io_uring_state(
+    state: &IoUringState,
+    ring_owned_by_exec: bool,
+    pid: crate::process::ProcessId,
+    pid_gen: u64,
+    old_mm_ptr: usize,
+    old_mm_exec_gen: u64,
+) {
+    // Pass 1: sweep queued buffers, deferred chains, and async requests.
+    sweep_io_uring_state_for_exec(
+        state,
+        ring_owned_by_exec,
+        pid,
+        pid_gen,
+        old_mm_ptr,
+        old_mm_exec_gen,
+    );
+
+    // Quiesce ONLY matching `execute_deferred_chain` claims on OTHER threads
+    // (never waiting on unrelated owners on a shared ring and never abandoning
+    // quiescence after an arbitrary fixed retry count). Once all matching
+    // active deferred workers have exited, run a full final sweep covering
+    // provided buffers, deferred chains, AND async requests (`A15-M7 / B15-M10`).
+    let mut waited_deferred = false;
+    while state
+        .active_deferred_claims
+        .lock()
+        .has_matching_other_thread(
+            ring_owned_by_exec,
+            pid,
+            pid_gen,
+            old_mm_ptr,
+            old_mm_exec_gen,
+        )
+    {
+        waited_deferred = true;
+        #[cfg(test)]
+        {
+            let hook = *TEST_EXEC_WAIT_MATCHING_CLAIM_HOOK.lock();
+            if let Some(f) = hook {
+                f(state.id);
+            }
+        }
+        crate::scheduler_hook::force_reschedule();
+        #[cfg(all(test, feature = "host_harness"))]
+        yield_hosted_thread();
+    }
+    if waited_deferred || ring_owned_by_exec {
+        sweep_io_uring_state_for_exec(
+            state,
+            ring_owned_by_exec,
+            pid,
+            pid_gen,
+            old_mm_ptr,
+            old_mm_exec_gen,
+        );
+    }
+}
+
 pub(super) fn cancel_io_uring_for_exec(
     pid: crate::process::ProcessId,
     pid_gen: u64,
@@ -10578,11 +10696,7 @@ pub(super) fn cancel_io_uring_for_exec(
             };
             let ring_owned_by_exec = state.owner.as_ref().is_some_and(owner_matches);
             if ring_owned_by_exec {
-                state.disabled.store(true, Ordering::Release);
-                if let Some(ref ctrl) = state.sqpoll_ctrl {
-                    ctrl.closing.store(true, Ordering::Release);
-                    ctrl.waitq.wake_all();
-                }
+                state.revoke_ring();
                 let sqpoll_handle = state.sqpoll_handle.lock().take();
                 if let Some(handle) = sqpoll_handle {
                     if current_pid() != Some(handle.pid()) {
@@ -10593,8 +10707,7 @@ pub(super) fn cancel_io_uring_for_exec(
                 }
             }
 
-            // Pass 1: sweep queued buffers, deferred chains, and async requests.
-            sweep_io_uring_state_for_exec(
+            sweep_and_quiesce_io_uring_state(
                 &state,
                 ring_owned_by_exec,
                 pid,
@@ -10602,47 +10715,6 @@ pub(super) fn cancel_io_uring_for_exec(
                 old_mm_ptr,
                 old_mm_exec_gen,
             );
-
-            // Quiesce ONLY matching `execute_deferred_chain` claims on OTHER
-            // threads (never waiting on unrelated owners on a shared ring and
-            // never abandoning quiescence after an arbitrary fixed retry count).
-            // Once all matching active deferred workers have exited, run a full
-            // final sweep covering provided buffers, deferred chains, AND async
-            // requests (`A15-M7 / B15-M10`).
-            let mut waited_deferred = false;
-            while state
-                .active_deferred_claims
-                .lock()
-                .has_matching_other_thread(
-                    ring_owned_by_exec,
-                    pid,
-                    pid_gen,
-                    old_mm_ptr,
-                    old_mm_exec_gen,
-                )
-            {
-                waited_deferred = true;
-                #[cfg(test)]
-                {
-                    let hook = *TEST_EXEC_WAIT_MATCHING_CLAIM_HOOK.lock();
-                    if let Some(f) = hook {
-                        f(state.id);
-                    }
-                }
-                crate::scheduler_hook::force_reschedule();
-                #[cfg(all(test, feature = "host_harness"))]
-                yield_hosted_thread();
-            }
-            if waited_deferred || ring_owned_by_exec {
-                sweep_io_uring_state_for_exec(
-                    &state,
-                    ring_owned_by_exec,
-                    pid,
-                    pid_gen,
-                    old_mm_ptr,
-                    old_mm_exec_gen,
-                );
-            }
         }
     }
 }
@@ -13329,7 +13401,7 @@ fn park_iowq_job(
         || !job.slot_acquired
         || cancel_if_blocked
         || state.closing.load(Ordering::Acquire)
-        || state.disabled.load(Ordering::Acquire)
+        || state.is_disabled()
     {
         return Err((job, IORING_ERR_ECANCELED));
     }
@@ -13486,7 +13558,7 @@ where
             || cancel_if_blocked
             || timer_expired
             || state.closing.load(Ordering::Acquire)
-            || state.disabled.load(Ordering::Acquire)
+            || state.is_disabled()
         {
             drop(reqs);
             job.settle_io_throttle_stall_at(now_ns);
@@ -13726,7 +13798,7 @@ fn resume_ready_iowq_jobs(state: &IoUringState) {
 /// during pre-submission admission, allowing the worker to abort with
 /// `-ECANCELED` and refund its `IoChargeLease` before touching the filesystem.
 fn commit_iowq_admission_for_submission(state: &IoUringState, req_id: u64) -> bool {
-    if state.closing.load(Ordering::Acquire) || state.disabled.load(Ordering::Acquire) {
+    if state.closing.load(Ordering::Acquire) || state.is_disabled() {
         return false;
     }
     let mut reqs = state.async_reqs.lock();
@@ -15087,7 +15159,9 @@ fn execute_iowq_job_body(
             }
             let apply_res: Result<usize, SyscallError> = {
                 let mut files = state.registered_files.lock();
-                if offset
+                if state.is_revoked() {
+                    Err(SyscallError::EBADF)
+                } else if offset
                     .checked_add(count)
                     .is_none_or(|end| end > files.len())
                 {
@@ -15178,31 +15252,30 @@ fn io_uring_iowq_run_job_inner(req_id: u64, now_ns_override: Option<u64>) {
     // before starting I/O so late cancellations return `-EALREADY` and an entry
     // already marked canceled/completed in place under CQ backpressure can NEVER
     // execute (`A15-M2 / B15-M6 / C-M2`).
-    let claimed_running =
-        if state.closing.load(Ordering::Acquire) || state.disabled.load(Ordering::Acquire) {
-            false
-        } else {
-            let mut reqs = state.async_reqs.lock();
-            if let Some(entry) = reqs.as_mut_slice().iter_mut().find(|r| r.req_id == req_id) {
-                if let AsyncReqKind::IoWq {
-                    ref mut running,
-                    ref mut notify_pending,
-                    completed_cqe: None,
-                    completed_primary_res: None,
-                    ..
-                } = entry.kind
-                {
-                    *running = true;
-                    // Events after this point survive an empty attempt.
-                    *notify_pending = false;
-                    true
-                } else {
-                    false
-                }
+    let claimed_running = if state.closing.load(Ordering::Acquire) || state.is_disabled() {
+        false
+    } else {
+        let mut reqs = state.async_reqs.lock();
+        if let Some(entry) = reqs.as_mut_slice().iter_mut().find(|r| r.req_id == req_id) {
+            if let AsyncReqKind::IoWq {
+                ref mut running,
+                ref mut notify_pending,
+                completed_cqe: None,
+                completed_primary_res: None,
+                ..
+            } = entry.kind
+            {
+                *running = true;
+                // Events after this point survive an empty attempt.
+                *notify_pending = false;
+                true
             } else {
                 false
             }
-        };
+        } else {
+            false
+        }
+    };
     if !claimed_running {
         job.settle_io_throttle_stall_at(now_ns);
         if let Some((bgid, buf)) = job.picked_buf.take() {
@@ -15492,14 +15565,25 @@ fn io_uring_iowq_run_job_inner(req_id: u64, now_ns_override: Option<u64>) {
 /// Preserves complete linked chains across the per-pass budget and defers
 /// `IOSQE_IO_DRAIN`-marked chains until all earlier in-flight requests finish.
 fn sqpoll_poll_once(state: &IoUringState) -> usize {
-    if state.disabled.load(Ordering::Acquire) || state.closing.load(Ordering::Acquire) {
+    if state.is_revoked() || state.closing.load(Ordering::Acquire) {
         return 0;
     }
     if let Some(ref owner) = state.owner {
         if owner.verify_live().is_err() {
-            state.disabled.store(true, Ordering::Release);
+            state.revoke_ring();
+            sweep_and_quiesce_io_uring_state(
+                state,
+                true,
+                owner.pid,
+                owner.pid_gen,
+                owner.mm_ptr,
+                owner.mm_exec_gen,
+            );
             return 0;
         }
+    }
+    if state.is_disabled() {
+        return 0;
     }
     state.sqpoll_cq_backpressure.store(false, Ordering::Release);
     flush_cq_overflow(state);
@@ -15520,6 +15604,9 @@ fn sqpoll_poll_once(state: &IoUringState) -> usize {
         let mut credit_guard: Option<CqeCreditGuard<'_>> = None;
         {
             let _guard = state.submit_lock.lock();
+            if state.is_disabled() {
+                break;
+            }
             let Some(start_head) = state.ring_pages.load_u32_acquire(RING_OFF_SQ_HEAD) else {
                 break;
             };
@@ -16473,8 +16560,11 @@ fn submit_sqe_batch_inner_impl<'a, const FROM_ASYNC_CTX: bool>(
         // Re-validate ring and owner liveness per-SQE when executing a
         // deferred linked chain so concurrent `cancel_io_uring_for_exec`
         // aborts remaining pre-exec successors promptly (`A14-M4 / B14-M8`).
-        if in_completion_drain && ring_or_owner_revoked(state, owner_ctx) {
-            break;
+        if state.is_revoked() || (in_completion_drain && ring_or_owner_revoked(state, owner_ctx)) {
+            return BatchExecOutcome {
+                submitted: idx,
+                repark: None,
+            };
         }
         // When executing a deferred linked chain inside `drain_ring_completions`,
         // complete any count-based timeout satisfied by the preceding inline SQE
@@ -17573,7 +17663,11 @@ pub(super) fn sys_io_uring_setup(entries: u32, params_ptr: *mut u8) -> SyscallRe
         sq_thread_idle_ms,
         ring_pages,
         sqe_pages,
-        disabled: AtomicBool::new((params.flags & IORING_SETUP_R_DISABLED) != 0),
+        submission_state: AtomicU8::new(if params.flags & IORING_SETUP_R_DISABLED != 0 {
+            URING_START_DISABLED
+        } else {
+            URING_ACTIVE
+        }),
         submit_lock: spin::Mutex::new(()),
         inflight_sqes: AtomicU32::new(0),
         registered_files: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
@@ -17658,6 +17752,9 @@ fn clone_registered_file(state: &IoUringState, index: i32) -> Result<FileDescrip
         return Err(SyscallError::EBADF);
     }
     let files = state.registered_files.lock();
+    if state.is_revoked() {
+        return Err(SyscallError::EBADF);
+    }
     let slot = files
         .as_slice()
         .get(index as usize)
@@ -18608,6 +18705,9 @@ fn update_registered_files_from_user(
         .map_err(|_| SyscallError::ENOMEM)?;
     {
         let mut files = state.registered_files.lock();
+        if state.is_revoked() {
+            return Err(SyscallError::EBADF);
+        }
         if files.is_empty() {
             return Err(SyscallError::ENXIO);
         }
@@ -18674,8 +18774,7 @@ fn post_msg_ring_cqe(
     cqe_flags: u32,
     defer_drain: bool,
 ) -> Result<(), SyscallError> {
-    if target_state.closing.load(Ordering::Acquire) || target_state.disabled.load(Ordering::Acquire)
-    {
+    if target_state.closing.load(Ordering::Acquire) || target_state.is_disabled() {
         return Err(SyscallError::EBADF);
     }
     if write_cqe_slot_inner(target_state, user_data, res, cqe_flags, false).is_none() {
@@ -19268,7 +19367,7 @@ fn execute_io_uring_sqe(
                     let eff_owner = owner_ctx.cloned().or_else(IoUringOwnerCtx::capture_current);
                     let mut tbl = state.provided_buffers.lock();
                     if state.closing.load(Ordering::Acquire)
-                        || state.disabled.load(Ordering::Acquire)
+                        || state.is_disabled()
                         || eff_owner.as_ref().is_some_and(|o| o.verify_live().is_err())
                     {
                         return Err(SyscallError::ECANCELED);
@@ -19949,7 +20048,7 @@ pub(super) fn sys_io_uring_enter_noop_fast_on_cpu(
             let Some(uring) = fd_obj.as_any().downcast_ref::<IoUringFile>() else {
                 return Err(SyscallError::EOPNOTSUPP);
             };
-            if uring.state.disabled.load(Ordering::Acquire) {
+            if uring.state.is_disabled() {
                 return Err(SyscallError::EBADF);
             }
             Ok(0)
@@ -20034,7 +20133,7 @@ pub(super) fn sys_io_uring_enter(
     })
     .ok_or(SyscallError::ESRCH)??;
 
-    if state.disabled.load(Ordering::Acquire) {
+    if state.is_disabled() {
         return Err(SyscallError::EBADF);
     }
 
@@ -20101,6 +20200,13 @@ pub(super) fn sys_io_uring_enter(
         let mut credit_guard: Option<CqeCreditGuard<'_>> = None;
         {
             let _guard = state.submit_lock.lock();
+            if state.is_disabled() {
+                return if submitted > 0 {
+                    Ok(submitted)
+                } else {
+                    Err(SyscallError::EBADF)
+                };
+            }
             let Some(start_head) = state.ring_pages.load_u32_acquire(RING_OFF_SQ_HEAD) else {
                 return if submitted > 0 {
                     Ok(submitted)
@@ -20253,6 +20359,13 @@ pub(super) fn sys_io_uring_enter(
             let mut aborted = false;
             let mut cq_backpressured = false;
             while state.inflight_sqes.load(Ordering::Acquire) > 0 {
+                if state.is_revoked() {
+                    return if submitted > 0 {
+                        Ok(submitted)
+                    } else {
+                        Err(SyscallError::EBADF)
+                    };
+                }
                 let drain_bp = flush_retained_completions_for_enter(&state);
                 if state.inflight_sqes.load(Ordering::Acquire) == 0 {
                     break;
@@ -20267,6 +20380,9 @@ pub(super) fn sys_io_uring_enter(
                 }
                 if let Some(ref g) = guard {
                     g.prepare_scan();
+                    if state.is_revoked() {
+                        break;
+                    }
                     let drain_bp_after = flush_retained_completions_for_enter(&state);
                     if state.inflight_sqes.load(Ordering::Acquire) == 0 {
                         break;
@@ -20364,6 +20480,14 @@ pub(super) fn sys_io_uring_enter(
         }
     }
 
+    if state.is_revoked() {
+        return if submitted > 0 {
+            Ok(submitted)
+        } else {
+            Err(SyscallError::EBADF)
+        };
+    }
+
     // Non-blocking reap on `IORING_ENTER_GETEVENTS` with `min_complete == 0`.
     if (flags & IORING_ENTER_GETEVENTS) != 0 && min_complete == 0 {
         flush_cq_overflow(&state);
@@ -20381,6 +20505,13 @@ pub(super) fn sys_io_uring_enter(
         loop {
             if let Some(ref g) = guard {
                 g.prepare_scan();
+            }
+            if state.is_revoked() {
+                return if submitted > 0 {
+                    Ok(submitted)
+                } else {
+                    Err(SyscallError::EBADF)
+                };
             }
             flush_cq_overflow(&state);
             if state.has_active_async_reqs() {
@@ -20517,6 +20648,10 @@ pub(super) fn sys_io_uring_register(
     })
     .ok_or(SyscallError::ESRCH)??;
 
+    if state.is_revoked() {
+        return Err(SyscallError::EBADF);
+    }
+
     if state.sqpoll_enabled && opcode != IORING_REGISTER_PROBE {
         if let Some(ref ring_owner) = state.owner {
             let caller_ctx = IoUringOwnerCtx::capture_current().ok_or(SyscallError::ESRCH)?;
@@ -20561,9 +20696,21 @@ pub(super) fn sys_io_uring_register(
             if !arg.is_null() || nr_args != 0 {
                 return Err(SyscallError::EINVAL);
             }
-            if !state.disabled.swap(false, Ordering::AcqRel) {
-                return Err(SyscallError::EINVAL);
-            }
+            state
+                .submission_state
+                .compare_exchange(
+                    URING_START_DISABLED,
+                    URING_ACTIVE,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .map_err(|cur| {
+                    if cur == URING_REVOKED {
+                        SyscallError::EBADF
+                    } else {
+                        SyscallError::EINVAL
+                    }
+                })?;
             Ok(0)
         }
         IORING_REGISTER_FILES => {
@@ -20616,6 +20763,9 @@ pub(super) fn sys_io_uring_register(
             })
             .ok_or(SyscallError::ESRCH)??;
             let mut files = state.registered_files.lock();
+            if state.is_revoked() {
+                return Err(SyscallError::EBADF);
+            }
             if !files.is_empty() {
                 return Err(SyscallError::EBUSY);
             }
@@ -20681,6 +20831,9 @@ pub(super) fn sys_io_uring_register(
                     .map_err(|_| SyscallError::ENOMEM)?;
             }
             let mut reg = state.registered_buffers.lock();
+            if state.is_revoked() {
+                return Err(SyscallError::EBADF);
+            }
             if !reg.is_empty() {
                 return Err(SyscallError::EBUSY);
             }
@@ -20726,6 +20879,9 @@ pub(super) fn sys_io_uring_register(
                 })
                 .ok_or(SyscallError::ESRCH)??;
             let mut slot = state.registered_eventfd.lock();
+            if state.is_revoked() {
+                return Err(SyscallError::EBADF);
+            }
             if slot.is_some() {
                 return Err(SyscallError::EBUSY);
             }
@@ -20786,10 +20942,11 @@ pub(super) fn sys_io_uring_register(
             let total_bytes = IoUringProvidedBufTable::validate_pbuf_reg(&reg)?;
             validate_user_ptr(reg.ring_addr as *const u8, total_bytes)?;
             let owner = IoUringOwnerCtx::capture_current().ok_or(SyscallError::ESRCH)?;
-            state
-                .provided_buffers
-                .lock()
-                .register_pbuf_ring(&reg, Some(owner))?;
+            let mut tbl = state.provided_buffers.lock();
+            if state.is_revoked() || owner.verify_live().is_err() {
+                return Err(SyscallError::EBADF);
+            }
+            tbl.register_pbuf_ring(&reg, Some(owner))?;
             Ok(0)
         }
         IORING_UNREGISTER_PBUF_RING => {
@@ -25250,12 +25407,13 @@ pub fn perf_on_timer_tick_sample(timestamp_ns: u64, pid: u64, rip: u64, cpu: u32
         }
         if emit_sample && !st.paused_output.load(Ordering::Acquire) {
             if let Some(ring) = st.ring.get() {
+                let (sample_pid, sample_tid) = st.sample_pids(pid, None);
                 if let Some(notif_id) = ring.try_write_sample(
                     st.sample_type,
                     st.id,
                     rip,
-                    pid as u32,
-                    pid as u32,
+                    sample_pid,
+                    sample_tid,
                     timestamp_ns,
                     cpu,
                     period,
@@ -25345,12 +25503,13 @@ pub fn perf_on_pmu_overflow_sample(timestamp_ns: u64, pid: u64, rip: u64, cpu: u
         }
         if emit_sample && !st.paused_output.load(Ordering::Acquire) {
             if let Some(ring) = st.ring.get() {
+                let (sample_pid, sample_tid) = st.sample_pids(pid, None);
                 if let Some(notif_id) = ring.try_write_sample(
                     st.sample_type,
                     st.id,
                     rip,
-                    pid as u32,
-                    pid as u32,
+                    sample_pid,
+                    sample_tid,
                     timestamp_ns,
                     cpu,
                     period,
@@ -25425,12 +25584,13 @@ fn perf_on_tracepoint_hit(trace_id: u32, timestamp_ns: u64, cpu: u32) {
         if emit_sample && !st.paused_output.load(Ordering::Acquire) {
             if let Some(ring) = st.ring.get() {
                 let period = st.sample_period.load(Ordering::Acquire).max(1);
+                let (sample_pid, sample_tid) = st.sample_pids(pid, None);
                 if let Some(notif_id) = ring.try_write_sample(
                     st.sample_type,
                     st.id,
                     0,
-                    pid as u32,
-                    pid as u32,
+                    sample_pid,
+                    sample_tid,
                     timestamp_ns,
                     cpu,
                     period,
@@ -25520,12 +25680,13 @@ pub(crate) fn dispatch_probe_bpf_and_perf(
         if emit_sample && !st.paused_output.load(Ordering::Acquire) {
             if let Some(ring) = st.ring.get() {
                 let period = st.sample_period.load(Ordering::Acquire).max(1);
+                let (sample_pid, sample_tid) = st.sample_pids(tid, Some(tgid));
                 if let Some(notif_id) = ring.try_write_sample(
                     st.sample_type,
                     st.id,
                     addr,
-                    tgid as u32,
-                    tid as u32,
+                    sample_pid,
+                    sample_tid,
                     timestamp_ns,
                     cpu,
                     period,
@@ -25860,6 +26021,10 @@ pub struct PerfEventState {
     /// unprivileged task events and all image-bound `PERF_TYPE_UPROBE` events
     /// are unconditionally revoked on `AT_SECURE` / exec image replacement.
     pub opener_has_perfmon: bool,
+    /// The active PID namespace at open, independent of the current reader or CPU.
+    opener_pid_ns_id: cap::NamespaceId,
+    /// Immutable (TGID, TID) for the target generation in that namespace.
+    target_sample_pids: (u32, u32),
     /// `attr.inherit` bit parsed from `perf_event_attr` (group members must
     /// match their leader's `inherit` setting per Linux `perf_event_open`).
     pub inherit: bool,
@@ -26201,6 +26366,31 @@ impl PerfEventState {
     #[inline]
     fn poll_status(&self) -> crate::poll::PollStatus {
         self.poll_snapshot().0
+    }
+
+    /// The caller already checked the task generation. Never lock namespace
+    /// maps in a timer/PMU interrupt or #BP, or use the reader's namespace.
+    fn sample_pids(&self, tid: u64, probe_tgid: Option<u64>) -> (u32, u32) {
+        if self.sample_type & PERF_SAMPLE_TID == 0 || tid == 0 {
+            return (0, 0);
+        }
+        if let Some(target) = self.target_pid {
+            return if target as u64 == tid {
+                self.target_sample_pids
+            } else {
+                (0, 0)
+            };
+        }
+        // Only initial-namespace events can follow arbitrary tasks on a CPU.
+        if self.opener_pid_ns_id.raw() != 0 {
+            return (0, 0);
+        }
+        let tgid = probe_tgid.or_else(|| {
+            crate::process::try_with_process_ref(tid as ProcessId, |p| {
+                Some(p.try_lock()?.tgid as u64)
+            })??
+        });
+        (tgid.unwrap_or(0) as u32, tid as u32)
     }
 
     /// Verify whether a live sample for `pid` with
@@ -27862,6 +28052,7 @@ fn perf_paranoid_requires_cap(
 /// `ptrace_may_access(PTRACE_MODE_READ_REALCREDS)` DAC + Landlock + LSM rules.
 fn authorize_perf_cross_task(
     caller_pid: ProcessId,
+    caller_pid_ns: &PidNamespaceArc,
     target_pid: ProcessId,
 ) -> Result<(), SyscallError> {
     if caller_pid == target_pid {
@@ -27897,7 +28088,9 @@ fn authorize_perf_cross_task(
     let (same_group, dac_ok, target_ctx) =
         crate::process::with_process_ref(target_pid, |process| -> Result<_, SyscallError> {
             let t = process.lock();
-            if !t.is_perf_target_eligible() {
+            if !t.is_perf_target_eligible()
+                || !pid_namespace::is_visible_in_namespace(caller_pid_ns, &t.pid_ns_chain)
+            {
                 return Err(SyscallError::ESRCH);
             }
             if !LandlockDomain::is_same_or_ancestor(
@@ -28132,12 +28325,21 @@ pub(super) fn sys_perf_event_open(
         0
     };
 
-    let target_pid = if pid == 0 {
-        Some(caller_pid)
-    } else if pid > 0 {
-        Some(pid as ProcessId)
-    } else {
-        None
+    let opener_pid_ns = crate::process::with_process_ref(caller_pid, |process| {
+        pid_namespace::owning_namespace(&process.lock().pid_ns_chain)
+    })
+    .flatten()
+    .ok_or(SyscallError::ESRCH)?;
+    let target_pid = match pid {
+        // CPU-wide counters and probes span all tasks. Keep the existing root
+        // paranoid/capability policy, but never grant this scope in a child.
+        -1 if !opener_pid_ns.is_root() => return Err(SyscallError::EACCES),
+        -1 => None,
+        0 => Some(caller_pid),
+        _ => Some(
+            pid_namespace::resolve_pid_in_namespace(&opener_pid_ns, pid as ProcessId)
+                .ok_or(SyscallError::ESRCH)?,
+        ),
     };
 
     // Linux `kernel/events/core.c:perf_event_open()` validation precedence:
@@ -28148,11 +28350,24 @@ pub(super) fn sys_perf_event_open(
     // 4. Validate remaining group compatibility (`is_group_leader`, `pinned`,
     //    `exclusive`, target/cpu match -> `EINVAL`).
     let init_now = crate::time::monotonic_ns();
-    let (target_generation, target_revocation_gen, target_exec_gen, init_task_ns) =
-        if let Some(tpid) = target_pid {
-            let (gen, rev_gen, exec_gen, cpu_ns) = crate::process::with_process_ref(tpid, |p| {
+    let (
+        target_generation,
+        target_revocation_gen,
+        target_exec_gen,
+        init_task_ns,
+        target_sample_pids,
+    ) = if let Some(tpid) = target_pid {
+        let (gen, rev_gen, exec_gen, cpu_ns, tgid, local_tid) =
+            crate::process::with_process_ref(tpid, |p| {
                 let proc = p.lock();
-                if !proc.is_perf_target_eligible() {
+                // Bind the local number to the same PCB as the generation,
+                // even if the global slot was reused after namespace lookup.
+                let local_tid = proc
+                    .pid_ns_chain
+                    .iter()
+                    .find(|m| Arc::ptr_eq(&m.ns, &opener_pid_ns))?
+                    .pid;
+                if !proc.is_perf_target_eligible() || (pid > 0 && local_tid != pid as ProcessId) {
                     return None;
                 }
                 Some((
@@ -28160,19 +28375,30 @@ pub(super) fn sys_perf_event_open(
                     proc.thread_group.perf_exec_revocation_gen(),
                     proc.mm.exec_gen(),
                     proc.cpu_time.saturating_mul(1_000_000),
+                    proc.tgid,
+                    local_tid,
                 ))
             })
             .flatten()
             .ok_or(SyscallError::ESRCH)?;
-            (
-                Some(gen),
-                Some(rev_gen),
-                (ev_type == PERF_TYPE_UPROBE).then_some(exec_gen),
-                cpu_ns,
-            )
+        // PID mappings are stable for this task generation. The group
+        // retains its leader mapping until the last thread exits. Resolve
+        // it outside PROCESS_TABLE and the PCB lock, once per open.
+        let local_tgid = if tgid == tpid {
+            local_tid
         } else {
-            (None, None, None, init_now)
+            pid_namespace::pid_in_namespace(&opener_pid_ns, tgid).unwrap_or(0)
         };
+        (
+            Some(gen),
+            Some(rev_gen),
+            (ev_type == PERF_TYPE_UPROBE).then_some(exec_gen),
+            cpu_ns,
+            (local_tgid as u32, local_tid as u32),
+        )
+    } else {
+        (None, None, None, init_now, (0, 0))
+    };
 
     validate_perf_open_group_and_auth(
         group_leader.as_ref().map(|o| &*o.state),
@@ -28185,7 +28411,7 @@ pub(super) fn sys_perf_event_open(
         || {
             if let Some(tpid) = target_pid {
                 if !opener_has_perfmon && tpid != caller_pid {
-                    authorize_perf_cross_task(caller_pid, tpid)?;
+                    authorize_perf_cross_task(caller_pid, &opener_pid_ns, tpid)?;
                 }
             }
             Ok(())
@@ -28413,6 +28639,8 @@ pub(super) fn sys_perf_event_open(
         target_revocation_gen,
         target_exec_gen,
         opener_has_perfmon,
+        opener_pid_ns_id: opener_pid_ns.id(),
+        target_sample_pids,
         inherit,
         readiness_seq: AtomicU64::new(0),
         readiness_gen: AtomicU64::new(0),
@@ -28871,6 +29099,21 @@ impl Default for BpfAttrBuf {
     }
 }
 const _: () = assert!(core::mem::size_of::<BpfAttrBuf>() == 168);
+
+/// Linux bpf_obj_name_cpy: validate the prefix and zero all bytes after NUL.
+fn parse_bpf_obj_name(raw: &[u8; 16]) -> Result<[u8; 16], SyscallError> {
+    let mut name = [0; 16];
+    for (i, &b) in raw.iter().enumerate() {
+        if b == 0 {
+            return Ok(name);
+        }
+        if !(b.is_ascii_alphanumeric() || b == b'_' || b == b'.') {
+            return Err(SyscallError::EINVAL);
+        }
+        name[i] = b;
+    }
+    Err(SyscallError::EINVAL)
+}
 
 impl BpfAttrBuf {
     #[inline]
@@ -29782,6 +30025,92 @@ fn next_weak_bpf_id<T>(
     best
 }
 
+// One atomic slot per live ring (bounded by the existing map registry).
+// Zero is free, otherwise the low 32 bits identify the map. IRQ producers
+// only set a pending bit and mark the containing group of 64 slots.
+const BPF_RING_WAKE_PENDING: u64 = 1 << 32;
+static BPF_RING_WAKES: [AtomicU64; BPF_MAX_LIVE_OBJECTS] =
+    [const { AtomicU64::new(0) }; BPF_MAX_LIVE_OBJECTS];
+static BPF_RING_WAKE_GROUPS: AtomicU64 = AtomicU64::new(0);
+const _: () = assert!(BPF_MAX_LIVE_OBJECTS <= 64 * 64);
+
+struct BpfRingWake {
+    map_id: u32,
+    slot: usize,
+}
+
+impl BpfRingWake {
+    fn try_new(map_id: u32) -> Result<Self, SyscallError> {
+        let slot = BPF_RING_WAKES
+            .iter()
+            .position(|word| {
+                word.compare_exchange(0, u64::from(map_id), Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+            })
+            .ok_or(SyscallError::ENOSPC)?;
+        Ok(Self { map_id, slot })
+    }
+
+    fn defer(group: usize) {
+        BPF_RING_WAKE_GROUPS.fetch_or(1 << group, Ordering::Release);
+        crate::scheduler_hook::notify_deferred_work(
+            crate::scheduler_hook::DEFERRED_BIT_STDIN_WAKES,
+        );
+        crate::request_resched_from_irq();
+    }
+
+    fn notify(&self, irq: bool) {
+        let key = crate::wait_key::WaitKey::BpfRingBuf(u64::from(self.map_id));
+        if irq {
+            // #BP/IRQ may have interrupted a poll/epoll lock holder.
+            crate::wait_key::bump_wait_key_epoch_irq(key);
+        } else if crate::wait_key::try_notify_wait_key(key) {
+            return;
+        }
+        BPF_RING_WAKES[self.slot].fetch_or(BPF_RING_WAKE_PENDING, Ordering::Release);
+        Self::defer(self.slot / 64);
+    }
+}
+
+impl Drop for BpfRingWake {
+    fn drop(&mut self) {
+        BPF_RING_WAKES[self.slot].store(0, Ordering::Release);
+    }
+}
+
+/// Consume only the claimed publication. A new wake during delivery keeps
+/// its pending bit, and a retry cannot overwrite a recycled slot's map ID.
+pub(crate) fn drain_deferred_bpf_ringbuf_wakes() {
+    if BPF_RING_WAKE_GROUPS.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut groups = BPF_RING_WAKE_GROUPS.swap(0, Ordering::AcqRel);
+    while groups != 0 {
+        let group = groups.trailing_zeros() as usize;
+        groups &= groups - 1;
+        for slot in &BPF_RING_WAKES[group * 64..((group + 1) * 64).min(BPF_MAX_LIVE_OBJECTS)] {
+            let pending = slot.load(Ordering::Acquire);
+            let id = pending & !BPF_RING_WAKE_PENDING;
+            if pending == id
+                || slot
+                    .compare_exchange(pending, id, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+            {
+                continue;
+            }
+            let key = crate::wait_key::WaitKey::BpfRingBuf(id);
+            if crate::wait_key::try_notify_wait_key_no_epoch_dedup(key, 0) {
+                crate::wait_key::dispatch_io_uring_root_irq(key, 0);
+            } else if slot
+                .compare_exchange(id, pending, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                BpfRingWake::defer(group);
+            }
+        }
+    }
+}
+
 /// Standard Linux `libbpf`-compatible shared ring buffer backing for `BPF_MAP_TYPE_RINGBUF`.
 ///
 /// Virtual `mmap` layout (`max_entries = data_pages * 4096`):
@@ -29789,6 +30118,7 @@ fn next_weak_bpf_id<T>(
 /// - Page 1 (`offset = 4096`, `PROT_READ` only): producer page (`producer_pos: u64` at +0)
 /// - Pages `2 .. 2 + 2 * data_pages` (`PROT_READ` only): double-mapped contiguous data ring
 pub struct BpfRingBufBacking {
+    wake: BpfRingWake,
     pub pages: Option<Arc<crate::fork::SharedAnonPages>>,
     cons_page_va: usize,
     prod_page_va: usize,
@@ -29802,6 +30132,7 @@ pub struct BpfRingBufBacking {
 
 impl BpfRingBufBacking {
     fn try_new_shared(
+        map_id: u32,
         data_pages: usize,
         owner_cgroup: crate::cgroup::CgroupId,
     ) -> Result<Self, SyscallError> {
@@ -29850,11 +30181,12 @@ impl BpfRingBufBacking {
             data_size,
             mask: data_size - 1,
             prod_pos: spin::Mutex::new(0),
+            wake: BpfRingWake::try_new(map_id)?,
         })
     }
 
     #[cfg(test)]
-    fn try_new_hosted(data_size: usize) -> Result<Self, SyscallError> {
+    fn try_new_hosted(map_id: u32, data_size: usize) -> Result<Self, SyscallError> {
         if data_size < 16 || !data_size.is_power_of_two() {
             return Err(SyscallError::EINVAL);
         }
@@ -29871,6 +30203,7 @@ impl BpfRingBufBacking {
             data_size,
             mask: data_size - 1,
             prod_pos: spin::Mutex::new(0),
+            wake: BpfRingWake::try_new(map_id)?,
         })
     }
 
@@ -29975,22 +30308,33 @@ impl BpfRingBufBacking {
         Some(rec_pos)
     }
 
-    /// Commit payload bytes to a previously reserved record and clear `BUSY_BIT`.
-    pub fn commit(&self, rec_pos: u64, data: &[u8], _flags: u64) {
-        self.write_ring_bytes(rec_pos.wrapping_add(BPF_RINGBUF_HDR_SZ as u64), data);
+    /// Clear BUSY before publishing the wake. Reserve has already advanced
+    /// the producer, so adaptive notification compares the record position
+    /// with the current consumer (including out-of-order commits).
+    fn publish(&self, rec_pos: u64, len: u32, flags: u64, irq: bool) {
         let hdr_va = self.data_va_at(rec_pos as usize);
+        // SAFETY: reserve returns an aligned header in the pinned ring backing.
         unsafe {
-            (*(hdr_va as *const AtomicU32)).store(data.len() as u32, Ordering::Release);
+            (*(hdr_va as *const AtomicU32)).store(len, Ordering::Release);
+        }
+        // Full memory barrier (matching Linux `smp_mb()` in `bpf_ringbuf_commit`)
+        // so the cleared BUSY header is globally visible before loading `cons_pos`,
+        // preventing Dekker store-load reordering missed wakeups.
+        core::sync::atomic::fence(Ordering::SeqCst);
+        if flags & BPF_RB_FORCE_WAKEUP != 0
+            || (flags & BPF_RB_NO_WAKEUP == 0 && self.load_cons_pos() == rec_pos)
+        {
+            self.wake.notify(irq);
         }
     }
 
-    /// Mark a previously reserved record as discarded (`DISCARD_BIT`, clearing `BUSY_BIT`).
-    pub fn discard(&self, rec_pos: u64, size: u32, _flags: u64) {
-        let hdr_va = self.data_va_at(rec_pos as usize);
-        unsafe {
-            (*(hdr_va as *const AtomicU32))
-                .store(size | BPF_RINGBUF_DISCARD_BIT, Ordering::Release);
-        }
+    fn commit(&self, rec_pos: u64, data: &[u8], flags: u64, irq: bool) {
+        self.write_ring_bytes(rec_pos.wrapping_add(BPF_RINGBUF_HDR_SZ as u64), data);
+        self.publish(rec_pos, data.len() as u32, flags, irq);
+    }
+
+    fn discard(&self, rec_pos: u64, size: u32, flags: u64, irq: bool) {
+        self.publish(rec_pos, size | BPF_RINGBUF_DISCARD_BIT, flags, irq);
     }
 
     /// Non-blocking `try_lock`-only reserve for `#BP` / IRQ tracing eBPF (P0-1).
@@ -30031,7 +30375,7 @@ impl BpfRingBufBacking {
         let Some(rec_pos) = self.reserve(data.len() as u32, 0) else {
             return SyscallError::EAGAIN as i64;
         };
-        self.commit(rec_pos, data, flags);
+        self.commit(rec_pos, data, flags, false);
         0
     }
 
@@ -30043,41 +30387,28 @@ impl BpfRingBufBacking {
         let Some(rec_pos) = self.reserve_irq(data.len() as u32, 0) else {
             return SyscallError::EAGAIN as i64;
         };
-        self.commit(rec_pos, data, flags);
+        self.commit(rec_pos, data, flags, true);
         0
     }
 
-    /// Whether at least one committed (non-BUSY) record is ready for `poll`/`epoll`.
+    /// A committed DISCARD header is consumable too. Userspace must be
+    /// able to advance past it or the next adaptive wake can be lost.
     pub fn has_unread(&self) -> bool {
         let prod = self.load_prod_pos_visible();
-        let mut cons = self.load_cons_pos();
-        let mut scanned = 0usize;
-        while scanned < 1024 {
-            if (cons & 7) != 0 {
-                return false;
-            }
-            let avail = prod.wrapping_sub(cons);
-            if avail < BPF_RINGBUF_HDR_SZ as u64 || avail > self.data_size as u64 {
-                return false;
-            }
-            let hdr_va = self.data_va_at(cons as usize);
-            let hdr_len = unsafe { (*(hdr_va as *const AtomicU32)).load(Ordering::Acquire) };
-            if (hdr_len & BPF_RINGBUF_BUSY_BIT) != 0 {
-                return false;
-            }
-            let payload_len =
-                (hdr_len & !(BPF_RINGBUF_BUSY_BIT | BPF_RINGBUF_DISCARD_BIT)) as usize;
-            let step = ((BPF_RINGBUF_HDR_SZ + payload_len) + 7) & !7;
-            if step == 0 || step > self.data_size || (step as u64) > avail {
-                return false;
-            }
-            if (hdr_len & BPF_RINGBUF_DISCARD_BIT) == 0 {
-                return true;
-            }
-            cons = cons.wrapping_add(step as u64);
-            scanned += 1;
+        let cons = self.load_cons_pos();
+        let avail = prod.wrapping_sub(cons);
+        if cons & 7 != 0 || avail < BPF_RINGBUF_HDR_SZ as u64 || avail > self.data_size as u64 {
+            return false;
         }
-        false
+        let hdr_va = self.data_va_at(cons as usize);
+        // SAFETY: cons is aligned and data_va_at masks it into the pinned ring.
+        let len = unsafe { (*(hdr_va as *const AtomicU32)).load(Ordering::Acquire) };
+        if len & BPF_RINGBUF_BUSY_BIT != 0 {
+            return false;
+        }
+        let payload_len = (len & !BPF_RINGBUF_DISCARD_BIT) as usize;
+        let step = (BPF_RINGBUF_HDR_SZ + payload_len + 7) & !7;
+        step as u64 <= avail
     }
 
     /// Query ringbuf metrics (`bpf_ringbuf_query`).
@@ -31327,6 +31658,22 @@ pub struct BpfMapState {
 }
 
 impl BpfMapState {
+    pub(crate) fn ringbuf_poll_status(map: &alloc::sync::Weak<Self>) -> crate::poll::PollStatus {
+        let Some(state) = map.upgrade() else {
+            return crate::poll::PollStatus {
+                hup: true,
+                ..Default::default()
+            };
+        };
+        crate::poll::PollStatus {
+            readable: state
+                .ringbuf
+                .get()
+                .is_some_and(BpfRingBufBacking::has_unread),
+            ..Default::default()
+        }
+    }
+
     #[inline]
     pub fn is_percpu(&self) -> bool {
         matches!(
@@ -32467,20 +32814,49 @@ impl crate::ebpf::BpfMapRuntime for RestrictedBpfMapRuntime {
     }
 }
 
+/// Shared by dup/fork aliases, independent of bpffs pins and program refs.
+pub(super) struct BpfRingBufFdOwner {
+    pub(super) id: u64,
+    map_id: u32,
+}
+
+impl Drop for BpfRingBufFdOwner {
+    fn drop(&mut self) {
+        crate::epoll::detach_watches_for_bpf_ringbuf(self.map_id, self.id);
+    }
+}
+
 pub struct BpfMapFile {
     pub state: Arc<BpfMapState>,
+    pub(super) ring_owner: Option<Arc<BpfRingBufFdOwner>>,
     pub can_read: bool,
     pub can_write: bool,
 }
 
 impl BpfMapFile {
-    pub fn new(state: Arc<BpfMapState>, can_read: bool, can_write: bool) -> Self {
+    fn try_new(
+        state: Arc<BpfMapState>,
+        can_read: bool,
+        can_write: bool,
+    ) -> Result<Self, SyscallError> {
+        let ring_owner = if state.map_type == BPF_MAP_TYPE_RINGBUF {
+            Some(
+                Arc::try_new(BpfRingBufFdOwner {
+                    id: next_security_obj_id()?,
+                    map_id: state.id,
+                })
+                .map_err(|_| SyscallError::ENOMEM)?,
+            )
+        } else {
+            None
+        };
         state.inc_uref();
-        Self {
+        Ok(Self {
             state,
+            ring_owner,
             can_read,
             can_write,
-        }
+        })
     }
 }
 
@@ -32550,7 +32926,7 @@ pub(super) fn init_bpf_ringbuf_mmap_backing(
 
     let rb = state
         .ringbuf
-        .try_call_once(|| BpfRingBufBacking::try_new_shared(data_pages, owner_cgroup))?;
+        .try_call_once(|| BpfRingBufBacking::try_new_shared(state.id, data_pages, owner_cgroup))?;
     let pages = rb.pages.as_ref().ok_or(SyscallError::EINVAL)?;
     Ok((Arc::clone(pages), page_offset, max_prot))
 }
@@ -32558,11 +32934,13 @@ pub(super) fn init_bpf_ringbuf_mmap_backing(
 impl crate::process::FileOps for BpfMapFile {
     fn clone_box(&self) -> Result<FileDescriptor, ()> {
         let prepared = FileDescriptor::try_prepare(mm::HeapClass::CoreProcess)?;
-        Ok(prepared.finalize(Self::new(
-            Arc::clone(&self.state),
-            self.can_read,
-            self.can_write,
-        )))
+        self.state.inc_uref();
+        Ok(prepared.finalize(Self {
+            state: Arc::clone(&self.state),
+            ring_owner: self.ring_owner.clone(),
+            can_read: self.can_read,
+            can_write: self.can_write,
+        }))
     }
 
     fn as_any(&self) -> &dyn core::any::Any {
@@ -32604,26 +32982,7 @@ impl crate::process::FileOps for BpfMapFile {
         }
         unsafe fn poll_read(ptr: *const ()) -> crate::poll::PollStatus {
             let weak = alloc::sync::Weak::from_raw(ptr as *const BpfMapState);
-            let status = if let Some(state) = weak.upgrade() {
-                crate::poll::PollStatus {
-                    readable: state
-                        .ringbuf
-                        .get()
-                        .is_some_and(BpfRingBufBacking::has_unread),
-                    writable: false,
-                    hup: false,
-                    err: false,
-                    rdhup: false,
-                }
-            } else {
-                crate::poll::PollStatus {
-                    readable: false,
-                    writable: false,
-                    hup: true,
-                    err: false,
-                    rdhup: false,
-                }
-            };
+            let status = BpfMapState::ringbuf_poll_status(&weak);
             let _ = alloc::sync::Weak::into_raw(weak);
             status
         }
@@ -32652,7 +33011,9 @@ impl crate::process::FileOps for BpfMapFile {
         crate::poll::PollArm::Dyn {
             probe,
             write_end: false,
-            wait_key: None,
+            wait_key: Some(crate::wait_key::WaitKey::BpfRingBuf(u64::from(
+                self.state.id,
+            ))),
         }
     }
 }
@@ -32882,13 +33243,13 @@ impl crate::ebpf::BpfMapRuntime for BpfMapState {
 
     fn ringbuf_commit(&self, rec_pos: u64, data: &[u8], flags: u64) {
         if let Some(rb) = self.ringbuf.get() {
-            rb.commit(rec_pos, data, flags);
+            rb.commit(rec_pos, data, flags, false);
         }
     }
 
     fn ringbuf_discard(&self, rec_pos: u64, size: u32, flags: u64) {
         if let Some(rb) = self.ringbuf.get() {
-            rb.discard(rec_pos, size, flags);
+            rb.discard(rec_pos, size, flags, false);
         }
     }
 
@@ -33075,13 +33436,13 @@ impl crate::ebpf::BpfMapRuntime for BpfMapState {
 
     fn ringbuf_commit_irq(&self, rec_pos: u64, data: &[u8], flags: u64) {
         if let Some(rb) = self.ringbuf.get() {
-            rb.commit(rec_pos, data, flags);
+            rb.commit(rec_pos, data, flags, true);
         }
     }
 
     fn ringbuf_discard_irq(&self, rec_pos: u64, size: u32, flags: u64) {
         if let Some(rb) = self.ringbuf.get() {
-            rb.discard(rec_pos, size, flags);
+            rb.discard(rec_pos, size, flags, true);
         }
     }
 }
@@ -33529,9 +33890,21 @@ fn attach_bpf_entry_returning_displaced(
     link_id: Option<u32>,
     flags: u32,
 ) -> Result<DetachedBpfEntry, SyscallError> {
+    // Pin before taking BPF_ATTACHMENTS, never nesting the cgroup registry
+    // lock with it. Deletion sets deleted before taking this same writer to
+    // drain: either it sees our entry, or we see the tombstone here.
+    let cgroup = match target {
+        BpfAttachTarget::CgroupInet { cgroup_id, .. } => {
+            Some(crate::cgroup::lookup_cgroup(cgroup_id).ok_or(SyscallError::ENOENT)?)
+        }
+        _ => None,
+    };
     let mut displaced: Option<BpfAttachmentEntry> = None;
     {
         let mut reg = BPF_ATTACHMENTS.write();
+        if cgroup.as_ref().is_some_and(|node| node.is_deleted()) {
+            return Err(SyscallError::ENOENT);
+        }
         let list = match target {
             BpfAttachTarget::Xdp { .. } => &mut reg.xdp,
             BpfAttachTarget::CgroupInet { .. } => &mut reg.cgroup,
@@ -33678,6 +34051,32 @@ pub(crate) fn drain_xdp_for_netns(net_ns_id: u64) {
             Some(entry) => drop(entry),
             None => break,
         }
+    }
+}
+
+/// Called after committed cgroup removal, outside CGROUP_REGISTRY. Retire
+/// legacy programs and links without dropping JIT images under either lock.
+pub(crate) fn drain_cgroup_bpf_for_cgroup(cgroup_id: u64) {
+    loop {
+        let (entry, retired) = {
+            let mut reg = BPF_ATTACHMENTS.write();
+            let Some(pos) = reg.cgroup.as_slice().iter().position(|entry| {
+                matches!(entry.target, BpfAttachTarget::CgroupInet { cgroup_id: id, .. } if id == cgroup_id)
+            }) else {
+                return;
+            };
+            let entry = reg.cgroup.remove_retaining_capacity(pos).unwrap();
+            let retired = reg.cgroup.take_empty_capacity();
+            sync_bpf_active_counts(&reg);
+            (entry, retired)
+        };
+        if let Some(link_id) = entry.link_id {
+            if let Some(link) = lookup_weak_bpf_obj(&BPF_LINK_REGISTRY, link_id) {
+                link.detached.store(true, Ordering::Release);
+            }
+        }
+        drop(entry);
+        drop(retired);
     }
 }
 
@@ -33908,6 +34307,7 @@ impl BpfLinkState {
                 cgroup_id,
                 attach_type,
             } => {
+                let cgroup_id = if self.is_attached() { cgroup_id } else { 0 };
                 info[16..24].copy_from_slice(&cgroup_id.to_ne_bytes());
                 info[24..28].copy_from_slice(&attach_type.to_ne_bytes());
             }
@@ -34375,8 +34775,7 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
             let value_size = attr.u32_at(8);
             let max_entries = attr.u32_at(12);
             let map_flags = attr.u32_at(16);
-            let mut name = [0u8; 16];
-            name.copy_from_slice(&attr.raw[40..56]);
+            let name = parse_bpf_obj_name(attr.raw[28..44].try_into().unwrap())?;
             let mut num_cpus = 1u32;
             match map_type {
                 BPF_MAP_TYPE_HASH | BPF_MAP_TYPE_LRU_HASH => {
@@ -34525,16 +34924,19 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                         .map_err(|_| SyscallError::ENOMEM)?;
                 }
             }
+            let id = next_bpf_id()?;
             let ringbuf_once = spin::Once::new();
             if map_type == BPF_MAP_TYPE_RINGBUF {
                 let owner_cgroup = current_pid()
                     .and_then(|pid| crate::process::with_process_ref(pid, |p| p.lock().cgroup_id))
                     .unwrap_or(0);
-                let rb_backing =
-                    BpfRingBufBacking::try_new_shared((max_entries as usize) / 4096, owner_cgroup)?;
+                let rb_backing = BpfRingBufBacking::try_new_shared(
+                    id,
+                    (max_entries as usize) / 4096,
+                    owner_cgroup,
+                )?;
                 ringbuf_once.call_once(|| rb_backing);
             }
-            let id = next_bpf_id()?;
             let owner_net_ns_id = crate::net_namespace::current_or_root_net_ns().id().raw();
             let state = Arc::try_new(BpfMapState {
                 id,
@@ -34557,7 +34959,7 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
             })
             .map_err(|_| SyscallError::ENOMEM)?;
             register_weak_bpf_obj(&BPF_MAP_REGISTRY, id, &state)?;
-            install_anon_security_fd(BpfMapFile::new(state, can_read, can_write), true)
+            install_anon_security_fd(BpfMapFile::try_new(state, can_read, can_write)?, true)
         }
         BPF_MAP_LOOKUP_ELEM => {
             let map_fd = attr.u32_at(0) as i32;
@@ -34751,8 +35153,7 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
             let expected_attach_type = attr.u32_at(68);
             let attach_btf_id = attr.u32_at(108);
             let attach_btf_obj_fd = attr.u32_at(112);
-            let mut name = [0u8; 16];
-            name.copy_from_slice(&attr.raw[48..64]);
+            let name = parse_bpf_obj_name(attr.raw[48..64].try_into().unwrap())?;
             if prog_type == 0 || insn_cnt == 0 || insn_cnt > BPF_MAX_INSNS || insns_ptr.is_null() {
                 return Err(SyscallError::EINVAL);
             }
@@ -35134,7 +35535,7 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                 let (can_read, can_write) =
                     bpf_map_effective_access(map_state.map_flags, file_flags)?;
                 return install_anon_security_fd(
-                    BpfMapFile::new(map_state, can_read, can_write),
+                    BpfMapFile::try_new(map_state, can_read, can_write)?,
                     true,
                 );
             }
@@ -35142,7 +35543,7 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                 let (can_read, can_write) =
                     bpf_map_effective_access(map_state.map_flags, file_flags)?;
                 return install_anon_security_fd(
-                    BpfMapFile::new(map_state, can_read, can_write),
+                    BpfMapFile::try_new(map_state, can_read, can_write)?,
                     true,
                 );
             }
@@ -35828,7 +36229,7 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
             let state =
                 lookup_weak_bpf_obj(&BPF_MAP_REGISTRY, map_id).ok_or(SyscallError::ENOENT)?;
             let (can_read, can_write) = bpf_map_effective_access(state.map_flags, open_flags)?;
-            install_anon_security_fd(BpfMapFile::new(state, can_read, can_write), true)
+            install_anon_security_fd(BpfMapFile::try_new(state, can_read, can_write)?, true)
         }
         BPF_LINK_GET_FD_BY_ID => {
             if !current_has_root_cap(CAP_SYS_ADMIN)? {
@@ -36308,6 +36709,10 @@ mod denial_audit_regression_tests;
 #[cfg(all(test, feature = "host_harness"))]
 #[path = "../regression_tests/memfd_secret_memlock.rs"]
 mod memfd_secret_memlock_regression_tests;
+
+#[cfg(all(test, feature = "host_harness"))]
+#[path = "../regression_tests/uring_perf_bpf.rs"]
+mod uring_perf_bpf_tests;
 
 #[cfg(test)]
 mod uring_wave4_tests {
@@ -37479,6 +37884,8 @@ mod uring_wave4_tests {
                     target_revocation_gen: None,
                     target_exec_gen: None,
                     opener_has_perfmon: true,
+                    opener_pid_ns_id: cap::NamespaceId::new(0),
+                    target_sample_pids: (0, 0),
                     inherit: false,
                     readiness_seq: AtomicU64::new(0),
                     readiness_gen: AtomicU64::new(0),
@@ -37755,6 +38162,31 @@ mod uring_wave4_tests {
         }
     }
 
+    pub(super) fn make_test_bpf_ringbuf(id: u32, size: usize) -> Arc<BpfMapState> {
+        let rb_once = spin::Once::new();
+        rb_once.call_once(|| BpfRingBufBacking::try_new_hosted(id, size).expect("hosted ringbuf"));
+        Arc::try_new(BpfMapState {
+            id,
+            map_type: BPF_MAP_TYPE_RINGBUF,
+            key_size: 0,
+            value_size: 0,
+            max_entries: 4096,
+            map_flags: 0,
+            name: [0u8; 16],
+            num_cpus: 1,
+            uref: AtomicUsize::new(0),
+            owner_prog_type: AtomicU32::new(0),
+            owner_net_ns_id: 0,
+            frozen: AtomicBool::new(false),
+            entries: spin::Mutex::new(BpfMapEntries::new()),
+            prog_slots: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
+            ringbuf: rb_once,
+            ringbuf_bytes: AtomicU64::new(0),
+            flat_array: None,
+        })
+        .expect("rb map")
+    }
+
     #[test]
     fn bpf_percpu_prog_array_and_ringbuf_wire_protocol() {
         use crate::ebpf::BpfMapRuntime;
@@ -37939,7 +38371,7 @@ mod uring_wave4_tests {
         })
         .expect("prog b");
 
-        let map_fd_handle = BpfMapFile::new(Arc::clone(&pa), true, true);
+        let map_fd_handle = BpfMapFile::try_new(Arc::clone(&pa), true, true).unwrap();
         // Failing `BPF_EXIST` on an empty slot must NOT latch `owner_prog_type` (P2-3).
         assert_eq!(
             pa.update_prog_slot(0, Arc::clone(&prog_b_wrong), BPF_EXIST),
@@ -37980,11 +38412,11 @@ mod uring_wave4_tests {
         // `query_bpf_attachments` supports direct + `BPF_F_QUERY_EFFECTIVE` cgroup queries
         // and XDP direct queries (while rejecting non-zero query_flags on XDP).
         {
-            // Use the leaf parent-mirror directly with a synthetic cgroup ID so this test
-            // never acquires `CGROUP_REGISTRY.write()` in parallel with cgroup CPU tests.
+            let _registry = crate::cgroup::HOSTED_CGROUP_REGISTRY_TEST_LOCK.lock();
             let root_cg = 0u64;
-            let child_cg = 0x7fff_0000_0042u64;
-            crate::cgroup::record_cgroup_parent_leaf(child_cg, root_cg);
+            let child = crate::cgroup::create_cgroup(root_cg, crate::cgroup::CgroupControllers::IO)
+                .unwrap();
+            let child_cg = child.id();
             let t_root = BpfAttachTarget::CgroupInet {
                 cgroup_id: root_cg,
                 attach_type: BPF_CGROUP_INET_INGRESS,
@@ -38041,7 +38473,7 @@ mod uring_wave4_tests {
             assert!(detach_bpf_link(9901, t_root));
             assert!(detach_bpf_link(9902, t_child));
             assert!(detach_bpf_link(9903, t_xdp));
-            crate::cgroup::remove_cgroup_parent_leaf(child_cg);
+            crate::cgroup::delete_cgroup(child_cg).unwrap();
         }
         // Dropping last BpfMapFile drops uref 1 -> 0, clears prog_slots, and rejects
         // subsequent `update_prog_slot` with EBADF (P1-2 TOCTOU prevention).
@@ -38054,28 +38486,7 @@ mod uring_wave4_tests {
         );
 
         // 3. Standard Linux `BPF_MAP_TYPE_RINGBUF` wire protocol (`BUSY_BIT`, `DISCARD_BIT`, wraparound).
-        let rb_once = spin::Once::new();
-        rb_once.call_once(|| BpfRingBufBacking::try_new_hosted(64).expect("hosted 64B ringbuf"));
-        let rb_map = Arc::try_new(BpfMapState {
-            id: 9104,
-            map_type: BPF_MAP_TYPE_RINGBUF,
-            key_size: 0,
-            value_size: 0,
-            max_entries: 4096,
-            map_flags: 0,
-            name: [0u8; 16],
-            num_cpus: 1,
-            uref: AtomicUsize::new(0),
-            owner_prog_type: AtomicU32::new(0),
-            owner_net_ns_id: 0,
-            frozen: AtomicBool::new(false),
-            entries: spin::Mutex::new(BpfMapEntries::new()),
-            prog_slots: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
-            ringbuf: rb_once,
-            ringbuf_bytes: AtomicU64::new(0),
-            flat_array: None,
-        })
-        .expect("rb map");
+        let rb_map = make_test_bpf_ringbuf(9104, 64);
         let rb = rb_map.ringbuf.get().unwrap();
         assert!(!rb.has_unread());
         assert_eq!(rb_map.ringbuf_query(BPF_RB_RING_SIZE), 64);
@@ -38305,6 +38716,8 @@ mod uring_wave4_tests {
             target_revocation_gen: None,
             target_exec_gen: None,
             opener_has_perfmon: true,
+            opener_pid_ns_id: cap::NamespaceId::new(0),
+            target_sample_pids: (0, 0),
             inherit: false,
             readiness_seq: AtomicU64::new(0),
             readiness_gen: AtomicU64::new(0),
@@ -38402,6 +38815,8 @@ mod uring_wave4_tests {
             target_revocation_gen: None,
             target_exec_gen: None,
             opener_has_perfmon: true,
+            opener_pid_ns_id: cap::NamespaceId::new(0),
+            target_sample_pids: (0, 0),
             inherit: false,
             readiness_seq: AtomicU64::new(0),
             readiness_gen: AtomicU64::new(0),
@@ -38485,6 +38900,8 @@ mod uring_wave4_tests {
             target_revocation_gen: None,
             target_exec_gen: None,
             opener_has_perfmon: true,
+            opener_pid_ns_id: cap::NamespaceId::new(0),
+            target_sample_pids: (0, 0),
             inherit: false,
             readiness_seq: AtomicU64::new(0),
             readiness_gen: AtomicU64::new(0),
@@ -38550,6 +38967,16 @@ mod uring_wave4_tests {
         sq_entries: u32,
         cq_entries: u32,
     ) -> Arc<IoUringState> {
+        make_test_ring_with_owner(ring_id, sq_entries, cq_entries, None)
+    }
+
+    #[cfg(feature = "host_harness")]
+    pub(super) fn make_test_ring_with_owner(
+        ring_id: u64,
+        sq_entries: u32,
+        cq_entries: u32,
+        owner: Option<IoUringOwnerCtx>,
+    ) -> Arc<IoUringState> {
         let cqe_bytes = (cq_entries as usize) * 16;
         let sq_array_off = (RING_OFF_CQES + cqe_bytes + 63) & !63;
         let ring_total_bytes = ((sq_array_off + (sq_entries as usize) * 4) + 0xfff) & !0xfff;
@@ -38579,7 +39006,7 @@ mod uring_wave4_tests {
             sq_thread_idle_ms: 50,
             ring_pages,
             sqe_pages,
-            disabled: AtomicBool::new(false),
+            submission_state: AtomicU8::new(URING_ACTIVE),
             submit_lock: spin::Mutex::new(()),
             inflight_sqes: AtomicU32::new(0),
             registered_files: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
@@ -38588,7 +39015,7 @@ mod uring_wave4_tests {
             eventfd_async: AtomicBool::new(false),
             provided_buffers: spin::Mutex::new(IoUringProvidedBufTable::new()),
             iowq_max_workers: spin::Mutex::new([4, 4]),
-            owner: None,
+            owner,
             sqpoll_last_audit: spin::Mutex::new(None),
             closing: AtomicBool::new(false),
             poll_recheck_queued: AtomicBool::new(false),
@@ -40523,14 +40950,18 @@ mod uring_wave4_tests {
         // `cq_overflow` drop counter when completely full, and rejects closing
         // target rings with EBADF.
         let target = make_test_io_uring_state(98_003, 4, 4);
-        target.disabled.store(true, Ordering::Release);
+        target
+            .submission_state
+            .store(URING_START_DISABLED, Ordering::Release);
         assert_eq!(
             post_msg_ring_cqe(&target, 0xdead_0001, 1, 0, false),
             Err(SyscallError::EBADF)
         );
         assert_eq!(pop_test_cqe(&target), None);
         assert_eq!(target.cq_posted_seq.load(Ordering::Acquire), 0);
-        target.disabled.store(false, Ordering::Release);
+        target
+            .submission_state
+            .store(URING_ACTIVE, Ordering::Release);
 
         assert_eq!(
             post_msg_ring_cqe(&target, 0xcafe_babe, -5, 0x55aa, false),
@@ -40872,7 +41303,7 @@ mod uring_wave4_tests {
                 sq_thread_idle_ms: 0,
                 ring_pages: Arc::clone(&normal_ring.ring_pages),
                 sqe_pages: Arc::clone(&normal_ring.sqe_pages),
-                disabled: AtomicBool::new(false),
+                submission_state: AtomicU8::new(URING_ACTIVE),
                 submit_lock: spin::Mutex::new(()),
                 inflight_sqes: AtomicU32::new(0),
                 registered_files: spin::Mutex::new(mm::AdmittedVec::new(
@@ -41304,6 +41735,8 @@ mod uring_wave4_tests {
             target_revocation_gen,
             target_exec_gen,
             opener_has_perfmon,
+            opener_pid_ns_id: cap::NamespaceId::new(0),
+            target_sample_pids: (0, 0),
             inherit: false,
             readiness_seq: AtomicU64::new(0),
             readiness_gen: AtomicU64::new(0),
@@ -41674,7 +42107,7 @@ mod uring_wave4_tests {
         assert_eq!(ev_counting.current_value().0, 25_000_000);
     }
 
-    static PERF_WAKE_TEST_LOCK: spin::Mutex<()> = spin::Mutex::new(());
+    pub(super) static PERF_WAKE_TEST_LOCK: spin::Mutex<()> = spin::Mutex::new(());
 
     #[test]
     fn perf_event_poll_hup_and_reset_semantics() {
@@ -53939,7 +54372,7 @@ mod uring_wave4_tests {
             sq_thread_idle_ms: 0,
             ring_pages: drain_ring_pages,
             sqe_pages: drain_sqe_pages,
-            disabled: AtomicBool::new(false),
+            submission_state: AtomicU8::new(URING_ACTIVE),
             submit_lock: spin::Mutex::new(()),
             inflight_sqes: AtomicU32::new(0),
             registered_files: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
@@ -54433,7 +54866,7 @@ mod uring_wave4_tests {
                 .expect("ring pages"),
             sqe_pages: crate::fork::SharedAnonPages::try_new_hosted_for_test(4096)
                 .expect("sqe pages"),
-            disabled: AtomicBool::new(false),
+            submission_state: AtomicU8::new(URING_ACTIVE),
             submit_lock: spin::Mutex::new(()),
             inflight_sqes: AtomicU32::new(1),
             registered_files: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
@@ -54525,7 +54958,7 @@ mod uring_wave4_tests {
         // Recycled PID 777 with NEW pid_gen 101 MUST NOT touch old generation 100!
         cancel_io_uring_for_exec(777, 101, 0, 0);
         assert!(
-            !r_f.disabled.load(Ordering::Acquire),
+            !r_f.is_disabled(),
             "different pid_gen must not disable surviving ring"
         );
         assert!(
@@ -54540,7 +54973,7 @@ mod uring_wave4_tests {
 
         // Matching (pid=777, pid_gen=100) MUST disable, purge, and cancel!
         cancel_io_uring_for_exec(777, 100, 0, 0);
-        assert!(r_f.disabled.load(Ordering::Acquire));
+        assert!(r_f.is_disabled());
         assert!(r_f.provided_buffers.lock().groups.get(&42).is_none());
         assert!(r_f.async_reqs.lock().is_empty());
         assert_eq!(pop_test_cqe(&r_f), Some((0x12_F1, IORING_ERR_ECANCELED, 0)));
@@ -55225,7 +55658,7 @@ mod uring_wave4_tests {
                 .expect("ring pages"),
             sqe_pages: crate::fork::SharedAnonPages::try_new_hosted_for_test(4096)
                 .expect("sqe pages"),
-            disabled: AtomicBool::new(false),
+            submission_state: AtomicU8::new(URING_ACTIVE),
             submit_lock: spin::Mutex::new(()),
             inflight_sqes: AtomicU32::new(1),
             registered_files: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
@@ -55325,7 +55758,7 @@ mod uring_wave4_tests {
             })
             .expect("push g req");
         cancel_io_uring_for_exec(888, 200, 0, 0);
-        assert!(r_g.disabled.load(Ordering::Acquire));
+        assert!(r_g.is_disabled());
         assert!(
             r_g.provided_buffers.lock().groups.get(&55).is_none(),
             "hardlinked PROVIDE_BUFFERS successor MUST NOT execute after exec purge"
@@ -55708,7 +56141,7 @@ mod uring_wave4_tests {
                 .expect("r_d ring"),
             sqe_pages: crate::fork::SharedAnonPages::try_new_hosted_for_test(4096)
                 .expect("r_d sqe"),
-            disabled: AtomicBool::new(false),
+            submission_state: AtomicU8::new(URING_ACTIVE),
             submit_lock: spin::Mutex::new(()),
             inflight_sqes: AtomicU32::new(0),
             registered_files: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
@@ -56212,7 +56645,7 @@ mod uring_wave4_tests {
                 .expect("r_h ring"),
             sqe_pages: crate::fork::SharedAnonPages::try_new_hosted_for_test(4096)
                 .expect("r_h sqe"),
-            disabled: AtomicBool::new(false),
+            submission_state: AtomicU8::new(URING_ACTIVE),
             submit_lock: spin::Mutex::new(()),
             inflight_sqes: AtomicU32::new(0),
             registered_files: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
@@ -56351,7 +56784,7 @@ mod uring_wave4_tests {
         });
         drop(_h14_guard);
         assert!(H14_EXEC_DONE.load(Ordering::Acquire));
-        assert!(r_h.disabled.load(Ordering::Acquire));
+        assert!(r_h.is_disabled());
         assert!(
             r_h.provided_buffers.lock().groups.get(&77).is_none(),
             "already-dequeued deferred PROVIDE_BUFFERS racing with exec MUST NOT insert stale buffer group"
@@ -57313,7 +57746,7 @@ mod uring_wave4_tests {
                 .expect("r_i ring"),
             sqe_pages: crate::fork::SharedAnonPages::try_new_hosted_for_test(4096)
                 .expect("r_i sqe"),
-            disabled: AtomicBool::new(false),
+            submission_state: AtomicU8::new(URING_ACTIVE),
             submit_lock: spin::Mutex::new(()),
             inflight_sqes: AtomicU32::new(0),
             registered_files: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
@@ -57497,7 +57930,7 @@ mod uring_wave4_tests {
         drop(_i_guard);
         assert!(I_EXEC_DONE.load(Ordering::Acquire));
         assert!(
-            !r_i.disabled.load(Ordering::Acquire),
+            !r_i.is_disabled(),
             "shared ring owned by unrelated Owner B must NOT be disabled by Owner A exec"
         );
         assert!(
@@ -59028,7 +59461,7 @@ mod uring_wave4_tests {
                 .expect("r_c ring"),
             sqe_pages: crate::fork::SharedAnonPages::try_new_hosted_for_test(4096)
                 .expect("r_c sqe"),
-            disabled: AtomicBool::new(false),
+            submission_state: AtomicU8::new(URING_ACTIVE),
             submit_lock: spin::Mutex::new(()),
             inflight_sqes: AtomicU32::new(2),
             registered_files: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
@@ -59570,7 +60003,7 @@ mod uring_wave4_tests {
                 sq_thread_idle_ms: 0,
                 ring_pages,
                 sqe_pages,
-                disabled: AtomicBool::new(false),
+                submission_state: AtomicU8::new(URING_ACTIVE),
                 submit_lock: spin::Mutex::new(()),
                 inflight_sqes: AtomicU32::new(0),
                 registered_files: spin::Mutex::new(mm::AdmittedVec::new(
@@ -64348,6 +64781,8 @@ mod uring_wave4_tests {
                 target_revocation_gen: None,
                 target_exec_gen: None,
                 opener_has_perfmon: principal.eligible_for_root_reserve(),
+                opener_pid_ns_id: cap::NamespaceId::new(0),
+                target_sample_pids: (0, 0),
                 inherit: false,
                 readiness_seq: AtomicU64::new(0),
                 readiness_gen: AtomicU64::new(0),
@@ -64575,6 +65010,7 @@ mod uring_wave4_tests {
             data_size: MAX_ENTRIES,
             mask: MAX_ENTRIES - 1,
             prod_pos: spin::Mutex::new(0),
+            wake: BpfRingWake::try_new(99_849).expect("hosted ringbuf wake"),
         });
         let rb_map = Arc::try_new(BpfMapState {
             id: 99_849,
@@ -64710,10 +65146,16 @@ mod uring_wave4_tests {
             120,
         )
         .expect("bpf-test-run pcb");
+        let chain = crate::pid_namespace::assign_pid_chain(
+            Arc::clone(&crate::pid_namespace::ROOT_PID_NAMESPACE),
+            pid,
+        )
+        .expect("bpf-test-run pid ns chain");
         {
             let mut p = pcb.lock();
             p.pid = pid;
             p.tgid = pid;
+            p.pid_ns_chain = chain;
             p.state = crate::process::ProcessState::Running;
             p.memory_space = 0x2000;
             p.shared_credentials().hosted_mutate_credentials(|c| {
@@ -64737,6 +65179,11 @@ mod uring_wave4_tests {
             fn drop(&mut self) {
                 crate::process::set_current_pid(self.saved_pid);
                 crate::process::remove_process_for_test(self.pid, &self.pcb);
+                let chain = core::mem::replace(
+                    &mut self.pcb.lock().pid_ns_chain,
+                    mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+                );
+                crate::pid_namespace::detach_pid_chain(&chain, self.pid);
             }
         }
         let _proc_cleanup = ProcCleanup {
