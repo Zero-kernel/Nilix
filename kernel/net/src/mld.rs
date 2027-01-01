@@ -1026,12 +1026,23 @@ pub fn purge_ifindex(net_ns_id: u64, ifindex: u32) {
 
 /// Remove all IPv6 multicast memberships and MLD compatibility timers owned by `net_ns_id`.
 pub fn cleanup_namespace_v6(net_ns_id: u64) {
-    let mut tbl = MLD_MULTICAST_TABLE.lock();
-    tbl.entries.retain(|k, _| k.0 != net_ns_id);
-    tbl.v1_compat_until.retain(|k, _| k.0 != net_ns_id);
-    tbl.query_rl.retain(|k, _| k.0 != net_ns_id);
-    tbl.pending_reports.retain(|k, _| k.0 != net_ns_id);
-    tbl.unsolicited_reports.retain(|k, _| k.0 != net_ns_id);
+    let retired_query_rl = {
+        let mut tbl = MLD_MULTICAST_TABLE.lock();
+        tbl.entries.retain(|k, _| k.0 != net_ns_id);
+        tbl.v1_compat_until.retain(|k, _| k.0 != net_ns_id);
+        tbl.query_rl.retain(|k, _| k.0 != net_ns_id);
+        tbl.pending_reports.retain(|k, _| k.0 != net_ns_id);
+        tbl.unsolicited_reports.retain(|k, _| k.0 != net_ns_id);
+        if tbl.query_rl.is_empty() {
+            Some(core::mem::replace(
+                &mut tbl.query_rl,
+                AdmittedMap::new(HeapClass::SocketObject),
+            ))
+        } else {
+            None
+        }
+    };
+    drop(retired_query_rl);
 }
 
 #[cfg(test)]
@@ -1163,10 +1174,19 @@ mod tests {
 
         cleanup_namespace_v6(ns_noisy);
         cleanup_namespace_v6(ns_victim);
-        MLD_MULTICAST_TABLE
-            .lock()
-            .query_rl
-            .remove(&(0, 1, mk_group(0x9002).to_u128()));
+        let retired_query_rl = {
+            let mut tbl = MLD_MULTICAST_TABLE.lock();
+            tbl.query_rl.remove(&(0, 1, mk_group(0x9002).to_u128()));
+            if tbl.query_rl.is_empty() {
+                Some(core::mem::replace(
+                    &mut tbl.query_rl,
+                    AdmittedMap::new(HeapClass::SocketObject),
+                ))
+            } else {
+                None
+            }
+        };
+        drop(retired_query_rl);
     }
 
     #[test]
@@ -1268,6 +1288,18 @@ mod tests {
         for ns_idx in 0..16u64 {
             cleanup_namespace_v6(base_ns + ns_idx);
         }
-        MLD_MULTICAST_TABLE.lock().query_rl.retain(|k, _| k.0 != 0);
+        let retired_query_rl = {
+            let mut tbl = MLD_MULTICAST_TABLE.lock();
+            tbl.query_rl.retain(|k, _| k.0 != 0);
+            if tbl.query_rl.is_empty() {
+                Some(core::mem::replace(
+                    &mut tbl.query_rl,
+                    AdmittedMap::new(HeapClass::SocketObject),
+                ))
+            } else {
+                None
+            }
+        };
+        drop(retired_query_rl);
     }
 }

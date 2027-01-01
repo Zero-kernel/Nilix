@@ -9603,6 +9603,7 @@ mod tests {
 
     #[test]
     fn conntrack_lru_victim_is_constant_visit_and_drain_ns_is_bounded_batched() {
+        let _serial = GLOBAL_CONNTRACK_TEST_LOCK.lock();
         let table = ConntrackTable::new();
         let ns_a = 0x7e57_4571_0001u64;
         let ns_b = CT_ROOT_NS;
@@ -9683,6 +9684,7 @@ mod tests {
 
     #[test]
     fn conntrack_lru_demotion_across_namespaces_and_lazy_rekey_selection() {
+        let _serial = GLOBAL_CONNTRACK_TEST_LOCK.lock();
         let table = ConntrackTable::new();
         let ns_a = 457_101u64;
         let ns_b = 457_102u64;
@@ -9853,6 +9855,7 @@ mod tests {
 
     #[test]
     fn conntrack_batched_drain_ns_lossless_with_pinned_and_avl_invariants() {
+        let _serial = GLOBAL_CONNTRACK_TEST_LOCK.lock();
         let table = ConntrackTable::new();
         let ns = 457_201u64;
         let local = Ipv4Addr::new(10, 45, 9, 1);
@@ -9912,6 +9915,7 @@ mod tests {
 
     #[test]
     fn conntrack_avl_demotion_slot_reclaim_and_mixed_egress_no_tier2_storm() {
+        let _serial = GLOBAL_CONNTRACK_TEST_LOCK.lock();
         let table = ConntrackTable::new();
         let local = Ipv4Addr::new(10, 45, 10, 1);
         let remote = Ipv4Addr::new(10, 45, 10, 2);
