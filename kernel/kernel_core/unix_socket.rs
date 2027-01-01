@@ -4859,6 +4859,8 @@ mod tests {
 
     #[test]
     fn socketpair_stream_and_shutdown_epipe() {
+        let _wait_serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        let _serial = RIGHTS_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let cred = test_cred(42, 1000, 1000);
         let (a, b) = create_unix_socketpair(
@@ -4940,6 +4942,8 @@ mod tests {
 
     #[test]
     fn stream_sender_boundaries_apply_to_peek_commit_and_rollback() {
+        let _wait_serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        let _serial = RIGHTS_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let first = test_cred(42, 101, 202);
         let (tx, rx) = create_unix_socketpair(
@@ -5000,6 +5004,8 @@ mod tests {
 
     #[test]
     fn stream_sender_untracked_ring_bytes_do_not_inherit_peer_credentials() {
+        let _wait_serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        let _serial = RIGHTS_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let peer = test_cred(112, 1000, 1000);
         let (tx, rx) = create_unix_socketpair(
@@ -5039,6 +5045,8 @@ mod tests {
 
     #[test]
     fn seqpacket_and_dgram_boundaries_and_truncation() {
+        let _wait_serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        let _serial = RIGHTS_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let cred = test_cred(77, 0, 0);
         let (a, b) = create_unix_socketpair(
@@ -5088,6 +5096,8 @@ mod tests {
 
     #[test]
     fn abstract_namespace_isolation_and_listen_accept() {
+        let _wait_serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        let _serial = RIGHTS_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let name = UnixAbstractName::from_slice(b"nilix-n4-1-abs").expect("abstract name");
         let s0 = create_unix_socket(
@@ -5279,6 +5289,7 @@ mod tests {
 
     #[test]
     fn scm_rights_cycle_rejection_rollback_and_close_cleanup() {
+        let _wait_serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
         let _serial = RIGHTS_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let before = global_inflight_fd_count();
@@ -5369,6 +5380,7 @@ mod tests {
 
     #[test]
     fn connected_dgram_rejects_third_party_and_accept_queue_cycle() {
+        let _wait_serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
         let _serial = RIGHTS_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let cred = test_cred(101, 1000, 1000);
@@ -5439,6 +5451,9 @@ mod tests {
 
     #[test]
     fn unix_socket_fionread_stream_dgram_and_listener() {
+        let _wait_serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        let _serial = RIGHTS_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
         let ns = cap::NamespaceId(8842);
         let cred = test_cred(1000, 1000, 1000);
         let (sa, sb) =
@@ -5637,7 +5652,9 @@ mod tests {
 
     #[test]
     fn seqpacket_and_dgram_orig_len_for_msg_trunc() {
+        let _wait_serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
         let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let _rights = RIGHTS_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let ns = cap::NamespaceId(9912);
         let cred = UnixPeerCred {
@@ -5678,6 +5695,8 @@ mod tests {
 
     #[test]
     fn batch11a_connect_rollback_fast_peer_close_busy_and_rollback_after_close() {
+        let _wait_serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        let _serial = RIGHTS_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let ns = cap::NamespaceId::new(11101);
         let cred = UnixPeerCred {
@@ -5755,6 +5774,7 @@ mod tests {
 
     #[test]
     fn unix_per_uid_socket_and_inflight_fd_quotas_isolate_tenants() {
+        let _wait_serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
         let _serial = RIGHTS_TEST_LOCK.lock();
         mm::publish_heap_budgets();
 
@@ -6253,6 +6273,8 @@ mod tests {
 
     #[test]
     fn audit_449_unix_expired_deadline_still_attempts_one_nonblocking_step() {
+        let _wait_serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        let _serial = RIGHTS_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let ns = cap::NamespaceId::new(44_907);
         let cred = test_cred(449, 1000, 1000);

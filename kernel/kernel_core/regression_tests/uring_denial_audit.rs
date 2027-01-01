@@ -14,6 +14,7 @@ use std::time::Duration;
 
 #[test]
 fn uring_from_process_waits_for_cred_writer_instead_of_fabricating_65534() {
+    let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
     let _test_guard = IO_URING_TEST_LOCK.lock();
     mm::publish_heap_budgets();
 
@@ -113,6 +114,7 @@ fn uring_from_process_waits_for_cred_writer_instead_of_fabricating_65534() {
 
 #[test]
 fn uring_audit_preserves_submission_time_creds_and_refreshes_sqpoll_batch() {
+    let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
     let _test_guard = IO_URING_TEST_LOCK.lock();
     mm::publish_heap_budgets();
     let prev_mode = audit::syscall_audit_mode();

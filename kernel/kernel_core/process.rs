@@ -49087,6 +49087,7 @@ mod cap_clone_reconcile_tests {
 
     #[test]
     fn rlimit_nproc_enforces_per_userns_uid_bypass_and_setuid_execve() {
+        let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         assert!(
             core::mem::size_of::<Process>() <= 3776,
@@ -49217,6 +49218,7 @@ mod cap_clone_reconcile_tests {
 
     #[test]
     fn rlimit_nproc_concurrent_admission_and_pending_rebind_rollback() {
+        let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         const NS_CONC: u64 = 0x4500_0010;
         const UID_CONC: u32 = 45_300;
@@ -49311,6 +49313,7 @@ mod cap_clone_reconcile_tests {
 
     #[test]
     fn rlimit_nproc_multithread_lazy_exceeded_and_prlimit_ordering() {
+        let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let root_ns = crate::user_namespace::ROOT_USER_NAMESPACE.clone();
         let iso_ns =
@@ -49438,6 +49441,7 @@ mod cap_clone_reconcile_tests {
 
     #[test]
     fn rlimit_nproc_hierarchical_user_ns_creator_chain_and_uid_map_stability() {
+        let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let root_ns = crate::user_namespace::ROOT_USER_NAMESPACE.clone();
         // Use high synthetic host UIDs so parallel root-ns tests never collide.
@@ -49560,6 +49564,7 @@ mod cap_clone_reconcile_tests {
 
     #[test]
     fn rlimit_nproc_zombie_freeze_logical_reap_exec_freeze_and_table_stress() {
+        let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let root_ns = crate::user_namespace::ROOT_USER_NAMESPACE.clone();
         let iso_ns =
@@ -49706,6 +49711,7 @@ mod cap_clone_reconcile_tests {
 
     #[test]
     fn rlimit_nproc_pending_thread_revalidation_and_committed_isolation() {
+        let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let root_ns = crate::user_namespace::ROOT_USER_NAMESPACE.clone();
         let iso_ns =
@@ -50017,6 +50023,7 @@ mod cap_clone_reconcile_tests {
 
     #[test]
     fn rlimit_nproc_epoch_guarded_clear_bootstrap_and_epoch_cap() {
+        let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let root_ns = crate::user_namespace::ROOT_USER_NAMESPACE.clone();
         let iso_ns =
@@ -50109,6 +50116,7 @@ mod cap_clone_reconcile_tests {
 
     #[test]
     fn rlimit_nproc_distinct_ruid_euid_creator_chain_and_enforced_rlimit() {
+        let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let root_ns = crate::user_namespace::ROOT_USER_NAMESPACE.clone();
         let root_id = root_ns.id().raw();
@@ -50210,6 +50218,7 @@ mod cap_clone_reconcile_tests {
 
     #[test]
     fn rlimit_nproc_setns_try_commit_contention_and_unshare_rollback_unpin() {
+        let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let root_ns = crate::user_namespace::ROOT_USER_NAMESPACE.clone();
         const CREATOR_RUID: u32 = 452_001;
@@ -50328,6 +50337,7 @@ mod cap_clone_reconcile_tests {
 
     #[test]
     fn rlimit_nproc_multithreaded_pending_rebind_and_commit_gate_barriers() {
+        let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let root_ns = crate::user_namespace::ROOT_USER_NAMESPACE.clone();
         let iso_ns =
@@ -50514,6 +50524,7 @@ mod cap_clone_reconcile_tests {
 
     #[test]
     fn rlimit_nproc_concurrent_prlimit_serialization_and_limit_lower_revalidation() {
+        let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let root_ns = crate::user_namespace::ROOT_USER_NAMESPACE.clone();
         let iso_ns =
@@ -51043,23 +51054,9 @@ mod cap_clone_reconcile_tests {
         let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         mm::publish_heap_budgets();
 
-        // Pick guaranteed-free PIDs under `HOSTED_CPU_CONTEXT_TEST_LOCK` so
-        // concurrent `process::` tests never collide on fixed slot numbers.
-        let free_pids = |count: usize| -> alloc::vec::Vec<ProcessId> {
-            let table = PROCESS_TABLE.read();
-            let mut out = alloc::vec::Vec::new();
-            out.try_reserve_exact(count).expect("reserve free pids");
-            let mut cand = 1_100usize;
-            while out.len() < count {
-                if table.get(cand).and_then(Option::as_ref).is_none() {
-                    out.push(cand);
-                }
-                cand += 1;
-            }
-            out
-        };
-
-        let all_pids = free_pids(43);
+        // Reserve guaranteed-unique PIDs atomically so concurrent `process::`
+        // tests never collide on shared slot numbers.
+        let all_pids = reserve_test_pids::<43>();
         let parent_pid = all_pids[0];
         let leader_pid = all_pids[1];
         let worker_pid = all_pids[2];
@@ -51111,25 +51108,30 @@ mod cap_clone_reconcile_tests {
             group.join_member_locked(worker_pid);
         }
 
-        // Cleanup guard to ensure every slot inserted by this test is removed.
+        // Cleanup guard to ensure every slot reserved/inserted by this test is
+        // removed cleanly (dropping PCBs outside `PROCESS_TABLE.lock()`).
         struct TableBatchCleanup {
-            pids: alloc::vec::Vec<ProcessId>,
+            pids: [ProcessId; 43],
         }
         impl Drop for TableBatchCleanup {
             fn drop(&mut self) {
-                let mut table = PROCESS_TABLE.lock();
-                for &p in &self.pids {
-                    if let Some(slot) = table.get_mut(p) {
-                        *slot = None;
+                let mut removed = alloc::vec::Vec::new();
+                {
+                    let mut table = PROCESS_TABLE.lock();
+                    for &p in &self.pids {
+                        if let Some(slot) = table.get_mut(p) {
+                            if let Some(arc) = slot.take() {
+                                removed.push(arc);
+                            }
+                        }
                     }
                 }
+                drop(removed);
             }
         }
-        let mut cleanup = TableBatchCleanup {
-            pids: alloc::vec![parent_pid, leader_pid, worker_pid],
-        };
+        let _cleanup = TableBatchCleanup { pids: all_pids };
 
-        let mut add_unrelated = |slice: &[ProcessId]| {
+        let add_unrelated = |slice: &[ProcessId]| {
             for &upid in slice {
                 let u = Process::try_new_pcb(
                     upid,
@@ -51139,7 +51141,6 @@ mod cap_clone_reconcile_tests {
                 )
                 .expect("unrelated PCB");
                 insert_process_for_test(upid, u);
-                cleanup.pids.push(upid);
             }
         };
 
@@ -51234,7 +51235,7 @@ mod cap_clone_reconcile_tests {
         }
 
         group.note_child_waiter(false);
-        drop(cleanup);
+        drop(_cleanup);
     }
 
     #[test]
@@ -51330,19 +51331,32 @@ mod cap_clone_reconcile_tests {
         // (1) Task in root user namespace: `set_process_setgroups_denied` must
         // fail with PermissionDenied (EPERM), and `setgroups` must still succeed
         // for a privileged/setuid-root task.
-        let (root_pid, child_pid) = {
-            let table = PROCESS_TABLE.read();
-            let mut found = [0usize; 2];
-            let mut n = 0usize;
-            let mut cand = 1_200usize;
-            while n < 2 {
-                if table.get(cand).and_then(Option::as_ref).is_none() {
-                    found[n] = cand;
-                    n += 1;
+        let [root_pid, child_pid] = reserve_test_pids::<2>();
+        struct PidPairCleanup {
+            pids: [ProcessId; 2],
+            prev_cur: Option<ProcessId>,
+        }
+        impl Drop for PidPairCleanup {
+            fn drop(&mut self) {
+                set_current_pid(self.prev_cur);
+                let mut removed = alloc::vec::Vec::new();
+                {
+                    let mut table = PROCESS_TABLE.lock();
+                    for &p in &self.pids {
+                        if let Some(slot) = table.get_mut(p) {
+                            if let Some(arc) = slot.take() {
+                                removed.push(arc);
+                            }
+                        }
+                    }
                 }
-                cand += 1;
+                drop(removed);
             }
-            (found[0], found[1])
+        }
+        let prev_cur = current_pid();
+        let _cleanup = PidPairCleanup {
+            pids: [root_pid, child_pid],
+            prev_cur,
         };
         let root_proc = Process::try_new_pcb(
             root_pid,
@@ -51362,7 +51376,6 @@ mod cap_clone_reconcile_tests {
             });
         }
         insert_process_for_test(root_pid, Arc::clone(&root_proc));
-        let prev_cur = current_pid();
         set_current_pid(Some(root_pid));
 
         assert_eq!(
@@ -51411,9 +51424,9 @@ mod cap_clone_reconcile_tests {
             "kc-process-8: denied non-root userns must still block setgroups"
         );
 
-        set_current_pid(prev_cur);
-        remove_process_for_test(root_pid, &root_proc);
-        remove_process_for_test(child_pid, &child_proc);
+        drop(_cleanup);
+        drop(root_proc);
+        drop(child_proc);
     }
 
     #[test]
@@ -51426,20 +51439,27 @@ mod cap_clone_reconcile_tests {
         // verifying sibling lookup happens ONCE across all 3 bursts and every
         // orphan is adopted without quadratic contains scans.
         const ORPHAN_COUNT: usize = 48;
-        let free_pids = {
-            let table = PROCESS_TABLE.read();
-            let mut out = alloc::vec::Vec::new();
-            out.try_reserve_exact(ORPHAN_COUNT + 2)
-                .expect("reserve orphan pids");
-            let mut cand = 1_300usize;
-            while out.len() < ORPHAN_COUNT + 2 {
-                if table.get(cand).and_then(Option::as_ref).is_none() {
-                    out.push(cand);
+        let free_pids = reserve_test_pids::<{ ORPHAN_COUNT + 2 }>();
+        struct OrphanTableCleanup {
+            pids: [ProcessId; ORPHAN_COUNT + 2],
+        }
+        impl Drop for OrphanTableCleanup {
+            fn drop(&mut self) {
+                let mut removed = alloc::vec::Vec::new();
+                {
+                    let mut table = PROCESS_TABLE.lock();
+                    for &p in &self.pids {
+                        if let Some(slot) = table.get_mut(p) {
+                            if let Some(arc) = slot.take() {
+                                removed.push(arc);
+                            }
+                        }
+                    }
                 }
-                cand += 1;
+                drop(removed);
             }
-            out
-        };
+        }
+        let _cleanup = OrphanTableCleanup { pids: free_pids };
         let dying_pid = free_pids[0];
         let sibling_pid = free_pids[1];
         let dying = Process::try_new_pcb(
@@ -51512,11 +51532,10 @@ mod cap_clone_reconcile_tests {
             assert_eq!(o.lock().ppid, sibling_pid);
         }
 
-        for (opid, o) in orphan_pids.iter().zip(orphan_arcs.iter()) {
-            remove_process_for_test(*opid, o);
-        }
-        remove_process_for_test(sibling_pid, &sibling);
-        remove_process_for_test(dying_pid, &dying);
+        drop(_cleanup);
+        drop(orphan_arcs);
+        drop(sibling);
+        drop(dying);
     }
 
     #[test]
