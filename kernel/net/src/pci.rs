@@ -8,7 +8,7 @@ use core::arch::asm;
 // accesses are serialized against the IOMMU isolation code (the only other
 // PCI config-space user). Without it, an RMW here could interleave with an
 // IOMMU config access on another CPU and corrupt the CF8 address latch.
-use iommu::{attach_device, PciDeviceId, PCI_CONFIG_LOCK};
+use iommu::{attach_device_isolated, PciDeviceId, PCI_CONFIG_LOCK};
 use virtio::{VirtioPciAddrs, VirtioPciBarWindow};
 
 // ============================================================================
@@ -54,6 +54,8 @@ pub struct PciSlot {
 pub struct VirtioNetPciDevice {
     pub slot: PciSlot,
     pub addrs: VirtioPciAddrs,
+    /// Per-device IOMMU DMA domain ID (`0` in Legacy mode).
+    pub dma_domain: mm::dma::DomainId,
 }
 
 /// Discovered Intel `e1000` / `82540EM` Gigabit Ethernet PCI device.
@@ -63,6 +65,8 @@ pub struct E1000PciDevice {
     pub device_id: u16,
     pub mmio_base: u64,
     pub mmio_len: usize,
+    /// Per-device IOMMU DMA domain ID (`0` in Legacy mode).
+    pub dma_domain: mm::dma::DomainId,
 }
 
 // ============================================================================
@@ -151,8 +155,8 @@ pub fn probe_virtio_net(iommu_required: bool) -> Vec<VirtioNetPciDevice> {
                 // Handle NotAvailable explicitly - proceed with warning
                 // for legacy systems without IOMMU, but fail on other errors.
                 let pci_id = PciDeviceId::from_bdf(bus, dev, func);
-                match attach_device(pci_id) {
-                    Ok(()) => {}
+                let dma_domain = match attach_device_isolated(pci_id) {
+                    Ok(domain_id) => domain_id,
                     Err(iommu::IommuError::NotAvailable) => {
                         // In the Secure profile, REFUSE bus-master
                         // for a device that cannot be IOMMU-isolated (fail closed)
@@ -177,6 +181,7 @@ pub fn probe_virtio_net(iommu_required: bool) -> Vec<VirtioNetPciDevice> {
                             dev,
                             func
                         );
+                        0
                     }
                     Err(err) => {
                         // Other IOMMU errors - fail closed (skip device)
@@ -191,7 +196,7 @@ pub fn probe_virtio_net(iommu_required: bool) -> Vec<VirtioNetPciDevice> {
                         // BME already cleared above.
                         continue;
                     }
-                }
+                };
 
                 // Parse and VALIDATE the capability windows BEFORE enabling
                 // Memory Space decode.
@@ -231,12 +236,16 @@ pub fn probe_virtio_net(iommu_required: bool) -> Vec<VirtioNetPciDevice> {
                             function: func,
                         },
                         addrs,
+                        dma_domain,
                     });
                 } else {
                     // Disable bus mastering if device lacks modern caps
                     // to prevent orphaned DMA-capable device
                     // Atomic RMW (see pci_update16).
                     disable_memory_and_bus_master_bdf(bus, dev, func);
+                    if dma_domain != 0 {
+                        let _ = iommu::detach_device(pci_id);
+                    }
                     klog!(Info,
                         "    ! virtio-net @ {:02x}:{:02x}.{} lacks modern capabilities (bus master disabled)",
                         bus,
@@ -317,8 +326,8 @@ pub fn probe_e1000(iommu_required: bool) -> Vec<E1000PciDevice> {
                 }
 
                 let pci_id = PciDeviceId::from_bdf(bus, dev, func);
-                match attach_device(pci_id) {
-                    Ok(()) => {}
+                let dma_domain = match attach_device_isolated(pci_id) {
+                    Ok(domain_id) => domain_id,
                     Err(iommu::IommuError::NotAvailable) => {
                         if iommu_required {
                             klog_force!(
@@ -336,6 +345,7 @@ pub fn probe_e1000(iommu_required: bool) -> Vec<E1000PciDevice> {
                             dev,
                             func
                         );
+                        0
                     }
                     Err(err) => {
                         klog!(
@@ -348,7 +358,7 @@ pub fn probe_e1000(iommu_required: bool) -> Vec<E1000PciDevice> {
                         );
                         continue;
                     }
-                }
+                };
 
                 devices.push(E1000PciDevice {
                     slot: PciSlot {
@@ -359,6 +369,7 @@ pub fn probe_e1000(iommu_required: bool) -> Vec<E1000PciDevice> {
                     device_id,
                     mmio_base: bar0.base,
                     mmio_len: bar0.len as usize,
+                    dma_domain,
                 });
             }
         }

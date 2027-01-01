@@ -3286,9 +3286,9 @@ fn fork_prepare_child_state(
     // the parent's rlimits, using the exact authoritative `RLIMIT_NPROC` pair
     // synchronized with standalone admission so concurrent `prlimit64` cannot
     // cause admission/inheritance skew).
-    child.rlimits = parent.rlimits;
-    child.rlimits[crate::process::RLIMIT_NPROC] = inherited_rlimit_nproc;
-    child.thread_group.set_rlimit_nproc(inherited_rlimit_nproc);
+    let mut inherited_rlimits = parent.effective_rlimits();
+    inherited_rlimits[crate::process::RLIMIT_NPROC] = inherited_rlimit_nproc;
+    child.thread_group.set_rlimits(inherited_rlimits);
 
     // M0 item 5: inherit signal dispositions + blocked mask across fork (POSIX).
     // Child is unpublished, so use `copy_from_unpublished` (or reset caught
@@ -3908,7 +3908,9 @@ fn fork_prepare_child_state(
         let mut growsdown_extra_pt = 0usize;
         let mut non_lazy_growsdown = 0usize;
         if child_mm.has_growsdown_regions() {
-            let rlim_stack = parent.rlimits[crate::process::RLIMIT_STACK].rlim_cur;
+            let rlim_stack = parent
+                .effective_rlimit(crate::process::RLIMIT_STACK)
+                .rlim_cur;
             for (&base, &entry) in child_mm.mmap_regions.iter() {
                 if !entry.is_shared()
                     && !entry.is_file()

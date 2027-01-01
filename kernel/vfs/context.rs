@@ -13,6 +13,8 @@ struct ActiveOpCredEntry {
     pid: kernel_core::ProcessId,
     fsuid: Option<u32>,
     fsgid: Option<u32>,
+    in_initial_user_ns: bool,
+    has_root_cap_sys_resource: bool,
 }
 
 impl ActiveOpCredEntry {
@@ -20,6 +22,8 @@ impl ActiveOpCredEntry {
         pid: 0,
         fsuid: None,
         fsgid: None,
+        in_initial_user_ns: false,
+        has_root_cap_sys_resource: false,
     };
 }
 
@@ -75,18 +79,37 @@ fn active_op_creds_shard(pid: kernel_core::ProcessId) -> &'static ActiveOpCredsS
 pub(crate) fn active_operation_creds(
     pid: kernel_core::ProcessId,
 ) -> Option<(Option<u32>, Option<u32>)> {
+    active_operation_quota_creds(pid).map(|(fsuid, fsgid, _, _)| (fsuid, fsgid))
+}
+
+/// Look up host-mapped `(fsuid, fsgid, in_initial_user_ns, has_root_cap_sys_resource)`
+/// from the innermost active `OperationContext` for `pid` without re-entering
+/// `SharedCredentials::begin_authorization()`.
+pub(crate) fn active_operation_quota_creds(
+    pid: kernel_core::ProcessId,
+) -> Option<(Option<u32>, Option<u32>, bool, bool)> {
     if pid == 0 {
         return None;
     }
     let shard = active_op_creds_shard(pid).inner.lock();
     for entry in shard.overflow.iter().rev() {
         if entry.pid == pid {
-            return Some((entry.fsuid, entry.fsgid));
+            return Some((
+                entry.fsuid,
+                entry.fsgid,
+                entry.in_initial_user_ns,
+                entry.has_root_cap_sys_resource,
+            ));
         }
     }
     for entry in shard.inline[..shard.inline_len].iter().rev() {
         if entry.pid == pid {
-            return Some((entry.fsuid, entry.fsgid));
+            return Some((
+                entry.fsuid,
+                entry.fsgid,
+                entry.in_initial_user_ns,
+                entry.has_root_cap_sys_resource,
+            ));
         }
     }
     None
@@ -125,18 +148,26 @@ impl ActiveOpCredsGuard {
         fsuid: Option<u32>,
         fsgid: Option<u32>,
     ) -> Result<Self, FsError> {
-        Self::register(pid, fsuid, fsgid)
+        Self::register(pid, fsuid, fsgid, true, false)
     }
 
     fn register(
         pid: kernel_core::ProcessId,
         fsuid: Option<u32>,
         fsgid: Option<u32>,
+        in_initial_user_ns: bool,
+        has_root_cap_sys_resource: bool,
     ) -> Result<Self, FsError> {
         if pid == 0 {
             return Ok(Self::none());
         }
-        let entry = ActiveOpCredEntry { pid, fsuid, fsgid };
+        let entry = ActiveOpCredEntry {
+            pid,
+            fsuid,
+            fsgid,
+            in_initial_user_ns,
+            has_root_cap_sys_resource,
+        };
         let mut shard = active_op_creds_shard(pid).inner.lock();
         if shard.overflow.is_empty() && shard.inline_len < ACTIVE_OP_CREDS_INLINE_CAP {
             let idx = shard.inline_len;
@@ -537,6 +568,9 @@ impl OperationContext {
         if fs.root.is_none() || (!cwd_omitted && fs.cwd.is_none()) {
             return Err(FsError::PermDenied);
         }
+        let in_initial_user_ns = user_namespace.as_ref().is_none_or(|ns| ns.is_root());
+        let has_root_cap_sys_resource = in_initial_user_ns
+            && (cap_effective & (1u64 << kernel_core::process::CAP_SYS_RESOURCE)) != 0;
         Ok(Self {
             snapshot_pid: if process.is_none() { Some(pid) } else { None },
             process,
@@ -558,7 +592,13 @@ impl OperationContext {
             subject,
             snapshot_seq,
             cwd_omitted,
-            _active_creds_guard: ActiveOpCredsGuard::register(pid, fsuid, fsgid)?,
+            _active_creds_guard: ActiveOpCredsGuard::register(
+                pid,
+                fsuid,
+                fsgid,
+                in_initial_user_ns,
+                has_root_cap_sys_resource,
+            )?,
         })
     }
 
@@ -1019,22 +1059,23 @@ mod tests {
         let pid = 0x55AA_1234;
         assert_eq!(active_operation_creds(pid), None);
 
-        let g1 = ActiveOpCredsGuard::register(pid, Some(1001), Some(2001)).expect("g1");
+        let g1 = ActiveOpCredsGuard::register_for_test(pid, Some(1001), Some(2001)).expect("g1");
         assert_eq!(active_operation_creds(pid), Some((Some(1001), Some(2001))));
 
         assert_eq!(ptmx_owner(pid), Ok((1001, 2001)));
-        let g2 = ActiveOpCredsGuard::register(pid, Some(1002), Some(2002)).expect("g2");
-        let g3 = ActiveOpCredsGuard::register(pid, Some(1003), Some(2003)).expect("g3");
-        let g4 = ActiveOpCredsGuard::register(pid, Some(1004), Some(2004)).expect("g4");
+        let g2 = ActiveOpCredsGuard::register_for_test(pid, Some(1002), Some(2002)).expect("g2");
+        let g3 = ActiveOpCredsGuard::register_for_test(pid, Some(1003), Some(2003)).expect("g3");
+        let g4 = ActiveOpCredsGuard::register_for_test(pid, Some(1004), Some(2004)).expect("g4");
         // 5th and 6th push into shard overflow while preserving LIFO order.
-        let g5 = ActiveOpCredsGuard::register(pid, Some(1005), Some(2005)).expect("g5");
-        let g6 = ActiveOpCredsGuard::register(pid, None, None).expect("g6");
+        let g5 = ActiveOpCredsGuard::register_for_test(pid, Some(1005), Some(2005)).expect("g5");
+        let g6 = ActiveOpCredsGuard::register_for_test(pid, None, None).expect("g6");
         assert_eq!(active_operation_creds(pid), Some((None, None)));
         assert_eq!(ptmx_owner(pid), Err(FsError::PermDenied));
 
         // Unrelated PID on a distinct shard does not interfere.
         let other_pid = pid + 1;
-        let other = ActiveOpCredsGuard::register(other_pid, Some(777), Some(888)).expect("other");
+        let other =
+            ActiveOpCredsGuard::register_for_test(other_pid, Some(777), Some(888)).expect("other");
         assert_eq!(
             active_operation_creds(other_pid),
             Some((Some(777), Some(888)))

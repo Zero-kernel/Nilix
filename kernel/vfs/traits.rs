@@ -247,6 +247,17 @@ pub trait FileSystem: Send + Sync {
         false
     }
 
+    /// Whether regular files on this filesystem are subject to POSIX
+    /// `RLIMIT_FSIZE` enforcement (`EFBIG` + `SIGXFSZ`).
+    ///
+    /// Kernel control pseudo-filesystems (`procfs`, `sysfs`, `cgroupfs`,
+    /// `tracefs`) override this to `false` so writes to `/proc/<pid>/mem`,
+    /// `/proc/self/oom_score_adj`, `/proc/self/uid_map`, and `cgroup.procs`
+    /// remain unaffected by a low or zero `RLIMIT_FSIZE`.
+    fn enforces_rlimit_fsize(&self) -> bool {
+        true
+    }
+
     /// Whether this filesystem is inherently read-only regardless of mount flags
     /// (for example, a lower-only OverlayFS mount with no `upperdir`).
     /// `MS_REMOUNT` refuses to clear `MS_RDONLY` on inherently read-only filesystems.
@@ -259,6 +270,31 @@ pub trait FileSystem: Send + Sync {
     /// `MountTable::view`, or `SharedFileOffset` spinlocks across calls to
     /// such filesystems.
     fn is_userspace_blocking(&self) -> bool {
+        false
+    }
+
+    /// Whether directory-tree mutations (`create`, `mknod_device`, `symlink`,
+    /// `link`, `unlink`, `rename`, `rename_exchange`, `create_tmpfile`) perform
+    /// synchronous/polled disk or journal I/O and must execute outside the
+    /// global `TOPOLOGY` write spinlock.
+    fn is_disk_backed_fs(&self) -> bool {
+        false
+    }
+
+    /// Whether this filesystem handles exported file-handle invalidation and
+    /// `notify_inode_destroyed` watch retirement internally during `unlink` /
+    /// overwrite `rename` / final inode `Drop` (before inode-number reuse).
+    ///
+    /// Disk-backed filesystems (`Ext2Fs`, `Fat32Fs`) return `true` so
+    /// `commit_unlocked_plan` does not fire duplicate watch destruction or
+    /// race post-unlink handle eviction against a concurrently recycled inode.
+    fn retires_watches_and_handles_on_unlink(&self) -> bool {
+        false
+    }
+
+    /// True iff this is a `proc` mount configured with `subset=pid` (exposing
+    /// only process directories, `self`, and `thread-self`).
+    fn is_proc_subset_pid(&self) -> bool {
         false
     }
 
@@ -1162,6 +1198,48 @@ pub trait Inode: Send + Sync {
         self.append_write(data)
     }
 
+    /// Check immutable/memfd write seals (`F_SEAL_WRITE`, `F_SEAL_FUTURE_WRITE`,
+    /// `F_SEAL_GROW`) BEFORE `RLIMIT_FSIZE` checks so sealed memfds return
+    /// `EPERM` without delivering `SIGXFSZ`.
+    /// `offset == None` denotes an append write; `offset == Some(off)` denotes a
+    /// positioned or current-offset write of `len` bytes.
+    fn check_write_seals(&self, _offset: Option<u64>, _len: usize) -> Result<(), FsError> {
+        Ok(())
+    }
+
+    /// Atomic `O_APPEND` write enforcing `RLIMIT_FSIZE` (`max_file_size`)
+    /// against the live inode EOF under the inode's write serialization lock.
+    ///
+    /// Returns:
+    /// - `Ok(Some((written, end_offset)))` when the append completed;
+    /// - `Ok(None)` when `max_file_size` rejected the write under the inode
+    ///   write lock (callers deliver `SIGXFSZ` and return `EFBIG`);
+    /// - `Err(e)` for ordinary filesystem errors (including any non-RLIMIT
+    ///   backend `FsError::FileTooBig`, which must NOT deliver `SIGXFSZ`).
+    ///
+    /// Default implementation fails closed with `FsError::NotSupported` for
+    /// finite limits so backends without an atomic EOF lock cannot silently
+    /// inherit a racy `stat()` + `append_write()` sequence.
+    fn append_write_limited(
+        &self,
+        data: &[u8],
+        max_file_size: u64,
+        direct_align: Option<usize>,
+        sync: bool,
+    ) -> Result<Option<(usize, u64)>, FsError> {
+        if max_file_size != u64::MAX && !data.is_empty() {
+            return Err(FsError::NotSupported);
+        }
+        let pair = if direct_align.is_some() {
+            self.append_write_direct(data, false)?
+        } else if sync {
+            self.append_write(data)?
+        } else {
+            self.append_write_buffered(data)?
+        };
+        Ok(Some(pair))
+    }
+
     /// Whether this inode supports speculative page-cache readahead via
     /// [`Self::readahead_pages`]. Non-supporting backends opt out so adaptive
     /// reads never enqueue no-op work onto the shared readahead workqueue.
@@ -1589,9 +1667,145 @@ impl PinnedLeafName {
         })
     }
 
+    pub(crate) fn from_name(leaf: &str) -> Option<Self> {
+        if leaf.is_empty()
+            || leaf == "."
+            || leaf == ".."
+            || leaf.len() > 255
+            || leaf.contains('/')
+            || leaf.contains('\0')
+        {
+            return None;
+        }
+        let mut bytes = [0u8; 255];
+        bytes[..leaf.len()].copy_from_slice(leaf.as_bytes());
+        Some(Self {
+            bytes,
+            len: leaf.len() as u8,
+        })
+    }
+
     #[inline]
     pub(crate) fn as_str(&self) -> Option<&str> {
         core::str::from_utf8(&self.bytes[..self.len as usize]).ok()
+    }
+
+    #[inline]
+    pub(crate) fn matches_name(&self, other: &str, case_insensitive: bool) -> bool {
+        let Some(s) = self.as_str() else {
+            return false;
+        };
+        if case_insensitive {
+            s.eq_ignore_ascii_case(other)
+        } else {
+            s == other
+        }
+    }
+}
+
+/// Lightweight live `(parent_dir, leaf_name)` breadcrumb for an open
+/// non-directory file description, enabling O(1) validation on
+/// `/proc/<pid>/fd/<N>` and `/dev/fd/<N>` `readlink` with live rename updates
+/// and deterministic unregistration on close.
+pub(crate) struct OpenFdBreadcrumb {
+    location: spin::RwLock<(Arc<dyn Inode>, PinnedLeafName)>,
+    fs_id: u64,
+    ino: u64,
+    reg_id: u64,
+    registry: alloc::sync::Weak<crate::manager::VfsSharedRegistry>,
+    _charge: HeapCharge,
+}
+
+impl OpenFdBreadcrumb {
+    pub(crate) fn try_new_registered(
+        shared: &Arc<crate::manager::VfsSharedRegistry>,
+        fs_id: u64,
+        ino: u64,
+        parent_dir: Arc<dyn Inode>,
+        leaf: PinnedLeafName,
+    ) -> Result<Arc<Self>, FsError> {
+        let bytes = mm::arc_charge_bytes::<Self>().map_err(|_| FsError::NoMem)?;
+        let charge = try_reserve_heap(HeapClass::Vfs, bytes)
+            .map_err(|_| FsError::NoMem)?
+            .commit()
+            .map_err(|_| FsError::NoMem)?;
+        let reg_id = shared
+            .next_open_fd_reg_id
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                cur.checked_add(1)
+            })
+            .map_err(|_| FsError::NoMem)?;
+        let bc = Arc::try_new(Self {
+            location: spin::RwLock::new((parent_dir, leaf)),
+            fs_id,
+            ino,
+            reg_id,
+            registry: Arc::downgrade(shared),
+            _charge: charge,
+        })
+        .map_err(|_| FsError::NoMem)?;
+        {
+            let mut map = shared.open_fd_locations.write();
+            if shared.open_fd_locations_dirty.swap(false, Ordering::AcqRel) {
+                map.retain(|_, w| w.strong_count() > 0);
+            }
+            if map
+                .try_insert((fs_id, ino, reg_id), Arc::downgrade(&bc))
+                .is_err()
+            {
+                drop(map);
+                drop(bc);
+                return Err(FsError::NoMem);
+            }
+        }
+        Ok(bc)
+    }
+
+    #[inline]
+    pub(crate) fn snapshot(&self) -> (Arc<dyn Inode>, PinnedLeafName) {
+        let guard = self.location.read();
+        (Arc::clone(&guard.0), guard.1)
+    }
+
+    /// Update `(parent_dir, leaf)` when the tracked entry is renamed from
+    /// `(old_parent_ino, old_name)` to `(new_parent, new_leaf)`. Returns any
+    /// displaced parent inode so callers drop it outside all locks.
+    pub(crate) fn apply_rename(
+        &self,
+        old_parent_ino: u64,
+        old_name: &str,
+        new_parent: &Arc<dyn Inode>,
+        new_leaf: PinnedLeafName,
+        case_insensitive: bool,
+    ) -> Option<Arc<dyn Inode>> {
+        let mut guard = self.location.write();
+        if guard.0.ino() == old_parent_ino && guard.1.matches_name(old_name, case_insensitive) {
+            let old = core::mem::replace(&mut guard.0, Arc::clone(new_parent));
+            guard.1 = new_leaf;
+            Some(old)
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for OpenFdBreadcrumb {
+    fn drop(&mut self) {
+        if let Some(shared) = self.registry.upgrade() {
+            if let Some(mut map) = shared.open_fd_locations.try_write() {
+                let _ = map.remove(&(self.fs_id, self.ino, self.reg_id));
+                if shared.open_fd_locations_dirty.swap(false, Ordering::AcqRel) {
+                    map.retain(|_, w| w.strong_count() > 0);
+                }
+                if map.is_empty() {
+                    *map = mm::AdmittedMap::new(HeapClass::Vfs);
+                }
+            } else {
+                shared
+                    .open_fd_locations_dirty
+                    .store(true, Ordering::Release);
+            }
+        }
     }
 }
 
@@ -1714,6 +1928,9 @@ struct SharedFileOffsetInner {
     /// Active writable-open inode pin (`i_writecount > 0`) preventing concurrent
     /// demand-paged `execve` from aliasing a writable open file description.
     inode_write_guard: ManuallyDrop<Option<InodeWriteGuard>>,
+    /// Live `(parent_dir, leaf_name)` breadcrumb for non-directory open files
+    /// so `/proc/<pid>/fd/<N>` and `/dev/fd/<N>` validate in O(1) without BFS.
+    open_fd_breadcrumb: ManuallyDrop<Option<Arc<OpenFdBreadcrumb>>>,
     /// Lazily allocated cold fields for special endpoints, parent dir, or pending context.
     extra: ManuallyDrop<Option<OwnedSharedFileExtra>>,
     /// Initialized before publication and moved out only by the last weak
@@ -1988,6 +2205,7 @@ impl SharedFileOffset {
                 inner.flock_owner_id.store(0, Ordering::Relaxed);
                 core::ptr::write(&mut inner.owner, ManuallyDrop::new(None));
                 core::ptr::write(&mut inner.inode_write_guard, ManuallyDrop::new(None));
+                core::ptr::write(&mut inner.open_fd_breadcrumb, ManuallyDrop::new(None));
                 core::ptr::write(&mut inner.extra, ManuallyDrop::new(None));
             }
             return Ok(Self { ptr });
@@ -2011,6 +2229,7 @@ impl SharedFileOffset {
             flock_owner_id: AtomicU64::new(0),
             owner: ManuallyDrop::new(None),
             inode_write_guard: ManuallyDrop::new(None),
+            open_fd_breadcrumb: ManuallyDrop::new(None),
             extra: ManuallyDrop::new(None),
             charge: MaybeUninit::uninit(),
         })
@@ -2020,6 +2239,7 @@ impl SharedFileOffset {
             Err(_) => {
                 unsafe {
                     ManuallyDrop::drop(&mut inner.extra);
+                    ManuallyDrop::drop(&mut inner.open_fd_breadcrumb);
                     ManuallyDrop::drop(&mut inner.inode_write_guard);
                     ManuallyDrop::drop(&mut inner.owner);
                     ManuallyDrop::drop(&mut inner.value);
@@ -2047,6 +2267,7 @@ impl SharedFileOffset {
         extra: Option<OwnedSharedFileExtra>,
         pre_reserved_writer: Option<crate::path::MountWriterGuard>,
         inode_write_guard: Option<InodeWriteGuard>,
+        open_fd_breadcrumb: Option<Arc<OpenFdBreadcrumb>>,
         track_writable_mount: bool,
     ) {
         // SAFETY: `self` is uniquely owned before publication (`strong == 1`).
@@ -2071,6 +2292,7 @@ impl SharedFileOffset {
             }
             *inner.owner = Some(owner);
             *inner.inode_write_guard = inode_write_guard;
+            *inner.open_fd_breadcrumb = open_fd_breadcrumb;
             let has_ctx = extra
                 .as_ref()
                 .is_some_and(|e| e.as_ref().pending_context.lock().is_some());
@@ -2172,6 +2394,11 @@ impl SharedFileOffset {
                 .endpoint_peer
                 .as_ref()
                 .is_some_and(|p| p.has_special_endpoint())
+    }
+
+    #[inline]
+    pub(crate) fn open_fd_breadcrumb(&self) -> Option<&Arc<OpenFdBreadcrumb>> {
+        unsafe { self.ptr.as_ref().open_fd_breadcrumb.as_ref() }
     }
 
     #[inline]
@@ -2409,6 +2636,71 @@ pub(crate) struct SharedFilePosGuard<'a> {
     offset: &'a SharedFileOffset,
 }
 
+/// Sleepable per-inode mutual exclusion lock (4 bytes, allocation-free) used
+/// by blocking filesystems (`FuseInode`, `VirtioFsNodeState`) to serialize
+/// concurrent `O_APPEND` `stat() + rlimit_clamp + write_at()` sequences
+/// atomically without holding a spinlock across blocking daemon RPCs.
+pub(crate) struct SleepableInodeLock(AtomicU32);
+
+pub(crate) struct SleepableInodeLockGuard<'a> {
+    lock: &'a SleepableInodeLock,
+}
+
+impl SleepableInodeLock {
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self(AtomicU32::new(0))
+    }
+
+    #[inline]
+    fn wait_key(&self) -> kernel_core::wait_key::WaitKey {
+        kernel_core::wait_key::WaitKey::FilePos(&self.0 as *const AtomicU32 as u64)
+    }
+
+    #[inline]
+    pub(crate) fn lock(&self) -> SleepableInodeLockGuard<'_> {
+        if self
+            .0
+            .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            return SleepableInodeLockGuard { lock: self };
+        }
+        self.lock_slow()
+    }
+
+    #[cold]
+    fn lock_slow(&self) -> SleepableInodeLockGuard<'_> {
+        let wkey = self.wait_key();
+        let wait_guard = kernel_core::wait_key::PollWaitGuard::try_acquire(&[wkey]);
+        loop {
+            if let Some(ref guard) = wait_guard {
+                guard.prepare_scan();
+            }
+            if self.0.swap(2, Ordering::Acquire) == 0 {
+                return SleepableInodeLockGuard { lock: self };
+            }
+            if let Some(ref guard) = wait_guard {
+                guard.wait_or_yield();
+            } else {
+                #[cfg(target_os = "none")]
+                kernel_core::scheduler_hook::drain_and_force_reschedule();
+                #[cfg(not(target_os = "none"))]
+                core::hint::spin_loop();
+            }
+        }
+    }
+}
+
+impl Drop for SleepableInodeLockGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if self.lock.0.swap(0, Ordering::Release) == 2 {
+            kernel_core::wait_key::notify_wait_key(self.lock.wait_key());
+        }
+    }
+}
+
 impl Drop for SharedFilePosGuard<'_> {
     #[inline]
     fn drop(&mut self) {
@@ -2593,6 +2885,9 @@ impl Drop for SharedFileOffset {
             if (*raw).extra.is_some() {
                 ManuallyDrop::drop(&mut *core::ptr::addr_of_mut!((*raw).extra));
             }
+            if (*raw).open_fd_breadcrumb.is_some() {
+                ManuallyDrop::drop(&mut *core::ptr::addr_of_mut!((*raw).open_fd_breadcrumb));
+            }
             if (*raw).inode_write_guard.is_some() {
                 ManuallyDrop::drop(&mut *core::ptr::addr_of_mut!((*raw).inode_write_guard));
             }
@@ -2716,6 +3011,7 @@ pub struct PreparedFileHandle {
     extra: Option<OwnedSharedFileExtra>,
     writer_guard: Option<crate::path::MountWriterGuard>,
     inode_write_guard: Option<InodeWriteGuard>,
+    open_fd_breadcrumb: Option<Arc<OpenFdBreadcrumb>>,
     devpts_binding: DevPtsOpenBinding,
     landlock_allow_truncate: bool,
 }
@@ -2753,6 +3049,7 @@ impl PreparedFileHandle {
             extra: None,
             writer_guard: None,
             inode_write_guard: None,
+            open_fd_breadcrumb: None,
             devpts_binding: DevPtsOpenBinding::Unbound,
             landlock_allow_truncate: true,
         })
@@ -2772,51 +3069,97 @@ impl PreparedFileHandle {
     /// Pre-allocate the cold `SharedFileExtra` storage before an open mutates
     /// externally visible filesystem or device state (such as `O_CREAT` inode
     /// creation, PTY slave open, FIFO open, or FUSE daemon open).
-    pub(crate) fn try_reserve_extra(mut self) -> Result<Self, FsError> {
+    pub(crate) fn try_reserve_extra_in_place(&mut self) -> Result<(), FsError> {
         let _ = self.ensure_extra()?;
+        Ok(())
+    }
+
+    pub(crate) fn try_reserve_extra(mut self) -> Result<Self, FsError> {
+        self.try_reserve_extra_in_place()?;
         Ok(self)
     }
 
-    pub(crate) fn with_landlock_allow_truncate(mut self, allow: bool) -> Self {
+    pub(crate) fn set_landlock_allow_truncate(&mut self, allow: bool) {
         self.landlock_allow_truncate = allow;
+    }
+
+    pub(crate) fn with_landlock_allow_truncate(mut self, allow: bool) -> Self {
+        self.set_landlock_allow_truncate(allow);
         self
+    }
+
+    pub(crate) fn try_set_parent_dir(
+        &mut self,
+        parent_dir: Option<Arc<dyn Inode>>,
+    ) -> Result<(), FsError> {
+        if let Some(dir) = parent_dir {
+            self.ensure_extra()?.parent_dir = Some(dir);
+        }
+        Ok(())
     }
 
     pub(crate) fn try_with_parent_dir(
         mut self,
         parent_dir: Option<Arc<dyn Inode>>,
     ) -> Result<Self, FsError> {
-        if let Some(dir) = parent_dir {
-            self.ensure_extra()?.parent_dir = Some(dir);
-        }
+        self.try_set_parent_dir(parent_dir)?;
         Ok(self)
+    }
+
+    pub(crate) fn try_set_parent_leaf(
+        &mut self,
+        leaf: Option<&PinnedLeafName>,
+    ) -> Result<(), FsError> {
+        if let Some(&leaf) = leaf {
+            self.ensure_extra()?.parent_leaf = Some(leaf);
+        }
+        Ok(())
     }
 
     pub(crate) fn try_with_parent_leaf(
         mut self,
         leaf: Option<PinnedLeafName>,
     ) -> Result<Self, FsError> {
-        if let Some(leaf) = leaf {
-            self.ensure_extra()?.parent_leaf = Some(leaf);
-        }
+        self.try_set_parent_leaf(leaf.as_ref())?;
         Ok(self)
+    }
+
+    pub(crate) fn try_set_entry_track(
+        &mut self,
+        track: Option<crate::devpts::ExternalPtmxLeafTrack>,
+    ) -> Result<(), FsError> {
+        if let Some(track) = track {
+            self.ensure_extra()?.entry_track = Some(track);
+        }
+        Ok(())
     }
 
     pub(crate) fn try_with_entry_track(
         mut self,
         track: Option<crate::devpts::ExternalPtmxLeafTrack>,
     ) -> Result<Self, FsError> {
-        if let Some(track) = track {
-            self.ensure_extra()?.entry_track = Some(track);
-        }
+        self.try_set_entry_track(track)?;
         Ok(self)
+    }
+
+    pub(crate) fn set_open_fd_breadcrumb(&mut self, bc: Option<Arc<OpenFdBreadcrumb>>) {
+        self.open_fd_breadcrumb = bc;
+    }
+
+    pub(crate) fn with_open_fd_breadcrumb(mut self, bc: Option<Arc<OpenFdBreadcrumb>>) -> Self {
+        self.open_fd_breadcrumb = bc;
+        self
+    }
+
+    pub(crate) fn set_writer_guard(&mut self, writer_guard: Option<crate::path::MountWriterGuard>) {
+        self.writer_guard = writer_guard;
     }
 
     pub(crate) fn with_writer_guard(
         mut self,
         writer_guard: Option<crate::path::MountWriterGuard>,
     ) -> Self {
-        self.writer_guard = writer_guard;
+        self.set_writer_guard(writer_guard);
         self
     }
 
@@ -2828,8 +3171,12 @@ impl PreparedFileHandle {
         self
     }
 
-    pub(crate) fn with_devpts_binding(mut self, binding: DevPtsOpenBinding) -> Self {
+    pub(crate) fn set_devpts_binding(&mut self, binding: DevPtsOpenBinding) {
         self.devpts_binding = binding;
+    }
+
+    pub(crate) fn with_devpts_binding(mut self, binding: DevPtsOpenBinding) -> Self {
+        self.set_devpts_binding(binding);
         self
     }
 
@@ -2849,14 +3196,23 @@ impl PreparedFileHandle {
         self
     }
 
+    pub(crate) fn try_bind_path_in_place(
+        &mut self,
+        path: &crate::path::ResolvedPath,
+        context: crate::context::OperationContext,
+    ) -> Result<(), FsError> {
+        let boxed = alloc::boxed::Box::try_new(context).map_err(|_| FsError::NoMem)?;
+        *self.ensure_extra()?.pending_context.get_mut() = Some(boxed);
+        self.owner = Some(FileLifetime::Mount(path.mount.clone()));
+        Ok(())
+    }
+
     pub(crate) fn try_bind_path(
         mut self,
         path: &crate::path::ResolvedPath,
         context: crate::context::OperationContext,
     ) -> Result<Self, FsError> {
-        let boxed = alloc::boxed::Box::try_new(context).map_err(|_| FsError::NoMem)?;
-        *self.ensure_extra()?.pending_context.get_mut() = Some(boxed);
-        self.owner = Some(FileLifetime::Mount(path.mount.clone()));
+        self.try_bind_path_in_place(path, context)?;
         Ok(self)
     }
 
@@ -2879,11 +3235,15 @@ impl PreparedFileHandle {
         self
     }
 
-    pub(crate) fn bind_mount_only_owned(mut self, mount: Arc<crate::path::Mount>) -> Self {
+    pub(crate) fn bind_mount_only_owned_in_place(&mut self, mount: Arc<crate::path::Mount>) {
         self.owner = Some(FileLifetime::Mount(mount));
         if let Some(extra) = self.extra.as_mut() {
             *extra.as_mut().pending_context.get_mut() = None;
         }
+    }
+
+    pub(crate) fn bind_mount_only_owned(mut self, mount: Arc<crate::path::Mount>) -> Self {
+        self.bind_mount_only_owned_in_place(mount);
         self
     }
 
@@ -3002,6 +3362,7 @@ impl PreparedFileHandle {
             }
         }
         self.owner = Some(owner);
+        self.open_fd_breadcrumb = src.offset.open_fd_breadcrumb().cloned();
         if let Some(parent) = src.offset.parent_dir().cloned() {
             let extra = self.ensure_extra()?;
             extra.parent_dir = Some(parent);
@@ -3159,6 +3520,7 @@ impl PreparedFileHandle {
             && owner.filesystem().is_volatile_noop_fsync()
             && inode.is_fsync_eligible();
         let leaf_safe = inode.stat_is_leaf_safe();
+        let enforces_rlimit_fsize = owner.filesystem().enforces_rlimit_fsize();
         // Special files (e.g. /dev/null on a read-only devfs) neither fail
         // writes with EROFS nor hold mount writer reservations against RO remount.
         let track_writable_mount = flags.is_writable() && !flags.is_path() && !is_special;
@@ -3167,6 +3529,7 @@ impl PreparedFileHandle {
             self.extra,
             self.writer_guard,
             self.inode_write_guard,
+            self.open_fd_breadcrumb,
             track_writable_mount,
         );
         let mut cached_bits = 0u8;
@@ -3185,6 +3548,9 @@ impl PreparedFileHandle {
         if !self.landlock_allow_truncate {
             cached_bits |= FILE_HANDLE_BIT_LANDLOCK_NO_TRUNCATE;
         }
+        if enforces_rlimit_fsize {
+            cached_bits |= FILE_HANDLE_BIT_ENFORCES_RLIMIT_FSIZE;
+        }
         self.descriptor.finalize(FileHandle {
             inode,
             offset: self.offset,
@@ -3201,6 +3567,39 @@ const FILE_HANDLE_BIT_FSYNC_NOOP_RAMFS: u8 = 1 << 1;
 const FILE_HANDLE_BIT_IS_SPECIAL: u8 = 1 << 2;
 const FILE_HANDLE_BIT_LEAF_SAFE: u8 = 1 << 3;
 const FILE_HANDLE_BIT_LANDLOCK_NO_TRUNCATE: u8 = 1 << 4;
+const FILE_HANDLE_BIT_ENFORCES_RLIMIT_FSIZE: u8 = 1 << 5;
+
+/// Compute the maximum write length allowed at `offset` under `RLIMIT_FSIZE`
+/// `limit` (aligning down to `direct_align` for `O_DIRECT`). Returns `None`
+/// when no bytes may be written (`EFBIG`).
+#[inline]
+pub(crate) fn rlimit_fsize_clamp_len(
+    limit: u64,
+    offset: u64,
+    len: usize,
+    direct_align: Option<usize>,
+) -> Option<usize> {
+    if len == 0 || limit == u64::MAX {
+        return Some(len);
+    }
+    if offset >= limit {
+        return None;
+    }
+    let avail = limit - offset;
+    if avail >= len as u64 {
+        return Some(len);
+    }
+    let mut allowed = avail as usize;
+    if let Some(align) = direct_align {
+        if align > 1 {
+            allowed -= allowed % align;
+            if allowed == 0 {
+                return None;
+            }
+        }
+    }
+    Some(allowed)
+}
 
 #[non_exhaustive]
 pub struct FileHandle {
@@ -3560,6 +3959,11 @@ impl FileHandle {
     }
 
     #[inline(always)]
+    pub(crate) fn open_fd_location(&self) -> Option<(Arc<dyn Inode>, PinnedLeafName)> {
+        self.offset.open_fd_breadcrumb().map(|bc| bc.snapshot())
+    }
+
+    #[inline(always)]
     pub(crate) fn pinned_parent(&self) -> Option<&Arc<dyn Inode>> {
         self.offset.parent_dir()
     }
@@ -3587,6 +3991,11 @@ impl FileHandle {
     #[inline(always)]
     fn is_leaf_safe_cached(&self) -> bool {
         (self.cached_bits & FILE_HANDLE_BIT_LEAF_SAFE) != 0
+    }
+
+    #[inline(always)]
+    pub(crate) fn enforces_rlimit_fsize(&self) -> bool {
+        (self.cached_bits & FILE_HANDLE_BIT_ENFORCES_RLIMIT_FSIZE) != 0
     }
 
     #[inline(always)]
@@ -4655,6 +5064,7 @@ struct FileDirectRw {
     seekable: bool,
     is_dir: bool,
     is_special: bool,
+    enforces_rlimit_fsize: bool,
 }
 
 const READAHEAD_QUEUE_CAP: usize = 32;
@@ -4856,6 +5266,33 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         self.inode.is_console_device()
     }
 
+    #[inline]
+    fn is_regular_file(&self) -> bool {
+        self.seekable && !self.is_dir && !self.is_special && !self.inode.is_console_device()
+    }
+
+    #[inline]
+    fn enforces_rlimit_fsize(&self) -> bool {
+        self.is_regular_file() && self.enforces_rlimit_fsize
+    }
+
+    fn current_write_offset(&self, rwf_flags: u32) -> Option<u64> {
+        const RWF_APPEND: u32 = 0x0000_0010;
+        const RWF_NOAPPEND: u32 = 0x0000_0020;
+        if !self.is_regular_file() {
+            return None;
+        }
+        let status = self.offset.status().load(Ordering::Relaxed);
+        let cur_flags = OpenFlags::new((self.flags.0 & !FILE_STATUS_MUTABLE) | status);
+        let append = (cur_flags.is_append() || (rwf_flags & RWF_APPEND != 0))
+            && (rwf_flags & RWF_NOAPPEND == 0);
+        if append {
+            self.inode.stat().ok().map(|st| st.size)
+        } else {
+            Some(*self.offset.lock())
+        }
+    }
+
     fn direct_io_align(&self) -> Option<usize> {
         let status = self.offset.status().load(Ordering::Relaxed);
         let cur_flags = OpenFlags::new((self.flags.0 & !FILE_STATUS_MUTABLE) | status);
@@ -4870,6 +5307,65 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         let status = self.offset.status().load(Ordering::Relaxed);
         let cur_flags = OpenFlags::new((self.flags.0 & !FILE_STATUS_MUTABLE) | status);
         cur_flags.is_append()
+    }
+
+    fn preflight_write(
+        &self,
+        offset: Option<u64>,
+        len: usize,
+        rwf_flags: u32,
+    ) -> Result<(), SyscallError> {
+        const RWF_APPEND: u32 = 0x0000_0010;
+        const RWF_NOAPPEND: u32 = 0x0000_0020;
+
+        if self.inode.is_dir() {
+            return Err(SyscallError::EISDIR);
+        }
+        let status = self.offset.status().load(Ordering::Relaxed);
+        let cur_flags = OpenFlags::new((self.flags.0 & !FILE_STATUS_MUTABLE) | status);
+        if !cur_flags.is_writable() {
+            return Err(SyscallError::EBADF);
+        }
+        if !self.is_special {
+            if let FileLifetime::Mount(ref m) = *self.offset.owner() {
+                if m.is_readonly() {
+                    return Err(SyscallError::EROFS);
+                }
+            }
+        }
+        if offset.is_some() && !self.seekable {
+            return Err(SyscallError::ESPIPE);
+        }
+        if inode_is_write_blocked(self.inode.as_ref()) {
+            return Err(SyscallError::EBUSY);
+        }
+        let append = (cur_flags.is_append() || (rwf_flags & RWF_APPEND != 0))
+            && (rwf_flags & RWF_NOAPPEND == 0);
+        let seal_off = if append {
+            None
+        } else {
+            Some(offset.unwrap_or_else(|| *self.offset.lock()))
+        };
+        self.inode
+            .check_write_seals(seal_off, len)
+            .map_err(SyscallError::from)?;
+        if cur_flags.is_direct() {
+            if let Some(align) = self.inode.direct_io_align() {
+                if append && self.seekable {
+                    if let Ok(st) = self.inode.stat() {
+                        if !st.size.is_multiple_of(align as u64) {
+                            return Err(SyscallError::EINVAL);
+                        }
+                    }
+                } else {
+                    let eff = offset.unwrap_or_else(|| *self.offset.lock());
+                    if !eff.is_multiple_of(align as u64) {
+                        return Err(SyscallError::EINVAL);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn read_with_commit(
@@ -5386,6 +5882,323 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         Ok(count)
     }
 
+    fn read_chunked_with_commit(
+        &self,
+        scratch: &mut [u8],
+        total_count: usize,
+        copyout: &mut dyn FnMut(usize, &[u8]) -> Result<(), SyscallError>,
+    ) -> Result<usize, SyscallError> {
+        if !self.seekable && self.inode.is_dir() {
+            return Err(SyscallError::EISDIR);
+        }
+        let status = self.offset.status().load(Ordering::Relaxed);
+        let cur_flags = OpenFlags::new((self.flags.0 & !FILE_STATUS_MUTABLE) | status);
+        if !cur_flags.is_readable() {
+            return Err(SyscallError::EBADF);
+        }
+        if total_count == 0 || scratch.is_empty() {
+            return Ok(0);
+        }
+        let read_inode = self
+            .inode
+            .pin_data_backing()
+            .unwrap_or_else(|| Arc::clone(&self.inode));
+        let direct_align = if cur_flags.is_direct() {
+            read_inode.direct_io_align()
+        } else {
+            None
+        };
+        let chunk_cap = if let Some(align) = direct_align {
+            if !total_count.is_multiple_of(align) {
+                return Err(SyscallError::EINVAL);
+            }
+            let cap = if align > 1 {
+                scratch.len() - (scratch.len() % align)
+            } else {
+                scratch.len()
+            };
+            if cap == 0 {
+                return Err(SyscallError::EINVAL);
+            }
+            cap
+        } else {
+            scratch.len()
+        };
+        let throttled =
+            inode_is_block_io_throttled(&read_inode, kernel_core::cgroup::IoDirection::Read);
+        let mut snap_off = *self.offset.lock();
+        if let Some(align) = direct_align {
+            if !snap_off.is_multiple_of(align as u64) {
+                return Err(SyscallError::EINVAL);
+            }
+        }
+        let max_progress_retries = total_count
+            .div_ceil(4096)
+            .saturating_add(1)
+            .max(2048)
+            .saturating_add(64) as u32;
+        let mut no_progress_retries = 0u32;
+        let mut total_prefault_retries = 0u32;
+        let mut backing_attempt = 0u32;
+
+        let (initial_start, total_read) = loop {
+            let charge_len = if throttled {
+                estimate_read_charge_bytes(
+                    &read_inode,
+                    snap_off,
+                    total_count,
+                    direct_align,
+                    self.is_special,
+                )
+            } else {
+                total_count
+            };
+            let io_lease = if charge_len > 0 {
+                cgroup_io_begin_inner(
+                    &read_inode,
+                    charge_len,
+                    kernel_core::cgroup::IoDirection::Read,
+                    true,
+                    backing_attempt == 0,
+                )
+                .map_err(SyscallError::from)?
+            } else {
+                None
+            };
+            // Hold a single sleepable per-OFD `_pos_guard` across all chunks so
+            // concurrent `read`/`write`/`lseek` on the same open file description
+            // observe POSIX-atomic offset advancement across > 64 KiB reads.
+            let no_sleep_guard = if self.seekable {
+                Some(kernel_core::cgroup::NonBlockingIoThrottleGuard::try_enter()?)
+            } else {
+                None
+            };
+            let _pos_guard = if self.seekable {
+                Some(self.offset.lock_pos())
+            } else {
+                None
+            };
+            let initial_start = *self.offset.lock();
+            if let Some(align) = direct_align {
+                if !initial_start.is_multiple_of(align as u64) {
+                    return Err(SyscallError::EINVAL);
+                }
+            }
+            if throttled && charge_len == 0 {
+                let live_est = estimate_read_charge_bytes(
+                    &read_inode,
+                    initial_start,
+                    total_count,
+                    direct_align,
+                    self.is_special,
+                );
+                if live_est == 0 {
+                    drop(_pos_guard);
+                    drop(no_sleep_guard);
+                    return Ok(0);
+                }
+                drop(_pos_guard);
+                drop(no_sleep_guard);
+                snap_off = initial_start;
+                continue;
+            }
+
+            let target_len = charge_len.min(total_count);
+            let mut cur_off = initial_start;
+            let mut total_read = 0usize;
+            let mut total_backing = 0usize;
+            let mut retry_prefault: Option<kernel_core::cgroup::DeferredNestedIoThrottle> = None;
+            let mut fatal_err: Option<SyscallError> = None;
+
+            while total_read < target_len {
+                let mut chunk = (target_len - total_read).min(chunk_cap);
+                if let Some(align) = direct_align {
+                    if align > 1 {
+                        chunk -= chunk % align;
+                        if chunk == 0 {
+                            break;
+                        }
+                    }
+                }
+                let slice = &mut scratch[..chunk];
+                let mut commit_error = None;
+                let mut committed_len = None;
+                let mut backing_read_len = 0usize;
+                let mut committed_next_offset = None;
+                let staging_capacity = slice.len();
+                let count_result = {
+                    let mut commit = |bytes: &[u8]| {
+                        if committed_len.is_some() {
+                            return Err(FsError::Io);
+                        }
+                        if bytes.len() > staging_capacity {
+                            commit_error = Some(SyscallError::EIO);
+                            return Err(FsError::Io);
+                        }
+                        backing_read_len = bytes.len();
+                        let advance = match u64::try_from(bytes.len()) {
+                            Ok(advance) => advance,
+                            Err(_) => {
+                                commit_error = Some(SyscallError::EOVERFLOW);
+                                return Err(FsError::Io);
+                            }
+                        };
+                        let next_offset = match cur_off.checked_add(advance) {
+                            Some(next) => next,
+                            None => {
+                                commit_error = Some(SyscallError::EOVERFLOW);
+                                return Err(FsError::Io);
+                            }
+                        };
+                        let _suspend_pre_admitted =
+                            kernel_core::cgroup::SuspendPreAdmittedIoGuard::enter();
+                        let copy_res = copyout(total_read, bytes);
+                        drop(_suspend_pre_admitted);
+                        match copy_res {
+                            Ok(()) => {
+                                committed_len = Some(bytes.len());
+                                committed_next_offset = Some(next_offset);
+                                Ok(())
+                            }
+                            Err(error) => {
+                                commit_error = Some(error);
+                                Err(FsError::Io)
+                            }
+                        }
+                    };
+                    if direct_align.is_some() {
+                        match read_inode.read_direct_at(cur_off, slice) {
+                            Ok(n) => {
+                                let n = n.min(slice.len());
+                                if n > 0 {
+                                    commit(&slice[..n]).map(|()| n)
+                                } else {
+                                    Ok(0)
+                                }
+                            }
+                            Err(e) => Err(e),
+                        }
+                    } else {
+                        read_inode.read_at_with_commit(cur_off, slice, &mut commit)
+                    }
+                };
+                total_backing = total_backing.saturating_add(backing_read_len);
+                let deferred_nested = no_sleep_guard.as_ref().and_then(|g| g.take_deferred());
+                if let Some(error) = commit_error {
+                    if total_read == 0 {
+                        if let Some(def) = deferred_nested {
+                            if no_progress_retries < 64
+                                && total_prefault_retries < max_progress_retries
+                            {
+                                retry_prefault = Some(def);
+                            } else {
+                                fatal_err = Some(error);
+                            }
+                        } else {
+                            fatal_err = Some(error);
+                        }
+                    }
+                    break;
+                }
+                let n = match (count_result, committed_len) {
+                    (Ok(0), None) => break,
+                    (Ok(_), Some(committed)) | (Err(_), Some(committed)) => {
+                        committed.min(slice.len())
+                    }
+                    (Ok(_), None) => {
+                        if total_read == 0 {
+                            fatal_err = Some(SyscallError::from(FsError::Io));
+                        }
+                        break;
+                    }
+                    (Err(error), None) => {
+                        if total_read == 0 {
+                            fatal_err = Some(SyscallError::from(error));
+                        }
+                        break;
+                    }
+                };
+                total_read = total_read.saturating_add(n);
+                if let Some(next_offset) = committed_next_offset {
+                    cur_off = next_offset;
+                    if self.seekable {
+                        *self.offset.lock() = next_offset;
+                    }
+                }
+                if n < slice.len() {
+                    break;
+                }
+                if total_read < target_len {
+                    if kernel_core::current_pid()
+                        .and_then(kernel_core::signal::pending_fatal_signal)
+                        .is_some()
+                    {
+                        break;
+                    }
+                    // Yield strictly without running deferred VFS/softirq
+                    // drains while `_pos_guard`, `no_sleep_guard`, and
+                    // `io_lease` remain held across chunks.
+                    if kernel_core::scheduler_hook::is_need_resched_pending() {
+                        kernel_core::scheduler_hook::force_reschedule();
+                    }
+                }
+            }
+
+            drop(_pos_guard);
+            drop(no_sleep_guard);
+            if let Some(def) = retry_prefault {
+                if total_backing > 0 {
+                    cgroup_io_finish(io_lease, total_backing);
+                }
+                total_prefault_retries += 1;
+                backing_attempt = backing_attempt.saturating_add(1);
+                let faulted = if let Some((va, len, is_write)) = def.user_range {
+                    kernel_core::usercopy::prefault_user_range_blocking_for_target(
+                        def.target, va, len, is_write,
+                    )?
+                } else {
+                    0
+                };
+                if faulted > 0 {
+                    no_progress_retries = 0;
+                } else {
+                    no_progress_retries += 1;
+                    kernel_core::cgroup::sleep_deferred_io_throttle_outside_locks(
+                        def.wait_until_ns,
+                    )
+                    .map_err(|st| match st {
+                        kernel_core::cgroup::IoThrottleStatus::Interrupted => SyscallError::EINTR,
+                        kernel_core::cgroup::IoThrottleStatus::OutOfMemory => SyscallError::ENOMEM,
+                        _ => SyscallError::EAGAIN,
+                    })?;
+                }
+                snap_off = *self.offset.lock();
+                continue;
+            }
+            if let Some(error) = fatal_err {
+                if total_backing > 0 {
+                    cgroup_io_finish(io_lease, total_backing);
+                }
+                return Err(error);
+            }
+            cgroup_io_finish(io_lease, total_backing.max(total_read));
+            break (initial_start, total_read);
+        };
+
+        if total_read > 0 {
+            if direct_align.is_none() && self.seekable && !self.is_special && !self.is_dir {
+                trigger_adaptive_readahead(&self.inode, &self.offset, initial_start, total_read);
+            }
+            emit_file_io_notify(
+                &self.inode,
+                &self.offset,
+                self.flags,
+                kernel_core::fs_notify::IN_ACCESS,
+            );
+        }
+        Ok(total_read)
+    }
+
     fn write(&self, buf: &[u8]) -> Result<usize, SyscallError> {
         let written = self.write_flags(buf, 0)?;
         if written > 0 {
@@ -5395,6 +6208,21 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
     }
 
     fn write_flags(&self, buf: &[u8], rwf_flags: u32) -> Result<usize, SyscallError> {
+        self.write_flags_with_rlimit(
+            buf,
+            rwf_flags,
+            kernel_core::process::current_rlimit_fsize(),
+            kernel_core::process::current_pid(),
+        )
+    }
+
+    fn write_flags_with_rlimit(
+        &self,
+        buf: &[u8],
+        rwf_flags: u32,
+        rlimit_fsize: u64,
+        sigxfsz_pid: Option<kernel_core::process::ProcessId>,
+    ) -> Result<usize, SyscallError> {
         // Linux RWF_* bitmask values (uapi/linux/fs.h)
         const RWF_DSYNC: u32 = 0x0000_0002;
         const RWF_SYNC: u32 = 0x0000_0004;
@@ -5427,6 +6255,21 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         };
         let append = (cur_flags.is_append() || (rwf_flags & RWF_APPEND != 0))
             && (rwf_flags & RWF_NOAPPEND == 0);
+        let rlim_fsize = if self.enforces_rlimit_fsize() && !buf.is_empty() {
+            rlimit_fsize
+        } else {
+            kernel_core::process::RLIM_INFINITY
+        };
+        if rlim_fsize != kernel_core::process::RLIM_INFINITY {
+            let seal_off = if append {
+                None
+            } else {
+                Some(*self.offset.lock())
+            };
+            self.inode
+                .check_write_seals(seal_off, buf.len())
+                .map_err(SyscallError::from)?;
+        }
         if let Some(align) = direct_align {
             if !buf.is_empty() {
                 if !buf.len().is_multiple_of(align) {
@@ -5446,9 +6289,31 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
                 }
             }
         }
+        if rlim_fsize != kernel_core::process::RLIM_INFINITY {
+            if append && self.seekable {
+                let eof = self.inode.stat().map_err(SyscallError::from)?.size;
+                if rlimit_fsize_clamp_len(rlim_fsize, eof, buf.len(), direct_align).is_none() {
+                    if let Some(pid) = sigxfsz_pid {
+                        kernel_core::process::deliver_sigxfsz_to_pid(pid);
+                    }
+                    return Err(SyscallError::EFBIG);
+                }
+            } else if rlim_fsize == 0 {
+                if let Some(pid) = sigxfsz_pid {
+                    kernel_core::process::deliver_sigxfsz_to_pid(pid);
+                }
+                return Err(SyscallError::EFBIG);
+            }
+        }
+        let charge_len = if rlim_fsize != kernel_core::process::RLIM_INFINITY {
+            buf.len()
+                .min(usize::try_from(rlim_fsize).unwrap_or(usize::MAX))
+        } else {
+            buf.len()
+        };
         let io_lease = cgroup_io_begin(
             &self.inode,
-            buf.len(),
+            charge_len,
             kernel_core::cgroup::IoDirection::Write,
             true,
         )
@@ -5465,14 +6330,33 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
             None
         };
         if append && self.seekable {
-            let (written, final_offset) = if direct_align.is_some() {
-                self.inode.append_write_direct(buf, false)
+            let (written, final_offset) = if rlim_fsize != kernel_core::process::RLIM_INFINITY {
+                match self
+                    .inode
+                    .append_write_limited(buf, rlim_fsize, direct_align, sync)
+                {
+                    Ok(Some(pair)) => pair,
+                    Ok(None) => {
+                        drop(_pos_guard);
+                        drop(io_lease);
+                        if let Some(pid) = sigxfsz_pid {
+                            kernel_core::process::deliver_sigxfsz_to_pid(pid);
+                        }
+                        return Err(SyscallError::EFBIG);
+                    }
+                    Err(e) => return Err(SyscallError::from(e)),
+                }
+            } else if direct_align.is_some() {
+                self.inode
+                    .append_write_direct(buf, false)
+                    .map_err(SyscallError::from)?
             } else if sync {
-                self.inode.append_write(buf)
+                self.inode.append_write(buf).map_err(SyscallError::from)?
             } else {
-                self.inode.append_write_buffered(buf)
-            }
-            .map_err(SyscallError::from)?;
+                self.inode
+                    .append_write_buffered(buf)
+                    .map_err(SyscallError::from)?
+            };
             if self.seekable {
                 *self.offset.lock() = final_offset;
             }
@@ -5491,10 +6375,35 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
             return Ok(written);
         }
         let write_pos = *self.offset.lock();
-        let written = if let Some(align) = direct_align {
+        if let Some(align) = direct_align {
             if !buf.is_empty() && !write_pos.is_multiple_of(align as u64) {
                 return Err(SyscallError::EINVAL);
             }
+        }
+        let buf = if rlim_fsize != kernel_core::process::RLIM_INFINITY {
+            match kernel_core::process::check_rlimit_fsize_write_aligned(
+                rlim_fsize,
+                write_pos,
+                buf.len(),
+                direct_align,
+                None,
+            ) {
+                Ok(allowed) => &buf[..allowed],
+                Err(e) => {
+                    drop(_pos_guard);
+                    drop(io_lease);
+                    if e == SyscallError::EFBIG {
+                        if let Some(pid) = sigxfsz_pid {
+                            kernel_core::process::deliver_sigxfsz_to_pid(pid);
+                        }
+                    }
+                    return Err(e);
+                }
+            }
+        } else {
+            buf
+        };
+        let written = if direct_align.is_some() {
             self.inode.write_direct_at(write_pos, buf, false)
         } else if !self.seekable && cur_flags.is_nonblock() {
             self.inode.write_at_nonblock(write_pos, buf)
@@ -5614,6 +6523,23 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         data: &[u8],
         rwf_flags: u32,
     ) -> Result<usize, SyscallError> {
+        self.pwrite_flags_with_rlimit(
+            offset,
+            data,
+            rwf_flags,
+            kernel_core::process::current_rlimit_fsize(),
+            kernel_core::process::current_pid(),
+        )
+    }
+
+    fn pwrite_flags_with_rlimit(
+        &self,
+        offset: u64,
+        data: &[u8],
+        rwf_flags: u32,
+        rlimit_fsize: u64,
+        sigxfsz_pid: Option<kernel_core::process::ProcessId>,
+    ) -> Result<usize, SyscallError> {
         // Linux RWF_* bitmask values (uapi/linux/fs.h)
         const RWF_DSYNC: u32 = 0x0000_0002;
         const RWF_SYNC: u32 = 0x0000_0004;
@@ -5647,6 +6573,17 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         // Linux 6.9+ RWF_NOAPPEND overrides O_APPEND for this positioned write.
         let append = (cur_flags.is_append() || (rwf_flags & RWF_APPEND != 0))
             && (rwf_flags & RWF_NOAPPEND == 0);
+        let rlim_fsize = if self.enforces_rlimit_fsize() && !data.is_empty() {
+            rlimit_fsize
+        } else {
+            kernel_core::process::RLIM_INFINITY
+        };
+        if rlim_fsize != kernel_core::process::RLIM_INFINITY {
+            let seal_off = if append { None } else { Some(offset) };
+            self.inode
+                .check_write_seals(seal_off, data.len())
+                .map_err(SyscallError::from)?;
+        }
         if let Some(align) = direct_align {
             if !data.is_empty() {
                 if !data.len().is_multiple_of(align) {
@@ -5663,29 +6600,81 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
                 }
             }
         }
+        let (data, charge_len) = if rlim_fsize != kernel_core::process::RLIM_INFINITY {
+            if append {
+                let eof = self.inode.stat().map_err(SyscallError::from)?.size;
+                if rlimit_fsize_clamp_len(rlim_fsize, eof, data.len(), direct_align).is_none() {
+                    if let Some(pid) = sigxfsz_pid {
+                        kernel_core::process::deliver_sigxfsz_to_pid(pid);
+                    }
+                    return Err(SyscallError::EFBIG);
+                }
+                let cap = data
+                    .len()
+                    .min(usize::try_from(rlim_fsize).unwrap_or(usize::MAX));
+                (data, cap)
+            } else {
+                let allowed = kernel_core::process::check_rlimit_fsize_write_aligned(
+                    rlim_fsize,
+                    offset,
+                    data.len(),
+                    direct_align,
+                    sigxfsz_pid,
+                )?;
+                (&data[..allowed], allowed)
+            }
+        } else {
+            (data, data.len())
+        };
         let io_lease = cgroup_io_begin(
             &self.inode,
-            data.len(),
+            charge_len,
             kernel_core::cgroup::IoDirection::Write,
             true,
         )
         .map_err(SyscallError::from)?;
         let count = if append {
-            if direct_align.is_some() {
-                self.inode.append_write_direct(data, false).map(|(c, _)| c)
+            if rlim_fsize != kernel_core::process::RLIM_INFINITY {
+                match self
+                    .inode
+                    .append_write_limited(data, rlim_fsize, direct_align, sync)
+                {
+                    Ok(Some((c, _))) => c,
+                    Ok(None) => {
+                        drop(io_lease);
+                        if let Some(pid) = sigxfsz_pid {
+                            kernel_core::process::deliver_sigxfsz_to_pid(pid);
+                        }
+                        return Err(SyscallError::EFBIG);
+                    }
+                    Err(e) => return Err(SyscallError::from(e)),
+                }
+            } else if direct_align.is_some() {
+                self.inode
+                    .append_write_direct(data, false)
+                    .map_err(SyscallError::from)?
+                    .0
             } else if sync {
-                self.inode.append_write(data).map(|(c, _)| c)
+                self.inode.append_write(data).map_err(SyscallError::from)?.0
             } else {
-                self.inode.append_write_buffered(data).map(|(c, _)| c)
+                self.inode
+                    .append_write_buffered(data)
+                    .map_err(SyscallError::from)?
+                    .0
             }
         } else if direct_align.is_some() {
-            self.inode.write_direct_at(offset, data, false)
+            self.inode
+                .write_direct_at(offset, data, false)
+                .map_err(SyscallError::from)?
         } else if sync {
-            self.inode.write_at(offset, data)
+            self.inode
+                .write_at(offset, data)
+                .map_err(SyscallError::from)?
         } else {
-            self.inode.write_buffered_at(offset, data)
-        }
-        .map_err(SyscallError::from)?;
+            self.inode
+                .write_buffered_at(offset, data)
+                .map_err(SyscallError::from)?
+        };
         if count > data.len() {
             return Err(SyscallError::EIO);
         }
@@ -5735,6 +6724,7 @@ impl FileOps for FileHandle {
                 seekable: self.seekable,
                 is_dir: self.is_dir_cached(),
                 is_special: self.is_special_cached(),
+                enforces_rlimit_fsize: self.enforces_rlimit_fsize(),
             },
         ))
     }

@@ -1636,6 +1636,7 @@ pub(crate) struct Mount {
     pub(crate) retire_inode_queued: AtomicBool,
     pub(crate) retire_inode_next: spin::Mutex<Option<Arc<Mount>>>,
     pub(crate) retire_inode: spin::Mutex<[Option<Arc<dyn Inode>>; 3]>,
+    _disk_mount_track: crate::topology::DiskFsMountTrack,
     _charge: HeapCharge,
 }
 
@@ -1791,6 +1792,8 @@ impl Mount {
             .map(|path| Edge::try_new(path.mount.clone(), retirement))
             .transpose()?;
         let covered = covered.map(|path| path.inode.clone());
+        let charge = charge_arc::<Self>()?;
+        let disk_mount_track = crate::topology::DiskFsMountTrack::new(fs.is_disk_backed_fs());
         Arc::try_new(Self {
             id,
             fs,
@@ -1817,7 +1820,8 @@ impl Mount {
             retire_inode_queued: AtomicBool::new(false),
             retire_inode_next: spin::Mutex::new(None),
             retire_inode: spin::Mutex::new([None, None, None]),
-            _charge: charge_arc::<Self>()?,
+            _disk_mount_track: disk_mount_track,
+            _charge: charge,
         })
         .map_err(|_| FsError::NoMem)
     }
@@ -2530,9 +2534,21 @@ impl Drop for MountWriterGuard {
     }
 }
 
+#[cfg(test)]
+pub(crate) static TEST_MOUNT_CROSS_ITER_STEPS: AtomicUsize = AtomicUsize::new(0);
+
 pub(crate) struct MountView {
     pub ns_id: u64,
     pub mounts: AdmittedMap<u64, Arc<Mount>>,
+    /// Secondary index `(parent_id, mount_id) -> ()` for O(deg + log N) child
+    /// enumeration (used by `rbind`, `umount`, locked-child checks, etc.).
+    pub children_by_parent: AdmittedMap<(u64, u64), ()>,
+    /// Secondary index `(parent_id, covered_fs_id, covered_ino, mount_id) -> ()`
+    /// for O(log N) mount crossing and duplicate-mountpoint detection.
+    pub children_by_covered: AdmittedMap<(u64, u64, u64, u64), ()>,
+    /// Secondary index `(covered_fs_id, covered_ino, mount_id) -> ()` for
+    /// O(log N) `covers_inode` / `covers_entry` queries.
+    pub by_covered_inode: AdmittedMap<(u64, u64, u64), ()>,
     pub root: Option<u64>,
     pub epoch: u64,
     pub transitions: AdmittedVec<RootTransition>,
@@ -2540,7 +2556,11 @@ pub(crate) struct MountView {
     /// mounts in `self.mounts`. Only trusted when `covered_bloom_count ==
     /// self.mounts.len()` (fail-closed against direct map mutation in tests).
     pub covered_ino_bloom: u64,
+    /// Per-bit reference counts backing incremental O(1) bloom maintenance.
+    pub covered_bloom_counts: [u32; 64],
     pub covered_bloom_count: usize,
+    /// True iff secondary indices are synchronized with `self.mounts`.
+    pub indices_synced: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2582,30 +2602,386 @@ impl MountView {
         Self {
             ns_id,
             mounts: AdmittedMap::new(HeapClass::Vfs),
+            children_by_parent: AdmittedMap::new(HeapClass::Vfs),
+            children_by_covered: AdmittedMap::new(HeapClass::Vfs),
+            by_covered_inode: AdmittedMap::new(HeapClass::Vfs),
             root: None,
             epoch: 0,
             transitions: AdmittedVec::new(HeapClass::Vfs),
             covered_ino_bloom: 0,
+            covered_bloom_counts: [0; 64],
             covered_bloom_count: 0,
+            indices_synced: true,
         }
     }
 
-    /// Recompute the covered-inode bloom summary from `self.mounts`.
+    #[inline]
+    pub(crate) fn indices_valid(&self) -> bool {
+        self.indices_synced && self.covered_bloom_count == self.mounts.len()
+    }
+
+    #[inline]
+    fn bloom_add_bits(
+        &mut self,
+        has_covered: bool,
+        covered_ino: u64,
+        has_root_source_entry: bool,
+        root_ino: u64,
+    ) {
+        if has_covered {
+            let bit = (covered_ino & 63) as usize;
+            self.covered_bloom_counts[bit] = self.covered_bloom_counts[bit].saturating_add(1);
+            self.covered_ino_bloom |= 1u64 << bit;
+        }
+        if has_root_source_entry {
+            let bit = (root_ino & 63) as usize;
+            self.covered_bloom_counts[bit] = self.covered_bloom_counts[bit].saturating_add(1);
+            self.covered_ino_bloom |= 1u64 << bit;
+        }
+    }
+
+    #[inline]
+    fn bloom_remove_bits(
+        &mut self,
+        has_covered: bool,
+        covered_ino: u64,
+        has_root_source_entry: bool,
+        root_ino: u64,
+    ) {
+        if has_covered {
+            let bit = (covered_ino & 63) as usize;
+            let next = self.covered_bloom_counts[bit].saturating_sub(1);
+            self.covered_bloom_counts[bit] = next;
+            if next == 0 {
+                self.covered_ino_bloom &= !(1u64 << bit);
+            }
+        }
+        if has_root_source_entry {
+            let bit = (root_ino & 63) as usize;
+            let next = self.covered_bloom_counts[bit].saturating_sub(1);
+            self.covered_bloom_counts[bit] = next;
+            if next == 0 {
+                self.covered_ino_bloom &= !(1u64 << bit);
+            }
+        }
+    }
+
+    /// Pre-reserve capacity across `mounts` and all secondary indices so
+    /// subsequent `insert_mount_reserved` / `replace_mount_reserved` calls
+    /// cannot fail with OOM under topology write locks.
+    pub(crate) fn try_reserve_mount_insert(&mut self, additional: usize) -> Result<(), FsError> {
+        self.mounts
+            .try_reserve(additional)
+            .map_err(|_| FsError::NoMem)?;
+        self.children_by_parent
+            .try_reserve(additional)
+            .map_err(|_| FsError::NoMem)?;
+        self.children_by_covered
+            .try_reserve(additional)
+            .map_err(|_| FsError::NoMem)?;
+        self.by_covered_inode
+            .try_reserve(additional)
+            .map_err(|_| FsError::NoMem)?;
+        Ok(())
+    }
+
+    /// Insert `mount` into `self.mounts` and incrementally update secondary
+    /// indices + bloom summary in O(log N) without rescanning the full table.
+    pub(crate) fn insert_mount_reserved(
+        &mut self,
+        id: u64,
+        mount: Arc<Mount>,
+    ) -> Result<(), (u64, Arc<Mount>)> {
+        let parent_id = mount.parent_id;
+        let has_covered = mount.covered.is_some();
+        let covered_fs_id = mount.covered_fs_id;
+        let covered_ino = mount.covered_ino;
+        let has_root_src = mount.has_root_source_entry.load(Ordering::Acquire);
+        let root_ino = mount.root.ino();
+        let was_synced = self.indices_synced && self.covered_bloom_count == self.mounts.len();
+
+        self.mounts.insert_unique_reserved(id, mount)?;
+
+        if was_synced {
+            let mut ok = true;
+            if parent_id != 0 {
+                ok &= self
+                    .children_by_parent
+                    .insert_unique_reserved((parent_id, id), ())
+                    .is_ok();
+            }
+            if has_covered {
+                ok &= self
+                    .children_by_covered
+                    .insert_unique_reserved((parent_id, covered_fs_id, covered_ino, id), ())
+                    .is_ok();
+                ok &= self
+                    .by_covered_inode
+                    .insert_unique_reserved((covered_fs_id, covered_ino, id), ())
+                    .is_ok();
+            }
+            if ok {
+                self.bloom_add_bits(has_covered, covered_ino, has_root_src, root_ino);
+                self.covered_bloom_count = self.mounts.len();
+                return Ok(());
+            }
+        }
+        self.recompute_covered_bloom();
+        Ok(())
+    }
+
+    /// Remove `id` from `self.mounts` and incrementally update secondary
+    /// indices + bloom summary without rescanning the full table.
+    pub(crate) fn remove_mount(&mut self, id: u64) -> Option<Arc<Mount>> {
+        let was_synced = self.indices_synced && self.covered_bloom_count == self.mounts.len();
+        let removed = self.mounts.remove(&id)?;
+        if was_synced {
+            if removed.parent_id != 0 {
+                let _ = self.children_by_parent.remove(&(removed.parent_id, id));
+            }
+            if removed.covered.is_some() {
+                let _ = self.children_by_covered.remove(&(
+                    removed.parent_id,
+                    removed.covered_fs_id,
+                    removed.covered_ino,
+                    id,
+                ));
+                let _ =
+                    self.by_covered_inode
+                        .remove(&(removed.covered_fs_id, removed.covered_ino, id));
+            }
+            self.bloom_remove_bits(
+                removed.covered.is_some(),
+                removed.covered_ino,
+                removed.has_root_source_entry.load(Ordering::Acquire),
+                removed.root.ino(),
+            );
+            self.covered_bloom_count = self.mounts.len();
+        } else {
+            self.recompute_covered_bloom();
+        }
+        Some(removed)
+    }
+
+    /// Replace an existing mount entry in place (e.g. `MS_MOVE`) while
+    /// maintaining secondary indices and bloom counts incrementally.
+    pub(crate) fn replace_mount_reserved(
+        &mut self,
+        id: u64,
+        replacement: Arc<Mount>,
+    ) -> Option<Arc<Mount>> {
+        let was_synced = self.indices_synced && self.covered_bloom_count == self.mounts.len();
+        let new_parent_id = replacement.parent_id;
+        let new_has_covered = replacement.covered.is_some();
+        let new_covered_fs_id = replacement.covered_fs_id;
+        let new_covered_ino = replacement.covered_ino;
+        let new_has_root_src = replacement.has_root_source_entry.load(Ordering::Acquire);
+        let new_root_ino = replacement.root.ino();
+
+        let slot = self.mounts.get_mut(&id)?;
+        let prev = core::mem::replace(slot, replacement);
+
+        if was_synced {
+            if prev.parent_id != 0 {
+                let _ = self.children_by_parent.remove(&(prev.parent_id, id));
+            }
+            if prev.covered.is_some() {
+                let _ = self.children_by_covered.remove(&(
+                    prev.parent_id,
+                    prev.covered_fs_id,
+                    prev.covered_ino,
+                    id,
+                ));
+                let _ = self
+                    .by_covered_inode
+                    .remove(&(prev.covered_fs_id, prev.covered_ino, id));
+            }
+            self.bloom_remove_bits(
+                prev.covered.is_some(),
+                prev.covered_ino,
+                prev.has_root_source_entry.load(Ordering::Acquire),
+                prev.root.ino(),
+            );
+            let mut ok = true;
+            if new_parent_id != 0 {
+                ok &= self
+                    .children_by_parent
+                    .insert_unique_reserved((new_parent_id, id), ())
+                    .is_ok();
+            }
+            if new_has_covered {
+                ok &= self
+                    .children_by_covered
+                    .insert_unique_reserved(
+                        (new_parent_id, new_covered_fs_id, new_covered_ino, id),
+                        (),
+                    )
+                    .is_ok();
+                ok &= self
+                    .by_covered_inode
+                    .insert_unique_reserved((new_covered_fs_id, new_covered_ino, id), ())
+                    .is_ok();
+            }
+            if ok {
+                self.bloom_add_bits(
+                    new_has_covered,
+                    new_covered_ino,
+                    new_has_root_src,
+                    new_root_ino,
+                );
+                self.covered_bloom_count = self.mounts.len();
+            } else {
+                self.recompute_covered_bloom();
+            }
+        } else {
+            self.recompute_covered_bloom();
+        }
+        Some(prev)
+    }
+
+    /// Rebuild secondary indices and the covered-inode bloom summary from
+    /// `self.mounts`. Uses retained capacity where available and fails closed
+    /// (`indices_synced = false`) on OOM so lookups fall back cleanly to scans.
     pub(crate) fn recompute_covered_bloom(&mut self) {
+        self.children_by_parent.clear_retaining_capacity();
+        self.children_by_covered.clear_retaining_capacity();
+        self.by_covered_inode.clear_retaining_capacity();
+        self.covered_bloom_counts = [0; 64];
         let mut bloom = 0u64;
-        for mount in self.mounts.values() {
-            if mount.covered.is_some() {
-                bloom |= 1u64 << (mount.covered_ino & 63);
+        let len = self.mounts.len();
+        let mut can_index = self.children_by_parent.try_reserve(len).is_ok()
+            && self.children_by_covered.try_reserve(len).is_ok()
+            && self.by_covered_inode.try_reserve(len).is_ok();
+        for (&id, mount) in self.mounts.iter() {
+            let has_covered = mount.covered.is_some();
+            if has_covered {
+                let bit = (mount.covered_ino & 63) as usize;
+                self.covered_bloom_counts[bit] = self.covered_bloom_counts[bit].saturating_add(1);
+                bloom |= 1u64 << bit;
             }
             if mount.has_root_source_entry.load(Ordering::Acquire) {
-                bloom |= 1u64 << (mount.root.ino() & 63);
+                let bit = (mount.root.ino() & 63) as usize;
+                self.covered_bloom_counts[bit] = self.covered_bloom_counts[bit].saturating_add(1);
+                bloom |= 1u64 << bit;
+            }
+            if can_index {
+                if mount.parent_id != 0 {
+                    can_index &= self
+                        .children_by_parent
+                        .insert_unique_reserved((mount.parent_id, id), ())
+                        .is_ok();
+                }
+                if has_covered {
+                    can_index &= self
+                        .children_by_covered
+                        .insert_unique_reserved(
+                            (mount.parent_id, mount.covered_fs_id, mount.covered_ino, id),
+                            (),
+                        )
+                        .is_ok();
+                    can_index &= self
+                        .by_covered_inode
+                        .insert_unique_reserved((mount.covered_fs_id, mount.covered_ino, id), ())
+                        .is_ok();
+                }
             }
         }
+        if !can_index {
+            self.children_by_parent.clear_retaining_capacity();
+            self.children_by_covered.clear_retaining_capacity();
+            self.by_covered_inode.clear_retaining_capacity();
+        }
+        self.indices_synced = can_index;
         self.covered_ino_bloom = bloom;
-        self.covered_bloom_count = self.mounts.len();
+        self.covered_bloom_count = len;
     }
 
-    /// O(1)-fast-path check whether any mount in this namespace covers `(fs_id, ino)`.
+    /// O(log N) lookup for a child mount attached on `parent_id` covering
+    /// `(fs_id, ino)` (and matching `entry` when non-directory).
+    #[inline]
+    pub(crate) fn find_crossing_mount(
+        &self,
+        parent_id: u64,
+        fs_id: u64,
+        ino: u64,
+        entry: Option<(u64, &str)>,
+    ) -> Option<&Arc<Mount>> {
+        if self.indices_valid() {
+            for (&(_, _, _, mount_id), _) in self
+                .children_by_covered
+                .range((parent_id, fs_id, ino, 0)..=(parent_id, fs_id, ino, u64::MAX))
+            {
+                #[cfg(test)]
+                {
+                    // Test-only lookup-step counter. lint-fetch-add: allow
+                    TEST_MOUNT_CROSS_ITER_STEPS.fetch_add(1, Ordering::Relaxed);
+                }
+                if let Some(mount) = self.mounts.get(&mount_id) {
+                    if mount.matches_covered_entry(fs_id, ino, entry) {
+                        return Some(mount);
+                    }
+                }
+            }
+            return None;
+        }
+        for mount in self.mounts.values() {
+            #[cfg(test)]
+            {
+                // Test-only lookup-step counter. lint-fetch-add: allow
+                TEST_MOUNT_CROSS_ITER_STEPS.fetch_add(1, Ordering::Relaxed);
+            }
+            if mount.parent_id == parent_id && mount.matches_covered_entry(fs_id, ino, entry) {
+                return Some(mount);
+            }
+        }
+        None
+    }
+
+    /// O(log N) check whether `parent_id` has any attached child mounts.
+    #[inline]
+    pub(crate) fn has_children(&self, parent_id: u64) -> bool {
+        if self.indices_valid() {
+            return self
+                .children_by_parent
+                .range((parent_id, 0)..=(parent_id, u64::MAX))
+                .any(|(&(_, cid), _)| cid != parent_id);
+        }
+        self.mounts
+            .values()
+            .any(|m| m.parent_id == parent_id && m.id != parent_id)
+    }
+
+    /// O(deg + log N) iteration over all direct child mounts of `parent_id`.
+    #[inline]
+    pub(crate) fn for_each_child_of<E>(
+        &self,
+        parent_id: u64,
+        mut f: impl FnMut(&Arc<Mount>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        if self.indices_valid() {
+            for (&(_, cid), _) in self
+                .children_by_parent
+                .range((parent_id, 0)..=(parent_id, u64::MAX))
+            {
+                if cid == parent_id {
+                    continue;
+                }
+                if let Some(m) = self.mounts.get(&cid) {
+                    f(m)?;
+                }
+            }
+            return Ok(());
+        }
+        for m in self.mounts.values() {
+            if m.parent_id == parent_id && m.id != parent_id {
+                f(m)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// O(1)-fast-path + O(log N) check whether any mount in this namespace
+    /// covers `(fs_id, ino)`.
     #[inline]
     pub(crate) fn covers_inode(&self, fs_id: u64, ino: u64) -> bool {
         if self.covered_bloom_count == self.mounts.len()
@@ -2613,18 +2989,38 @@ impl MountView {
         {
             return false;
         }
+        if self.indices_valid() {
+            return self
+                .by_covered_inode
+                .range((fs_id, ino, 0)..=(fs_id, ino, u64::MAX))
+                .next()
+                .is_some();
+        }
         self.mounts
             .values()
             .any(|m| m.covered.is_some() && m.covered_fs_id == fs_id && m.covered_ino == ino)
     }
 
-    /// O(1)-fast-path check whether any mount in this namespace covers the
-    /// directory entry `(parent_ino, name)` resolving to `(fs_id, ino)`.
+    /// O(1)-fast-path + O(log N) check whether any mount in this namespace
+    /// covers the directory entry `(parent_ino, name)` resolving to `(fs_id, ino)`.
     #[inline]
     pub(crate) fn covers_entry(&self, fs_id: u64, ino: u64, parent_ino: u64, name: &str) -> bool {
         if self.covered_bloom_count == self.mounts.len()
             && (self.covered_ino_bloom & (1u64 << (ino & 63))) == 0
         {
+            return false;
+        }
+        if self.indices_valid() {
+            for (&(_, _, mount_id), _) in self
+                .by_covered_inode
+                .range((fs_id, ino, 0)..=(fs_id, ino, u64::MAX))
+            {
+                if let Some(m) = self.mounts.get(&mount_id) {
+                    if m.matches_covered_entry(fs_id, ino, Some((parent_ino, name))) {
+                        return true;
+                    }
+                }
+            }
             return false;
         }
         self.mounts
@@ -2745,9 +3141,7 @@ impl MountView {
         let old_root = self.root_path()?;
         let epoch = next_root_epoch()?;
         let mut next = Self::empty(self.ns_id);
-        next.mounts
-            .try_reserve(self.mounts.len())
-            .map_err(|_| FsError::NoMem)?;
+        next.try_reserve_mount_insert(self.mounts.len())?;
         next.transitions
             .try_reserve_exact(self.transitions.len() + 1)
             .map_err(|_| FsError::NoMem)?;
@@ -2954,9 +3348,7 @@ impl NamespaceMountTable {
             {
                 return Err(FsError::Busy);
             }
-            view.mounts
-                .try_reserve(source.mounts.len())
-                .map_err(|_| FsError::NoMem)?;
+            view.try_reserve_mount_insert(source.mounts.len())?;
             // Clone each mount with an isolated `MountState` (copying current
             // flags and propagation while resetting writer/busy refcounts) and
             // re-link parent edges in parent-first O(N log N) order so MS_MOVE
@@ -3581,6 +3973,22 @@ pub(crate) fn try_resolve_rcu_walk_fast(
     egid: u32,
     event_seq: u64,
 ) -> RcuWalkOutcome {
+    try_resolve_rcu_walk_fast_with_parent(
+        table, base_dir, input, final_link, euid, egid, event_seq, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_resolve_rcu_walk_fast_with_parent(
+    table: &NamespaceMountTable,
+    base_dir: Option<&ResolvedPath>,
+    input: &str,
+    final_link: FinalLink,
+    euid: u32,
+    egid: u32,
+    event_seq: u64,
+    parent_out: Option<&mut Option<Arc<dyn Inode>>>,
+) -> RcuWalkOutcome {
     if kernel_core::process::syscall_slow_event_seq() != event_seq {
         crate::cache::record_rcu_walk_fallback();
         return RcuWalkOutcome::Fallback;
@@ -3652,7 +4060,7 @@ pub(crate) fn try_resolve_rcu_walk_fast(
         egid,
         &[],
         true,
-        None,
+        parent_out,
     );
     if kernel_core::process::syscall_slow_event_seq() != event_seq {
         crate::cache::record_rcu_walk_fallback();
@@ -4323,10 +4731,7 @@ fn cross_down_in_view(
         }
         let cur_mount_id = path.mount.id;
         let cur_fs_id = path.inode.fs_id();
-        let crossing = view.mounts.values().find(|mount| {
-            mount.parent_id == cur_mount_id
-                && mount.matches_covered_entry(cur_fs_id, cur_ino, entry)
-        });
+        let crossing = view.find_crossing_mount(cur_mount_id, cur_fs_id, cur_ino, entry);
         let Some(mount) = crossing else {
             return Ok(path);
         };
@@ -4577,12 +4982,7 @@ fn cross_down_with_locks(
                 }
                 let cur_mount_id = path.mount.id;
                 let cur_fs_id = path.inode.fs_id();
-                view.mounts
-                    .values()
-                    .find(|mount| {
-                        mount.parent_id == cur_mount_id
-                            && mount.matches_covered_entry(cur_fs_id, cur_ino, entry)
-                    })
+                view.find_crossing_mount(cur_mount_id, cur_fs_id, cur_ino, entry)
                     .cloned()
             };
             let Some(mount) = crossing_opt else {
@@ -4643,12 +5043,7 @@ fn cross_down_with_locks(
                     let cur_mount_id = path.mount.id;
                     let cur_fs_id = path.inode.fs_id();
                     let found = owner_view
-                        .mounts
-                        .values()
-                        .find(|mount| {
-                            mount.parent_id == cur_mount_id
-                                && mount.matches_covered_entry(cur_fs_id, cur_ino, entry)
-                        })
+                        .find_crossing_mount(cur_mount_id, cur_fs_id, cur_ino, entry)
                         .map(|m| (m.clone(), owner_view.epoch));
                     found
                 };
@@ -6127,12 +6522,23 @@ pub(crate) fn resolve_abs_root_fast_tracked(
     euid: u32,
     egid: u32,
 ) -> Result<Option<(ResolvedPath, bool, bool)>, FsError> {
+    resolve_abs_root_fast_tracked_with_parent(view, input, final_link, euid, egid, None)
+}
+
+pub(crate) fn resolve_abs_root_fast_tracked_with_parent(
+    view: &MountView,
+    input: &str,
+    final_link: FinalLink,
+    euid: u32,
+    egid: u32,
+    parent_out: Option<&mut Option<Arc<dyn Inode>>>,
+) -> Result<Option<(ResolvedPath, bool, bool)>, FsError> {
     if !input.starts_with('/') {
         return Ok(None);
     }
     validate_path(input)?;
     let start = view.root_path()?;
-    resolve_from_start_fast_tracked(view, start, input, final_link, euid, egid)
+    resolve_from_start_fast_tracked(view, start, input, final_link, euid, egid, parent_out)
 }
 
 /// Relative-path analogue of [`resolve_abs_root_fast_tracked`] starting from a
@@ -6146,11 +6552,23 @@ pub(crate) fn resolve_rel_base_fast_tracked(
     euid: u32,
     egid: u32,
 ) -> Result<Option<(ResolvedPath, bool, bool)>, FsError> {
+    resolve_rel_base_fast_tracked_with_parent(view, base, input, final_link, euid, egid, None)
+}
+
+pub(crate) fn resolve_rel_base_fast_tracked_with_parent(
+    view: &MountView,
+    base: ResolvedPath,
+    input: &str,
+    final_link: FinalLink,
+    euid: u32,
+    egid: u32,
+    parent_out: Option<&mut Option<Arc<dyn Inode>>>,
+) -> Result<Option<(ResolvedPath, bool, bool)>, FsError> {
     if input.is_empty() || input.starts_with('/') {
         return Ok(None);
     }
     validate_path(input)?;
-    resolve_from_start_fast_tracked(view, base, input, final_link, euid, egid)
+    resolve_from_start_fast_tracked(view, base, input, final_link, euid, egid, parent_out)
 }
 
 fn resolve_from_start_fast_tracked(
@@ -6160,6 +6578,7 @@ fn resolve_from_start_fast_tracked(
     final_link: FinalLink,
     euid: u32,
     egid: u32,
+    mut parent_out: Option<&mut Option<Arc<dyn Inode>>>,
 ) -> Result<Option<(ResolvedPath, bool, bool)>, FsError> {
     if current.mount.is_idmapped() {
         return Ok(None);
@@ -6167,6 +6586,7 @@ fn resolve_from_start_fast_tracked(
     current.mount.clear_expire_mark();
     let mut all_static = is_static_topology_fs(&current.mount.fs);
     let mut all_volatile = current.mount.fs.is_volatile_noop_fsync();
+    let mut last_parent: Option<Arc<dyn Inode>> = None;
     let bytes = input.as_bytes();
     let len = bytes.len();
     let mut cursor = 0usize;
@@ -6183,6 +6603,9 @@ fn resolve_from_start_fast_tracked(
             }
             if bytes[len - 1] == b'/' && !current.inode.is_dir() {
                 return Err(FsError::NotDir);
+            }
+            if let Some(slot) = parent_out.as_deref_mut() {
+                *slot = last_parent;
             }
             return Ok(Some((current, all_static, all_volatile)));
         }
@@ -6236,11 +6659,17 @@ fn resolve_from_start_fast_tracked(
         let trailing_slash = is_last && end < len;
         if inode.is_symlink() {
             if is_last && !trailing_slash && matches!(final_link, FinalLink::Return) {
+                if let Some(slot) = parent_out.as_deref_mut() {
+                    *slot = Some(Arc::clone(&current.inode));
+                }
                 current.inode = inode;
                 current.epoch = view.epoch;
                 return Ok(Some((current, all_static, all_volatile)));
             }
             return Ok(None);
+        }
+        if is_last && parent_out.is_some() {
+            last_parent = Some(Arc::clone(&current.inode));
         }
         current.inode = inode;
         current.epoch = view.epoch;
@@ -6255,10 +6684,8 @@ fn resolve_from_start_fast_tracked(
                     }
                     let cur_mount_id = current.mount.id;
                     let cur_fs_id = current.inode.fs_id();
-                    let crossing = view.mounts.values().find(|mount| {
-                        mount.parent_id == cur_mount_id
-                            && mount.matches_covered_entry(cur_fs_id, cur_ino, cur_entry)
-                    });
+                    let crossing =
+                        view.find_crossing_mount(cur_mount_id, cur_fs_id, cur_ino, cur_entry);
                     let Some(mount) = crossing else {
                         break;
                     };
@@ -6284,6 +6711,9 @@ fn resolve_from_start_fast_tracked(
                     }
                     mount.clear_expire_mark();
                     current = mount.root(view.epoch);
+                    if is_last {
+                        last_parent = None;
+                    }
                     if current.mount.is_idmapped() || current.mount.fs.is_userspace_blocking() {
                         return Ok(None);
                     }
@@ -7409,7 +7839,7 @@ fn resolve_at_inner(
         // A named component, including a symlink or magic link, can
         // select a different parent chain even on the same mount.
         proven_parent_chain = false;
-        if !lsm::is_permissive_noop() {
+        if lsm::has_path_hash_hooks() {
             lsm::hook_file_lookup(
                 &context.subject,
                 current.inode.ino(),

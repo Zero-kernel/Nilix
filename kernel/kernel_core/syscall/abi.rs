@@ -60,14 +60,19 @@ pub(super) const PR_SPEC_DISABLE: usize = 1 << 2;
 pub(super) const PR_SPEC_FORCE_DISABLE: usize = 1 << 3;
 
 /// Per-I/O flags for preadv2(2) / pwritev2(2) (uapi/linux/fs.h)
+#[allow(dead_code)]
 pub(super) const RWF_HIPRI: u32 = 0x0000_0001;
 pub(super) const RWF_DSYNC: u32 = 0x0000_0002;
 pub(super) const RWF_SYNC: u32 = 0x0000_0004;
+#[allow(dead_code)]
 pub(super) const RWF_NOWAIT: u32 = 0x0000_0008;
 pub(super) const RWF_APPEND: u32 = 0x0000_0010;
 pub(super) const RWF_NOAPPEND: u32 = 0x0000_0020;
-pub(super) const RWF_SUPPORTED: u32 =
-    RWF_HIPRI | RWF_DSYNC | RWF_SYNC | RWF_NOWAIT | RWF_APPEND | RWF_NOAPPEND;
+/// Only flags with real kernel enforcement are accepted; `RWF_NOWAIT` (no
+/// cache-only non-blocking read/write path) and `RWF_HIPRI` (no polled block
+/// I/O path) fail closed with `EOPNOTSUPP` (matching Linux `kiocb_set_rw_flags`
+/// on filesystems without `FMODE_NOWAIT` / `iopoll`).
+pub(super) const RWF_SUPPORTED: u32 = RWF_DSYNC | RWF_SYNC | RWF_APPEND | RWF_NOAPPEND;
 
 /// User-space BPF instruction opcodes (simplified encoding)
 /// These define the wire format for filters passed from userspace

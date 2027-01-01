@@ -76,7 +76,10 @@ pub mod pcie;
 mod request_wait;
 pub mod usb_msc;
 pub mod virtio;
-pub use request_wait::{register_monotonic_ns_clock, MonotonicNsClock};
+pub use request_wait::{
+    register_block_io_wait_hooks, register_block_irq_softirq_raiser, register_cpu_topology_hooks,
+    register_monotonic_ns_clock, BlockIoWaitHooks, BlockWaitStep, IoWaitMode, MonotonicNsClock,
+};
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -734,6 +737,7 @@ pub fn complete_bio_async(bio: Bio, result: BioResult) {
 ///
 /// Called from `SoftirqVec::Block` and from synchronous chain waiters.
 pub fn drain_async_bio_completions(budget: usize) -> usize {
+    request_wait::drain_pending_irq_io_wakes();
     if budget == 0 || ASYNC_BIO_PENDING.load(Ordering::Acquire) == 0 {
         return 0;
     }
@@ -1169,9 +1173,36 @@ pub trait BlockDevice: Send + Sync {
         Ok(())
     }
 
+    /// Synchronously read sectors from the device, allowing the underlying
+    /// driver to park on its interrupt-driven wait channel when the caller
+    /// holds NO spinlocks and kernel preemption/interrupts are enabled.
+    ///
+    /// Callers holding any spinlock MUST call [`Self::read_sync`] instead.
+    fn read_sync_sleepable(&self, sector: u64, buf: &mut [u8]) -> Result<usize, BlockError> {
+        self.read_sync(sector, buf)
+    }
+
+    /// Synchronously write sectors to the device, allowing the underlying
+    /// driver to park on its interrupt-driven wait channel when the caller
+    /// holds NO spinlocks and kernel preemption/interrupts are enabled.
+    ///
+    /// Callers holding any spinlock MUST call [`Self::write_sync`] instead.
+    fn write_sync_sleepable(&self, sector: u64, buf: &[u8]) -> Result<usize, BlockError> {
+        self.write_sync(sector, buf)
+    }
+
     /// Flush the device write cache.
     fn flush(&self) -> Result<(), BlockError> {
         Err(BlockError::NotSupported)
+    }
+
+    /// Flush the device write cache, allowing the underlying driver to park
+    /// on its interrupt-driven wait channel when the caller holds NO spinlocks
+    /// and kernel preemption/interrupts are enabled.
+    ///
+    /// Callers holding any spinlock MUST call [`Self::flush`] instead.
+    fn flush_sleepable(&self) -> Result<(), BlockError> {
+        self.flush()
     }
 
     /// The persistence guarantee behind `flush`. Unknown devices fail closed.
@@ -2130,11 +2161,13 @@ pub(crate) fn map_single_mmio_window(
 }
 
 /// Probe PCIe / PCI buses for NVMe block devices (`01:08:02`).
+#[inline(never)]
 pub fn probe_nvme_devices(iommu_required: bool) -> Option<ProbedBlockDevice> {
     nvme::probe_nvme_device(iommu_required)
 }
 
 /// Probe PCIe / PCI buses for AHCI/SATA disk (`/dev/sd*`) and ATAPI optical (`/dev/sr*`) devices (`01:06:01`).
+#[inline(never)]
 pub fn probe_ahci_devices(iommu_required: bool) -> Vec<ProbedBlockDevice> {
     ahci::probe_ahci_devices(iommu_required)
 }
@@ -2334,6 +2367,7 @@ unsafe fn map_block_pci_mmio(
 ///
 /// # Returns
 /// A pending device guard if found. Dropping it resets/quarantines the device.
+#[inline(never)]
 pub fn probe_devices(iommu_required: bool) -> Option<ProbedBlockDevice> {
     // Known virtio-mmio addresses to try (used by some VMs)
     const VIRTIO_MMIO_BASES: [u64; 2] = [
@@ -2392,7 +2426,9 @@ pub fn probe_devices(iommu_required: bool) -> Option<ProbedBlockDevice> {
 
     // Then, try PCI transport (virtio-pci modern)
     klog_always!("[BLOCK-PROBE] pci scan begin");
-    if let Some((pci_id, pci_addrs, name, iommu_attached)) = pci::probe_virtio_blk(iommu_required) {
+    if let Some((pci_id, pci_addrs, name, iommu_attached, dma_domain, preprobed_msix)) =
+        pci::probe_virtio_blk_with_msix(iommu_required)
+    {
         klog_always!("[BLOCK-PROBE] pci capabilities ready; map begin");
         let mapping = match unsafe { map_block_pci_mmio(&pci_addrs) } {
             Ok(mapping) => mapping,
@@ -2419,7 +2455,15 @@ pub fn probe_devices(iommu_required: bool) -> Option<ProbedBlockDevice> {
         klog_always!("[BLOCK-PROBE] pci windows mapped; device init begin");
 
         match unsafe {
-            virtio::VirtioBlkDevice::probe_pci(pci_id, iommu_attached, pci_addrs, virt_offset, name)
+            virtio::VirtioBlkDevice::probe_pci_with_msix(
+                pci_id,
+                iommu_attached,
+                dma_domain,
+                pci_addrs,
+                virt_offset,
+                name,
+                preprobed_msix,
+            )
         } {
             Ok(device) => {
                 let capacity = device.capacity_sectors();

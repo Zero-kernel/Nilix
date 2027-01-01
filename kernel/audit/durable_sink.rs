@@ -1,7 +1,8 @@
 //! Durable Audit Export Pipeline with Segment Rotation and Backpressure Control.
 //!
-//! Exports HMAC-SHA256 hash-chained [`AuditEvent`] records as deterministic 128-byte
-//! binary frames (`magic = 0x4155_4454` `"AUDT"`) to a pluggable durable backend
+//! Exports HMAC-SHA256 hash-chained [`AuditEvent`] records as deterministic 256-byte
+//! binary frames (`magic = 0x5444_5541` `"AUDT"`) and authenticated gap markers
+//! (`magic = 0x5041_4741` `"AGAP"`) to a pluggable durable backend
 //! (block storage, serial console, or `NETLINK_AUDIT` consumer), preserving the
 //! `R35-AUDIT-1` hash-chain linkage (`id`, `prev_hash`, `hash`) across segment
 //! rotations without weakening audit linearizability.
@@ -17,6 +18,9 @@ use crate::AuditEvent;
 
 /// Magic header (`"AUDT"` in little-endian) identifying a durable audit wire frame.
 pub const AUDIT_FRAME_MAGIC: u32 = 0x5444_5541;
+/// Magic header (`"AGAP"` in little-endian) identifying an explicit ring-eviction
+/// gap record emitted when events were overwritten before export (#431 `audit-8`).
+pub const AUDIT_GAP_FRAME_MAGIC: u32 = 0x5041_4741;
 /// Wire format version for durable audit frames (v3 carries all V2-hashed fields including `user_ns_id`).
 pub const AUDIT_FRAME_VERSION: u16 = 3;
 /// Fixed size in bytes of a serialized durable audit record frame.
@@ -35,6 +39,15 @@ pub enum AuditSinkError {
     Full,
     /// No durable sink backend is registered.
     NoSink,
+}
+
+/// Error returned when streaming bytes from a rotating durable audit sink.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuditSinkReadError {
+    /// The requested absolute stream offset has already been evicted by segment rotation.
+    Evicted,
+    /// The durable audit sink is not enabled.
+    Disabled,
 }
 
 /// Action taken when the durable audit backend cannot accept another frame.
@@ -79,6 +92,10 @@ pub struct AuditSinkStats {
     pub sync_errors: u64,
     pub current_segment_id: u64,
     pub current_segment_bytes: u64,
+    /// Number of explicit gap records emitted when ring events were evicted before export.
+    pub gap_records: u64,
+    /// Cumulative number of audit event IDs covered by explicit gap records.
+    pub skipped_events: u64,
 }
 
 /// Pluggable backend receiving serialized audit frames (disk, serial, netlink).
@@ -132,31 +149,27 @@ pub fn encode_audit_event_frame(event: &AuditEvent) -> [u8; AUDIT_FRAME_SIZE] {
         buf[off..off + 8].copy_from_slice(&arg.to_le_bytes());
     }
     // [184..206] canonical AuditObject encoding (matches HMAC serializer)
+    buf[184] = event.object.discriminant();
     match &event.object {
-        crate::AuditObject::None => {
-            buf[184] = 0;
-        }
+        crate::AuditObject::None => {}
         crate::AuditObject::Path {
             inode,
             mode,
             path_hash,
         } => {
-            buf[184] = 1;
             buf[185..193].copy_from_slice(&inode.to_le_bytes());
             buf[193..197].copy_from_slice(&mode.to_le_bytes());
             buf[197..205].copy_from_slice(&path_hash.to_le_bytes());
         }
         crate::AuditObject::Endpoint { id } => {
-            buf[184] = 2;
             buf[185..193].copy_from_slice(&id.to_le_bytes());
         }
         crate::AuditObject::Process { pid, signal } => {
-            buf[184] = 3;
             buf[185..189].copy_from_slice(&pid.to_le_bytes());
             buf[189..193].copy_from_slice(&signal.unwrap_or(0).to_le_bytes());
+            buf[206] = u8::from(signal.is_some());
         }
         crate::AuditObject::Capability { cap_id } => {
-            buf[184] = 4;
             buf[185..193].copy_from_slice(&cap_id.to_le_bytes());
         }
         crate::AuditObject::Socket {
@@ -166,7 +179,6 @@ pub fn encode_audit_event_frame(event: &AuditEvent) -> [u8; AUDIT_FRAME_SIZE] {
             remote_addr,
             remote_port,
         } => {
-            buf[184] = 5;
             buf[185] = *proto;
             buf[186..194].copy_from_slice(&local_addr.to_le_bytes());
             buf[194..196].copy_from_slice(&local_port.to_le_bytes());
@@ -174,7 +186,6 @@ pub fn encode_audit_event_frame(event: &AuditEvent) -> [u8; AUDIT_FRAME_SIZE] {
             buf[204..206].copy_from_slice(&remote_port.to_le_bytes());
         }
         crate::AuditObject::Memory { vaddr, size, prot } => {
-            buf[184] = 6;
             buf[185..193].copy_from_slice(&vaddr.to_le_bytes());
             buf[193..201].copy_from_slice(&size.to_le_bytes());
             buf[201..205].copy_from_slice(&prot.to_le_bytes());
@@ -184,15 +195,436 @@ pub fn encode_audit_event_frame(event: &AuditEvent) -> [u8; AUDIT_FRAME_SIZE] {
             ns_type,
             parent_id,
         } => {
-            buf[184] = 7;
             buf[185..193].copy_from_slice(&ns_id.to_le_bytes());
             buf[193..197].copy_from_slice(&ns_type.to_le_bytes());
             buf[197..205].copy_from_slice(&parent_id.to_le_bytes());
         }
     }
+    // [207] whether subject.cap_id was Some(_) (distinguishes Some(0) from None)
+    buf[207] = u8::from(event.subject.cap_id.is_some());
     // [208..216] subject user namespace ID (0 = root/initial user namespace)
     buf[208..216].copy_from_slice(&event.subject.user_ns_id.to_le_bytes());
     buf
+}
+
+const GAP_HMAC_DOMAIN: &[u8] = b"AUDIT-GAP-HMAC-SHA256-V3";
+const GAP_SHA_DOMAIN: &[u8] = b"AUDIT-GAP-SHA256-V3";
+
+fn serialize_gap_payload(
+    prefix: &[u8],
+    first_missing_id: u64,
+    last_missing_id: u64,
+    missing_count: u64,
+) -> ([u8; 48], usize) {
+    let mut buf = [0u8; 48];
+    let n = prefix.len();
+    buf[..n].copy_from_slice(prefix);
+    buf[n..n + 8].copy_from_slice(&first_missing_id.to_le_bytes());
+    buf[n + 8..n + 16].copy_from_slice(&last_missing_id.to_le_bytes());
+    buf[n + 16..n + 24].copy_from_slice(&missing_count.to_le_bytes());
+    (buf, n + 24)
+}
+
+/// Compute the 32-byte domain-separated authentication tag for an `AGAP` frame
+/// using either a supplied HMAC-SHA256 key (`Some(key)`) or keyless SHA-256 (`None`).
+/// Returns `None` if `last_missing_id < first_missing_id` or the inclusive span overflows `u64`.
+pub fn compute_gap_frame_tag(
+    first_missing_id: u64,
+    last_missing_id: u64,
+    key: Option<&[u8]>,
+) -> Option<[u8; 32]> {
+    let missing_count = last_missing_id
+        .checked_sub(first_missing_id)?
+        .checked_add(1)?;
+    Some(match key {
+        Some(k) => {
+            let (payload, len) = serialize_gap_payload(
+                GAP_HMAC_DOMAIN,
+                first_missing_id,
+                last_missing_id,
+                missing_count,
+            );
+            crate::hmac_sha256(k, |hasher| {
+                hasher.write_bytes(&payload[..len]);
+            })
+        }
+        None => {
+            let (payload, len) = serialize_gap_payload(
+                GAP_SHA_DOMAIN,
+                first_missing_id,
+                last_missing_id,
+                missing_count,
+            );
+            crate::Sha256::digest(&payload[..len])
+        }
+    })
+}
+
+/// Compute an `AGAP` authentication tag directly from precomputed RFC 2104
+/// SHA-256 midstates (or keyless SHA-256 when `!is_hmac`) without copying keys.
+pub(crate) fn compute_gap_frame_tag_from_midstates(
+    first_missing_id: u64,
+    last_missing_id: u64,
+    is_hmac: bool,
+    ipad_state: &[u32; 8],
+    opad_state: &[u32; 8],
+) -> Option<[u8; 32]> {
+    let missing_count = last_missing_id
+        .checked_sub(first_missing_id)?
+        .checked_add(1)?;
+    if is_hmac {
+        let (payload, len) = serialize_gap_payload(
+            GAP_HMAC_DOMAIN,
+            first_missing_id,
+            last_missing_id,
+            missing_count,
+        );
+        Some(crate::Sha256::hmac_from_midstates(
+            ipad_state,
+            opad_state,
+            &payload[..len],
+        ))
+    } else {
+        let (payload, len) = serialize_gap_payload(
+            GAP_SHA_DOMAIN,
+            first_missing_id,
+            last_missing_id,
+            missing_count,
+        );
+        Some(crate::Sha256::digest(&payload[..len]))
+    }
+}
+
+/// Encode an explicit authenticated 256-byte gap record covering missing audit
+/// event IDs `first_missing_id..=last_missing_id` evicted from the ring before
+/// export (#431 `audit-8`), storing its 32-byte domain-separated MAC/digest at
+/// `buf[32..64]`. Returns `None` if `last_missing_id < first_missing_id` or
+/// `missing_count` overflows `u64`.
+pub fn encode_audit_gap_frame(
+    first_missing_id: u64,
+    last_missing_id: u64,
+    auth_tag: [u8; 32],
+) -> Option<[u8; AUDIT_FRAME_SIZE]> {
+    let missing_count = last_missing_id
+        .checked_sub(first_missing_id)?
+        .checked_add(1)?;
+    let mut buf = [0u8; AUDIT_FRAME_SIZE];
+    buf[0..4].copy_from_slice(&AUDIT_GAP_FRAME_MAGIC.to_le_bytes());
+    buf[4..6].copy_from_slice(&AUDIT_FRAME_VERSION.to_le_bytes());
+    buf[8..16].copy_from_slice(&first_missing_id.to_le_bytes());
+    buf[16..24].copy_from_slice(&last_missing_id.to_le_bytes());
+    buf[24..32].copy_from_slice(&missing_count.to_le_bytes());
+    buf[32..64].copy_from_slice(&auth_tag);
+    Some(buf)
+}
+
+/// Decode an explicit 256-byte gap record, strictly validating canonical
+/// `missing_count` and zero reserved/trailing bytes, returning
+/// `(first_missing_id, last_missing_id, auth_tag)`.
+pub fn decode_audit_gap_frame(frame: &[u8]) -> Option<(u64, u64, [u8; 32])> {
+    if frame.len() != AUDIT_FRAME_SIZE {
+        return None;
+    }
+    let magic = u32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]);
+    let ver = u16::from_le_bytes([frame[4], frame[5]]);
+    if magic != AUDIT_GAP_FRAME_MAGIC || ver != AUDIT_FRAME_VERSION {
+        return None;
+    }
+    if frame[6] != 0 || frame[7] != 0 || frame[64..AUDIT_FRAME_SIZE].iter().any(|&b| b != 0) {
+        return None;
+    }
+    let first = u64::from_le_bytes(frame[8..16].try_into().ok()?);
+    let last = u64::from_le_bytes(frame[16..24].try_into().ok()?);
+    let expected_missing = last.checked_sub(first)?.checked_add(1)?;
+    let missing_count = u64::from_le_bytes(frame[24..32].try_into().ok()?);
+    if missing_count != expected_missing {
+        return None;
+    }
+    let mut tag = [0u8; 32];
+    tag.copy_from_slice(&frame[32..64]);
+    Some((first, last, tag))
+}
+
+/// Decode a full 256-byte v3 `AUDT` wire frame back into an [`AuditEvent`]
+/// carrying every HMAC-covered field for offline or kernel-assisted chain
+/// verification (#431 `audit-9`). Rejects non-canonical padding/presence bytes
+/// so wire frames are strictly non-malleable.
+pub fn decode_audit_event_frame(frame: &[u8]) -> Option<AuditEvent> {
+    if frame.len() != AUDIT_FRAME_SIZE {
+        return None;
+    }
+    let magic = u32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]);
+    let ver = u16::from_le_bytes([frame[4], frame[5]]);
+    if magic != AUDIT_FRAME_MAGIC || ver != AUDIT_FRAME_VERSION {
+        return None;
+    }
+    let kind = crate::AuditKind::from_u8(frame[6])?;
+    let outcome = crate::AuditOutcome::from_u8(frame[7])?;
+    let id = u64::from_le_bytes(frame[8..16].try_into().ok()?);
+    let timestamp = u64::from_le_bytes(frame[16..24].try_into().ok()?);
+    let pid = u32::from_le_bytes(frame[24..28].try_into().ok()?);
+    let uid = u32::from_le_bytes(frame[28..32].try_into().ok()?);
+    let gid = u32::from_le_bytes(frame[32..36].try_into().ok()?);
+    let errno = u32::from_le_bytes(frame[36..40].try_into().ok()?) as i32;
+    let dropped = u64::from_le_bytes(frame[40..48].try_into().ok()?);
+    let raw_cap_id = u64::from_le_bytes(frame[48..56].try_into().ok()?);
+    let arg_count = frame[56];
+    if (arg_count as usize) > crate::MAX_ARGS {
+        return None;
+    }
+    if frame[57..64].iter().any(|&b| b != 0) || frame[216..AUDIT_FRAME_SIZE].iter().any(|&b| b != 0)
+    {
+        return None;
+    }
+    let cap_id = match frame[207] {
+        0 => {
+            if raw_cap_id != 0 {
+                return None;
+            }
+            None
+        }
+        1 => Some(raw_cap_id),
+        _ => return None,
+    };
+    let user_ns_id = u64::from_le_bytes(frame[208..216].try_into().ok()?);
+
+    let mut prev_hash = [0u8; 32];
+    let mut hash = [0u8; 32];
+    prev_hash.copy_from_slice(&frame[64..96]);
+    hash.copy_from_slice(&frame[96..128]);
+
+    let mut args = [0u64; crate::MAX_ARGS];
+    for (i, slot) in args.iter_mut().enumerate() {
+        let off = 128 + i * 8;
+        let val = u64::from_le_bytes(frame[off..off + 8].try_into().ok()?);
+        if i >= arg_count as usize && val != 0 {
+            return None;
+        }
+        *slot = val;
+    }
+
+    let object = match frame[184] {
+        0 => {
+            if frame[185..207].iter().any(|&b| b != 0) {
+                return None;
+            }
+            crate::AuditObject::None
+        }
+        1 => {
+            if frame[205] != 0 || frame[206] != 0 {
+                return None;
+            }
+            crate::AuditObject::Path {
+                inode: u64::from_le_bytes(frame[185..193].try_into().ok()?),
+                mode: u32::from_le_bytes(frame[193..197].try_into().ok()?),
+                path_hash: u64::from_le_bytes(frame[197..205].try_into().ok()?),
+            }
+        }
+        2 => {
+            if frame[193..207].iter().any(|&b| b != 0) {
+                return None;
+            }
+            crate::AuditObject::Endpoint {
+                id: u64::from_le_bytes(frame[185..193].try_into().ok()?),
+            }
+        }
+        3 => {
+            if frame[193..206].iter().any(|&b| b != 0) {
+                return None;
+            }
+            let target_pid = u32::from_le_bytes(frame[185..189].try_into().ok()?);
+            let raw_sig = u32::from_le_bytes(frame[189..193].try_into().ok()?);
+            let signal = match frame[206] {
+                0 => {
+                    if raw_sig != 0 {
+                        return None;
+                    }
+                    None
+                }
+                1 => Some(raw_sig),
+                _ => return None,
+            };
+            crate::AuditObject::Process {
+                pid: target_pid,
+                signal,
+            }
+        }
+        4 => {
+            if frame[193..207].iter().any(|&b| b != 0) {
+                return None;
+            }
+            crate::AuditObject::Capability {
+                cap_id: u64::from_le_bytes(frame[185..193].try_into().ok()?),
+            }
+        }
+        5 => {
+            if frame[206] != 0 {
+                return None;
+            }
+            crate::AuditObject::Socket {
+                proto: frame[185],
+                local_addr: u64::from_le_bytes(frame[186..194].try_into().ok()?),
+                local_port: u16::from_le_bytes(frame[194..196].try_into().ok()?),
+                remote_addr: u64::from_le_bytes(frame[196..204].try_into().ok()?),
+                remote_port: u16::from_le_bytes(frame[204..206].try_into().ok()?),
+            }
+        }
+        6 => {
+            if frame[205] != 0 || frame[206] != 0 {
+                return None;
+            }
+            crate::AuditObject::Memory {
+                vaddr: u64::from_le_bytes(frame[185..193].try_into().ok()?),
+                size: u64::from_le_bytes(frame[193..201].try_into().ok()?),
+                prot: u32::from_le_bytes(frame[201..205].try_into().ok()?),
+            }
+        }
+        7 => {
+            if frame[205] != 0 || frame[206] != 0 {
+                return None;
+            }
+            crate::AuditObject::Namespace {
+                ns_id: u64::from_le_bytes(frame[185..193].try_into().ok()?),
+                ns_type: u32::from_le_bytes(frame[193..197].try_into().ok()?),
+                parent_id: u64::from_le_bytes(frame[197..205].try_into().ok()?),
+            }
+        }
+        _ => return None,
+    };
+
+    Some(AuditEvent {
+        id,
+        timestamp,
+        kind,
+        outcome,
+        subject: crate::AuditSubject::new_in_user_ns(pid, uid, gid, cap_id, user_ns_id),
+        object,
+        args,
+        arg_count,
+        errno,
+        dropped,
+        prev_hash,
+        hash,
+    })
+}
+
+/// Summary of a verified exported 256-byte wire-frame stream (`AUDT` + `AGAP`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VerifiedFrameSummary {
+    /// Number of cryptographically verified `AUDT` event frames.
+    pub verified_events: usize,
+    /// Number of explicit `AGAP` gap frames encountered.
+    pub gap_frames: usize,
+    /// Cumulative missing event IDs declared by `AGAP` frames.
+    pub skipped_events: u64,
+}
+
+/// Failure reason returned when verifying an exported wire-frame stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuditVerifyError {
+    /// Input byte slice length is not a multiple of [`AUDIT_FRAME_SIZE`].
+    TruncatedFrame,
+    /// Frame header magic/version/payload failed decoding.
+    MalformedFrame,
+    /// An event's or gap frame's recomputed SHA-256 / HMAC-SHA256 digest did not match.
+    HashMismatch,
+    /// Consecutive events/gaps had broken `prev_hash`, ID overflow, or non-contiguous IDs.
+    ChainBroken,
+}
+
+/// Verify a stream of concatenated 256-byte `AUDT` and `AGAP` wire frames using
+/// either a supplied HMAC key (`Some(key)`) or keyless SHA-256 (`None`) (#431 `audit-9`).
+pub fn verify_exported_frames_with_key(
+    frames: &[u8],
+    key: Option<&[u8]>,
+) -> Result<VerifiedFrameSummary, AuditVerifyError> {
+    verify_exported_frames_with_hasher(
+        frames,
+        |ev| crate::hash_event_prefixed(ev.prev_hash, ev, key),
+        |first, last| compute_gap_frame_tag(first, last, key),
+    )
+}
+
+pub(crate) fn verify_exported_frames_with_hasher<F, G>(
+    frames: &[u8],
+    mut compute_hash: F,
+    mut compute_gap_tag: G,
+) -> Result<VerifiedFrameSummary, AuditVerifyError>
+where
+    F: FnMut(&AuditEvent) -> [u8; 32],
+    G: FnMut(u64, u64) -> Option<[u8; 32]>,
+{
+    if !frames.len().is_multiple_of(AUDIT_FRAME_SIZE) {
+        return Err(AuditVerifyError::TruncatedFrame);
+    }
+    let mut summary = VerifiedFrameSummary::default();
+    let mut last_event: Option<(u64, [u8; 32])> = None;
+    let mut pending_gap_end: Option<u64> = None;
+
+    for chunk in frames.chunks_exact(AUDIT_FRAME_SIZE) {
+        let magic = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        if magic == AUDIT_GAP_FRAME_MAGIC {
+            let Some((first_missing, last_missing, tag)) = decode_audit_gap_frame(chunk) else {
+                return Err(AuditVerifyError::MalformedFrame);
+            };
+            let Some(expected_tag) = compute_gap_tag(first_missing, last_missing) else {
+                return Err(AuditVerifyError::MalformedFrame);
+            };
+            if !kernel_crypto::ct_eq(&tag, &expected_tag) {
+                return Err(AuditVerifyError::HashMismatch);
+            }
+            if let Some(prev_end) = pending_gap_end.or_else(|| last_event.map(|(id, _)| id)) {
+                let Some(expected_first) = prev_end.checked_add(1) else {
+                    return Err(AuditVerifyError::ChainBroken);
+                };
+                if first_missing != expected_first {
+                    return Err(AuditVerifyError::ChainBroken);
+                }
+            }
+            summary.gap_frames += 1;
+            let gap_span = last_missing
+                .checked_sub(first_missing)
+                .and_then(|d| d.checked_add(1))
+                .ok_or(AuditVerifyError::MalformedFrame)?;
+            summary.skipped_events = summary
+                .skipped_events
+                .checked_add(gap_span)
+                .ok_or(AuditVerifyError::ChainBroken)?;
+            pending_gap_end = Some(last_missing);
+            continue;
+        }
+
+        let Some(event) = decode_audit_event_frame(chunk) else {
+            return Err(AuditVerifyError::MalformedFrame);
+        };
+        let expected_hash = compute_hash(&event);
+        if !kernel_crypto::ct_eq(&event.hash, &expected_hash) {
+            return Err(AuditVerifyError::HashMismatch);
+        }
+
+        if let Some(gap_end) = pending_gap_end.take() {
+            let Some(expected_id) = gap_end.checked_add(1) else {
+                return Err(AuditVerifyError::ChainBroken);
+            };
+            if event.id != expected_id {
+                return Err(AuditVerifyError::ChainBroken);
+            }
+        } else if let Some((prev_id, prev_hash)) = last_event {
+            let Some(expected_id) = prev_id.checked_add(1) else {
+                return Err(AuditVerifyError::ChainBroken);
+            };
+            let id_ok = event.id == expected_id;
+            let link_ok = kernel_crypto::ct_eq(&event.prev_hash, &prev_hash);
+            if !(id_ok && link_ok) {
+                return Err(AuditVerifyError::ChainBroken);
+            }
+        }
+
+        last_event = Some((event.id, event.hash));
+        summary.verified_events += 1;
+    }
+
+    Ok(summary)
 }
 
 /// Verify magic/version and extract `(id, prev_hash, hash)` from a serialized wire frame.
@@ -236,6 +668,39 @@ impl<B: AuditDurableBackend> AuditSinkPipeline<B> {
     /// Export a single HMAC-chained [`AuditEvent`] through the pipeline.
     pub fn export_event(&self, event: &AuditEvent) -> Result<(), AuditSinkError> {
         let frame = encode_audit_event_frame(event);
+        self.write_encoded_frame(&frame, None)
+    }
+
+    /// Record an explicit authenticated gap covering missing event IDs
+    /// `first_missing_id..=last_missing_id` evicted from the ring before export
+    /// (#431 `audit-8`).
+    pub fn record_gap(
+        &self,
+        first_missing_id: u64,
+        last_missing_id: u64,
+        auth_tag: [u8; 32],
+    ) -> Result<(), AuditSinkError> {
+        if last_missing_id < first_missing_id {
+            return Ok(());
+        }
+        let Some(missing) = last_missing_id
+            .checked_sub(first_missing_id)
+            .and_then(|d| d.checked_add(1))
+        else {
+            return Err(AuditSinkError::IoError);
+        };
+        let Some(frame) = encode_audit_gap_frame(first_missing_id, last_missing_id, auth_tag)
+        else {
+            return Err(AuditSinkError::IoError);
+        };
+        self.write_encoded_frame(&frame, Some(missing))
+    }
+
+    fn write_encoded_frame(
+        &self,
+        frame: &[u8; AUDIT_FRAME_SIZE],
+        gap_missing_count: Option<u64>,
+    ) -> Result<(), AuditSinkError> {
         let mut stats = self.stats.lock();
 
         if self.config.max_segment_bytes > 0
@@ -254,9 +719,14 @@ impl<B: AuditDurableBackend> AuditSinkPipeline<B> {
         }
 
         loop {
-            match self.backend.write_frame(stats.current_segment_id, &frame) {
+            match self.backend.write_frame(stats.current_segment_id, frame) {
                 Ok(()) => {
-                    stats.records_exported = stats.records_exported.saturating_add(1);
+                    if let Some(missing) = gap_missing_count {
+                        stats.gap_records = stats.gap_records.saturating_add(1);
+                        stats.skipped_events = stats.skipped_events.saturating_add(missing);
+                    } else {
+                        stats.records_exported = stats.records_exported.saturating_add(1);
+                    }
                     stats.bytes_written = stats.bytes_written.saturating_add(frame.len() as u64);
                     stats.current_segment_bytes = stats
                         .current_segment_bytes
@@ -308,23 +778,32 @@ impl<B: AuditDurableBackend> AuditSinkPipeline<B> {
     }
 }
 
+struct MemorySegmentState {
+    segments: VecDeque<(u64, Vec<u8>)>,
+    total_bytes: usize,
+    /// Monotonic cumulative byte offset of the first retained byte across all
+    /// rotations/evictions so multi-chunk readers detect rotation instead of
+    /// silently skipping frames.
+    base_offset: u64,
+}
+
 /// Bounded in-memory segmented sink backend (used for staged buffering, QEMU, and tests).
 pub struct MemorySegmentSink {
     max_total_bytes: usize,
-    segments: Mutex<VecDeque<(u64, Vec<u8>)>>,
-    total_bytes: Mutex<usize>,
+    state: Mutex<MemorySegmentState>,
     sync_count: Mutex<u64>,
 }
 
 impl MemorySegmentSink {
-    /// Create a bounded segmented memory sink.
+    /// Create a bounded segmented memory sink with zero upfront heap allocation.
     pub fn new(max_total_bytes: usize) -> Self {
-        let mut segments = VecDeque::new();
-        segments.push_back((1, Vec::new()));
         Self {
             max_total_bytes,
-            segments: Mutex::new(segments),
-            total_bytes: Mutex::new(0),
+            state: Mutex::new(MemorySegmentState {
+                segments: VecDeque::new(),
+                total_bytes: 0,
+                base_offset: 0,
+            }),
             sync_count: Mutex::new(0),
         }
     }
@@ -332,12 +811,12 @@ impl MemorySegmentSink {
     /// Snapshot all retained `(segment_id, bytes)` segments in chronological order
     /// using fallible heap reservations so OOM never panics under lock.
     pub fn snapshot_segments(&self) -> Vec<(u64, Vec<u8>)> {
-        let segs = self.segments.lock();
+        let st = self.state.lock();
         let mut out = Vec::new();
-        if out.try_reserve_exact(segs.len()).is_err() {
+        if out.try_reserve_exact(st.segments.len()).is_err() {
             return out;
         }
-        for (id, bytes) in segs.iter() {
+        for (id, bytes) in st.segments.iter() {
             let mut copy = Vec::new();
             if copy.try_reserve_exact(bytes.len()).is_err() {
                 break;
@@ -346,6 +825,45 @@ impl MemorySegmentSink {
             out.push((*id, copy));
         }
         out
+    }
+
+    /// Return the monotonic absolute byte offset of the oldest retained byte.
+    pub fn base_offset(&self) -> u64 {
+        self.state.lock().base_offset
+    }
+
+    /// Copy retained chronological segment bytes starting at monotonic absolute
+    /// stream offset `abs_offset` into `dst` without heap allocation (#431 `audit-8`).
+    ///
+    /// Returns `Err(AuditSinkReadError::Evicted)` if `abs_offset` precedes the
+    /// oldest still-retained byte after segment rotation/eviction.
+    pub fn read_at(&self, abs_offset: u64, dst: &mut [u8]) -> Result<usize, AuditSinkReadError> {
+        let st = self.state.lock();
+        if abs_offset < st.base_offset {
+            return Err(AuditSinkReadError::Evicted);
+        }
+        if dst.is_empty() {
+            return Ok(0);
+        }
+        let mut remaining_skip = abs_offset - st.base_offset;
+        let mut written = 0usize;
+        for (_, bytes) in st.segments.iter() {
+            let seg_len = bytes.len() as u64;
+            if remaining_skip >= seg_len {
+                remaining_skip -= seg_len;
+                continue;
+            }
+            let start = remaining_skip as usize;
+            remaining_skip = 0;
+            let avail = bytes.len() - start;
+            let take = avail.min(dst.len() - written);
+            dst[written..written + take].copy_from_slice(&bytes[start..start + take]);
+            written += take;
+            if written == dst.len() {
+                break;
+            }
+        }
+        Ok(written)
     }
 
     /// Number of successful `sync()` calls observed.
@@ -360,17 +878,16 @@ impl AuditDurableBackend for MemorySegmentSink {
     }
 
     fn write_frame(&self, segment_id: u64, frame: &[u8]) -> Result<(), AuditSinkError> {
-        let mut total = self.total_bytes.lock();
-        if total.saturating_add(frame.len()) > self.max_total_bytes {
+        let mut st = self.state.lock();
+        if st.total_bytes.saturating_add(frame.len()) > self.max_total_bytes {
             return Err(AuditSinkError::Full);
         }
-        let mut segs = self.segments.lock();
-        if let Some((last_id, buf)) = segs.back_mut() {
+        if let Some((last_id, buf)) = st.segments.back_mut() {
             if *last_id == segment_id {
                 buf.try_reserve(frame.len())
                     .map_err(|_| AuditSinkError::IoError)?;
                 buf.extend_from_slice(frame);
-                *total += frame.len();
+                st.total_bytes += frame.len();
                 return Ok(());
             }
         }
@@ -378,39 +895,46 @@ impl AuditDurableBackend for MemorySegmentSink {
         buf.try_reserve(frame.len())
             .map_err(|_| AuditSinkError::IoError)?;
         buf.extend_from_slice(frame);
-        segs.try_reserve(1).map_err(|_| AuditSinkError::IoError)?;
-        segs.push_back((segment_id, buf));
-        *total += frame.len();
+        st.segments
+            .try_reserve(1)
+            .map_err(|_| AuditSinkError::IoError)?;
+        st.segments.push_back((segment_id, buf));
+        st.total_bytes += frame.len();
         Ok(())
     }
 
     fn rotate(&self, new_segment_id: u64, max_retained: usize) -> Result<(), AuditSinkError> {
-        let mut total = self.total_bytes.lock();
-        let mut segs = self.segments.lock();
-        segs.try_reserve(1).map_err(|_| AuditSinkError::IoError)?;
-        segs.push_back((new_segment_id, Vec::new()));
+        let mut st = self.state.lock();
+        st.segments
+            .try_reserve(1)
+            .map_err(|_| AuditSinkError::IoError)?;
+        st.segments.push_back((new_segment_id, Vec::new()));
         let keep = max_retained.max(1);
-        while segs.len() > keep {
-            if let Some((_, evicted)) = segs.pop_front() {
-                *total = total.saturating_sub(evicted.len());
+        while st.segments.len() > keep {
+            if let Some((_, evicted)) = st.segments.pop_front() {
+                let freed = evicted.len();
+                st.total_bytes = st.total_bytes.saturating_sub(freed);
+                st.base_offset = st.base_offset.saturating_add(freed as u64);
             }
         }
         Ok(())
     }
 
     fn evict_oldest(&self) -> Result<bool, AuditSinkError> {
-        let mut total = self.total_bytes.lock();
-        let mut segs = self.segments.lock();
-        if segs.len() > 1 {
-            if let Some((_, evicted)) = segs.pop_front() {
-                *total = total.saturating_sub(evicted.len());
-                return Ok(!evicted.is_empty() || !segs.is_empty());
+        let mut st = self.state.lock();
+        if st.segments.len() > 1 {
+            if let Some((_, evicted)) = st.segments.pop_front() {
+                let freed = evicted.len();
+                st.total_bytes = st.total_bytes.saturating_sub(freed);
+                st.base_offset = st.base_offset.saturating_add(freed as u64);
+                return Ok(freed > 0 || !st.segments.is_empty());
             }
-        } else if let Some((_, only)) = segs.front_mut() {
+        } else if let Some((_, only)) = st.segments.front_mut() {
             if !only.is_empty() {
                 let freed = only.len();
                 only.clear();
-                *total = total.saturating_sub(freed);
+                st.total_bytes = st.total_bytes.saturating_sub(freed);
+                st.base_offset = st.base_offset.saturating_add(freed as u64);
                 return Ok(true);
             }
         }
@@ -488,6 +1012,66 @@ pub fn export_event_if_enabled(event: &AuditEvent) -> DurableExportOutcome {
         }
     }
     DurableExportOutcome::Failed
+}
+
+/// Record an explicit authenticated gap (`first_missing_id..=last_missing_id`)
+/// in the global durable sink when ring events were overwritten or drained
+/// before export (#431 `audit-8`).
+#[inline]
+pub fn record_gap_if_enabled(
+    first_missing_id: u64,
+    last_missing_id: u64,
+    auth_tag: [u8; 32],
+) -> DurableExportOutcome {
+    if !DURABLE_SINK_ENABLED.load(Ordering::Acquire) {
+        return DurableExportOutcome::Failed;
+    }
+    let Some(guard) = GLOBAL_DURABLE_SINK.try_lock() else {
+        return DurableExportOutcome::Contended;
+    };
+    if let Some(ref pipeline) = *guard {
+        if pipeline
+            .record_gap(first_missing_id, last_missing_id, auth_tag)
+            .is_ok()
+        {
+            return DurableExportOutcome::Exported;
+        }
+    }
+    DurableExportOutcome::Failed
+}
+
+/// Snapshot the monotonic starting byte offset of the global durable sink's
+/// oldest retained segment (used to anchor per-open readers of
+/// `/sys/kernel/audit_sink_log`).
+pub fn global_durable_sink_base_offset() -> Option<u64> {
+    if !DURABLE_SINK_ENABLED.load(Ordering::Acquire) {
+        return None;
+    }
+    GLOBAL_DURABLE_SINK
+        .lock()
+        .as_ref()
+        .map(|p| p.backend().base_offset())
+}
+
+/// Read retained 256-byte `AUDT`/`AGAP` wire frames from the global durable
+/// audit sink starting at monotonic stream offset `abs_offset` (#431 `audit-8`).
+///
+/// Callers must enforce initial-user-namespace root + `CAP_AUDIT_READ` +
+/// `CAP_AUDIT_CONTROL` (matching `unredacted_args`) before exposing the
+/// returned bytes to user space.
+pub fn read_global_durable_sink(
+    abs_offset: u64,
+    dst: &mut [u8],
+) -> Result<usize, AuditSinkReadError> {
+    if !DURABLE_SINK_ENABLED.load(Ordering::Acquire) {
+        return Err(AuditSinkReadError::Disabled);
+    }
+    let res = match GLOBAL_DURABLE_SINK.lock().as_ref() {
+        Some(p) => p.backend().read_at(abs_offset, dst),
+        None => Err(AuditSinkReadError::Disabled),
+    };
+    crate::wake_deferred_durable_export();
+    res
 }
 
 /// Snapshot global durable audit sink statistics (if enabled).

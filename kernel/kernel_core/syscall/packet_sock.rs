@@ -1034,14 +1034,16 @@ pub(super) fn sys_packet_recvfrom(
     )
 }
 
-/// `sendmsg(fd, msg, flags)` for packet/raw sockets.
-pub(super) fn sys_packet_sendmsg(
+/// `sendmsg(fd, msg, flags)` for packet/raw sockets using an already-resolved
+/// socket snapshot (`#449` kc-socket-syscalls-15: zero extra `Process` locks).
+pub(super) fn sys_packet_sendmsg_resolved(
     cap_id: cap::CapId,
-    packet_id: u64,
+    entry: &cap::CapEntry,
+    sock: &Arc<PacketSocketState>,
+    task_ctx: &lsm::ProcessCtx,
     msg: *const MsgHdr,
     flags: u32,
 ) -> SyscallResult {
-    let (entry, sock) = resolve_packet_socket(cap_id, packet_id)?;
     if !entry.rights.allows(cap::CapRights::WRITE) {
         return Err(SyscallError::EACCES);
     }
@@ -1057,9 +1059,8 @@ pub(super) fn sys_packet_sendmsg(
     if total_len == 0 || total_len > net::packet_sock::MAX_PACKET_FRAME_BYTES {
         return Err(SyscallError::EMSGSIZE);
     }
-    let task_ctx = current_lsm_process_ctx()?;
     let lsm_ctx = sock.lsm_ctx(Some(cap_id));
-    lsm::hook_net_send(&task_ctx, &lsm_ctx, total_len).map_err(lsm_error_to_syscall)?;
+    lsm::hook_net_send(task_ctx, &lsm_ctx, total_len).map_err(lsm_error_to_syscall)?;
 
     let mut flat = AdmittedVec::<u8>::try_zeroed(HeapClass::SocketPayload, total_len)
         .map_err(|_| SyscallError::ENOMEM)?;
@@ -1075,18 +1076,20 @@ pub(super) fn sys_packet_sendmsg(
         )?;
         off += iov.iov_len;
     }
-    send_packet_buffer(&sock, flat.as_slice(), hdr.msg_name, hdr.msg_namelen)
+    send_packet_buffer(sock, flat.as_slice(), hdr.msg_name, hdr.msg_namelen)
 }
 
-/// `recvmsg(fd, msg, flags)` for packet/raw sockets.
-pub(super) fn sys_packet_recvmsg(
+/// `recvmsg(fd, msg, flags)` for packet/raw sockets using an already-resolved
+/// socket snapshot (`#449` kc-socket-syscalls-15: zero extra `Process` locks).
+pub(super) fn sys_packet_recvmsg_resolved(
     cap_id: cap::CapId,
-    packet_id: u64,
+    entry: &cap::CapEntry,
+    sock: &Arc<PacketSocketState>,
     nonblock: bool,
+    task_ctx: &lsm::ProcessCtx,
     msg: *mut MsgHdr,
     flags: u32,
 ) -> SyscallResult {
-    let (entry, sock) = resolve_packet_socket(cap_id, packet_id)?;
     if !entry.rights.allows(cap::CapRights::READ) {
         return Err(SyscallError::EACCES);
     }
@@ -1096,9 +1099,8 @@ pub(super) fn sys_packet_recvmsg(
     let mut hdr = read_msghdr_from_user(msg as *const MsgHdr)?;
     let iov_array = copy_iovec_array_from_user(hdr.msg_iov, hdr.msg_iovlen)?;
     let total_cap = iovec_total_len(&iov_array)?;
-    let task_ctx = current_lsm_process_ctx()?;
     let lsm_ctx = sock.lsm_ctx(Some(cap_id));
-    lsm::hook_net_recv(&task_ctx, &lsm_ctx, total_cap).map_err(lsm_error_to_syscall)?;
+    lsm::hook_net_recv(task_ctx, &lsm_ctx, total_cap).map_err(lsm_error_to_syscall)?;
 
     let copy_cap = total_cap.min(net::packet_sock::MAX_PACKET_FRAME_BYTES);
     let mut kbuf = if copy_cap > 0 {
@@ -1113,7 +1115,7 @@ pub(super) fn sys_packet_recvmsg(
     let dontwait = nonblock || (flags & PKT_MSG_DONTWAIT) != 0;
 
     packet_recv_with_commit_blocking(
-        &sock,
+        sock,
         kbuf.as_mut_slice(),
         peek,
         dontwait,

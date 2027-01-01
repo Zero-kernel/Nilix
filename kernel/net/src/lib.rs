@@ -629,10 +629,11 @@ pub use ethernet::{
     ETHERTYPE_IPV4, ETHERTYPE_IPV6, ETHERTYPE_VLAN, ETH_VLAN_TAG_LEN, VLAN_ID_MAX, VLAN_ID_MIN,
 };
 pub use firewall::{
-    firewall_default_rules, firewall_remove_ns, firewall_table, firewall_table_for_ns, log_match,
-    try_firewall_table_for_ns, CtStateMask, FirewallAction, FirewallControlError, FirewallError,
-    FirewallPacket, FirewallRule, FirewallRuleBuilder, FirewallStats, FirewallStatsSnapshot,
-    FirewallTable, FirewallVerdict, IpCidrMatch, PortRange, MAX_FIREWALL_RULES,
+    firewall_create_ns, firewall_default_rules, firewall_remove_ns, firewall_table,
+    firewall_table_for_ns, log_match, try_firewall_table_for_ns, CtStateMask, FirewallAction,
+    FirewallControlError, FirewallError, FirewallPacket, FirewallRule, FirewallRuleBuilder,
+    FirewallStats, FirewallStatsSnapshot, FirewallTable, FirewallVerdict, IpCidrMatch, PortRange,
+    MAX_FIREWALL_RULES,
 };
 pub use fragment::{
     cleanup_expired_fragments, fragment_cache, process_fragment, FragmentCache, FragmentDropReason,
@@ -1001,12 +1002,13 @@ impl NetDeviceRegistry {
                 .and_then(crate::socket::netns_device_ownership);
             let mut device = handle.lock();
             if let Some((owner_ns_id, owner_gen)) = owner_snap {
+                let dma_domain = device.dma_domain_id();
                 let _ = crate::stack::flush_rx_boundary_under_device_lock(
                     &mut **device,
                     device_idx,
                     owner_ns_id,
                     owner_gen,
-                    crate::stack::rx_ingress_pool_if_ready(),
+                    crate::stack::rx_ingress_pool_if_ready_for_device(device_idx, dma_domain),
                 );
             }
         }
@@ -1668,6 +1670,7 @@ pub fn register_pci_msi_hooks(hooks: NetPciMsiHooks) {
 ///
 /// Returns the number of devices successfully initialized.
 pub fn init(iommu_required: bool) -> usize {
+    let _ = admitted::init_admitted_hash_seed();
     klog_always!("  Network subsystem initialized");
     klog_always!("      Probing for network devices...");
 
@@ -1727,7 +1730,7 @@ pub fn init(iommu_required: bool) -> usize {
 
             let virt_offset = mapping.virt_offset;
             let device = match unsafe {
-                VirtioNetDevice::probe_pci(pci_dev.addrs, virt_offset, &name)
+                VirtioNetDevice::probe_pci(pci_dev.addrs, virt_offset, pci_dev.dma_domain, &name)
             } {
                 Ok(device) => device,
                 Err(e) => {
@@ -1907,7 +1910,13 @@ pub fn init(iommu_required: bool) -> usize {
         }
         let mmio_virt = mapping.virt_anchor;
         let device = match unsafe {
-            E1000Device::probe_pci(mmio_virt, pci_dev.mmio_len, pci_dev.device_id, &name)
+            E1000Device::probe_pci(
+                mmio_virt,
+                pci_dev.mmio_len,
+                pci_dev.device_id,
+                pci_dev.dma_domain,
+                &name,
+            )
         } {
             Ok(device) => device,
             Err(e) => {
