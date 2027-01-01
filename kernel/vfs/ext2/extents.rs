@@ -654,7 +654,7 @@ impl Ext2Inode {
         keep_size: bool,
     ) -> Result<(), FsError> {
         let quota = Ext2AllocationQuota::capture_for(fs);
-        let mut scratch = Ext2MutationScratch::try_new_admitted(fs.block_size)?;
+        let mut scratch = Ext2MutationScratch::try_new(fs.block_size)?;
         let _writer = self.write_lock.lock();
         self.flush_dirty_holding_write_lock_with_scratch(fs, &mut scratch, None, None)?;
         let mut raw = self.raw.write();
@@ -836,7 +836,7 @@ impl Ext2Fs {
         raw: &Ext2InodeRaw,
         file_block: u32,
         scratch: &mut Ext2MutationScratch,
-        mapping_blocks: &mut Vec<u32>,
+        mapping_blocks: &mut mm::AdmittedVec<u32>,
     ) -> Result<u32, FsError> {
         let first_data = self.superblock.read().first_data_block;
         let root = root_bytes(raw);
@@ -4596,7 +4596,7 @@ mod tests {
         // This white-box test mutates `dev.data` directly behind `Ext2Fs`, so
         // disable the post-mount metadata read cache for raw disk injection.
         fs.meta_cache_enabled.store(false, Ordering::Release);
-        let mut scratch = Ext2MutationScratch::try_new_admitted(fs.block_size).unwrap();
+        let mut scratch = Ext2MutationScratch::try_new(fs.block_size).unwrap();
         let journal = fs.journal.lock();
         let journal = journal.as_ref().unwrap();
 

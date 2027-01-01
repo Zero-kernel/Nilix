@@ -160,8 +160,8 @@ const MAX_RECOVERY_REFERENCED_BLOCKS: usize = MAX_JOURNAL_BLOCKS * 64;
 const MAX_RECOVERY_CHANGED_BITMAPS: usize = JOURNAL_MAX_METADATA_BLOCKS;
 const MAX_OWNERSHIP_REFERENCES: usize = MAX_EXT2_GROUPS as usize * 64;
 const MAX_OWNERSHIP_INODES: u32 = MAX_EXT2_GROUPS * 64;
-/// Reuse at most 2 MiB of mount scratch. Even the largest supported image
-/// needs at most eight windows. The first is filled by the ownership walk.
+/// Reuse at most 2 MiB across link-count windows. The first window is
+/// filled by the ownership walk, so leave room for its bitmap and buffers.
 const MOUNT_LINK_WINDOW: u32 = 524_288;
 
 /// The entire namespace must contribute to every window: directory references
@@ -169,7 +169,7 @@ const MOUNT_LINK_WINDOW: u32 = 524_288;
 pub(super) struct MountLinkTally {
     first: u32,
     total: u32,
-    pairs: Vec<(u16, u16)>,
+    pairs: AdmittedVec<(u16, u16)>,
     invalidated: bool,
 }
 
@@ -178,11 +178,13 @@ impl MountLinkTally {
         if !(EXT2_ROOT_INO..=MAX_OWNERSHIP_INODES).contains(&total) {
             return Err(FsError::Invalid);
         }
-        let len = total.min(MOUNT_LINK_WINDOW) as usize;
-        let mut pairs = Vec::new();
-        pairs.try_reserve_exact(len).map_err(|_| FsError::NoMem)?;
-        // lint-fallible: PREALLOCATED(exact capacity reserved above)
-        pairs.resize(len, (0, 0));
+        let window_budget = HeapClass::FilesystemIo.runtime_limit_bytes() / 4;
+        let len =
+            (total.min(MOUNT_LINK_WINDOW) as usize).min(window_budget / size_of::<(u16, u16)>());
+        if len == 0 {
+            return Err(FsError::NoMem);
+        }
+        let pairs = AdmittedVec::try_new_filled(len, (0, 0))?;
         Ok(Self {
             first: 1,
             total,
@@ -196,7 +198,9 @@ impl MountLinkTally {
             self.invalidate();
             return None;
         }
-        self.pairs.get_mut(ino.checked_sub(self.first)? as usize)
+        self.pairs
+            .as_mut_slice()
+            .get_mut(ino.checked_sub(self.first)? as usize)
     }
 
     #[inline]
@@ -228,6 +232,7 @@ impl MountLinkTally {
             && self.total == sb.inodes_count
             && self
                 .pairs
+                .as_slice()
                 .iter()
                 .enumerate()
                 .all(|(offset, &(expected, observed))| {
@@ -248,8 +253,8 @@ impl MountLinkTally {
             return false;
         }
         self.first = next;
-        self.pairs.truncate((self.total - next + 1) as usize);
-        self.pairs.fill((0, 0));
+        self.pairs.data.truncate((self.total - next + 1) as usize);
+        self.pairs.as_mut_slice().fill((0, 0));
         true
     }
 }
@@ -460,7 +465,7 @@ struct Ext2MutationScratch {
     block: Vec<u8>,
     // Field order is load-bearing: the backing allocation is destroyed before
     // its transient heap reservation is released.
-    _reservation: Option<HeapReservation>,
+    reservation: HeapReservation,
 }
 
 impl Ext2MutationScratch {
@@ -473,22 +478,6 @@ impl Ext2MutationScratch {
 
     fn try_new(block_size: u32) -> Result<Self, FsError> {
         let block_size = Self::validated_block_size(block_size)?;
-        let mut block = Vec::new();
-        block
-            .try_reserve_exact(block_size)
-            .map_err(|_| FsError::NoMem)?;
-        block.resize(block_size, 0);
-        Ok(Self {
-            block,
-            _reservation: None,
-        })
-    }
-
-    /// Reserve the allocator footprint before runtime filesystem I/O
-    /// allocates its block scratch.  Hosted/early construction retains
-    /// `try_new`; production mutation paths use this admitted constructor.
-    fn try_new_admitted(block_size: u32) -> Result<Self, FsError> {
-        let block_size = Self::validated_block_size(block_size)?;
         let estimated = mm::vec_charge_bytes::<u8>(block_size).map_err(|_| FsError::NoMem)?;
         let mut reservation =
             mm::try_reserve_heap(HeapClass::FilesystemIo, estimated).map_err(|_| FsError::NoMem)?;
@@ -499,10 +488,7 @@ impl Ext2MutationScratch {
         let actual = mm::vec_charge_bytes::<u8>(block.capacity()).map_err(|_| FsError::NoMem)?;
         reservation.resize(actual).map_err(|_| FsError::NoMem)?;
         block.resize(block_size, 0);
-        Ok(Self {
-            block,
-            _reservation: Some(reservation),
-        })
+        Ok(Self { block, reservation })
     }
 
     #[inline]
@@ -742,16 +728,18 @@ pub fn run_ext2_mutation_scratch_self_test() {
         superblock.first_data_block = 1;
         superblock.blocks_per_group = 8;
         superblock.inodes_per_group = 8;
-        let mut group_descs = Vec::new();
+        let mut group_descs = mm::AdmittedVec::new(HeapClass::Vfs);
         group_descs
             .try_reserve_exact(1)
             .expect("trace group descriptor");
-        group_descs.push(Ext2GroupDesc {
-            inode_bitmap: 2,
-            inode_table: 3,
-            free_blocks_count: 2,
-            ..Ext2GroupDesc::default()
-        });
+        group_descs
+            .push_reserved(Ext2GroupDesc {
+                inode_bitmap: 2,
+                inode_table: 3,
+                free_blocks_count: 2,
+                ..Ext2GroupDesc::default()
+            })
+            .unwrap();
         let fs = Arc::try_new(Ext2Fs {
             fs_id: crate::identity::allocate_fs_id().expect("self-test filesystem ID"),
             dev,
@@ -777,7 +765,7 @@ pub fn run_ext2_mutation_scratch_self_test() {
             journal: Mutex::new(None),
             has_journal: AtomicBool::new(false),
             journal_unflushed: AtomicBool::new(false),
-            resize_reserved_blocks: RwLock::new(Vec::new()),
+            resize_reserved_blocks: RwLock::new(mm::AdmittedVec::new(HeapClass::Vfs)),
             io_faulted: AtomicBool::new(false),
             namespace_links_verified: AtomicBool::new(false),
             mapping_bytes: AtomicUsize::new(0),
@@ -850,15 +838,12 @@ pub fn run_ext2_mutation_scratch_self_test() {
         // Recovery may update only the base inode record.  A valid
         // mapped-inode after-image passes, but changing one byte in the 128-byte
         // implementation-specific tail fails before any device write.
-        let mut journal_blocks = Vec::new();
-        journal_blocks
-            .try_reserve_exact(1)
-            .expect("trace journal block map");
-        journal_blocks.push(6);
+        let mut journal_blocks = mm::AdmittedVec::new(HeapClass::Vfs);
+        journal_blocks.try_push(6).expect("trace journal block map");
         let trace_journal = Ext2Journal {
             blocks: journal_blocks,
-            mapping_blocks: Vec::new(),
-            owned_blocks: Vec::new(),
+            mapping_blocks: mm::AdmittedVec::new(HeapClass::Vfs),
+            owned_blocks: mm::AdmittedVec::new(HeapClass::Vfs),
             max_len: 1,
             first: 0,
             next_sequence: 0,
@@ -1214,6 +1199,10 @@ pub fn run_ext2_journal_transaction_self_test() {
             Ok(buf.len())
         }
 
+        fn durability(&self) -> block::DurabilityGuarantee {
+            block::DurabilityGuarantee::FlushBarrier
+        }
+
         fn flush(&self) -> Result<(), block::BlockError> {
             if self.read_only {
                 return Err(block::BlockError::ReadOnly);
@@ -1281,6 +1270,10 @@ pub fn run_ext2_journal_transaction_self_test() {
             self.inner.write_sync(sector, buf)
         }
 
+        fn durability(&self) -> block::DurabilityGuarantee {
+            self.inner.durability()
+        }
+
         fn flush(&self) -> Result<(), block::BlockError> {
             self.inner.flush()
         }
@@ -1341,6 +1334,10 @@ pub fn run_ext2_journal_transaction_self_test() {
 
         fn write_sync(&self, sector: u64, buf: &[u8]) -> Result<usize, block::BlockError> {
             self.inner.write_sync(sector, buf)
+        }
+
+        fn durability(&self) -> block::DurabilityGuarantee {
+            self.inner.durability()
         }
 
         fn flush(&self) -> Result<(), block::BlockError> {
@@ -2052,7 +2049,7 @@ pub fn run_ext2_journal_transaction_self_test() {
     mapping_inode.block[EXT2_DIND_BLOCK] = 17;
     let mut mapping_scratch =
         Ext2MutationScratch::try_new(BLOCK_SIZE as u32).expect("journal mapping scratch");
-    let mut mapping_blocks = Vec::new();
+    let mut mapping_blocks = mm::AdmittedVec::new(HeapClass::Vfs);
     mapping_blocks
         .try_reserve_exact(2)
         .expect("double-indirect ownership vector");
@@ -2065,7 +2062,7 @@ pub fn run_ext2_journal_transaction_self_test() {
         ),
         Ok(19)
     );
-    assert_eq!(mapping_blocks, [17, 18]);
+    assert_eq!(mapping_blocks.as_slice(), &[17, 18]);
     mapping_inode.block[EXT2_DIND_BLOCK] = 3;
     mapping_blocks.clear();
     assert_eq!(
@@ -2081,8 +2078,8 @@ pub fn run_ext2_journal_transaction_self_test() {
     let journal = journal_guard.as_ref().expect("mapping test journal");
     let mut recovery_scratch =
         JournalRecoveryScratch::try_new(BLOCK_SIZE as u32).expect("mapping recovery scratch");
-    let mut recovery_references = Vec::new();
-    let mut recovery_mapping_blocks = Vec::new();
+    let mut recovery_references = mm::AdmittedVec::new(HeapClass::FilesystemIo);
+    let mut recovery_mapping_blocks = mm::AdmittedVec::new(HeapClass::FilesystemIo);
     let mut exhausted_scan = MAX_RECOVERY_MAPPING_SCAN_BYTES;
     assert!(matches!(
         mapping_fs.collect_recovery_mapping_tree(
@@ -2133,7 +2130,7 @@ pub fn run_ext2_journal_transaction_self_test() {
     let journal_guard = budget_fs.journal.lock();
     let journal = journal_guard.as_ref().expect("sparse budget journal");
     let mut sparse_mapping_scratch =
-        Ext2MutationScratch::try_new_admitted(BLOCK_SIZE as u32).expect("sparse mapping scratch");
+        Ext2MutationScratch::try_new(BLOCK_SIZE as u32).expect("sparse mapping scratch");
     let sparse_targets = budget_fs
         .preflight_sparse_gap(
             &budget_raw,
@@ -2262,8 +2259,8 @@ pub fn run_ext2_journal_transaction_self_test() {
     let substitution_journal = substitution_journal_guard
         .as_ref()
         .expect("sparse substitution journal");
-    let mut substitution_scratch = Ext2MutationScratch::try_new_admitted(BLOCK_SIZE as u32)
-        .expect("sparse substitution scratch");
+    let mut substitution_scratch =
+        Ext2MutationScratch::try_new(BLOCK_SIZE as u32).expect("sparse substitution scratch");
     assert!(matches!(
         substitution_fs.preflight_sparse_gap(
             &substitution_raw,
@@ -4753,6 +4750,20 @@ pub struct Ext2Superblock {
 const _: () = assert!(size_of::<Ext2Superblock>() == 1024);
 
 impl Ext2Superblock {
+    /// Revision zero has no s_first_ino. Reserved inodes 1..=10 are never
+    /// regular-file allocation candidates, even with a malformed lower bound.
+    fn can_create_inode(&self, ino: u32) -> bool {
+        let first = if self.rev_level == 0 {
+            11
+        } else {
+            self.first_ino.max(11)
+        };
+        ino >= first
+            && ino <= self.inodes_count
+            && ino != self.journal_inum
+            && (self.feature_compat & EXT2_FEATURE_COMPAT_RESIZE_INODE == 0 || ino != 7)
+    }
+
     #[inline]
     pub fn has_extents(&self) -> bool {
         (self.feature_incompat & EXT4_FEATURE_INCOMPAT_EXTENTS) != 0
@@ -5937,15 +5948,15 @@ impl PendingCheckpointBuffer {
 
 struct Ext2Journal {
     /// Logical journal block -> physical filesystem block.
-    blocks: Vec<u32>,
+    blocks: mm::AdmittedVec<u32>,
     /// Indirect blocks that make the journal inode's logical mapping possible.
     /// They are journal-owned metadata too and must never be allocated as file
     /// data or accepted as replay homes, even if a corrupt bitmap marks them
     /// free.
-    mapping_blocks: Vec<u32>,
+    mapping_blocks: mm::AdmittedVec<u32>,
     /// Sorted union of data and mapping blocks for bounded binary membership
     /// checks and group-local reserved-bit validation.
-    owned_blocks: Vec<u32>,
+    owned_blocks: mm::AdmittedVec<u32>,
     max_len: u32,
     first: u32,
     next_sequence: u32,
@@ -5984,9 +5995,9 @@ impl Ext2Journal {
     /// as journal-owned, while the same complete ownership graph is still built.
     fn plain_image() -> Self {
         Self {
-            blocks: Vec::new(),
-            mapping_blocks: Vec::new(),
-            owned_blocks: Vec::new(),
+            blocks: mm::AdmittedVec::new(HeapClass::Vfs),
+            mapping_blocks: mm::AdmittedVec::new(HeapClass::Vfs),
+            owned_blocks: mm::AdmittedVec::new(HeapClass::Vfs),
             max_len: 0,
             first: 0,
             next_sequence: 0,
@@ -6064,7 +6075,7 @@ enum RecoveryHomeKind {
     /// already recognizes): the FileCreate grammar journals the inode bitmap (inode
     /// allocation), not the block bitmap.
     InodeBitmap(usize),
-    InodeTable(usize),
+    InodeTable,
 }
 
 struct BatchBlockRecoveryDelta {
@@ -6124,7 +6135,9 @@ struct OwnershipWork {
     /// Paged bitmap of claimed physical blocks (1 bit per physical block,
     /// allocated lazily in 4 KiB chunks so mounting Ext3 images with >2 GiB
     /// of used blocks never requires a >4 MiB contiguous buddy allocation).
-    owner_chunks: Vec<Option<Box<[u8; OWNERSHIP_CHUNK_BYTES]>>>,
+    owner_chunks: mm::AdmittedVec<Option<Box<[u8; OWNERSHIP_CHUNK_BYTES]>>>,
+    // One charge for all populated pages, released after the chunks.
+    page_charge: HeapCharge,
     allocated_chunks: usize,
     owner_count: usize,
     first_data_block: u32,
@@ -6142,16 +6155,21 @@ impl OwnershipWork {
             (blocks_count as u64 + OWNERSHIP_CHUNK_BITS as u64 - 1) / OWNERSHIP_CHUNK_BITS as u64,
         )
         .map_err(|_| FsError::Invalid)?;
-        let mut owner_chunks = Vec::new();
+        let mut owner_chunks = mm::AdmittedVec::new(HeapClass::FilesystemIo);
         owner_chunks
             .try_reserve_exact(chunk_count)
             .map_err(|_| FsError::NoMem)?;
         for _ in 0..chunk_count {
-            // lint-fallible: PREALLOCATED(try_reserve_exact(chunk_count) immediately above)
-            owner_chunks.push(None);
+            owner_chunks
+                .push_reserved(None)
+                .map_err(|_| FsError::NoMem)?;
         }
+        let page_charge = mm::try_reserve_heap(HeapClass::FilesystemIo, 0)
+            .and_then(HeapReservation::commit)
+            .map_err(|_| FsError::NoMem)?;
         Ok(Self {
             owner_chunks,
+            page_charge,
             allocated_chunks: 0,
             owner_count: 0,
             first_data_block,
@@ -6191,9 +6209,19 @@ impl OwnershipWork {
                 if self.allocated_chunks >= MAX_OWNERSHIP_BITMAP_CHUNKS {
                     return Err(FsError::NotSupported);
                 }
+                let bytes = mm::vec_charge_bytes::<u8>(OWNERSHIP_CHUNK_BYTES)
+                    .map_err(|_| FsError::NoMem)?;
+                let reservation = self
+                    .page_charge
+                    .try_reserve_more(bytes)
+                    .map_err(|_| FsError::NoMem)?;
                 let mut page = Vec::new();
                 page.try_reserve_exact(OWNERSHIP_CHUNK_BYTES)
                     .map_err(|_| FsError::NoMem)?;
+                // Prevent into_boxed_slice from needing an unadmitted shrink.
+                if page.capacity() != OWNERSHIP_CHUNK_BYTES {
+                    return Err(FsError::NoMem);
+                }
                 // lint-fallible: PREALLOCATED(try_reserve_exact(OWNERSHIP_CHUNK_BYTES) immediately above)
                 page.resize(OWNERSHIP_CHUNK_BYTES, 0);
                 // lint-fallible: PREALLOCATED(len == capacity == OWNERSHIP_CHUNK_BYTES, zero-copy boxed slice conversion)
@@ -6201,6 +6229,9 @@ impl OwnershipWork {
                     .into_boxed_slice()
                     .try_into()
                     .map_err(|_| FsError::Invalid)?;
+                self.page_charge
+                    .absorb(reservation)
+                    .map_err(|_| FsError::NoMem)?;
                 *slot = Some(boxed);
                 self.allocated_chunks += 1;
                 slot.as_deref_mut().unwrap()
@@ -6370,30 +6401,16 @@ fn sparse_gap_max_live_charge_bytes(block_size: u32) -> Result<usize, FsError> {
 /// validated root block reveals the exact number of present branches.  The
 /// backing fields are dropped before the reservation.
 struct SparseGapTraversalScratch {
-    bitmap: Ext2MutationScratch,
+    // Drop branches before the bitmap's reservation covering both allocations.
     branches: Vec<SparseGapBranch>,
-    reservation: HeapReservation,
+    bitmap: Ext2MutationScratch,
 }
 
 impl SparseGapTraversalScratch {
     fn try_new(block_size: u32) -> Result<Self, FsError> {
-        let block_size_usize = Ext2MutationScratch::validated_block_size(block_size)?;
-        let block_charge =
-            mm::vec_charge_bytes::<u8>(block_size_usize).map_err(|_| FsError::NoMem)?;
-        // Declare the reservation first so every subsequently allocated local
-        // is destroyed before rollback on an error return.
-        let mut reservation = mm::try_reserve_heap(HeapClass::FilesystemIo, block_charge)
-            .map_err(|_| FsError::NoMem)?;
-        let bitmap = Ext2MutationScratch::try_new(block_size).map_err(|_| FsError::NoMem)?;
-        let actual_blocks =
-            mm::vec_charge_bytes::<u8>(bitmap.capacity()).map_err(|_| FsError::NoMem)?;
-        reservation
-            .resize(actual_blocks)
-            .map_err(|_| FsError::NoMem)?;
         Ok(Self {
-            bitmap,
             branches: Vec::new(),
-            reservation,
+            bitmap: Ext2MutationScratch::try_new(block_size)?,
         })
     }
 
@@ -6414,7 +6431,8 @@ impl SparseGapTraversalScratch {
             // A scratch object is currently single-use, but make reuse exact:
             // release any old branch backing before releasing its admission.
             self.branches = Vec::new();
-            self.reservation
+            self.bitmap
+                .reservation
                 .resize(bitmap_charge)
                 .map_err(|_| FsError::NoMem)?;
             return Ok(());
@@ -6424,7 +6442,8 @@ impl SparseGapTraversalScratch {
             mm::vec_charge_bytes::<SparseGapBranch>(MAX_SPARSE_GAP_MAPPING_NODES)
                 .map_err(|_| FsError::NoMem)?;
         let maximum_charge = checked_heap_charge_sum(bitmap_charge, maximum_branch_charge)?;
-        self.reservation
+        self.bitmap
+            .reservation
             .resize(maximum_charge)
             .map_err(|_| FsError::NoMem)?;
 
@@ -6441,7 +6460,8 @@ impl SparseGapTraversalScratch {
         if actual_charge > maximum_charge {
             return Err(FsError::NoMem);
         }
-        self.reservation
+        self.bitmap
+            .reservation
             .resize(actual_charge)
             .map_err(|_| FsError::NoMem)
     }
@@ -7087,7 +7107,7 @@ pub fn run_ext2_inode_cache_self_test() {
         fs_id: crate::identity::allocate_fs_id().expect("self-test filesystem ID"),
         dev,
         superblock: RwLock::new(superblock),
-        group_descs: RwLock::new(Vec::new()),
+        group_descs: RwLock::new(mm::AdmittedVec::new(HeapClass::Vfs)),
         flex_metadata: FlexMetadata::default(),
         block_size: 4096,
         sector_size: 512,
@@ -7108,7 +7128,7 @@ pub fn run_ext2_inode_cache_self_test() {
         journal: Mutex::new(None),
         has_journal: AtomicBool::new(false),
         journal_unflushed: AtomicBool::new(false),
-        resize_reserved_blocks: RwLock::new(Vec::new()),
+        resize_reserved_blocks: RwLock::new(mm::AdmittedVec::new(HeapClass::Vfs)),
         io_faulted: AtomicBool::new(false),
         namespace_links_verified: AtomicBool::new(false),
         mapping_bytes: AtomicUsize::new(0),
@@ -7455,6 +7475,10 @@ pub fn run_ext2_create_self_test() {
                 .copy_from_slice(buf);
             Ok(buf.len())
         }
+        fn durability(&self) -> block::DurabilityGuarantee {
+            block::DurabilityGuarantee::FlushBarrier
+        }
+
         fn flush(&self) -> Result<(), block::BlockError> {
             if self.read_only {
                 return Err(block::BlockError::ReadOnly);
@@ -9325,6 +9349,7 @@ pub struct Ext2MountOptions {
 struct FlexMetadata {
     /// Sorted, disjoint half-open ranges of physical blocks.
     ranges: Vec<(u32, u32)>,
+    _charge: Option<HeapCharge>,
     #[cfg(test)]
     probes: AtomicUsize,
 }
@@ -9344,10 +9369,17 @@ impl FlexMetadata {
         let table_blocks = u32::try_from(table_bytes.div_ceil(u64::from(block_size)))
             .map_err(|_| FsError::Invalid)?;
         let capacity = descs.len().checked_mul(3).ok_or(FsError::Invalid)?;
+        let bytes = mm::vec_charge_bytes::<(u32, u32)>(capacity).map_err(|_| FsError::NoMem)?;
+        let mut reservation =
+            mm::try_reserve_heap(HeapClass::Vfs, bytes).map_err(|_| FsError::NoMem)?;
         index
             .ranges
             .try_reserve_exact(capacity)
             .map_err(|_| FsError::NoMem)?;
+        let actual = mm::vec_charge_bytes::<(u32, u32)>(index.ranges.capacity())
+            .map_err(|_| FsError::NoMem)?;
+        reservation.resize(actual).map_err(|_| FsError::NoMem)?;
+        index._charge = Some(reservation.commit().map_err(|_| FsError::NoMem)?);
         for gd in descs {
             for (start, len) in [
                 (gd.block_bitmap, 1),
@@ -9386,7 +9418,7 @@ pub struct Ext2Fs {
     /// Superblock (protected for write updates)
     superblock: RwLock<Ext2Superblock>,
     /// Block group descriptor table
-    group_descs: RwLock<Vec<Ext2GroupDesc>>,
+    group_descs: RwLock<mm::AdmittedVec<Ext2GroupDesc>>,
     flex_metadata: FlexMetadata,
     block_size: u32,
     /// Cached validated sector size.  Validated once at mount time
@@ -9443,7 +9475,7 @@ pub struct Ext2Fs {
     /// Validated block set owned by the resize inode (including its indirect
     /// mapping nodes). These remain reserved even if a corrupt block bitmap
     /// advertises them as free.
-    resize_reserved_blocks: RwLock<Vec<u32>>,
+    resize_reserved_blocks: RwLock<mm::AdmittedVec<u32>>,
     /// Sticky same-boot fail-stop after an ambiguous in-place write result.
     /// Fallible metadata and data operations are rejected until remount instead
     /// of trusting stale inode/page-cache state.
@@ -9608,6 +9640,15 @@ impl Ext2Fs {
             return Err(FsError::Invalid);
         }
 
+        if superblock.feature_compat & EXT3_FEATURE_COMPAT_HAS_JOURNAL != 0
+            && !dev.is_read_only()
+            && !opts.nojournal
+            && !opts.nobarrier
+            && dev.durability() == block::DurabilityGuarantee::Unsupported
+        {
+            return Err(FsError::NotSupported);
+        }
+
         // Load block group descriptors. When an internal journal is present and
         // EXT3_FEATURE_INCOMPAT_RECOVER is set, defer mutable group counter
         // upper-bound checks until after journal recovery so a torn checkpoint
@@ -9684,7 +9725,7 @@ impl Ext2Fs {
             journal: Mutex::new(None),
             has_journal: AtomicBool::new(false),
             journal_unflushed: AtomicBool::new(false),
-            resize_reserved_blocks: RwLock::new(Vec::new()),
+            resize_reserved_blocks: RwLock::new(mm::AdmittedVec::new(HeapClass::Vfs)),
             io_faulted: AtomicBool::new(false),
             namespace_links_verified: AtomicBool::new(false),
             mapping_bytes: AtomicUsize::new(0),
@@ -9754,12 +9795,8 @@ impl Ext2Fs {
             .checked_mul(sector_size_usize)
             .ok_or(FsError::Invalid)?;
 
-        // Fallible superblock buffer allocation (1024 bytes).
-        // Mount is a recoverable path — OOM here returns FsError::NoSpace instead of aborting.
-        let mut buf = Vec::new();
-        buf.try_reserve_exact(read_len)
+        let mut buf = mm::AdmittedVec::try_zeroed(HeapClass::FilesystemIo, read_len)
             .map_err(|_| FsError::NoMem)?;
-        buf.resize(read_len, 0u8);
         // A newly published virtio device can report a transient queue-full or
         // DMA-allocation condition for the first metadata request immediately
         // after its probe. Retry only those explicitly transient block errors;
@@ -9773,6 +9810,7 @@ impl Ext2Fs {
         // Vec<u8> only guarantees 1-byte alignment, not the 4-byte alignment
         // that Ext2Superblock requires.
         let super_bytes = buf
+            .as_slice()
             .get(offset_in_sector..bytes_needed)
             .ok_or(FsError::Invalid)?;
         let sb: Ext2Superblock =
@@ -9898,8 +9936,8 @@ impl Ext2Fs {
 
         // Bound groups_count to prevent memory exhaustion.
         //
-        // Maximum practical limit: 64K groups (each group desc is 32 bytes = 2MB total).
-        // This allows filesystems up to 64K * 128MB = 8TB (with 128MB per group).
+        // The format cap bounds work independently of the live Vfs budget.
+        // Descriptor storage must also pass admission before reading the table.
         //
         // Use checked arithmetic to prevent overflow on crafted blocks_count.
         // A malicious superblock with blocks_count near u32::MAX could overflow.
@@ -9951,12 +9989,6 @@ impl Ext2Fs {
             if sb.feature_incompat & EXT3_FEATURE_INCOMPAT_RECOVER == 0 {
                 return Err(FsError::Invalid);
             }
-        } else if !self.dev.is_read_only()
-            && !self.nojournal
-            && journal.feature_incompat & JBD2_FEATURE_INCOMPAT_ZERO_INTENT == 0
-        {
-            let mut scratch = Ext2MutationScratch::try_new(self.block_size)?;
-            self.ensure_journal_intent_feature(&mut journal, &mut scratch)?;
         }
         let recovery_chain = self.plan_internal_journal_recovery_chain(&journal)?;
         let mut verification = JournalRecoveryScratch::try_new(self.block_size)?;
@@ -10031,7 +10063,7 @@ impl Ext2Fs {
                 )?;
             }
             if !active_recovery {
-                self.ensure_recovery_feature()?;
+                self.ensure_recovery_feature(&mut verification.control)?;
             }
             self.apply_internal_journal_recovery(&plan)?;
             self.reload_recovered_metadata(&sb)?;
@@ -10041,9 +10073,9 @@ impl Ext2Fs {
                 self.load_internal_journal(&recovered_super, &recovered_inode)?;
             if recovered_journal.start != journal.start
                 || recovered_journal.next_sequence != journal.next_sequence
-                || recovered_journal.blocks != journal.blocks
-                || recovered_journal.mapping_blocks != journal.mapping_blocks
-                || recovered_journal.owned_blocks != journal.owned_blocks
+                || recovered_journal.blocks.as_slice() != journal.blocks.as_slice()
+                || recovered_journal.mapping_blocks.as_slice() != journal.mapping_blocks.as_slice()
+                || recovered_journal.owned_blocks.as_slice() != journal.owned_blocks.as_slice()
                 || recovered_journal.max_len != journal.max_len
                 || recovered_journal.first != journal.first
                 || recovered_journal.uuid != journal.uuid
@@ -10082,8 +10114,12 @@ impl Ext2Fs {
         self.validate_recovery_overlay(&journal, &[], &[], None, &mut verification)?;
         let (mapping_bytes, links_verified) =
             self.validate_block_ownership_with_links(&journal, &[], &[], true)?;
-        if !active_recovery && !self.nojournal {
-            self.ensure_recovery_feature()?;
+        if !self.dev.is_read_only() && !self.nojournal {
+            // A rejected clean foreign journal must retain its original format.
+            // Reuse the validation buffer across both writes so no new scratch
+            // allocation can fail between the two feature updates.
+            self.ensure_journal_intent_feature(&mut journal, &mut verification.control)?;
+            self.ensure_recovery_feature(&mut verification.control)?;
         }
         self.mapping_bytes.store(mapping_bytes, Ordering::Release);
         self.namespace_links_verified
@@ -10338,7 +10374,7 @@ impl Ext2Fs {
 
         // Pass 4: replay deduplicated D_m homes, verify on-disk state, clear journal.
         if !active_recovery && !self.nojournal {
-            self.ensure_recovery_feature()?;
+            self.ensure_recovery_feature(&mut verification.control)?;
         }
         let merged_plan = JournalRecoveryPlan {
             next_sequence: final_next_sequence,
@@ -10355,9 +10391,9 @@ impl Ext2Fs {
             self.load_internal_journal(&recovered_super, &recovered_inode)?;
         if recovered_journal.start != journal.start
             || recovered_journal.next_sequence != journal.next_sequence
-            || recovered_journal.blocks != journal.blocks
-            || recovered_journal.mapping_blocks != journal.mapping_blocks
-            || recovered_journal.owned_blocks != journal.owned_blocks
+            || recovered_journal.blocks.as_slice() != journal.blocks.as_slice()
+            || recovered_journal.mapping_blocks.as_slice() != journal.mapping_blocks.as_slice()
+            || recovered_journal.owned_blocks.as_slice() != journal.owned_blocks.as_slice()
             || recovered_journal.max_len != journal.max_len
             || recovered_journal.first != journal.first
             || recovered_journal.uuid != journal.uuid
@@ -10379,7 +10415,7 @@ impl Ext2Fs {
         Ok(mapping_bytes)
     }
 
-    fn ensure_recovery_feature(&self) -> Result<(), FsError> {
+    fn ensure_recovery_feature(&self, scratch: &mut Ext2MutationScratch) -> Result<(), FsError> {
         if self.dev.is_read_only() {
             return Ok(());
         }
@@ -10390,9 +10426,8 @@ impl Ext2Fs {
 
         let mut marked = current;
         marked.feature_incompat |= EXT3_FEATURE_INCOMPAT_RECOVER;
-        let mut scratch = Ext2MutationScratch::try_new(self.block_size)?;
-        self.write_primary_superblock(&marked, &mut scratch)?;
-        self.flush_device()?;
+        self.write_primary_superblock(&marked, scratch)?;
+        self.flush_ordering_barrier()?;
         *self.superblock.write() = marked;
         Ok(())
     }
@@ -10472,7 +10507,9 @@ impl Ext2Fs {
         }
         let mut first = Ext2MutationScratch::try_new(self.block_size)?;
         let mut second = Ext2MutationScratch::try_new(self.block_size)?;
-        let mut reserved = Vec::new();
+        // This staging vector becomes the retained reservation index without
+        // reallocating or dropping its Vfs charge at publication.
+        let mut reserved = mm::AdmittedVec::new(HeapClass::Vfs);
         reserved
             .try_reserve_exact(claimed_blocks)
             .map_err(|_| FsError::NoMem)?;
@@ -10481,8 +10518,7 @@ impl Ext2Fs {
             if reserved.len() >= claimed_blocks || reserved.len() >= MAX_RESIZE_RESERVED_BLOCKS {
                 return Err(FsError::Invalid);
             }
-            reserved.push(physical);
-            Ok(())
+            reserved.push_reserved(physical).map_err(|_| FsError::NoMem)
         };
         let ptrs_per_block = self.block_size as usize / 4;
         let mut pointer_words = EXT2_NDIR_BLOCKS;
@@ -10545,6 +10581,43 @@ impl Ext2Fs {
         if reserved.len() != claimed_blocks {
             return Err(FsError::Invalid);
         }
+        // The resize inode must own the entire reserved GDT range in each
+        // superblock-bearing group, including the truncated final group.
+        let groups = self.group_descs.read().len();
+        let desc_bytes = groups
+            .checked_mul(self.group_desc_size)
+            .ok_or(FsError::Invalid)?;
+        let desc_blocks = u32::try_from(desc_bytes.div_ceil(self.block_size as usize))
+            .map_err(|_| FsError::Invalid)?;
+        let sparse_super = sb.feature_ro_compat & EXT2_FEATURE_RO_COMPAT_SPARSE_SUPER != 0;
+        for group in 0..groups as u32 {
+            if !Self::group_has_superblock(group, sparse_super) {
+                continue;
+            }
+            let start = group
+                .checked_mul(sb.blocks_per_group)
+                .and_then(|n| n.checked_add(sb.first_data_block))
+                .ok_or(FsError::Invalid)?;
+            let end = start
+                .saturating_add(sb.blocks_per_group)
+                .min(sb.blocks_count);
+            let first_gdt = start
+                .checked_add(1)
+                .and_then(|n| n.checked_add(desc_blocks))
+                .ok_or(FsError::Invalid)?;
+            let last = first_gdt
+                .saturating_add(u32::from(sb.reserved_gdt_blocks))
+                .min(end);
+            let index = reserved.partition_point(|&block| block < first_gdt);
+            if !reserved[index..]
+                .iter()
+                .copied()
+                .take((last.saturating_sub(first_gdt)) as usize)
+                .eq(first_gdt..last)
+            {
+                return Err(FsError::Invalid);
+            }
+        }
         self.validate_sorted_allocated_blocks(&reserved, &mut first)?;
         *self.resize_reserved_blocks.write() = reserved;
         Ok(())
@@ -10553,17 +10626,14 @@ impl Ext2Fs {
     fn record_journal_mapping_block(
         &self,
         block: u32,
-        mapping_blocks: &mut Vec<u32>,
+        mapping_blocks: &mut mm::AdmittedVec<u32>,
     ) -> Result<(), FsError> {
         let block = self.validate_block(block)?.ok_or(FsError::Invalid)?;
         if self.is_structural_metadata_block(block)? {
             return Err(FsError::Invalid);
         }
         if !mapping_blocks.contains(&block) {
-            if mapping_blocks.len() == mapping_blocks.capacity() {
-                mapping_blocks.try_reserve(1).map_err(|_| FsError::NoMem)?;
-            }
-            mapping_blocks.push(block);
+            mapping_blocks.try_push(block).map_err(|_| FsError::NoMem)?;
         }
         Ok(())
     }
@@ -10573,7 +10643,7 @@ impl Ext2Fs {
         raw: &Ext2InodeRaw,
         file_block: u32,
         scratch: &mut Ext2MutationScratch,
-        mapping_blocks: &mut Vec<u32>,
+        mapping_blocks: &mut mm::AdmittedVec<u32>,
     ) -> Result<u32, FsError> {
         if (raw.flags & EXT4_EXTENTS_FL) != 0 {
             return self.map_journal_extent_block(raw, file_block, scratch, mapping_blocks);
@@ -10759,11 +10829,11 @@ impl Ext2Fs {
         let mut superblock_image = Ext2BlockBuf::try_new_zeroed(block_len)?;
         superblock_image.copy_from_slice(&super_bytes[..block_len]);
 
-        let mut blocks = Vec::new();
+        let mut blocks = mm::AdmittedVec::new(HeapClass::Vfs);
         blocks
             .try_reserve_exact(max_len as usize)
             .map_err(|_| FsError::NoMem)?;
-        let mut mapping_blocks = Vec::new();
+        let mut mapping_blocks = mm::AdmittedVec::new(HeapClass::Vfs);
         mapping_blocks
             .try_reserve_exact(128)
             .map_err(|_| FsError::NoMem)?;
@@ -10773,16 +10843,15 @@ impl Ext2Fs {
             if self.is_structural_metadata_block(physical)? {
                 return Err(FsError::Invalid);
             }
-            blocks.push(physical);
+            blocks.push_reserved(physical).map_err(|_| FsError::NoMem)?;
         }
         if blocks.first().copied() != Some(journal_super_phys) {
             return Err(FsError::Invalid);
         }
 
         // A duplicate physical mapping lets one log write overwrite another.
-        // Validate uniqueness with a bounded mount-time copy, then retain only
-        // the logical-order map used by the transaction path.
-        let mut unique = Vec::new();
+        // Keep the sorted union for ownership checks alongside the logical map.
+        let mut unique = mm::AdmittedVec::new(HeapClass::Vfs);
         unique
             .try_reserve_exact(
                 blocks
@@ -10791,8 +10860,12 @@ impl Ext2Fs {
                     .ok_or(FsError::Invalid)?,
             )
             .map_err(|_| FsError::NoMem)?;
-        unique.extend_from_slice(&blocks);
-        unique.extend_from_slice(&mapping_blocks);
+        unique
+            .try_extend_from_slice(&blocks)
+            .map_err(|_| FsError::NoMem)?;
+        unique
+            .try_extend_from_slice(&mapping_blocks)
+            .map_err(|_| FsError::NoMem)?;
         unique.sort_unstable();
         if unique.windows(2).any(|pair| pair[0] == pair[1]) {
             return Err(FsError::Invalid);
@@ -11058,7 +11131,7 @@ impl Ext2Fs {
         let upgraded = current | JBD2_FEATURE_INCOMPAT_ZERO_INTENT;
         write_be_u32(block, JBD2_SUPER_FEATURE_INCOMPAT_OFFSET, upgraded)?;
         self.write_journal_block(journal, 0, block)?;
-        self.flush_device()?;
+        self.flush_ordering_barrier()?;
         self.read_journal_block(journal, 0, scratch.block_mut())?;
         if read_be_u32(scratch.block(), JBD2_SUPER_FEATURE_INCOMPAT_OFFSET)? != upgraded
             || read_be_u32(scratch.block(), JBD2_SUPER_START_OFFSET)? != 0
@@ -11246,17 +11319,11 @@ impl Ext2Fs {
         self.read_virtual_block(journal, overlay, post_images, root, scratch)?;
 
         let pointers = self.block_size as usize / 4;
-        let mut children = Vec::new();
-        children
-            .try_reserve_exact(pointers)
-            .map_err(|_| FsError::NoMem)?;
-        for index in 0..pointers {
-            children.push(read_u32_le(scratch.block(), index)?);
-        }
         let child_span = (self.block_size as u64 / 4)
             .checked_pow((level - 1) as u32)
             .ok_or(FsError::Invalid)?;
-        for (index, child) in children.into_iter().enumerate() {
+        for index in 0..pointers {
+            let child = read_u32_le(scratch.block(), index)?;
             if child == 0 {
                 continue;
             }
@@ -11286,6 +11353,11 @@ impl Ext2Fs {
                     inode_blocks,
                     scratch,
                 )?;
+                // The child used this same buffer. Resume at the next word.
+                // Only distinct mapping blocks count toward permanent ownership.
+                if index + 1 < pointers {
+                    self.read_virtual_block(journal, overlay, post_images, root, scratch)?;
+                }
             }
         }
         Ok(())
@@ -13031,7 +13103,10 @@ impl Ext2Fs {
     ) -> Result<Vec<u8>, FsError> {
         let new_ino = intent.new_ino;
         let parent_ino = intent.parent_ino;
-        if new_ino == 0 || parent_ino == 0 {
+        if !self.superblock.read().can_create_inode(new_ino) || new_ino == parent_ino {
+            return Err(FsError::Invalid);
+        }
+        if parent_ino == 0 {
             return Err(FsError::NotSupported);
         }
         let new_target = self.inode_write_target(new_ino)?;
@@ -13465,7 +13540,7 @@ impl Ext2Fs {
                     .checked_add(inode_table_blocks)
                     .ok_or(FsError::Invalid)?;
                 if home as u64 >= desc.inode_table as u64 && (home as u64) < inode_end {
-                    return Ok(Some(RecoveryHomeKind::InodeTable(group)));
+                    return Ok(Some(RecoveryHomeKind::InodeTable));
                 }
             }
             return Ok(None);
@@ -13483,7 +13558,7 @@ impl Ext2Fs {
             .checked_add(inode_table_blocks)
             .ok_or(FsError::Invalid)?;
         if home as u64 >= desc.inode_table as u64 && (home as u64) < inode_end {
-            return Ok(Some(RecoveryHomeKind::InodeTable(group)));
+            return Ok(Some(RecoveryHomeKind::InodeTable));
         }
         Ok(None)
     }
@@ -13512,15 +13587,14 @@ impl Ext2Fs {
         valid_bits.checked_sub(allocated).ok_or(FsError::Invalid)
     }
 
-    fn push_recovery_reference(blocks: &mut Vec<u32>, block: u32) -> Result<(), FsError> {
+    fn push_recovery_reference(
+        blocks: &mut mm::AdmittedVec<u32>,
+        block: u32,
+    ) -> Result<(), FsError> {
         if blocks.len() >= MAX_RECOVERY_REFERENCED_BLOCKS {
             return Err(FsError::NotSupported);
         }
-        if blocks.len() == blocks.capacity() {
-            blocks.try_reserve(1).map_err(|_| FsError::NoMem)?;
-        }
-        blocks.push(block);
-        Ok(())
+        blocks.try_push(block).map_err(|_| FsError::NoMem)
     }
 
     fn collect_recovery_mapping_tree(
@@ -13531,8 +13605,8 @@ impl Ext2Fs {
         root: u32,
         level: u8,
         scanned_bytes: &mut usize,
-        references: &mut Vec<u32>,
-        mapping_blocks: &mut Vec<u32>,
+        references: &mut mm::AdmittedVec<u32>,
+        mapping_blocks: &mut mm::AdmittedVec<u32>,
         scratch: &mut JournalRecoveryScratch,
     ) -> Result<(), FsError> {
         if !(1..=3).contains(&level) {
@@ -13548,35 +13622,43 @@ impl Ext2Fs {
             .ok_or(FsError::NotSupported)?;
         Self::push_recovery_reference(references, root)?;
         Self::push_recovery_reference(mapping_blocks, root)?;
-        self.read_virtual_block(journal, overlay, post_images, root, &mut scratch.control)?;
-
+        // Stream leaf words from data and branch words from control. Only a
+        // triple-indirect root shares a buffer with its child, so resume that
+        // root at the next word after the recursive read. Charge rereads too.
         let pointers = self.block_size as usize / 4;
-        let mut children = Vec::new();
-        children
-            .try_reserve_exact(pointers)
-            .map_err(|_| FsError::NoMem)?;
-        for index in 0..pointers {
-            children.push(read_u32_le(scratch.control.block(), index)?);
+        if level == 1 {
+            self.read_virtual_block(journal, overlay, post_images, root, &mut scratch.data)?;
+            for index in 0..pointers {
+                let child = read_u32_le(scratch.data.block(), index)?;
+                if let Some(child) = self.validate_block(child)? {
+                    Self::push_recovery_reference(references, child)?;
+                }
+            }
+            return Ok(());
         }
-        for child in children {
+        self.read_virtual_block(journal, overlay, post_images, root, &mut scratch.control)?;
+        for index in 0..pointers {
+            let child = read_u32_le(scratch.control.block(), index)?;
             if child == 0 {
                 continue;
             }
-            if level == 1 {
-                let child = self.validate_block(child)?.ok_or(FsError::Invalid)?;
-                Self::push_recovery_reference(references, child)?;
-            } else {
-                self.collect_recovery_mapping_tree(
-                    journal,
-                    overlay,
-                    post_images,
-                    child,
-                    level - 1,
-                    scanned_bytes,
-                    references,
-                    mapping_blocks,
-                    scratch,
-                )?;
+            self.collect_recovery_mapping_tree(
+                journal,
+                overlay,
+                post_images,
+                child,
+                level - 1,
+                scanned_bytes,
+                references,
+                mapping_blocks,
+                scratch,
+            )?;
+            if level == 3 && index + 1 < pointers {
+                *scanned_bytes = scanned_bytes
+                    .checked_add(self.block_size as usize)
+                    .filter(|bytes| *bytes <= MAX_RECOVERY_MAPPING_SCAN_BYTES)
+                    .ok_or(FsError::NotSupported)?;
+                self.read_virtual_block(journal, overlay, post_images, root, &mut scratch.control)?;
             }
         }
         Ok(())
@@ -13587,8 +13669,8 @@ impl Ext2Fs {
         journal: &Ext2Journal,
         overlay: &[JournalOverlayEntry],
         post_images: &[u8],
-        references: &mut Vec<u32>,
-        mapping_blocks: &mut Vec<u32>,
+        references: &mut [u32],
+        mapping_blocks: &mut [u32],
         scratch: &mut JournalRecoveryScratch,
     ) -> Result<(), FsError> {
         mapping_blocks.sort_unstable();
@@ -13690,22 +13772,20 @@ impl Ext2Fs {
             .and_then(|bytes| bytes.checked_add(self.block_size as u64 - 1))
             .ok_or(FsError::Invalid)?
             / self.block_size as u64;
-        let mut changed_bitmap_groups = Vec::new();
-        changed_bitmap_groups
-            .try_reserve_exact(MAX_RECOVERY_CHANGED_BITMAPS)
-            .map_err(|_| FsError::NoMem)?;
+        let mut changed_bitmap_groups = [0usize; MAX_RECOVERY_CHANGED_BITMAPS];
+        let mut changed_count = 0;
         for entry in step_overlay {
             match self.recovery_home_kind(entry.home, inode_table_blocks)? {
                 Some(RecoveryHomeKind::BlockBitmap(group)) => {
-                    if changed_bitmap_groups.len() >= MAX_RECOVERY_CHANGED_BITMAPS {
-                        return Err(FsError::NotSupported);
-                    }
-                    changed_bitmap_groups.push(group);
+                    *changed_bitmap_groups
+                        .get_mut(changed_count)
+                        .ok_or(FsError::NotSupported)? = group;
+                    changed_count += 1;
                 }
                 Some(
                     RecoveryHomeKind::Superblock
                     | RecoveryHomeKind::GroupDescriptors
-                    | RecoveryHomeKind::InodeTable(_)
+                    | RecoveryHomeKind::InodeTable
                     | RecoveryHomeKind::InodeBitmap(_),
                 ) => {}
                 None => {
@@ -13781,8 +13861,7 @@ impl Ext2Fs {
                 }
             }
         }
-        changed_bitmap_groups.sort_unstable();
-        changed_bitmap_groups.dedup();
+        let changed_bitmap_groups = &changed_bitmap_groups[..changed_count];
 
         // EXT2-MUT: a root enters and leaves a file empty. Otherwise a commit could
         // publish stale pointers, or a free could orphan the blocks they name.
@@ -13969,7 +14048,7 @@ impl Ext2Fs {
                 .checked_add(desc.free_blocks_count as u64)
                 .ok_or(FsError::Invalid)?;
 
-            let bitmap_changed = changed_bitmap_groups.binary_search(&group).is_ok();
+            let bitmap_changed = changed_bitmap_groups.contains(&group);
             if bitmap_changed || desc.free_blocks_count != prev_desc.free_blocks_count {
                 if desc.free_blocks_count != prev_desc.free_blocks_count && !bitmap_changed {
                     return Err(FsError::Invalid);
@@ -14070,223 +14149,160 @@ impl Ext2Fs {
             return Err(FsError::Invalid);
         }
 
-        if intent.is_some_and(|i| namespace::is_kind(i.kind)) {
+        // A non-namespace intent names exactly one inode to check. Locate its
+        // slot directly, without copying or staging unrelated table entries.
+        let Some(intent) = intent.filter(|i| !namespace::is_kind(i.kind)) else {
+            return Ok(());
+        };
+        let inode_number = intent.inode_number;
+        let target = self
+            .inode_write_target(inode_number)
+            .map_err(|_| FsError::Invalid)?;
+        if step_overlay
+            .binary_search_by_key(&target.block, |e| e.home)
+            .is_err()
+        {
             return Ok(());
         }
-
-        // Validate every changed inode-table block before it can reach home.
+        let idx = state_overlay
+            .binary_search_by_key(&target.block, |e| e.home)
+            .map_err(|_| FsError::Invalid)?;
+        self.read_overlay_image(post_images, state_overlay[idx], &mut scratch.data)?;
+        let old_raw = &intent.old_inode;
+        let raw = namespace::inode_from(scratch.data.block(), target.start)?;
         let mut recovery_mapping_scan_bytes = 0usize;
-        for &step_entry in step_overlay {
-            let group = match self.recovery_home_kind(step_entry.home, inode_table_blocks)? {
-                Some(RecoveryHomeKind::InodeTable(group)) => group,
-                _ => continue,
-            };
-            let state_idx = state_overlay
-                .binary_search_by_key(&step_entry.home, |e| e.home)
-                .map_err(|_| FsError::Invalid)?;
-            let entry = state_overlay[state_idx];
-            let desc = self
-                .group_descs
-                .read()
-                .get(group)
-                .copied()
-                .ok_or(FsError::Invalid)?;
-            self.read_overlay_image(post_images, entry, &mut scratch.data)?;
-            let inodes_per_block = self.block_size as usize / self.inode_size as usize;
-            let table_block = entry
-                .home
-                .checked_sub(desc.inode_table)
-                .ok_or(FsError::Invalid)? as usize;
-            let mut changes = Vec::new();
-            changes
-                .try_reserve_exact(inodes_per_block)
-                .map_err(|_| FsError::NoMem)?;
-            for slot in 0..inodes_per_block {
-                let start = slot
-                    .checked_mul(self.inode_size as usize)
-                    .ok_or(FsError::Invalid)?;
-                let end = start
-                    .checked_add(size_of::<Ext2InodeRaw>())
-                    .ok_or(FsError::Invalid)?;
-                let new = scratch
-                    .data
-                    .block()
-                    .get(start..end)
-                    .ok_or(FsError::Invalid)?;
-                let inode_number = group
-                    .checked_mul(self.inodes_per_group as usize)
-                    .and_then(|value| value.checked_add(table_block * inodes_per_block))
-                    .and_then(|value| value.checked_add(slot + 1))
-                    .and_then(|value| u32::try_from(value).ok())
-                    .ok_or(FsError::Invalid)?;
-                let new_raw: Ext2InodeRaw =
-                    unsafe { core::ptr::read_unaligned(new.as_ptr() as *const _) };
-                let changed = intent.is_some_and(|intent| intent.inode_number == inode_number);
-                let old_raw = if changed {
-                    intent.ok_or(FsError::Invalid)?.old_inode
-                } else {
-                    new_raw
-                };
-                if changed {
-                    changes.push((inode_number, old_raw, new_raw, changed));
-                }
+        if inode_number == proposed.journal_inum
+            || (proposed.feature_compat & EXT2_FEATURE_COMPAT_RESIZE_INODE != 0
+                && inode_number == 7)
+            || raw.mode == 0
+        {
+            return Err(FsError::NotSupported);
+        }
+        let inode_type = raw.mode & EXT2_S_IFMT;
+        let inline_symlink = inode_type == EXT2_S_IFLNK
+            && raw.blocks_lo == 0
+            && (raw.size_lo as usize) < core::mem::size_of_val(&raw.block);
+        if inline_symlink || !matches!(inode_type, EXT2_S_IFREG | EXT2_S_IFDIR | EXT2_S_IFLNK) {
+            return Ok(());
+        }
+        if old_raw.mode == 0 || old_raw.mode & EXT2_S_IFMT != inode_type {
+            return Err(FsError::NotSupported);
+        }
+        if (raw.flags & EXT4_EXTENTS_FL) != 0 {
+            if (old_raw.flags & EXT4_EXTENTS_FL) == 0 {
+                return Err(FsError::NotSupported);
             }
+            // SAFETY: `[u32; 15]` is a contiguous initialized 60-byte extent root.
+            let root_bytes = unsafe {
+                core::slice::from_raw_parts(
+                    raw.block.as_ptr().cast::<u8>(),
+                    core::mem::size_of_val(&raw.block),
+                )
+            };
+            extents::validate_extent_root_bytes(root_bytes)?;
+            return Ok(());
+        }
+        if (old_raw.flags & EXT4_EXTENTS_FL) != 0 {
+            return Err(FsError::NotSupported);
+        }
 
-            for (inode_number, old_raw, raw, changed) in changes {
-                if inode_number == proposed.journal_inum
-                    || (proposed.feature_compat & EXT2_FEATURE_COMPAT_RESIZE_INODE != 0
-                        && inode_number == 7)
-                {
-                    if changed {
-                        return Err(FsError::NotSupported);
-                    }
-                    continue;
-                }
-                if raw.mode == 0 {
-                    if changed {
-                        return Err(FsError::NotSupported);
-                    }
-                    continue;
-                }
-                let inode_type = raw.mode & EXT2_S_IFMT;
-                let inline_symlink = inode_type == EXT2_S_IFLNK
-                    && raw.blocks_lo == 0
-                    && (raw.size_lo as usize) < core::mem::size_of_val(&raw.block);
-                if inline_symlink
-                    || !matches!(inode_type, EXT2_S_IFREG | EXT2_S_IFDIR | EXT2_S_IFLNK)
-                {
-                    continue;
-                }
-                if changed && (old_raw.mode == 0 || old_raw.mode & EXT2_S_IFMT != inode_type) {
-                    return Err(FsError::NotSupported);
-                }
-                if (raw.flags & EXT4_EXTENTS_FL) != 0 {
-                    if changed && (old_raw.flags & EXT4_EXTENTS_FL) == 0 {
-                        return Err(FsError::NotSupported);
-                    }
-                    // SAFETY: `[u32; 15]` is a contiguous initialized 60-byte extent root.
-                    let root_bytes = unsafe {
-                        core::slice::from_raw_parts(
-                            raw.block.as_ptr().cast::<u8>(),
-                            core::mem::size_of_val(&raw.block),
-                        )
-                    };
-                    extents::validate_extent_root_bytes(root_bytes)?;
-                    continue;
-                }
-                if changed && (old_raw.flags & EXT4_EXTENTS_FL) != 0 {
-                    return Err(FsError::NotSupported);
-                }
+        let mut roots = 0u32;
+        let mut references = mm::AdmittedVec::new(HeapClass::FilesystemIo);
+        references
+            .try_reserve_exact(EXT2_NDIR_BLOCKS + 3)
+            .map_err(|_| FsError::NoMem)?;
+        let mut mapping_blocks = mm::AdmittedVec::new(HeapClass::FilesystemIo);
+        mapping_blocks
+            .try_reserve_exact(3)
+            .map_err(|_| FsError::NoMem)?;
+        for index in 0..EXT2_NDIR_BLOCKS {
+            let physical = raw.block[index];
+            if physical != 0
+                && (journal.contains_physical(physical)
+                    || self.is_structural_metadata_block(physical)?)
+            {
+                return Err(FsError::Invalid);
+            }
+            let freed_here = {
+                ((intent.kind == ZERO_INTENT_KIND_DIRECT_FREE || intent.kind == tree::DETACH)
+                    && intent.file_block as usize == index
+                    && physical == 0)
+                    || (intent.kind == ZERO_INTENT_KIND_BATCH_BLOCK_MUTATION
+                        && intent.metadata_count == 4
+                        && (intent.file_block & 1) != 0
+                        && old_raw.block[index] != 0
+                        && physical == 0)
+            };
+            if !freed_here
+                && old_raw.block[index] != physical
+                && (old_raw.block[index] != 0 || physical == 0)
+            {
+                return Err(FsError::NotSupported);
+            }
+            if physical == 0 {
+                continue;
+            }
+            roots = roots.checked_add(1).ok_or(FsError::Invalid)?;
+            let physical = self.validate_block(physical)?.ok_or(FsError::Invalid)?;
+            Self::push_recovery_reference(&mut references, physical)?;
+        }
 
-                let mut roots = 0u32;
-                let mut references = Vec::new();
-                references
-                    .try_reserve_exact(EXT2_NDIR_BLOCKS + 3)
-                    .map_err(|_| FsError::NoMem)?;
-                let mut mapping_blocks = Vec::new();
-                mapping_blocks
-                    .try_reserve_exact(3)
-                    .map_err(|_| FsError::NoMem)?;
-                for index in 0..EXT2_NDIR_BLOCKS {
-                    let physical = raw.block[index];
-                    if physical != 0
-                        && (journal.contains_physical(physical)
-                            || self.is_structural_metadata_block(physical)?)
-                    {
-                        return Err(FsError::Invalid);
-                    }
-                    let freed_here = intent.is_some_and(|intent| {
-                        ((intent.kind == ZERO_INTENT_KIND_DIRECT_FREE
-                            || intent.kind == tree::DETACH)
-                            && intent.file_block as usize == index
-                            && physical == 0)
-                            || (intent.kind == ZERO_INTENT_KIND_BATCH_BLOCK_MUTATION
-                                && intent.metadata_count == 4
-                                && (intent.file_block & 1) != 0
-                                && intent.inode_number == inode_number
-                                && old_raw.block[index] != 0
-                                && physical == 0)
-                    });
-                    if changed
-                        && !freed_here
-                        && old_raw.block[index] != physical
-                        && (old_raw.block[index] != 0 || physical == 0)
-                    {
-                        return Err(FsError::NotSupported);
-                    }
-                    if physical == 0 {
-                        continue;
-                    }
-                    roots = roots.checked_add(1).ok_or(FsError::Invalid)?;
-                    let physical = self.validate_block(physical)?.ok_or(FsError::Invalid)?;
-                    Self::push_recovery_reference(&mut references, physical)?;
-                }
-
-                for (index, level) in [
-                    (EXT2_IND_BLOCK, 1u8),
-                    (EXT2_DIND_BLOCK, 2u8),
-                    (EXT2_TIND_BLOCK, 3u8),
-                ] {
-                    let physical = raw.block[index];
-                    let old_physical = old_raw.block[index];
-                    if physical != 0
-                        && (journal.contains_physical(physical)
-                            || self.is_structural_metadata_block(physical)?)
-                    {
-                        return Err(FsError::Invalid);
-                    }
-                    let root_freed = physical == 0
-                        && intent.is_some_and(|intent| {
-                            (index == EXT2_IND_BLOCK
-                                && intent.kind == ZERO_INTENT_KIND_INDIRECT_ROOT_FREE)
-                                || (intent.kind == tree::DETACH && intent.tree_level == level)
-                        });
-                    if changed
-                        && !root_freed
-                        && old_physical != physical
-                        && (old_physical != 0 || physical == 0)
-                    {
-                        return Err(FsError::NotSupported);
-                    }
-                    if physical == 0 {
-                        continue;
-                    }
-                    roots = roots.checked_add(1).ok_or(FsError::Invalid)?;
-                    if changed && old_physical == physical {
-                        let physical = self.validate_block(physical)?.ok_or(FsError::Invalid)?;
-                        Self::push_recovery_reference(&mut references, physical)?;
-                    } else {
-                        self.collect_recovery_mapping_tree(
-                            journal,
-                            state_overlay,
-                            post_images,
-                            physical,
-                            level,
-                            &mut recovery_mapping_scan_bytes,
-                            &mut references,
-                            &mut mapping_blocks,
-                            scratch,
-                        )?;
-                    }
-                }
-                self.validate_recovery_references(
+        for (index, level) in [
+            (EXT2_IND_BLOCK, 1u8),
+            (EXT2_DIND_BLOCK, 2u8),
+            (EXT2_TIND_BLOCK, 3u8),
+        ] {
+            let physical = raw.block[index];
+            let old_physical = old_raw.block[index];
+            if physical != 0
+                && (journal.contains_physical(physical)
+                    || self.is_structural_metadata_block(physical)?)
+            {
+                return Err(FsError::Invalid);
+            }
+            let root_freed = physical == 0
+                && ((index == EXT2_IND_BLOCK
+                    && intent.kind == ZERO_INTENT_KIND_INDIRECT_ROOT_FREE)
+                    || (intent.kind == tree::DETACH && intent.tree_level == level));
+            if !root_freed && old_physical != physical && (old_physical != 0 || physical == 0) {
+                return Err(FsError::NotSupported);
+            }
+            if physical == 0 {
+                continue;
+            }
+            roots = roots.checked_add(1).ok_or(FsError::Invalid)?;
+            if old_physical == physical {
+                let physical = self.validate_block(physical)?.ok_or(FsError::Invalid)?;
+                Self::push_recovery_reference(&mut references, physical)?;
+            } else {
+                self.collect_recovery_mapping_tree(
                     journal,
                     state_overlay,
                     post_images,
+                    physical,
+                    level,
+                    &mut recovery_mapping_scan_bytes,
                     &mut references,
                     &mut mapping_blocks,
                     scratch,
                 )?;
-                let validated_blocks =
-                    u32::try_from(references.len()).map_err(|_| FsError::Invalid)?;
-                let minimum_blocks = roots.max(validated_blocks);
-                let minimum_sectors = minimum_blocks
-                    .checked_mul(self.block_size / 512)
-                    .ok_or(FsError::Invalid)?;
-                if raw.blocks_lo < minimum_sectors {
-                    return Err(FsError::Invalid);
-                }
             }
+        }
+        self.validate_recovery_references(
+            journal,
+            state_overlay,
+            post_images,
+            &mut references,
+            &mut mapping_blocks,
+            scratch,
+        )?;
+        let validated_blocks = u32::try_from(references.len()).map_err(|_| FsError::Invalid)?;
+        let minimum_blocks = roots.max(validated_blocks);
+        let minimum_sectors = minimum_blocks
+            .checked_mul(self.block_size / 512)
+            .ok_or(FsError::Invalid)?;
+        if raw.blocks_lo < minimum_sectors {
+            return Err(FsError::Invalid);
         }
         Ok(())
     }
@@ -14834,8 +14850,8 @@ impl Ext2Fs {
         };
         let raw_block_bytes = self.block_size as usize;
 
-        let mut descriptor = Ext2MutationScratch::try_new_admitted(self.block_size)?;
-        let mut one_commit = Ext2MutationScratch::try_new_admitted(self.block_size)?;
+        let mut descriptor = Ext2MutationScratch::try_new(self.block_size)?;
+        let mut one_commit = Ext2MutationScratch::try_new(self.block_size)?;
         self.read_journal_block(journal, start_logical, descriptor.block_mut())?;
 
         // Use physical-frame-backed `Ext2BlockBuf` (zero heap pressure on bare-metal)
@@ -14872,7 +14888,7 @@ impl Ext2Fs {
         };
 
         let start_plus_3 = start_logical.checked_add(3).ok_or(FsError::Invalid)?;
-        let mut block_plus_3 = Ext2MutationScratch::try_new_admitted(self.block_size)?;
+        let mut block_plus_3 = Ext2MutationScratch::try_new(self.block_size)?;
         if start_plus_3 < journal.max_len {
             self.read_journal_block(journal, start_plus_3, block_plus_3.block_mut())?;
             let second_image_end = raw_block_bytes.checked_mul(2).ok_or(FsError::Invalid)?;
@@ -14937,7 +14953,7 @@ impl Ext2Fs {
             Some(v) if v < journal.max_len => v,
             _ => return Ok((None, one_error)),
         };
-        let mut four_commit = Ext2MutationScratch::try_new_admitted(self.block_size)?;
+        let mut four_commit = Ext2MutationScratch::try_new(self.block_size)?;
         self.read_journal_block(journal, four_commit_logical, four_commit.block_mut())?;
         match self.plan_recovery_candidate(
             journal,
@@ -14978,7 +14994,7 @@ impl Ext2Fs {
                 .get_mut(img_start..img_end)
                 .ok_or(FsError::Invalid)?
                 .copy_from_slice(&prev_commit);
-            let mut commit_scratch = Ext2MutationScratch::try_new_admitted(self.block_size)?;
+            let mut commit_scratch = Ext2MutationScratch::try_new(self.block_size)?;
             self.read_journal_block(journal, commit_logical, commit_scratch.block_mut())?;
             match self.plan_recovery_candidate(
                 journal,
@@ -15128,7 +15144,7 @@ impl Ext2Fs {
         dev: &Arc<dyn BlockDevice>,
         sb: &Ext2Superblock,
         block_size: u32,
-    ) -> Result<Vec<Ext2GroupDesc>, FsError> {
+    ) -> Result<mm::AdmittedVec<Ext2GroupDesc>, FsError> {
         Self::load_group_descs_inner(dev, sb, block_size, false)
     }
 
@@ -15137,7 +15153,7 @@ impl Ext2Fs {
         sb: &Ext2Superblock,
         block_size: u32,
         allow_torn_counters: bool,
-    ) -> Result<Vec<Ext2GroupDesc>, FsError> {
+    ) -> Result<mm::AdmittedVec<Ext2GroupDesc>, FsError> {
         // Calculate number of block groups using checked arithmetic.
         // ceil_div(blocks_count, blocks_per_group) without overflow.
         let bpg_minus_one = sb.blocks_per_group.checked_sub(1).ok_or(FsError::Invalid)?;
@@ -15149,6 +15165,9 @@ impl Ext2Fs {
             .ok_or(FsError::Invalid)?
             / sb.blocks_per_group;
 
+        if groups_count == 0 || groups_count > MAX_EXT2_GROUPS {
+            return Err(FsError::Invalid);
+        }
         // BGDT starts at block 2 for 1K blocks, block 1 for larger blocks
         let bgdt_block: u32 = if block_size == 1024 { 2 } else { 1 };
 
@@ -15186,29 +15205,34 @@ impl Ext2Fs {
             return Err(FsError::Invalid);
         }
 
-        // MEDIUM-7 FIX: Use fallible allocation to prevent OOM panic during mount
-        let mut buf = Vec::new();
-        buf.try_reserve_exact(read_len)
-            .map_err(|_| FsError::NoMem)?;
-        buf.resize(read_len, 0);
-
-        let start_sector = bgdt_offset / sector_size as u64;
-        let read = dev
-            .read_sync(start_sector, &mut buf)
-            .map_err(|_| FsError::Io)?;
-        if read != buf.len() {
-            return Err(FsError::Io);
+        // Keep only a block of sector-aligned input live. The parsed table
+        // remains charged to Vfs for its entire lifetime, including reload.
+        let block_bytes = Ext2MutationScratch::validated_block_size(block_size)?;
+        if block_bytes % sector_size != 0 || block_bytes % desc_size != 0 {
+            return Err(FsError::Invalid);
         }
-
-        // Parse group descriptors
-        // Use read_unaligned to avoid UB on unaligned access.
-        // MEDIUM-7 FIX: Use fallible allocation to prevent OOM panic during mount
-        let mut descs = Vec::new();
+        let mut descs = mm::AdmittedVec::new(HeapClass::Vfs);
         descs
             .try_reserve_exact(groups_count as usize)
             .map_err(|_| FsError::NoMem)?;
+        let mut buf =
+            mm::AdmittedVec::try_zeroed(HeapClass::FilesystemIo, read_len.min(block_bytes))
+                .map_err(|_| FsError::NoMem)?;
         for i in 0..groups_count as usize {
-            let offset = i * desc_size;
+            let byte = i * desc_size;
+            let offset = byte % block_bytes;
+            if offset == 0 {
+                let len = buf.len().min(read_len - byte);
+                let sector = (bgdt_offset + byte as u64) / sector_size as u64;
+                let read = dev
+                    .read_sync(sector, &mut buf[..len])
+                    .map_err(|_| FsError::Io)?;
+                if read != len {
+                    return Err(FsError::Io);
+                }
+            }
+            // SAFETY: descriptors divide a block and the final read covers
+            // every byte in the sector-padded table. Input can be unaligned.
             let gd: Ext2GroupDesc =
                 unsafe { core::ptr::read_unaligned(buf[offset..].as_ptr() as *const _) };
             if desc_size >= 64 {
@@ -15230,8 +15254,9 @@ impl Ext2Fs {
                     return Err(FsError::NotSupported);
                 }
             }
-            descs.push(gd);
+            descs.push_reserved(gd).map_err(|_| FsError::NoMem)?;
         }
+        drop(buf);
 
         let flex_bg = sb.has_flex_bg();
         let inode_table_blocks = (sb.inodes_per_group as u64)
@@ -15730,12 +15755,20 @@ impl Ext2Fs {
     /// Preserve transient submission failures so a retained checkpoint can
     /// be retried. Commit paths still decide when durability is ambiguous.
     fn flush_device(&self) -> Result<(), FsError> {
-        Self::retry_device_request(|| self.dev.flush()).map_err(|error| match error {
-            block::BlockError::Busy | block::BlockError::NoMem => {
-                Self::write_error_to_fs_error(error)
+        match Self::retry_device_request(|| self.dev.flush()) {
+            Ok(()) => Ok(()),
+            // Only an explicit write-through guarantee makes an absent
+            // cache-flush command safe. Media and offline errors still fail.
+            Err(block::BlockError::NotSupported)
+                if self.dev.durability() == block::DurabilityGuarantee::WriteThrough =>
+            {
+                Ok(())
             }
-            _ => FsError::Io,
-        })
+            Err(error @ (block::BlockError::Busy | block::BlockError::NoMem)) => {
+                Err(Self::write_error_to_fs_error(error))
+            }
+            Err(_) => Err(FsError::Io),
+        }
     }
 
     /// Journal ordering is required even for asynchronous commits. Only
@@ -15780,6 +15813,7 @@ impl Ext2Fs {
         ino: u32,
         bitmap_block: u32,
         blocks_count: u32,
+        scratch: &mut Ext2MutationScratch,
     ) -> Result<bool, FsError> {
         // A bitmap outside the filesystem cannot be consulted; refusing is the
         // only fail-closed answer (never "assume allocated").
@@ -15789,14 +15823,12 @@ impl Ext2Fs {
 
         let (_group, index) = self.inode_group_index(ino).ok_or(FsError::NotFound)?;
 
-        let mut bitmap_buf = Vec::new();
-        bitmap_buf
-            .try_reserve_exact(self.block_size as usize)
-            .map_err(|_| FsError::NoMem)?;
-        bitmap_buf.resize(self.block_size as usize, 0u8);
-        self.read_block(bitmap_block, &mut bitmap_buf)?;
-
-        let byte = bitmap_buf.get(index / 8).copied().ok_or(FsError::Invalid)?;
+        self.read_block(bitmap_block, scratch.block_mut())?;
+        let byte = scratch
+            .block()
+            .get(index / 8)
+            .copied()
+            .ok_or(FsError::Invalid)?;
         Ok(byte & (1u8 << (index % 8)) != 0)
     }
 
@@ -15816,7 +15848,8 @@ impl Ext2Fs {
             let descs = self.group_descs.read();
             descs.get(group).ok_or(FsError::Invalid)?.inode_bitmap
         };
-        self.inode_is_allocated_in(ino, bitmap_block, blocks_count)
+        let mut scratch = Ext2MutationScratch::try_new(self.block_size)?;
+        self.inode_is_allocated_in(ino, bitmap_block, blocks_count, &mut scratch)
     }
 
     /// Read raw inode from disk
@@ -15859,7 +15892,8 @@ impl Ext2Fs {
         // Binding on-disk identity to allocation state closes both: a free slot is
         // not an object, so it cannot be loaded, and the ownership scan's skip
         // becomes correct rather than a hole.
-        if !self.inode_is_allocated_in(ino, inode_bitmap_block, blocks_count)? {
+        let mut scratch = Ext2MutationScratch::try_new(self.block_size)?;
+        if !self.inode_is_allocated_in(ino, inode_bitmap_block, blocks_count, &mut scratch)? {
             return Err(FsError::NotFound);
         }
 
@@ -15879,31 +15913,9 @@ impl Ext2Fs {
             .filter(|b| *b < blocks_count)
             .ok_or(FsError::Invalid)?;
 
-        // Fallible inode block buffer allocation (up to 64 KiB).
-        // Inode lookup is a recoverable path — OOM here returns FsError::NoSpace.
-        let mut block_buf = Vec::new();
-        block_buf
-            .try_reserve_exact(self.block_size as usize)
-            .map_err(|_| FsError::NoMem)?;
-        block_buf.resize(self.block_size as usize, 0u8);
-        self.read_block(inode_block, &mut block_buf)?;
-
-        // Bounds check inode read to prevent OOB access.
-        // A crafted inode_size or offset could cause reading past block boundary.
-        let start = offset_in_block as usize;
-        let end = start
-            .checked_add(size_of::<Ext2InodeRaw>())
-            .ok_or(FsError::Invalid)?;
-        if end > block_buf.len() {
-            return Err(FsError::Invalid);
-        }
-
-        // Parse inode
-        // Use read_unaligned to avoid UB on unaligned access.
-        let inode: Ext2InodeRaw =
-            unsafe { core::ptr::read_unaligned(block_buf[start..].as_ptr() as *const _) };
-
-        Ok(inode)
+        // Reuse the admitted bitmap buffer for the inode table block.
+        self.read_block(inode_block, scratch.block_mut())?;
+        namespace::inode_from(scratch.block(), offset_in_block as usize)
     }
 
     /// Resolve and validate the immutable inode-table target before mutation.
@@ -18983,7 +18995,7 @@ impl Ext2Fs {
         // confirming work exists so waiters never hold unadmitted heap buffers.
         // Route transient admission failure through `retry_checkpoint` so the
         // next burst sync cannot defer the interrupted checkpoint.
-        let mut scratch = match Ext2MutationScratch::try_new_admitted(self.block_size) {
+        let mut scratch = match Ext2MutationScratch::try_new(self.block_size) {
             Ok(scratch) => scratch,
             Err(error) => {
                 if Self::is_clean_presubmit_error(error) {
@@ -20048,7 +20060,7 @@ impl Ext2Fs {
         }
         let parent_ino = parent_ext2.ino;
         let on_disk_mode = EXT2_S_IFREG as u32 | (mode.perm as u32 & 0o7777);
-        let mut scratch = Ext2MutationScratch::try_new_admitted(fs.block_size)?;
+        let mut scratch = Ext2MutationScratch::try_new(fs.block_size)?;
         let block_size_us = fs.block_size as usize;
 
         // Lock order mirrors write_mutation: parent.write_lock -> parent.raw
@@ -20212,9 +20224,9 @@ impl Ext2Fs {
         if bitmap_block == 0 || bitmap_block >= fs.blocks_count {
             return Err(FsError::Invalid);
         }
-        let first_ino = fs.superblock.read().first_ino;
         fs.read_block(bitmap_block, scratch.block_mut())?;
         let bitmap = scratch.block();
+        let sb = fs.superblock.read();
         let mut new_ino = 0u32;
         let mut new_index = 0usize;
         for i in 0..fs.inodes_per_group as usize {
@@ -20225,7 +20237,7 @@ impl Ext2Fs {
             if ino > sb_inodes_count {
                 break;
             }
-            if ino < first_ino || ino == journal_inum {
+            if !sb.can_create_inode(ino) {
                 continue;
             }
             if bitmap[i / 8] & (1u8 << (i % 8)) == 0 {
@@ -20234,11 +20246,9 @@ impl Ext2Fs {
                 break;
             }
         }
+        drop(sb);
         if new_ino == 0 {
             return Err(FsError::NoSpace);
-        }
-        if new_ino == journal_inum {
-            return Err(FsError::PermDenied);
         }
         let bitmap_byte = new_index / 8;
         let bitmap_mask = 1u8 << (new_index % 8);
@@ -20953,7 +20963,12 @@ impl FileSystem for Ext2Fs {
         mode: FileMode,
         context: &crate::topology::MutationContext<'_>,
     ) -> Result<Arc<dyn Inode>, FsError> {
-        if mode.is_dir() || mode.is_socket() || self.superblock.read().has_extents() {
+        // The legacy FILE_CREATE grammar cannot represent privileged modes.
+        if mode.is_dir()
+            || mode.is_socket()
+            || mode.perm & 0o6000 != 0
+            || self.superblock.read().has_extents()
+        {
             return self.create_namespace(parent, name, mode, None, context);
         }
         match self.create_regular(parent, name, mode, context) {
@@ -20975,14 +20990,15 @@ impl FileSystem for Ext2Fs {
     /// Transactional rename for regular files and symlinks (POSIX `rename(2)`
     /// and `renameat2(RENAME_NOREPLACE)`).
     ///
-    /// - Same-directory regular-file overwrite (`dest_ino != source_ino`) commits
-    ///   in ONE single atomic JBD2 `RENAME_OVERWRITE` (`kind 22`) transaction.
+    /// - Overwrites commit in one atomic JBD2 `RENAME_OVERWRITE` transaction.
+    ///   For non-directories the two parent inodes, victim inode, superblock
+    ///   and two directory blocks fit the six-block metadata limit.
     /// - Same-directory regular-file absent-dest rename whose `new_name` fits
     ///   cleanly in the source dirent uses the single-transaction in-place
     ///   `RenamePlan` path.
     /// - Same-directory absent-dest renames that require directory slot
     ///   splitting/growth (e.g., `new_name` longer than `src_rec_len`), symlink
-    ///   renames, and cross-directory regular-file/symlink renames execute via
+    ///   renames, and absent-dest cross-directory file renames execute via
     ///   journaled `link_namespace` + `unlink_namespace`.
     /// - Directory renames (same-directory long names, cross-directory moves
     ///   updating `..` and parent link counts, and overwriting empty
@@ -21039,7 +21055,7 @@ impl FileSystem for Ext2Fs {
         }
         let src_mode = src_inode.raw.read().mode & EXT2_S_IFMT;
         let parent_ino = old_parent_ext2.ino;
-        let mut scratch = Ext2MutationScratch::try_new_admitted(fs.block_size)?;
+        let mut scratch = Ext2MutationScratch::try_new(fs.block_size)?;
         let block_size_us = fs.block_size as usize;
 
         // Handle POSIX `!noreplace` when an existing destination entry was
@@ -21137,132 +21153,20 @@ impl FileSystem for Ext2Fs {
             if src_mode == EXT2_S_IFDIR && dest_mode != EXT2_S_IFDIR {
                 return Err(FsError::NotDir);
             }
-            if same_dir
-                && matches!(
-                    src_mode,
-                    EXT2_S_IFREG | EXT2_S_IFLNK | EXT2_S_IFSOCK | EXT2_S_IFDIR
-                )
-                && matches!(
-                    dest_mode,
-                    EXT2_S_IFREG | EXT2_S_IFLNK | EXT2_S_IFSOCK | EXT2_S_IFDIR
-                )
-            {
-                // Same-directory overwrite rename (`dest_ino != source_ino`): commit
-                // atomically in ONE single JBD2 `RENAME_OVERWRITE` transaction so
-                // `new_name` never disappears on crash or to concurrent readers, and
-                // any `new_name` length is supported (both non-dirs and empty dirs).
-                return self.rename_overwrite_namespace(
-                    old_parent, old_name, new_name, source_ino, dest_ino, context,
-                );
-            }
-            if src_mode == EXT2_S_IFDIR && dest_mode == EXT2_S_IFDIR {
+            if !same_dir && src_mode == EXT2_S_IFDIR {
                 return self.rename_dir_overwrite_cross_namespace(
                     old_parent, old_name, new_parent, new_name, source_ino, dest_ino, context,
                 );
             }
-            if matches!(src_mode, EXT2_S_IFREG | EXT2_S_IFLNK | EXT2_S_IFSOCK)
-                && matches!(dest_mode, EXT2_S_IFREG | EXT2_S_IFLNK | EXT2_S_IFSOCK)
-            {
-                // Pre-validate source and parent invariants before mutating `dest`
-                // so a rejected link/unlink cannot permanently destroy `dest`.
-                {
-                    let sb_snap = *fs.superblock.read();
-                    let has_resize = sb_snap.feature_compat & EXT2_FEATURE_COMPAT_RESIZE_INODE != 0;
-                    if source_ino < sb_snap.first_ino
-                        || source_ino == sb_snap.journal_inum
-                        || old_parent_ext2.ino == sb_snap.journal_inum
-                        || new_parent_ext2.ino == sb_snap.journal_inum
-                        || (has_resize
-                            && (source_ino == 7
-                                || old_parent_ext2.ino == 7
-                                || new_parent_ext2.ino == 7))
-                    {
-                        return Err(FsError::PermDenied);
-                    }
-                    let old_p_raw = *old_parent_ext2.raw.read();
-                    let new_p_raw = *new_parent_ext2.raw.read();
-                    let src_raw = *src_inode.raw.read();
-                    if old_p_raw.links_count == 0
-                        || new_p_raw.links_count == 0
-                        || src_raw.links_count == 0
-                        || src_raw.dtime != 0
-                    {
-                        return Err(FsError::NotFound);
-                    }
-                    if src_raw.links_count >= 32000 {
-                        return Err(FsError::NoSpace);
-                    }
-                    if (old_p_raw.flags | new_p_raw.flags | src_raw.flags)
-                        & (EXT2_IMMUTABLE_FL | EXT2_APPEND_FL)
-                        != 0
-                    {
-                        return Err(FsError::PermDenied);
-                    }
-                    if (old_p_raw.flags | new_p_raw.flags)
-                        & (EXT2_INDEX_FL | EXT2_UNSUPPORTED_WRITE_LAYOUT_FL)
-                        != 0
-                    {
-                        return Err(FsError::NotSupported);
-                    }
-                    fs.check_directory_shape(&old_p_raw)?;
-                    fs.check_directory_shape(&new_p_raw)?;
-                    fs.check_reclaim_layout(&src_raw)?;
-                }
-                let old_entry = old_parent_ext2.dir_lookup(old_name)?;
-                if old_entry.ino() != expected_src_ino {
-                    return Err(FsError::Again);
-                }
-                let src_dyn: Arc<dyn Inode> = src_inode.clone();
-                self.unlink_namespace(
-                    new_parent,
-                    new_name,
-                    dest_ino_u64,
-                    Some(false),
-                    Some(context),
-                    None,
-                )?;
-                let link_committed = AtomicBool::new(false);
-                if let Err(err) =
-                    self.link_namespace(new_parent, new_name, &src_dyn, Some(&link_committed))
-                {
-                    if link_committed.load(Ordering::Acquire) {
-                        context.mark_create_committed(expected_src_ino);
-                    }
-                    return Err(err);
-                }
-                let src_removed = AtomicBool::new(false);
-                if let Err(err) = self.unlink_namespace(
-                    old_parent,
-                    old_name,
-                    expected_src_ino,
-                    Some(false),
-                    None,
-                    Some(&src_removed),
-                ) {
-                    if src_removed.load(Ordering::Acquire) {
-                        context.mark_source_removed();
-                        context.mark_rename_committed();
-                    } else {
-                        let rb_removed = AtomicBool::new(false);
-                        let rb_res = self.unlink_namespace(
-                            new_parent,
-                            new_name,
-                            expected_src_ino,
-                            Some(false),
-                            None,
-                            Some(&rb_removed),
-                        );
-                        if rb_res.is_err() && !rb_removed.load(Ordering::Acquire) {
-                            context.mark_create_committed(expected_src_ino);
-                        }
-                    }
-                    return Err(err);
-                }
-                context.mark_source_removed();
-                context.mark_rename_committed();
-                return Ok(());
-            }
-            return Err(FsError::NotSupported);
+            return self.rename_overwrite_namespace(
+                old_parent_ext2,
+                old_name,
+                new_parent_ext2,
+                new_name,
+                source_ino,
+                dest_ino,
+                context,
+            );
         }
 
         // Absent-dest rename: try the fast single-transaction in-place rename
@@ -23086,7 +22990,7 @@ impl Ext2Inode {
         if fs.dev.is_read_only() {
             return Err(FsError::ReadOnly);
         }
-        let mut scratch = Ext2MutationScratch::try_new_admitted(fs.block_size)?;
+        let mut scratch = Ext2MutationScratch::try_new(fs.block_size)?;
         let _inode_guard = self.write_lock.lock();
         let mut raw_guard = self.raw.write();
         if !ext2_setattr_kind_supported(raw_guard.mode & EXT2_S_IFMT)
@@ -23248,7 +23152,7 @@ impl Ext2Inode {
         if fs.dev.is_read_only() {
             return Err(FsError::ReadOnly);
         }
-        let mut scratch = Ext2MutationScratch::try_new_admitted(fs.block_size)?;
+        let mut scratch = Ext2MutationScratch::try_new(fs.block_size)?;
         let _inode_guard = self.write_lock.lock();
         let mut raw_guard = self.raw.write();
         let prev_logical = self.size.load(Ordering::Acquire);
@@ -23707,7 +23611,7 @@ impl Ext2Inode {
         }
         let quota = Ext2AllocationQuota::capture_for(&fs);
 
-        let mut scratch = Ext2MutationScratch::try_new_admitted(fs.block_size)?;
+        let mut scratch = Ext2MutationScratch::try_new(fs.block_size)?;
         let _write_guard = self.write_lock.lock();
         {
             let raw_guard = self.raw.read();
@@ -24563,7 +24467,7 @@ impl Ext2Inode {
             fs.ensure_io_healthy()?;
             return Ok(false);
         }
-        let mut scratch = Ext2MutationScratch::try_new_admitted(fs.block_size)?;
+        let mut scratch = Ext2MutationScratch::try_new(fs.block_size)?;
         self.flush_dirty_holding_write_lock_with_scratch_mode(
             fs,
             &mut scratch,
@@ -24652,17 +24556,16 @@ impl Ext2Inode {
                 Ok((written, cursor))
             }
         };
-        let mut scratch = match scratch
-            .map_or_else(|| Ext2MutationScratch::try_new_admitted(fs.block_size), Ok)
-        {
-            Ok(scratch) => scratch,
-            Err(error) => {
-                if self.dirty.read().is_empty() {
-                    fs.unregister_dirty_inode(self.cache_id);
+        let mut scratch =
+            match scratch.map_or_else(|| Ext2MutationScratch::try_new(fs.block_size), Ok) {
+                Ok(scratch) => scratch,
+                Err(error) => {
+                    if self.dirty.read().is_empty() {
+                        fs.unregister_dirty_inode(self.cache_id);
+                    }
+                    return finish_err(error);
                 }
-                return finish_err(error);
-            }
-        };
+            };
         let mut committed_end = start_offset;
         if let Err(error) = self.flush_dirty_holding_write_lock_with_scratch(
             fs,
@@ -25048,7 +24951,7 @@ impl Ext2Inode {
                     // A page already present in the dirty set owns its reservation.
                     let scratch = match scratch_opt.as_mut() {
                         Some(scratch) => scratch,
-                        None => match Ext2MutationScratch::try_new_admitted(fs.block_size) {
+                        None => match Ext2MutationScratch::try_new(fs.block_size) {
                             Ok(scratch) => scratch_opt.insert(scratch),
                             Err(error) => {
                                 break 'buffered BufferedLoopOutcome::Done(rollback_page(error));
@@ -25329,7 +25232,7 @@ impl Ext2Inode {
             return Err(FsError::ReadOnly);
         }
         let quota = quota_override.unwrap_or_else(|| Ext2AllocationQuota::capture_for(&fs));
-        let mut scratch = Ext2MutationScratch::try_new_admitted(fs.block_size)?;
+        let mut scratch = Ext2MutationScratch::try_new(fs.block_size)?;
         let _inode_guard = self.write_lock.lock();
         if !initializing && !self.dirty.read().is_empty() {
             let _ =
@@ -28515,7 +28418,7 @@ mod barrier_tests {
             fs_id: crate::identity::allocate_fs_id().expect("filesystem ID"),
             dev,
             superblock: RwLock::new(superblock),
-            group_descs: RwLock::new(Vec::new()),
+            group_descs: RwLock::new(mm::AdmittedVec::new(HeapClass::Vfs)),
             flex_metadata: FlexMetadata::default(),
             block_size: 4096,
             sector_size: 512,
@@ -28536,7 +28439,7 @@ mod barrier_tests {
             journal: Mutex::new(None),
             has_journal: AtomicBool::new(false),
             journal_unflushed: AtomicBool::new(false),
-            resize_reserved_blocks: RwLock::new(Vec::new()),
+            resize_reserved_blocks: RwLock::new(mm::AdmittedVec::new(HeapClass::Vfs)),
             io_faulted: AtomicBool::new(false),
             namespace_links_verified: AtomicBool::new(false),
             mapping_bytes: AtomicUsize::new(0),
@@ -28601,18 +28504,23 @@ mod barrier_tests {
             // Swap placement within each pair. The two bitmaps touch, but
             // a data block separates them from the inode table.
             let base = (group ^ 1) * STRIDE;
-            descs.push(Ext2GroupDesc {
-                block_bitmap: base + 40,
-                inode_bitmap: base + 41,
-                inode_table: base + 43,
-                ..Ext2GroupDesc::default()
-            });
+            descs
+                .push_reserved(Ext2GroupDesc {
+                    block_bitmap: base + 40,
+                    inode_bitmap: base + 41,
+                    inode_table: base + 43,
+                    ..Ext2GroupDesc::default()
+                })
+                .unwrap();
         }
         fs.resize_reserved_blocks
             .get_mut()
             .try_reserve_exact(1)
             .unwrap();
-        fs.resize_reserved_blocks.get_mut().push(100);
+        fs.resize_reserved_blocks
+            .get_mut()
+            .push_reserved(100)
+            .unwrap();
         fs.flex_metadata = FlexMetadata::new(sb, descs, fs.block_size, fs.inode_size).unwrap();
         assert_eq!(fs.flex_metadata.ranges.len(), 2 * GROUPS as usize);
         for group in 0..GROUPS {
@@ -28754,7 +28662,16 @@ mod ext2_fastpath_tests {
     }
 
     impl CoalescingState {
-        fn write(&mut self, epoch: usize, start: usize, buf: &[u8]) {
+        fn write(
+            &mut self,
+            epoch: usize,
+            start: usize,
+            buf: &[u8],
+            durability: DurabilityGuarantee,
+        ) {
+            if durability == DurabilityGuarantee::WriteThrough {
+                self.durable[start..start + buf.len()].copy_from_slice(buf);
+            }
             if let Some(trace) = self.trace.as_mut() {
                 let mut bytes = Vec::new();
                 bytes.try_reserve_exact(buf.len()).unwrap();
@@ -28793,6 +28710,8 @@ mod ext2_fastpath_tests {
 
     struct CoalescingCrashDevice {
         state: Mutex<CoalescingState>,
+        durability: DurabilityGuarantee,
+        read_only: bool,
         reads: AtomicUsize,
         writes: AtomicUsize,
         batch_writes: AtomicUsize,
@@ -28808,6 +28727,8 @@ mod ext2_fastpath_tests {
     impl CoalescingCrashDevice {
         fn new(image: Vec<u8>) -> Self {
             Self {
+                durability: DurabilityGuarantee::FlushBarrier,
+                read_only: false,
                 state: Mutex::new(CoalescingState {
                     live: image.clone(),
                     durable: image,
@@ -28945,7 +28866,12 @@ mod ext2_fastpath_tests {
             self.writes.fetch_add(1, Ordering::SeqCst);
             let start = (sector as usize) * 512;
             let mut state = self.state.lock();
-            state.write(self.flushes.load(Ordering::SeqCst), start, buf);
+            state.write(
+                self.flushes.load(Ordering::SeqCst),
+                start,
+                buf,
+                self.durability,
+            );
             self.record_op(DeviceOpLog {
                 kind: DeviceOpKind::Write,
                 sector0: sector,
@@ -28993,7 +28919,12 @@ mod ext2_fastpath_tests {
             let mut state = self.state.lock();
             for &(sector, buf) in writes {
                 let start = (sector as usize) * 512;
-                state.write(self.flushes.load(Ordering::SeqCst), start, buf);
+                state.write(
+                    self.flushes.load(Ordering::SeqCst),
+                    start,
+                    buf,
+                    self.durability,
+                );
             }
             self.record_op(DeviceOpLog {
                 kind: DeviceOpKind::BatchWrite,
@@ -29009,6 +28940,9 @@ mod ext2_fastpath_tests {
         }
 
         fn flush(&self) -> Result<(), BlockError> {
+            if self.durability != DurabilityGuarantee::FlushBarrier {
+                return Err(BlockError::NotSupported);
+            }
             if let Err(err) = self.before_request() {
                 if self.persist_before_flush_fail.load(Ordering::SeqCst) {
                     let mut state = self.state.lock();
@@ -29046,7 +28980,11 @@ mod ext2_fastpath_tests {
         }
 
         fn durability(&self) -> DurabilityGuarantee {
-            DurabilityGuarantee::FlushBarrier
+            self.durability
+        }
+
+        fn is_read_only(&self) -> bool {
+            self.read_only
         }
 
         fn supports_coalesced_write(&self) -> bool {
@@ -29196,6 +29134,414 @@ mod ext2_fastpath_tests {
         write_be_u32(jsb, JBD2_SUPER_NR_USERS_OFFSET, 1).unwrap();
 
         image
+    }
+
+    #[test]
+    fn file_create_recovery_rejects_reserved_inodes_and_setid_modes() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let dev = Arc::try_new(CoalescingCrashDevice::new(synthetic_4k_ext3_image())).unwrap();
+        let fs = Ext2Fs::mount(dev.clone()).unwrap();
+        let topology = crate::topology::write();
+        let root = fs.root_inode();
+        let child = fs
+            .create(
+                &root,
+                "regular",
+                FileMode::regular(0o644),
+                &topology.setup(0, 0),
+            )
+            .unwrap();
+        let sb = *fs.superblock.read();
+        let journal = fs
+            .load_internal_journal(&sb, &fs.read_inode_raw(sb.journal_inum).unwrap())
+            .unwrap();
+        let mut plan = fs
+            .plan_internal_journal_recovery_chain(&journal)
+            .unwrap()
+            .unwrap()
+            .pop()
+            .unwrap();
+        let intent = plan.intent.unwrap();
+        assert_eq!(intent.kind, ZERO_INTENT_KIND_FILE_CREATE);
+        assert_eq!(u64::from(intent.new_ino), child.ino());
+        let overlay = plan.overlay.as_slice();
+        let post = &mut plan.post_images;
+        let pre = fs
+            .validate_recovery_file_create(&intent, overlay, post, true)
+            .unwrap();
+
+        // Keep all preimage hashes valid while changing only the admission
+        // bounds. Both the single-transaction and multi-transaction checks
+        // must reject a now-reserved slot.
+        fs.superblock.write().first_ino = intent.new_ino + 1;
+        assert_eq!(
+            fs.validate_recovery_file_create(&intent, overlay, post, false)
+                .err(),
+            Some(FsError::Invalid)
+        );
+        assert_eq!(
+            fs.validate_legacy_create_contents(&intent, overlay, &pre, post, 5),
+            Err(FsError::Invalid)
+        );
+        *fs.superblock.write() = sb;
+        fs.superblock.write().journal_inum = intent.new_ino;
+        assert_eq!(
+            fs.validate_recovery_file_create(&intent, overlay, post, true)
+                .err(),
+            Some(FsError::Invalid)
+        );
+        *fs.superblock.write() = sb;
+        for new_ino in [0, EXT2_ROOT_INO, 7, sb.journal_inum, sb.inodes_count + 1] {
+            let bad = JournalCommitIntent { new_ino, ..intent };
+            assert_eq!(
+                fs.validate_recovery_file_create(&bad, &[], &[], false)
+                    .err(),
+                Some(FsError::Invalid)
+            );
+        }
+
+        let target = fs.inode_write_target(intent.new_ino).unwrap();
+        let inode_block = overlay
+            .iter()
+            .find(|entry| entry.home == target.block)
+            .unwrap();
+        let mode =
+            inode_block.image_offset + target.start + core::mem::offset_of!(Ext2InodeRaw, mode);
+        for bits in [0o4000, 0o2000, 0o6000] {
+            post[mode..mode + 2].copy_from_slice(&(EXT2_S_IFREG | 0o644 | bits).to_le_bytes());
+            // Reversing a create clears the slot, so checking only the hashes
+            // would accept these bits.
+            assert!(fs
+                .validate_recovery_file_create(&intent, overlay, post, false)
+                .is_ok());
+            assert_eq!(
+                fs.validate_recovery_file_create(&intent, overlay, post, true)
+                    .err(),
+                Some(FsError::Invalid)
+            );
+        }
+        // A legitimate explicitly requested setid mode uses the namespace
+        // writer, never a FILE_CREATE record the recovery grammar must reject.
+        fs.sync().unwrap();
+        fs.create(
+            &root,
+            "explicit",
+            FileMode::regular(0o6755),
+            &topology.setup(0, 0),
+        )
+        .unwrap();
+        let recovered = Ext2Fs::mount(
+            Arc::try_new(CoalescingCrashDevice::new(dev.durable_snapshot())).unwrap(),
+        )
+        .unwrap();
+        let file = recovered
+            .lookup(&recovered.root_inode(), "explicit")
+            .unwrap();
+        assert_eq!(file.stat().unwrap().mode.perm, 0o6755);
+    }
+
+    #[test]
+    fn admitted_recovery_scratch_streams_sparse_triple_indirect_tree() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let mut image = synthetic_4k_ext3_image();
+        let last = BLK / 4 - 1;
+        for (block, index, child) in [
+            (18, 0, 19u32),
+            (18, last, 22),
+            (19, 0, 20),
+            (19, last, 21),
+            (20, last, 25),
+            (21, 1, 26),
+            (22, last, 23),
+            (23, 0, 24),
+        ] {
+            let offset = block * BLK + index * 4;
+            image[offset..offset + 4].copy_from_slice(&child.to_le_bytes());
+        }
+        let dev = Arc::try_new(CoalescingCrashDevice::new(image)).unwrap();
+        let fs = Ext2Fs::mount(dev.clone()).unwrap();
+        assert_eq!(fs.group_descs.read().class(), HeapClass::Vfs);
+        let journal = fs.journal.lock();
+        let class = HeapClass::FilesystemIo;
+        let baseline = mm::heap_class_snapshot(class);
+        let block = mm::vec_charge_bytes::<u8>(BLK).unwrap();
+        let available =
+            baseline.capacity_bytes - baseline.committed_bytes - baseline.reserved_bytes;
+        let pin = mm::try_reserve_heap(class, available - block).unwrap();
+        // The second buffer fails. The first must be available immediately.
+        assert!(matches!(
+            JournalRecoveryScratch::try_new(BLK as u32),
+            Err(FsError::NoMem)
+        ));
+        let one = Ext2MutationScratch::try_new(BLK as u32).unwrap();
+        assert!(matches!(
+            Ext2MutationScratch::try_new(BLK as u32),
+            Err(FsError::NoMem)
+        ));
+        drop((one, pin));
+        assert_eq!(mm::heap_class_snapshot(class), baseline);
+
+        let mut scratch = JournalRecoveryScratch::try_new(BLK as u32).unwrap();
+        let mut refs = mm::AdmittedVec::new(class);
+        let mut maps = mm::AdmittedVec::new(class);
+        refs.try_reserve_exact(9).unwrap();
+        maps.try_reserve_exact(6).unwrap();
+        let used = mm::heap_class_snapshot(class);
+        let pin = mm::try_reserve_heap(
+            class,
+            used.capacity_bytes - used.committed_bytes - used.reserved_bytes,
+        )
+        .unwrap();
+        assert!(matches!(OwnershipWork::try_new(0, 64), Err(FsError::NoMem)));
+        let mut scanned = 0;
+        // Match mount recovery, before the metadata cache is enabled.
+        fs.meta_cache_enabled.store(false, Ordering::Release);
+        dev.reset_counters();
+        fs.collect_recovery_mapping_tree(
+            journal.as_ref().unwrap(),
+            &[],
+            &[],
+            18,
+            3,
+            &mut scanned,
+            &mut refs,
+            &mut maps,
+            &mut scratch,
+        )
+        .unwrap();
+        assert_eq!(refs.as_slice(), &[18, 19, 20, 25, 21, 26, 22, 23, 24]);
+        assert_eq!(maps.as_slice(), &[18, 19, 20, 21, 22, 23]);
+        assert_eq!(scanned, dev.reads.load(Ordering::Acquire) * BLK);
+        drop((pin, refs, maps, scratch));
+        assert_eq!(mm::heap_class_snapshot(class), baseline);
+    }
+
+    #[test]
+    fn admitted_mount_tables_refuse_oversized_or_unfunded_allocations() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let image = synthetic_4k_ext3_image();
+        let dev = Arc::try_new(CoalescingCrashDevice::new(image.clone())).unwrap();
+        let device: Arc<dyn BlockDevice> = dev.clone();
+        let (mut sb, block_size) = Ext2Fs::read_super(&device).unwrap();
+        let io = HeapClass::FilesystemIo;
+        let vfs = HeapClass::Vfs;
+        let baseline = || (mm::heap_class_snapshot(io), mm::heap_class_snapshot(vfs));
+        let before = baseline();
+        dev.reset_counters();
+        for class in [vfs, io] {
+            let used = mm::heap_class_snapshot(class);
+            let pin = mm::try_reserve_heap(
+                class,
+                used.capacity_bytes - used.committed_bytes - used.reserved_bytes,
+            )
+            .unwrap();
+            assert_eq!(
+                Ext2Fs::load_group_descs(&device, &sb, block_size).err(),
+                Some(FsError::NoMem)
+            );
+            drop(pin);
+            assert_eq!(baseline(), before);
+        }
+        // The format cap is a separate ceiling from the live heap budget.
+        let mut huge = sb;
+        huge.blocks_count = huge.blocks_per_group * MAX_EXT2_GROUPS;
+        assert_eq!(
+            Ext2Fs::load_group_descs(&device, &huge, block_size).err(),
+            Some(FsError::NoMem)
+        );
+        huge.blocks_count += 1;
+        assert_eq!(
+            Ext2Fs::load_group_descs(&device, &huge, block_size).err(),
+            Some(FsError::Invalid)
+        );
+        assert_eq!(dev.reads.load(Ordering::Acquire), 0);
+        assert_eq!(baseline(), before);
+
+        sb.feature_compat |= EXT2_FEATURE_COMPAT_RESIZE_INODE;
+        for (claimed, expected) in [
+            (MAX_RESIZE_RESERVED_BLOCKS, FsError::NoMem),
+            (MAX_RESIZE_RESERVED_BLOCKS + 1, FsError::NotSupported),
+        ] {
+            let mut malformed = image.clone();
+            copy_struct(&mut malformed, SUPERBLOCK_OFFSET as usize, &sb);
+            let resize = Ext2InodeRaw {
+                mode: EXT2_S_IFREG | 0o600,
+                links_count: 1,
+                blocks_lo: claimed as u32 * (block_size / 512),
+                ..Default::default()
+            };
+            copy_struct(
+                &mut malformed,
+                4 * BLK + 6 * size_of::<Ext2InodeRaw>(),
+                &resize,
+            );
+            let bad = Arc::try_new(CoalescingCrashDevice::new(malformed)).unwrap();
+            assert_eq!(Ext2Fs::mount(bad.clone()).err(), Some(expected));
+            assert_eq!(bad.writes.load(Ordering::Acquire), 0);
+            assert_eq!(baseline(), before);
+        }
+    }
+
+    #[test]
+    fn writable_journal_requires_durability_unless_nobarrier() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        // Both the foreign journal upgrade and the recovery marker need
+        // ordering barriers unless the mount explicitly opts out.
+        let mut image = synthetic_4k_ext3_image();
+        write_be_u32(
+            &mut image,
+            JOURNAL_FIRST_PHYS as usize * BLK + JBD2_SUPER_FEATURE_INCOMPAT_OFFSET,
+            JBD2_FEATURE_INCOMPAT_REVOKE,
+        )
+        .unwrap();
+        let mut read_only = CoalescingCrashDevice::new(image.clone());
+        read_only.durability = DurabilityGuarantee::Unsupported;
+        read_only.read_only = true;
+        let ro = Arc::try_new(read_only).unwrap();
+        drop(Ext2Fs::mount(ro.clone()).unwrap());
+        assert_eq!(ro.writes.load(Ordering::Acquire), 0);
+
+        let mut write_through = CoalescingCrashDevice::new(image.clone());
+        write_through.durability = DurabilityGuarantee::WriteThrough;
+        let stable = Arc::try_new(write_through).unwrap();
+        assert_eq!(stable.flush(), Err(BlockError::NotSupported));
+        Ext2Fs::mount(stable.clone()).unwrap().sync().unwrap();
+        assert_ne!(stable.durable_snapshot(), image);
+
+        let mut disk = CoalescingCrashDevice::new(image);
+        disk.durability = DurabilityGuarantee::Unsupported;
+        let dev = Arc::try_new(disk).unwrap();
+        let key = Arc::as_ptr(&dev) as usize;
+        assert_eq!(
+            Ext2Fs::mount(dev.clone()).err(),
+            Some(FsError::NotSupported)
+        );
+        assert_eq!(dev.writes.load(Ordering::Acquire), 0);
+        let opts = Ext2MountOptions {
+            nobarrier: true,
+            ..Default::default()
+        };
+        let fs = Ext2Fs::mount_with_options(dev, key, 0, opts).unwrap();
+        assert!(fs.has_journal.load(Ordering::Acquire));
+        assert_eq!(fs.sync(), Err(FsError::Io));
+    }
+
+    #[test]
+    fn rejected_clean_mount_leaves_foreign_journal_unchanged() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let mut image = synthetic_4k_ext3_image();
+        let start = JOURNAL_FIRST_PHYS as usize * BLK;
+        write_be_u32(
+            &mut image,
+            start + JBD2_SUPER_FEATURE_INCOMPAT_OFFSET,
+            JBD2_FEATURE_INCOMPAT_REVOKE,
+        )
+        .unwrap();
+        let clean = image.clone();
+        // The bitmap and counters still agree. A second owner of the root
+        // directory block is detected only by the complete ownership proof.
+        let mut file = Ext2InodeRaw::default();
+        file.mode = EXT2_S_IFREG | 0o644;
+        file.links_count = 1;
+        file.size_lo = BLK as u32;
+        file.blocks_lo = (BLK / 512) as u32;
+        file.block[0] = 5;
+        copy_struct(
+            &mut image,
+            4 * BLK + (FILE_INO as usize - 1) * size_of::<Ext2InodeRaw>(),
+            &file,
+        );
+        let dev = Arc::try_new(CoalescingCrashDevice::new(image)).unwrap();
+        assert_eq!(Ext2Fs::mount(dev.clone()).err(), Some(FsError::Invalid));
+        assert_eq!(dev.writes.load(Ordering::Acquire), 0);
+        assert_eq!(
+            &dev.state.lock().live[start..start + BLK],
+            &clean[start..start + BLK]
+        );
+        assert_eq!(
+            &dev.durable_snapshot()[start..start + BLK],
+            &clean[start..start + BLK]
+        );
+
+        let valid = Arc::try_new(CoalescingCrashDevice::new(clean)).unwrap();
+        let _fs = Ext2Fs::mount(valid.clone()).unwrap();
+        assert_eq!(
+            read_be_u32(
+                &valid.durable_snapshot(),
+                start + JBD2_SUPER_FEATURE_INCOMPAT_OFFSET
+            ),
+            Ok(JBD2_FEATURE_INCOMPAT_REVOKE | JBD2_FEATURE_INCOMPAT_ZERO_INTENT)
+        );
+    }
+
+    #[test]
+    fn clean_resize_inode_must_cover_backup_reserved_gdt() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        for complete in [true, false] {
+            let mut image = synthetic_4k_ext3_image_blocks(128);
+            let base: Arc<dyn BlockDevice> =
+                Arc::try_new(CoalescingCrashDevice::new(image.clone())).unwrap();
+            let (mut sb, _) = Ext2Fs::read_super(&base).unwrap();
+            sb.blocks_per_group = 64;
+            sb.frags_per_group = 64;
+            sb.inodes_count = 64;
+            sb.feature_compat |= EXT2_FEATURE_COMPAT_RESIZE_INODE;
+            sb.reserved_gdt_blocks = 1;
+            // Move the primary bitmap away from the first reserved GDT block.
+            let primary = Ext2GroupDesc {
+                block_bitmap: 18,
+                inode_bitmap: 3,
+                inode_table: 4,
+                free_blocks_count: 45,
+                free_inodes_count: 21,
+                used_dirs_count: 1,
+                ..Default::default()
+            };
+            let backup = Ext2GroupDesc {
+                block_bitmap: 67,
+                inode_bitmap: 68,
+                inode_table: 69,
+                free_blocks_count: if complete { 58 } else { 59 },
+                free_inodes_count: 32,
+                ..Default::default()
+            };
+            sb.free_blocks_count = u32::from(primary.free_blocks_count + backup.free_blocks_count);
+            sb.free_inodes_count = 53;
+            copy_struct(&mut image, SUPERBLOCK_OFFSET as usize, &sb);
+            copy_struct(&mut image, BLK, &primary);
+            copy_struct(&mut image, BLK + sb.desc_size().unwrap(), &backup);
+            image[2 * BLK..3 * BLK].fill(0);
+            image[18 * BLK..18 * BLK + 3].copy_from_slice(&[0xff, 0xff, 0x07]);
+            // In the malformed image the missing backup block is also free
+            // in the bitmap, so the ordinary ownership/count proof agrees.
+            image[67 * BLK] = if complete { 0b11_1111 } else { 0b11_1011 };
+            let mut resize = Ext2InodeRaw::default();
+            resize.mode = EXT2_S_IFREG | 0o600;
+            resize.links_count = 1;
+            resize.blocks_lo = if complete { 16 } else { 8 };
+            resize.block[0] = 2;
+            if complete {
+                resize.block[1] = 66;
+            }
+            copy_struct(&mut image, 4 * BLK + 6 * size_of::<Ext2InodeRaw>(), &resize);
+            let dev = Arc::try_new(CoalescingCrashDevice::new(image)).unwrap();
+            let result = Ext2Fs::mount(dev.clone());
+            if complete {
+                let fs = result.unwrap();
+                let reserved = fs.resize_reserved_blocks.read();
+                assert_eq!(reserved.class(), HeapClass::Vfs);
+                assert_eq!(reserved.as_slice(), &[2, 66]);
+            } else {
+                assert_eq!(result.err(), Some(FsError::Invalid));
+                assert_eq!(dev.writes.load(Ordering::Acquire), 0);
+            }
+        }
     }
 
     #[test]
@@ -31545,7 +31891,7 @@ mod ext2_fastpath_tests {
             // Explicitly prove scratch admission succeeds under `_pin` so the
             // upcoming `truncate` exercises slot admission (not scratch OOM).
             {
-                let scratch_probe = Ext2MutationScratch::try_new_admitted(BLK as u32)
+                let scratch_probe = Ext2MutationScratch::try_new(BLK as u32)
                     .expect("4 KiB scratch must fit under pin");
                 drop(scratch_probe);
             }
@@ -32834,6 +33180,142 @@ mod ext2_fastpath_tests {
     }
 
     #[test]
+    fn cross_directory_overwrite_packed_directory_one_commit_and_replay() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        // Relocate the table to blocks 18..=20 so the parents and victim can
+        // occupy distinct table blocks. Only 4 and 21 remain for the directories.
+        let mut image = synthetic_4k_ext3_image_blocks(22);
+        let base: Arc<dyn BlockDevice> =
+            Arc::try_new(CoalescingCrashDevice::new(image.clone())).unwrap();
+        let (mut sb, _) = Ext2Fs::read_super(&base).unwrap();
+        sb.inodes_count = 96;
+        sb.inodes_per_group = 96;
+        sb.free_inodes_count = 96 - 11;
+        sb.free_blocks_count = 2;
+        copy_struct(&mut image, SUPERBLOCK_OFFSET as usize, &sb);
+        let gd = Ext2GroupDesc {
+            block_bitmap: 2,
+            inode_bitmap: 3,
+            inode_table: 18,
+            free_blocks_count: 2,
+            free_inodes_count: sb.free_inodes_count as u16,
+            used_dirs_count: 1,
+            ..Default::default()
+        };
+        copy_struct(&mut image, BLK, &gd);
+        image.copy_within(4 * BLK..5 * BLK, 18 * BLK);
+        image[4 * BLK..5 * BLK].fill(0);
+        image[2 * BLK] &= !(1 << 4);
+        image[2 * BLK + 2] = 0b1_1111;
+        let dev = Arc::try_new(CoalescingCrashDevice::new(image)).unwrap();
+        let fs = Ext2Fs::mount(dev.clone()).unwrap();
+        let root = fs.root_inode();
+        let topology = crate::topology::write();
+        let ctx = topology.setup(0, 0);
+        let fill_table = |slots: core::ops::RangeInclusive<u32>| {
+            for ino in slots {
+                let name = alloc::format!("slot-{ino}");
+                let child = fs
+                    .create(&root, &name, FileMode::regular(0o600), &ctx)
+                    .unwrap();
+                assert_eq!(child.ino(), u64::from(ino));
+            }
+        };
+        let to = fs
+            .create(&root, "to", FileMode::directory(0o755), &ctx)
+            .unwrap();
+        fill_table(13..=32);
+        let from = fs
+            .create(&root, "from", FileMode::directory(0o755), &ctx)
+            .unwrap();
+        fill_table(34..=64);
+        let name = core::str::from_utf8(&[b'x'; 104]).unwrap();
+        let victim = fs
+            .create(&to, name, FileMode::regular(0o644), &ctx)
+            .unwrap();
+        let source = fs
+            .create(&from, name, FileMode::regular(0o600), &ctx)
+            .unwrap();
+        // Dot entries (24), victim (112) and 15 maximum-length entries
+        // (264 each) leave no slack in the destination block.
+        let filler = fs.lookup(&root, "data").unwrap();
+        for i in 0..15 {
+            let mut bytes = [b'a'; 255];
+            bytes[0] += i;
+            fs.link(&to, core::str::from_utf8(&bytes).unwrap(), &filler, &ctx)
+                .unwrap();
+        }
+        assert_eq!(fs.superblock.read().free_blocks_count, 0);
+        assert_eq!(to.stat().unwrap().size, BLK as u64);
+        fs.sync().unwrap();
+        let before = dev.durable_snapshot();
+        let seq = fs.journal.lock().as_ref().unwrap().next_sequence;
+        let mutation = topology.setup(0, 0);
+        fs.rename(
+            &from,
+            name,
+            &to,
+            name,
+            false,
+            source.ino(),
+            Some(victim.ino()),
+            &mutation,
+        )
+        .unwrap();
+        assert!(mutation.target_removed() && mutation.rename_committed());
+        assert_eq!(
+            fs.journal.lock().as_ref().unwrap().next_sequence,
+            seq.wrapping_add(1)
+        );
+        assert_eq!(victim.stat().unwrap().nlink, 0);
+        assert_eq!(source.stat().unwrap().nlink, 1);
+        assert_eq!(from.stat().unwrap().nlink, 2);
+        assert_eq!(to.stat().unwrap().nlink, 2);
+        assert_eq!(fs.lookup(&from, name).err(), Some(FsError::NotFound));
+        assert_eq!(fs.lookup(&to, name).unwrap().ino(), source.ino());
+
+        let journal = fs
+            .load_internal_journal(&sb, &fs.read_inode_raw(sb.journal_inum).unwrap())
+            .unwrap();
+        let plans = fs
+            .plan_internal_journal_recovery_chain(&journal)
+            .unwrap()
+            .unwrap();
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0].overlay.len(), JOURNAL_MAX_METADATA_BLOCKS);
+        // A non-directory overwrite must never carry a '..' block or offset.
+        for offset in [18, 22] {
+            let mut malformed = plans[0].intent.unwrap();
+            malformed.namespace.old_tail[offset] = 4;
+            assert_eq!(
+                fs.validate_recovery_grammar(
+                    &plans[0].overlay,
+                    &plans[0].post_images,
+                    Some(&malformed)
+                )
+                .err(),
+                Some(FsError::Invalid)
+            );
+        }
+        // Lose all home writes, retaining just the committed journal.
+        let mut crash = before;
+        let journal =
+            JOURNAL_FIRST_PHYS as usize * BLK..(JOURNAL_FIRST_PHYS + JOURNAL_LEN) as usize * BLK;
+        crash[journal.clone()].copy_from_slice(&dev.durable_snapshot()[journal]);
+        let recovered =
+            Ext2Fs::mount(Arc::try_new(CoalescingCrashDevice::new(crash)).unwrap()).unwrap();
+        let root = recovered.root_inode();
+        let from = recovered.lookup(&root, "from").unwrap();
+        let to = recovered.lookup(&root, "to").unwrap();
+        assert_eq!(recovered.lookup(&from, name).err(), Some(FsError::NotFound));
+        assert_eq!(recovered.lookup(&to, name).unwrap().ino(), source.ino());
+        assert_eq!(from.stat().unwrap().nlink, 2);
+        assert_eq!(to.stat().unwrap().nlink, 2);
+        assert_eq!(recovered.superblock.read().free_blocks_count, 0);
+    }
+
+    #[test]
     fn ext3_batched_alloc_overwrite_truncate_and_crash_recovery() {
         let _serial = crate::HEAP_TEST_LOCK.lock();
         mm::publish_heap_budgets();
@@ -33778,6 +34260,9 @@ mod ext2_fastpath_tests {
 
     #[test]
     fn ownership_work_paged_bitmap_handles_large_block_counts_and_rejects_duplicates() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let baseline = mm::heap_class_snapshot(HeapClass::FilesystemIo);
         // Simulate an 8 GiB Ext3 volume (2,097,152 4 KiB blocks) with >524,288
         // owned blocks (which previously exceeded the 4 MiB buddy allocation cap
         // when stored in a flat Vec<u32>).
@@ -33809,18 +34294,32 @@ mod ext2_fastpath_tests {
         assert!(!work1.is_owned(0));
         assert!(work1.is_owned(1));
 
-        // Hostile sparse volume exceeding MAX_OWNERSHIP_BITMAP_CHUNKS fails closed.
+        drop((work, work1));
+
+        // The heap class may run out before the structural 4096-page limit.
+        // In either case rejection must leave the next page unclaimed.
         let huge_blocks = (MAX_OWNERSHIP_BITMAP_CHUNKS as u32 + 2) * OWNERSHIP_CHUNK_BITS;
-        let mut sparse = OwnershipWork::try_new(0, huge_blocks).expect("create sparse work");
-        for chunk in 0..MAX_OWNERSHIP_BITMAP_CHUNKS {
-            let block = (chunk as u32) * OWNERSHIP_CHUNK_BITS;
-            sparse.push_owner(block).expect("within chunk budget");
+        let mut sparse = OwnershipWork::try_new(0, huge_blocks).unwrap();
+        let page = mm::vec_charge_bytes::<u8>(OWNERSHIP_CHUNK_BYTES).unwrap();
+        let usage = mm::heap_class_snapshot(HeapClass::FilesystemIo);
+        let available = usage.capacity_bytes - usage.committed_bytes - usage.reserved_bytes;
+        let pages = MAX_OWNERSHIP_BITMAP_CHUNKS.min(available / page);
+        for chunk in 0..pages {
+            sparse
+                .push_owner(chunk as u32 * OWNERSHIP_CHUNK_BITS)
+                .unwrap();
         }
-        let over_budget_block = (MAX_OWNERSHIP_BITMAP_CHUNKS as u32) * OWNERSHIP_CHUNK_BITS;
-        assert_eq!(
-            sparse.push_owner(over_budget_block),
-            Err(FsError::NotSupported)
-        );
+        let expected = if pages < MAX_OWNERSHIP_BITMAP_CHUNKS {
+            FsError::NoMem
+        } else {
+            FsError::NotSupported
+        };
+        let next = pages as u32 * OWNERSHIP_CHUNK_BITS;
+        assert_eq!(sparse.push_owner(next), Err(expected));
+        assert_eq!(sparse.allocated_chunks, pages);
+        assert!(!sparse.is_owned(next));
+        drop(sparse);
+        assert_eq!(mm::heap_class_snapshot(HeapClass::FilesystemIo), baseline);
     }
 
     #[test]
@@ -37065,7 +37564,7 @@ mod ext2_fastpath_tests {
             fs_id: crate::identity::allocate_fs_id().unwrap(),
             dev: dev.clone(),
             superblock: RwLock::new(sb),
-            group_descs: RwLock::new(Vec::new()),
+            group_descs: RwLock::new(mm::AdmittedVec::new(HeapClass::Vfs)),
             flex_metadata: FlexMetadata::default(),
             block_size: BLK as u32,
             sector_size: 512,
@@ -37086,7 +37585,7 @@ mod ext2_fastpath_tests {
             journal: Mutex::new(None),
             has_journal: AtomicBool::new(false),
             journal_unflushed: AtomicBool::new(false),
-            resize_reserved_blocks: RwLock::new(Vec::new()),
+            resize_reserved_blocks: RwLock::new(mm::AdmittedVec::new(HeapClass::Vfs)),
             io_faulted: AtomicBool::new(false),
             namespace_links_verified: AtomicBool::new(false),
             mapping_bytes: AtomicUsize::new(0),
@@ -37679,7 +38178,7 @@ mod ext2_fastpath_tests {
             fs_id: crate::identity::allocate_fs_id().unwrap(),
             dev,
             superblock: RwLock::new(sb),
-            group_descs: RwLock::new(Vec::new()),
+            group_descs: RwLock::new(mm::AdmittedVec::new(HeapClass::Vfs)),
             flex_metadata: FlexMetadata::default(),
             block_size: BLK as u32,
             sector_size: 512,
@@ -37700,7 +38199,7 @@ mod ext2_fastpath_tests {
             journal: Mutex::new(None),
             has_journal: AtomicBool::new(false),
             journal_unflushed: AtomicBool::new(false),
-            resize_reserved_blocks: RwLock::new(Vec::new()),
+            resize_reserved_blocks: RwLock::new(mm::AdmittedVec::new(HeapClass::Vfs)),
             io_faulted: AtomicBool::new(false),
             namespace_links_verified: AtomicBool::new(false),
             mapping_bytes: AtomicUsize::new(0),

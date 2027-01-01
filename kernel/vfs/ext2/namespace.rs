@@ -15,11 +15,9 @@ pub(super) const PUBLISH: u8 = 14;
 /// non-directory inodes (`links_count == 1`, `blocks_lo == 0`, no open handles),
 /// bypassing the orphan chain and eliminating the separate `INODE_FREE` tx.
 pub(super) const UNLINK_FREE: u8 = 19;
-/// Single-transaction atomic same-directory POSIX overwrite rename:
-/// rewrites destination dirent's inode from `dest_ino` -> `src_ino`, removes
-/// source dirent `old_name`, decrements `dest_inode.links_count` (chaining onto
-/// `sb.last_orphan` if it reaches 0), and updates parent/dest timestamps in one
-/// reversible JBD2 metadata transaction.
+/// POSIX overwrite rename within or across directories. One reversible
+/// transaction replaces the destination entry in place, removes the source
+/// entry, updates parent timestamps and orphans the victim on its last link.
 pub(super) const RENAME_OVERWRITE: u8 = 22;
 /// Single-transaction journaled hard-link creation: inserts a new directory
 /// entry pointing to an existing non-directory inode, increments its
@@ -541,7 +539,7 @@ struct RenameOverwriteExtra {
     old_dest_ft: u8,
     new_dest_ft: u8,
     /// `0` for same-directory overwrite; non-zero (`!= parent_ino`) for
-    /// single-transaction cross-directory directory overwrite.
+    /// a cross-directory overwrite. Only directory moves edit `..`.
     new_parent_ino: u32,
     dotdot_block: u32,
     dotdot_off: u32,
@@ -774,7 +772,7 @@ pub(super) struct NamespacePlan {
     rename_new_name: [u8; 255],
 }
 
-fn inode_from(bytes: &[u8], offset: usize) -> Result<Ext2InodeRaw, FsError> {
+pub(super) fn inode_from(bytes: &[u8], offset: usize) -> Result<Ext2InodeRaw, FsError> {
     let end = offset
         .checked_add(size_of::<Ext2InodeRaw>())
         .ok_or(FsError::Invalid)?;
@@ -1210,22 +1208,28 @@ impl NamespacePlan {
             }
             let dest_is_dir = (x.old_child.mode & EXT2_S_IFMT) == EXT2_S_IFDIR;
             if ro.new_parent_ino != 0 {
-                if !dest_is_dir
-                    || ro.new_parent_ino > sb.inodes_count
+                if ro.new_parent_ino > sb.inodes_count
                     || ro.new_parent_ino == sb.journal_inum
                     || (has_resize && ro.new_parent_ino == 7)
                     || ro.new_parent_ino == i.parent_ino
                     || ro.new_parent_ino == ro.src_ino
                     || ro.new_parent_ino == i.new_ino
                     || ro.dest_dir_block == i.physical
-                    || ro.dotdot_block == 0
-                    || ro.dotdot_block == i.physical
-                    || ro.dotdot_block == ro.dest_dir_block
-                    || ro.dotdot_off % 4 != 0
-                    || (ro.dotdot_off as usize)
-                        .checked_add(12)
-                        .is_none_or(|e| e > fs.block_size as usize)
                 {
+                    return Err(FsError::Invalid);
+                }
+                if dest_is_dir {
+                    if ro.dotdot_block == 0
+                        || ro.dotdot_block == i.physical
+                        || ro.dotdot_block == ro.dest_dir_block
+                        || ro.dotdot_off % 4 != 0
+                        || (ro.dotdot_off as usize)
+                            .checked_add(12)
+                            .is_none_or(|e| e > fs.block_size as usize)
+                    {
+                        return Err(FsError::Invalid);
+                    }
+                } else if ro.dotdot_block != 0 || ro.dotdot_off != 0 {
                     return Err(FsError::Invalid);
                 }
             }
@@ -2614,8 +2618,8 @@ impl Ext2Fs {
         if sb.inodes_count > MAX_OWNERSHIP_INODES {
             return Err(FsError::NotSupported);
         }
-        let mut bitmap = Ext2MutationScratch::try_new_admitted(self.block_size)?;
-        let mut table = Ext2MutationScratch::try_new_admitted(self.block_size)?;
+        let mut bitmap = Ext2MutationScratch::try_new(self.block_size)?;
+        let mut table = Ext2MutationScratch::try_new(self.block_size)?;
         let mut references = 0u32;
         let mut last_table = None;
         for group in 0..self.group_descs.read().len() {
@@ -2741,7 +2745,7 @@ impl Ext2Fs {
         let inode_count = self
             .read_virtual_superblock(journal, overlay, images, scratch)?
             .inodes_count;
-        let mut bitmap = Ext2MutationScratch::try_new_admitted(self.block_size)?;
+        let mut bitmap = Ext2MutationScratch::try_new(self.block_size)?;
         let mut bitmap_home = None;
         if is_orphan && raw.size_lo == 0 {
             return Ok(());
@@ -2887,7 +2891,7 @@ impl Ext2Fs {
         let fs = parent.fs.upgrade().ok_or(FsError::Invalid)?;
         let child = fs.load_inode(ino)?;
         let mut orphans = fs.orphan_lock.lock();
-        let mut scratch = Ext2MutationScratch::try_new_admitted(self.block_size)?;
+        let mut scratch = Ext2MutationScratch::try_new(self.block_size)?;
         let _parent_write = parent.write_lock.lock();
         let mut parent_raw = parent.raw.write();
         let _child_write = child.write_lock.lock();
@@ -3068,15 +3072,17 @@ impl Ext2Fs {
         }
     }
 
-    /// Single-transaction atomic POSIX overwrite rename within a single directory:
-    /// rewrites `new_name`'s dirent inode in-place from `dest_ino` to `source_ino`,
+    /// Atomic overwrite within one directory or between directories for non-directories.
+    /// Rewrites `new_name`'s dirent inode in-place from `dest_ino` to `source_ino`,
     /// removes `old_name`'s dirent, decrements `dest_ino`'s `links_count` (linking
     /// onto `sb.last_orphan` if it drops to 0), and updates parent/dest timestamps
     /// in one JBD2 journal commit with zero unlocked window.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn rename_overwrite_namespace(
         &self,
-        parent: &Arc<dyn Inode>,
+        parent: &Ext2Inode,
         old_name: &str,
+        new_parent: &Ext2Inode,
         new_name: &str,
         source_ino: u32,
         dest_ino: u32,
@@ -3084,23 +3090,22 @@ impl Ext2Fs {
     ) -> Result<(), FsError> {
         valid_name(old_name)?;
         valid_name(new_name)?;
-        if old_name == new_name || source_ino == dest_ino {
+        let cross_dir = parent.ino != new_parent.ino;
+        if (!cross_dir && old_name == new_name) || source_ino == dest_ino {
             return Err(FsError::Invalid);
         }
         self.ensure_io_healthy()?;
         if self.dev.is_read_only() {
             return Err(FsError::ReadOnly);
         }
-        let parent = parent
-            .as_any()
-            .downcast_ref::<Ext2Inode>()
-            .ok_or(FsError::Invalid)?;
-        if parent.fs_id != self.fs_id {
+        if parent.fs_id != self.fs_id || new_parent.fs_id != self.fs_id {
             return Err(FsError::CrossDev);
         }
         let first_ino = self.superblock.read().first_ino;
         if source_ino == parent.ino
+            || source_ino == new_parent.ino
             || dest_ino == parent.ino
+            || dest_ino == new_parent.ino
             || source_ino < first_ino
             || dest_ino < first_ino
         {
@@ -3111,9 +3116,21 @@ impl Ext2Fs {
         let dest_inode = fs.load_inode(dest_ino)?;
 
         let mut orphans = fs.orphan_lock.lock();
-        let mut scratch = Ext2MutationScratch::try_new_admitted(self.block_size)?;
-        let _parent_write = parent.write_lock.lock();
-        let mut parent_raw = parent.raw.write();
+        let mut scratch = Ext2MutationScratch::try_new(self.block_size)?;
+        // Lock each parent once, in inode order for both lock classes.
+        let (first, second) = if parent.ino <= new_parent.ino {
+            (parent, cross_dir.then_some(new_parent))
+        } else {
+            (new_parent, Some(parent))
+        };
+        let _first_parent = first.write_lock.lock();
+        let _second_parent = second.map(|p| p.write_lock.lock());
+        let (mut parent_raw, mut new_parent_raw) = if parent.ino <= new_parent.ino {
+            (parent.raw.write(), second.map(|p| p.raw.write()))
+        } else {
+            let np = new_parent.raw.write();
+            (parent.raw.write(), Some(np))
+        };
         // Acquire child inode locks in ascending inode-number order to prevent
         // AB-BA lock inversion between concurrent operations on hard-linked pairs.
         let (_first_write, _second_write) = if source_ino < dest_ino {
@@ -3132,7 +3149,9 @@ impl Ext2Fs {
         };
         let _meta = self.meta_lock.lock();
         self.ensure_io_healthy()?;
+        let dest_parent_raw = new_parent_raw.as_deref().unwrap_or(&parent_raw);
         if parent_raw.links_count == 0
+            || dest_parent_raw.links_count == 0
             || src_raw.links_count == 0
             || src_raw.dtime != 0
             || dest_raw.links_count == 0
@@ -3141,13 +3160,16 @@ impl Ext2Fs {
             return Err(FsError::NotFound);
         }
         self.check_directory_shape(&parent_raw)?;
-        if (parent_raw.flags | src_raw.flags | dest_raw.flags)
-            & (EXT2_IMMUTABLE_FL | EXT2_APPEND_FL)
+        if cross_dir {
+            self.check_directory_shape(dest_parent_raw)?;
+        }
+        let parent_flags = parent_raw.flags | dest_parent_raw.flags;
+        if (parent_flags | src_raw.flags | dest_raw.flags) & (EXT2_IMMUTABLE_FL | EXT2_APPEND_FL)
             != 0
         {
             return Err(FsError::PermDenied);
         }
-        if parent_raw.flags & (EXT2_INDEX_FL | EXT2_UNSUPPORTED_WRITE_LAYOUT_FL) != 0 {
+        if parent_flags & (EXT2_INDEX_FL | EXT2_UNSUPPORTED_WRITE_LAYOUT_FL) != 0 {
             return Err(FsError::NotSupported);
         }
         let src_type = src_raw.mode & EXT2_S_IFMT;
@@ -3166,6 +3188,10 @@ impl Ext2Fs {
             return Err(FsError::NotSupported);
         }
         if dir_overwrite {
+            // Cross-directory directory moves must also update `..`.
+            if cross_dir {
+                return Err(FsError::Invalid);
+            }
             self.require_empty_directory(dest_ino, parent.ino, &dest_raw, &mut scratch)?;
             if src_raw.links_count < 2 || dest_raw.links_count != 2 || parent_raw.links_count < 3 {
                 return Err(FsError::Invalid);
@@ -3176,7 +3202,7 @@ impl Ext2Fs {
         self.namespace_tail_len()?;
 
         let old_slot = self.find_namespace_entry(&parent_raw, old_name, &mut scratch)?;
-        let dest_slot = self.find_namespace_entry(&parent_raw, new_name, &mut scratch)?;
+        let dest_slot = self.find_namespace_entry(dest_parent_raw, new_name, &mut scratch)?;
         if old_slot.inode != source_ino || dest_slot.inode != dest_ino {
             return Err(FsError::Again);
         }
@@ -3189,9 +3215,11 @@ impl Ext2Fs {
         let sb_guard = *self.superblock.read();
         let has_resize = sb_guard.feature_compat & EXT2_FEATURE_COMPAT_RESIZE_INODE != 0;
         if parent.ino == sb_guard.journal_inum
+            || new_parent.ino == sb_guard.journal_inum
             || source_ino == sb_guard.journal_inum
             || dest_ino == sb_guard.journal_inum
-            || (has_resize && (parent.ino == 7 || source_ino == 7 || dest_ino == 7))
+            || (has_resize
+                && (parent.ino == 7 || new_parent.ino == 7 || source_ino == 7 || dest_ino == 7))
         {
             return Err(FsError::PermDenied);
         }
@@ -3246,11 +3274,11 @@ impl Ext2Fs {
             dest_dir_off: dest_slot.offset,
             old_dest_ft: dest_slot.file_type,
             new_dest_ft: expected_src_ft,
-            new_parent_ino: 0,
+            new_parent_ino: if cross_dir { new_parent.ino } else { 0 },
             dotdot_block: 0,
             dotdot_off: 0,
-            old_new_parent_mtime: 0,
-            old_new_parent_ctime: 0,
+            old_new_parent_mtime: new_parent_raw.as_ref().map_or(0, |np| np.mtime),
+            old_new_parent_ctime: new_parent_raw.as_ref().map_or(0, |np| np.ctime),
         };
         let intent = JournalCommitIntent {
             kind: RENAME_OVERWRITE,
@@ -3296,6 +3324,13 @@ impl Ext2Fs {
         context.mark_target_removed();
         context.mark_rename_committed();
         *parent_raw = next_parent;
+        parent
+            .dir_free_hint
+            .fetch_min(old_slot.block_index, Ordering::AcqRel);
+        if let Some(np) = new_parent_raw.as_mut() {
+            np.mtime = now;
+            np.ctime = now;
+        }
         *dest_raw = next_dest;
         let became_orphan = next_dest.links_count == 0;
         dest_inode.unlinked.store(became_orphan, Ordering::Release);
@@ -3406,7 +3441,7 @@ impl Ext2Fs {
         let src_inode = fs.load_inode(source_ino)?;
 
         let _orphan = fs.orphan_lock.lock();
-        let mut scratch = Ext2MutationScratch::try_new_admitted(self.block_size)?;
+        let mut scratch = Ext2MutationScratch::try_new(self.block_size)?;
         if !same_dir {
             self.check_not_descendant(&fs, new_parent.ino, source_ino, &mut scratch)?;
         }
@@ -3854,7 +3889,7 @@ impl Ext2Fs {
         let dest_inode = fs.load_inode(dest_ino)?;
 
         let mut orphans = fs.orphan_lock.lock();
-        let mut scratch = Ext2MutationScratch::try_new_admitted(self.block_size)?;
+        let mut scratch = Ext2MutationScratch::try_new(self.block_size)?;
         self.check_not_descendant(&fs, new_p.ino, source_ino, &mut scratch)?;
 
         // Acquire all four distinct inode locks in strictly ascending inode-number
@@ -4083,7 +4118,7 @@ impl Ext2Fs {
         }
         let fs = parent.fs.upgrade().ok_or(FsError::Invalid)?;
         let _orphan = fs.orphan_lock.lock();
-        let mut scratch = Ext2MutationScratch::try_new_admitted(self.block_size)?;
+        let mut scratch = Ext2MutationScratch::try_new(self.block_size)?;
         let _parent_write = parent.write_lock.lock();
         let mut parent_raw = parent.raw.write();
         if parent_raw.mode & EXT2_S_IFMT != EXT2_S_IFDIR {
@@ -4504,7 +4539,7 @@ impl Ext2Fs {
             return Ok(());
         }
         let mut remaining = self.superblock.read().inodes_count;
-        let mut scratch = Ext2MutationScratch::try_new_admitted(self.block_size)?;
+        let mut scratch = Ext2MutationScratch::try_new(self.block_size)?;
         while cursor != 0 {
             remaining = remaining.checked_sub(1).ok_or(FsError::Invalid)?;
             let ino = cursor;
@@ -4794,7 +4829,7 @@ impl Ext2Fs {
                 if ino > sb.inodes_count {
                     break;
                 }
-                if ino < sb.first_ino || ino == sb.journal_inum {
+                if !sb.can_create_inode(ino) {
                     continue;
                 }
                 if scratch.block()[index as usize / 8] & (1u8 << (index % 8)) != 0 {
@@ -4906,7 +4941,7 @@ impl Ext2Fs {
             }
         }
         let quota = Ext2AllocationQuota::capture_for(self);
-        let mut scratch = Ext2MutationScratch::try_new_admitted(self.block_size)?;
+        let mut scratch = Ext2MutationScratch::try_new(self.block_size)?;
         let mut orphans = self.orphan_lock.lock();
         let _parent_write = parent.write_lock.lock();
         let mut parent_raw = parent.raw.write();
@@ -5450,10 +5485,10 @@ impl Ext2Fs {
             {
                 return Err(FsError::Invalid);
             }
-            if ro.new_parent_ino != 0 {
-                if !src_is_dir {
-                    return Err(FsError::Invalid);
-                }
+            if !dest_is_dir && (ro.dotdot_block != 0 || ro.dotdot_off != 0) {
+                return Err(FsError::Invalid);
+            }
+            if ro.new_parent_ino != 0 && src_is_dir {
                 self.check_directory_shape(&src_raw)?;
                 let src_blocks = src_raw.size_lo / self.block_size;
                 if src_raw.size_lo == 0
@@ -5645,7 +5680,9 @@ impl Ext2Fs {
             self.read_virtual_block(journal, overlay, pre, np_target.block, scratch)?;
             let np_raw = inode_from(scratch.block(), np_target.start)?;
             self.check_directory_shape(&np_raw)?;
-            if np_raw.links_count < 3
+            let dest_is_dir = intent.namespace.old_child.mode & EXT2_S_IFMT == EXT2_S_IFDIR;
+            let min_links = if dest_is_dir { 3 } else { 2 };
+            if np_raw.links_count < min_links
                 || np_raw.mtime != ro.old_new_parent_mtime
                 || np_raw.ctime != ro.old_new_parent_ctime
                 || np_raw.flags
