@@ -386,9 +386,14 @@ pub(super) fn sys_pidfd_open_fast_on_cpu(
     {
         return None;
     }
-    let (target_tgid, target_generation, is_leader) =
+    let (target_tgid, target_generation, target_group, is_leader) =
         crate::process::with_current_process_locked_on_cpu(cpu, caller_pid, |p| {
-            (p.tgid, p.generation, p.pid == p.tgid)
+            (
+                p.tgid,
+                p.generation,
+                Arc::downgrade(&p.thread_group),
+                p.pid == p.tgid,
+            )
         })?;
     if !is_leader {
         return None;
@@ -398,7 +403,7 @@ pub(super) fn sys_pidfd_open_fast_on_cpu(
         Ok(d) => d,
         Err(_) => return Some(Err(SyscallError::ENOMEM)),
     };
-    let pfd = match event_fd::create_pidfd(target_tgid, target_generation, nonblock) {
+    let pfd = match event_fd::create_pidfd(target_tgid, target_generation, target_group, nonblock) {
         Ok(p) => p,
         Err(err) => return Some(Err(err)),
     };
@@ -733,7 +738,7 @@ pub(super) fn sys_pidfd_open(pid: i32, flags: u32) -> SyscallResult {
     };
     drop(owning_ns);
 
-    let (target_tgid, target_generation) = {
+    let (target_tgid, target_generation, target_group) = {
         let target_arc = get_process(target_global_pid).ok_or(SyscallError::ESRCH)?;
         let t = target_arc.lock();
         if t.state == crate::process::ProcessState::Terminated {
@@ -743,7 +748,7 @@ pub(super) fn sys_pidfd_open(pid: i32, flags: u32) -> SyscallResult {
         if t.pid != t.tgid {
             return Err(SyscallError::EINVAL);
         }
-        (t.tgid, t.generation)
+        (t.tgid, t.generation, Arc::downgrade(&t.thread_group))
     };
 
     // Preflight FileDescriptor, O_CLOEXEC FD slot, and capability BEFORE
@@ -757,7 +762,7 @@ pub(super) fn sys_pidfd_open(pid: i32, flags: u32) -> SyscallResult {
         prepare_cap_allocation_authorized(&proc, &cap_authority, authorization)?
     };
 
-    let pfd = event_fd::create_pidfd(target_tgid, target_generation, nonblock)?;
+    let pfd = event_fd::create_pidfd(target_tgid, target_generation, target_group, nonblock)?;
 
     let cap_id = capability.cap_id();
     let cap_entry = cap::CapEntry::with_flags(
@@ -776,6 +781,50 @@ pub(super) fn sys_pidfd_open(pid: i32, flags: u32) -> SyscallResult {
     Ok(fd as usize)
 }
 
+// Limit the self shortcut to the leader. A sibling can have its own FilesTable,
+// Landlock domain, and generation. Keep the descriptor check and any duplication
+// under the same FilesTable lock so close/dup2 cannot substitute the source.
+#[inline]
+fn with_self_pidfd(
+    cpu: usize,
+    pid: ProcessId,
+    self_tgid: ProcessId,
+    files_ptr: usize,
+    cap_ptr: usize,
+    pidfd: i32,
+    action: impl FnOnce(&mut crate::process::FdState, &cap::CapTable) -> Option<SyscallResult>,
+) -> Option<SyscallResult> {
+    if pid != self_tgid || pidfd < 0 || files_ptr == 0 || cap_ptr == 0 {
+        return None;
+    }
+    crate::process::with_current_process_locked_on_cpu(cpu, pid, |proc| {
+        if proc.exec_in_progress
+            || proc.thread_group.live() == 0
+            || matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
+        {
+            return None;
+        }
+        // SAFETY: both nonzero current-task pointers came from the same
+        // seqlock-verified slot. Lock order is PCB -> FilesTable -> CapTable.
+        unsafe {
+            crate::process::with_files_and_cap_ptrs_locked(files_ptr, cap_ptr, |files, caps| {
+                let desc = files.get_fd_direct(pidfd)?;
+                let pfd = desc.as_any().downcast_ref::<PidFdFile>()?;
+                if pfd.target_tgid != self_tgid || !caps.with_entry(pfd.cap_id_val(), |entry| {
+                    matches!(entry.object, cap::CapObject::PidFd(id) if id == pfd.pidfd_id)
+                }).ok()? {
+                    return None;
+                }
+                let instance = event_fd::get_pidfd(pfd.pidfd_id)?;
+                if !instance.matches_target(proc) {
+                    return None;
+                }
+                action(files, caps)
+            })
+        }
+    })?
+}
+
 /// Fast-leaf `pidfd_send_signal(pidfd, 0, NULL, 0)` (424) targeting the caller's own
 /// thread group (liveness check). Caller emits `audit::emit_syscall_fast` on `Ok`.
 #[inline(never)]
@@ -784,37 +833,19 @@ pub(super) fn sys_pidfd_send_signal_self0_fast_on_cpu(
     cpu: usize,
     pid: ProcessId,
     files_ptr: usize,
+    cap_ptr: usize,
     self_tgid: ProcessId,
     pidfd: i32,
     sig: i32,
     uinfo: *const u8,
     flags: u32,
 ) -> Option<SyscallResult> {
-    if sig != 0 || !uinfo.is_null() || flags != 0 || pidfd < 0 || files_ptr == 0 {
+    if sig != 0 || !uinfo.is_null() || flags != 0 {
         return None;
     }
-    let pidfd_id = unsafe {
-        crate::process::with_files_ptr_locked(files_ptr, |files| {
-            let desc = files.get_fd_direct(pidfd)?;
-            let pfd = desc.as_any().downcast_ref::<PidFdFile>()?;
-            if pfd.target_tgid != self_tgid {
-                return None;
-            }
-            Some(pfd.pidfd_id)
-        })
-    }?;
-    // Verify `target_generation` outside `with_files_ptr_locked` so a stale
-    // pidfd whose TGID was recycled to `self_tgid` falls back to slow path (`ESRCH`).
-    let pfd_inst = event_fd::get_pidfd(pidfd_id)?;
-    let live_gen = if pid == self_tgid {
-        crate::process::with_current_process_locked_on_cpu(cpu, pid, |p| p.generation)?
-    } else {
-        crate::process::with_process_ref(self_tgid, |p| p.lock().generation)?
-    };
-    if pfd_inst.target_tgid != self_tgid || live_gen != pfd_inst.target_generation {
-        return None;
-    }
-    Some(Ok(0))
+    with_self_pidfd(cpu, pid, self_tgid, files_ptr, cap_ptr, pidfd, |_, _| {
+        Some(Ok(0))
+    })
 }
 
 /// Fast-leaf `pidfd_getfd(pidfd, targetfd, 0)` (438) when `pidfd` targets the caller's
@@ -833,49 +864,36 @@ pub(super) fn sys_pidfd_getfd_self_fast_on_cpu(
     files_ptr: usize,
     cap_ptr: usize,
 ) -> Option<SyscallResult> {
-    if flags != 0 || pidfd < 0 || targetfd < 0 || files_ptr == 0 || cap_ptr == 0 {
+    if flags != 0 || targetfd < 0 {
         return None;
     }
-    let pidfd_id = unsafe {
-        crate::process::with_files_and_cap_ptrs_locked(files_ptr, cap_ptr, |files, cap_table| {
-            let pdesc = files.get_fd_direct(pidfd)?;
-            let pfd = pdesc.as_any().downcast_ref::<PidFdFile>()?;
-            if pfd.target_tgid != self_tgid {
-                return None;
-            }
-            let tdesc = files.get_fd_direct(targetfd)?;
-            if let Some(cid) = tdesc.cap_id() {
-                let noxfer = cap_table
-                    .with_entry(cid, |e| e.flags.contains(cap::CapFlags::NOXFER))
-                    .unwrap_or(true);
-                if noxfer {
+    let limit = nofile.min(crate::process::MAX_FD as u32) as i32;
+    let mut rejected_fd = None;
+    let result = with_self_pidfd(
+        cpu,
+        pid,
+        self_tgid,
+        files_ptr,
+        cap_ptr,
+        pidfd,
+        |files, caps| {
+            if let Some(cid) = files.get_fd_direct(targetfd)?.cap_id() {
+                if caps
+                    .with_entry(cid, |entry| entry.flags.contains(cap::CapFlags::NOXFER))
+                    .ok()?
+                {
                     return None;
                 }
             }
-            Some(pfd.pidfd_id)
-        })
-    }?;
-    // Verify `target_generation` strictly outside `with_files_and_cap_ptrs_locked`
-    // (preserving Process -> FilesTable lock order) so a stale pidfd for an exited
-    // process whose TGID was recycled to `self_tgid` falls back to slow path (`ESRCH`).
-    let pfd_inst = event_fd::get_pidfd(pidfd_id)?;
-    let live_gen = if pid == self_tgid {
-        crate::process::with_current_process_locked_on_cpu(cpu, pid, |p| p.generation)?
-    } else {
-        // The leader and this thread can have different Landlock domains.
-        // Confined non-leaders need the slow path's target authorization.
-        if crate::process::with_current_process_locked_on_cpu(cpu, pid, |p| {
-            p.landlock_domain.is_some()
-        })? {
-            return None;
-        }
-        crate::process::with_process_ref(self_tgid, |p| p.lock().generation)?
-    };
-    if pfd_inst.target_tgid != self_tgid || live_gen != pfd_inst.target_generation {
-        return None;
-    }
-    // Duplicate `targetfd` with `O_CLOEXEC` using the existing fast dup path.
-    super::fs::sys_dup_cloexec_fast_on_cpu(cpu, pid, targetfd, nofile, files_ptr, cap_ptr)
+            Some(
+                files
+                    .dup_cloexec_fast(targetfd, limit, caps, &mut rejected_fd)
+                    .map(|fd| fd as usize),
+            )
+        },
+    );
+    drop(rejected_fd);
+    result
 }
 
 /// `pidfd_send_signal(pidfd, sig, info, flags)` (Linux x86_64 syscall 424).
@@ -906,16 +924,13 @@ pub(super) fn sys_pidfd_send_signal(
 
     let pfd = resolve_pidfd(pidfd)?;
     let target_tgid = pfd.target_tgid;
-    let target_gen = pfd.target_generation;
-    drop(pfd);
 
     // Verify generation and live state and pin the target's `ThreadGroup` Arc
     // so PID recycling can never divert the signal to a newly spawned process.
     let target_group = {
         let target_arc = get_process(target_tgid).ok_or(SyscallError::ESRCH)?;
         let t = target_arc.lock();
-        if t.generation != target_gen
-            || t.pid != t.tgid
+        if !pfd.matches_target(&t)
             || t.thread_group.live() == 0
             || t.state == crate::process::ProcessState::Terminated
         {
@@ -953,8 +968,6 @@ pub(super) fn sys_pidfd_getfd(pidfd: i32, targetfd: i32, flags: u32) -> SyscallR
 
     let pfd = resolve_pidfd(pidfd)?;
     let target_tgid = pfd.target_tgid;
-    let target_gen = pfd.target_generation;
-    drop(pfd);
 
     let caller_pid = current_pid().ok_or(SyscallError::ESRCH)?;
     let caller_process = get_process(caller_pid).ok_or(SyscallError::ESRCH)?;
@@ -1020,8 +1033,7 @@ pub(super) fn sys_pidfd_getfd(pidfd: i32, targetfd: i32, flags: u32) -> SyscallR
         (bool, lsm::ProcessCtx, TargetAuthSnapshot, bool),
         SyscallError,
     > {
-        if t.generation != target_gen
-            || t.pid != t.tgid
+        if !pfd.matches_target(&t)
             || t.thread_group.live() == 0
             || t.state == crate::process::ProcessState::Terminated
         {

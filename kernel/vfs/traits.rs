@@ -6886,6 +6886,10 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
 }
 
 impl FileOps for FileHandle {
+    fn statmount_pin(&self) -> Option<Arc<dyn core::any::Any + Send + Sync>> {
+        Some(self.pinned_mount()?.clone())
+    }
+
     fn open_file_identity(&self) -> usize {
         self.offset.description_identity()
     }

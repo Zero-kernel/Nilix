@@ -6204,6 +6204,23 @@ pub(super) fn validate_close_range_args(
     Ok(Some((first as i32, last.min(i32::MAX as u32) as i32)))
 }
 
+/// Split a shared descriptor table. Release both the replaced table and
+/// any partially cloned descriptors outside the PCB lock.
+pub(super) fn unshare_files(
+    proc_arc: &crate::process::ProcessArc,
+    exclude: Option<(i32, i32)>,
+) -> Result<bool, SyscallError> {
+    let result = proc_arc.lock().unshare_files_excluding(exclude);
+    match result {
+        Ok(old) => Ok(old.is_some()),
+        Err((err, rollback_fds, extra_drop)) => {
+            drop(extra_drop);
+            drop(rollback_fds);
+            Err(err)
+        }
+    }
+}
+
 /// Linux `close_range(2)` (syscall 436) — bulk close / CLOEXEC / unshare over `[first, last]`.
 pub(super) fn sys_close_range(first: u32, last: u32, flags: u32) -> SyscallResult {
     let range = validate_close_range_args(first, last, flags)?;
@@ -6215,26 +6232,9 @@ pub(super) fn sys_close_range(first: u32, last: u32, flags: u32) -> SyscallResul
     // are valid, even if first > i32::MAX (which simply excludes no valid FDs).
     if (flags & CLOSE_RANGE_UNSHARE) != 0 {
         let exclude = (!cloexec_only).then_some(range).flatten();
-        let unshare_res = {
-            let mut proc = proc_arc.lock();
-            proc.unshare_files_excluding(exclude)
-        };
-        let old_files = match unshare_res {
-            Ok(old) => old,
-            Err((err, rollback_fds, extra_drop)) => {
-                // Drop any partially cloned descriptors strictly
-                // outside Process.lock() to preserve R154-3 / R155-3 lock order.
-                drop(extra_drop);
-                drop(rollback_fds);
-                return Err(err);
-            }
-        };
-        if let Some(old_arc) = old_files {
-            drop(old_arc);
-            if !cloexec_only {
-                // FDs in `range` were already excluded from the unshared table.
-                return Ok(0);
-            }
+        if unshare_files(&proc_arc, exclude)? && !cloexec_only {
+            // FDs in `range` were already excluded from the unshared table.
+            return Ok(0);
         }
     }
 
@@ -9578,32 +9578,6 @@ pub(super) fn sys_dup_fast_on_cpu(
     })?;
     drop(rejected_fd);
     Some(res)
-}
-
-/// Fast-leaf `dup` with `O_CLOEXEC` (used by self-target `pidfd_getfd`).
-#[inline(never)]
-pub(super) fn sys_dup_cloexec_fast_on_cpu(
-    _cpu: usize,
-    _pid: ProcessId,
-    oldfd: i32,
-    rlim_nofile_cur: u32,
-    files_ptr: usize,
-    cap_ptr: usize,
-) -> Option<SyscallResult> {
-    if oldfd < 0 || files_ptr == 0 || cap_ptr == 0 {
-        return None;
-    }
-    let limit = (rlim_nofile_cur.min(crate::process::MAX_FD as u32)) as i32;
-    let mut rejected_fd: Option<crate::process::FileDescriptor> = None;
-    let fast_res = unsafe {
-        crate::process::with_files_and_cap_ptrs_locked(files_ptr, cap_ptr, |files, cap_table| {
-            files.dup_cloexec_fast(oldfd, limit, cap_table, &mut rejected_fd)
-        })
-    };
-    if rejected_fd.is_some() {
-        drop(rejected_fd);
-    }
-    Some(fast_res.map(|n| n as usize))
 }
 
 /// Fast-leaf `dup2(oldfd, newfd)` / `dup3(oldfd, newfd, flags)` using the pre-validated

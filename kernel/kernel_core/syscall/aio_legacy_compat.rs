@@ -86,6 +86,8 @@ struct AioContextInner {
     head: usize,
     len: usize,
     inflight: usize,
+    // Removed from the FIFO, but the unlocked usercopy may still roll back.
+    claimed_out: usize,
     destroyed: bool,
 }
 
@@ -124,6 +126,7 @@ impl AioContext {
                 head: 0,
                 len: 0,
                 inflight: 0,
+                claimed_out: 0,
                 destroyed: false,
             }),
             wait_q: net::WaitQueue::new(mm::HeapClass::CoreProcess),
@@ -138,7 +141,7 @@ impl AioContext {
             return Err(SyscallError::EINVAL);
         }
         let cap = g.buf.len();
-        if g.len.saturating_add(g.inflight) >= cap {
+        if g.len + g.inflight + g.claimed_out >= cap {
             return Err(SyscallError::EAGAIN);
         }
         g.inflight += 1;
@@ -149,17 +152,16 @@ impl AioContext {
     pub(super) fn complete_slot(&self, ev: Option<IoEvent>) {
         let (wake_waiters, wake_destroy) = {
             let mut g = self.inner.lock();
-            g.inflight = g.inflight.saturating_sub(1);
+            g.inflight -= 1;
             let mut pushed = false;
             if let Some(event) = ev {
                 if !g.destroyed {
                     let cap = g.buf.len();
-                    if cap > 0 && g.len < cap {
-                        let tail = (g.head + g.len) % cap;
-                        g.buf.as_mut_slice()[tail] = event;
-                        g.len += 1;
-                        pushed = true;
-                    }
+                    debug_assert!(g.len < cap);
+                    let tail = (g.head + g.len) % cap;
+                    g.buf.as_mut_slice()[tail] = event;
+                    g.len += 1;
+                    pushed = true;
                 }
             }
             (pushed, g.destroyed && g.inflight == 0)
@@ -182,7 +184,7 @@ impl AioContext {
         Ok(())
     }
 
-    /// Pop a single completed event in O(1) without allocating, immediately freeing its slot.
+    /// Claim a completion until either commit or rollback. The slot stays reserved.
     pub(super) fn pop_front(&self) -> Option<IoEvent> {
         let mut g = self.inner.lock();
         if g.len == 0 {
@@ -192,28 +194,31 @@ impl AioContext {
         let ev = g.buf.as_slice()[g.head];
         g.head = (g.head + 1) % cap;
         g.len -= 1;
+        g.claimed_out += 1;
         Some(ev)
+    }
+
+    pub(super) fn commit_popped(&self) {
+        self.inner.lock().claimed_out -= 1;
     }
 
     /// Allocation-free, infallible rollback of a popped event back to the front of the ring
     /// when `copy_to_user` faults.
     pub(super) fn push_front_infallible(&self, ev: IoEvent) {
-        let pushed = {
+        {
             let mut g = self.inner.lock();
-            let cap = g.buf.len();
-            if cap > 0 && g.len < cap {
-                let new_head = (g.head + cap - 1) % cap;
-                g.head = new_head;
-                g.buf.as_mut_slice()[new_head] = ev;
-                g.len += 1;
-                true
-            } else {
-                false
+            g.claimed_out -= 1;
+            if g.destroyed {
+                return;
             }
-        };
-        if pushed {
-            self.wait_q.wake_all();
+            let cap = g.buf.len();
+            debug_assert!(g.len < cap);
+            let new_head = (g.head + cap - 1) % cap;
+            g.head = new_head;
+            g.buf.as_mut_slice()[new_head] = ev;
+            g.len += 1;
         }
+        self.wait_q.wake_all();
     }
 
     pub(super) fn mark_destroyed(&self) {
@@ -337,19 +342,53 @@ fn serialize_io_event(ev: &IoEvent) -> [u8; 32] {
     raw
 }
 
+// Shared by both submission paths. In particular, -1 must never select
+// preadv2/pwritev2's stream (current file position) mode for a positioned IOCB.
+fn validate_iocb_header(iocb: &IoCb) -> Result<(), SyscallError> {
+    if iocb.aio_key != 0
+        || iocb.aio_reserved2 != 0
+        || iocb.aio_flags & !IOCB_FLAG_VALID_MASK != 0
+        || (iocb.aio_reqprio < 0 && iocb.aio_flags & IOCB_FLAG_IOPRIO == 0)
+        || (iocb.aio_offset < 0
+            && matches!(
+                iocb.aio_lio_opcode,
+                IOCB_CMD_PREAD | IOCB_CMD_PWRITE | IOCB_CMD_PREADV | IOCB_CMD_PWRITEV
+            ))
+    {
+        return Err(SyscallError::EINVAL);
+    }
+    Ok(())
+}
+
 fn resolve_resfd_eventfd(
     resfd: u32,
 ) -> Result<Arc<crate::event_fd::EventFdInstance>, SyscallError> {
-    let fd_i32 = i32::try_from(resfd).map_err(|_| SyscallError::EINVAL)?;
+    let fd = resfd as i32;
+    if fd < 0 {
+        return Err(SyscallError::EBADF);
+    }
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
     crate::process::with_process_ref(pid, |process| {
         let proc = process.lock();
-        let desc = proc.get_fd(fd_i32).ok_or(SyscallError::EBADF)?;
+        let desc = proc.get_fd(fd).ok_or(SyscallError::EBADF)?;
         let efd_file = desc
             .as_any()
             .downcast_ref::<EventFdFile>()
             .ok_or(SyscallError::EINVAL)?;
-        efd_file.upgrade_cached().ok_or(SyscallError::EINVAL)
+        let entry = proc
+            .capability_lookup(efd_file.cap_id_val())
+            .map_err(|_| SyscallError::EBADF)?;
+        if !matches!(entry.object, cap::CapObject::EventFd(id) if id == efd_file.eventfd_id) {
+            return Err(SyscallError::EBADF);
+        }
+        if !entry.rights.contains(cap::CapRights::WRITE) {
+            return Err(SyscallError::EACCES);
+        }
+        // Transferred descriptors have no cached Arc.
+        efd_file
+            .upgrade_cached()
+            .or_else(|| crate::event_fd::get_eventfd(efd_file.eventfd_id))
+            .ok_or(SyscallError::EBADF)
     })
     .ok_or(SyscallError::ESRCH)?
 }
@@ -464,8 +503,10 @@ pub(super) fn sys_io_submit_fast_on_cpu(
         return Some(Err(e));
     }
     let iocb = parse_iocb(&iocb_raw);
-    if iocb.aio_reserved2 != 0
-        || iocb.aio_flags != 0
+    if let Err(e) = validate_iocb_header(&iocb) {
+        return Some(Err(e));
+    }
+    if iocb.aio_flags != 0
         || iocb.aio_rw_flags != 0
         || !matches!(
             iocb.aio_lio_opcode,
@@ -583,12 +624,8 @@ pub(super) fn sys_io_submit(ctx_id: u64, nr: i64, iocbpp: *const usize) -> Sysca
             return if submitted > 0 { Ok(submitted) } else { Err(e) };
         }
         let iocb = parse_iocb(&iocb_raw);
-        if iocb.aio_reserved2 != 0 || (iocb.aio_flags & !IOCB_FLAG_VALID_MASK) != 0 {
-            return if submitted > 0 {
-                Ok(submitted)
-            } else {
-                Err(SyscallError::EINVAL)
-            };
+        if let Err(e) = validate_iocb_header(&iocb) {
+            return if submitted > 0 { Ok(submitted) } else { Err(e) };
         }
         // Validate / enforce per-request `aio_rw_flags` before reserving or dispatching.
         let rw_flags = iocb.aio_rw_flags as u32;
@@ -800,6 +837,7 @@ fn try_getevents_now(
             ctx.push_front_infallible(ev);
             return Some(if copied > 0 { Ok(copied) } else { Err(e) });
         }
+        ctx.commit_popped();
         copied += 1;
     }
     (copied >= min_want || is_zero_timeout).then_some(Ok(copied))
@@ -934,6 +972,7 @@ fn wait_for_io_events(
                 ctx.push_front_infallible(ev);
                 return if copied > 0 { Ok(copied) } else { Err(e) };
             }
+            ctx.commit_popped();
             copied += 1;
         }
 
@@ -1135,6 +1174,57 @@ fn aio_getevents_teardown_publishes_to_arming_readers() {
 
 #[cfg(test)]
 #[test]
+fn issue_906_aio_fault_keeps_slot_during_concurrent_submit() {
+    extern crate std;
+    let _cpu_guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+    let [first, second] = [1, 2].map(|data| IoEvent {
+        data,
+        ..IoEvent::default()
+    });
+    for fast in [true, false] {
+        for finish_before_rollback in [true, false] {
+            let ctx = AioContext::try_new(2).unwrap();
+            ctx.try_push_event(first).unwrap();
+            let fault = |_: usize, event: &IoEvent| {
+                assert_eq!(*event, first);
+                // A second producer can use the free slot, never the claimed one.
+                std::thread::scope(|scope| {
+                    scope.spawn(|| {
+                        ctx.try_reserve_slot().unwrap();
+                        if finish_before_rollback {
+                            ctx.complete_slot(Some(second));
+                        }
+                        assert_eq!(ctx.try_reserve_slot(), Err(SyscallError::EAGAIN));
+                    });
+                });
+                Err(SyscallError::EFAULT)
+            };
+            let result = if fast {
+                try_getevents_now(&ctx, 1, 1, false, fault).unwrap()
+            } else {
+                wait_for_io_events(&ctx, 1, 1, None, fault, || 0, |_, _, _| unreachable!())
+            };
+            assert_eq!(result, Err(SyscallError::EFAULT));
+            if !finish_before_rollback {
+                ctx.complete_slot(Some(second));
+            }
+            let mut events = [IoEvent::default(); 2];
+            assert_eq!(
+                try_getevents_now(&ctx, 0, 2, false, |i, ev| {
+                    events[i] = *ev;
+                    Ok(())
+                }),
+                Some(Ok(2))
+            );
+            assert_eq!(events, [first, second]);
+            ctx.try_push_event(first).unwrap();
+            ctx.try_push_event(second).unwrap();
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn aio_getevents_deadline_rechecks_ring_and_rolls_back_copy_fault() {
     let _cpu_guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
     let ctx = AioContext::try_new(1).unwrap();
@@ -1170,6 +1260,7 @@ fn aio_getevents_deadline_rechecks_ring_and_rolls_back_copy_fault() {
     assert_eq!(attempts, 2);
     assert_eq!(result, Ok(1));
     assert_eq!(ctx.pop_front(), Some(second));
+    ctx.commit_popped();
     assert_eq!(ctx.pop_front(), None);
 }
 

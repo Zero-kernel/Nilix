@@ -3759,7 +3759,10 @@ fn sys_clone_with_extra(
         None
     };
     let pidfd_staged = if extra.pidfd_ptr != 0 {
-        let child_gen = child_arc.lock().generation;
+        let (child_gen, child_group) = {
+            let task = child_arc.lock();
+            (task.generation, Arc::downgrade(&task.thread_group))
+        };
         let creds = parent_arc.lock().shared_credentials();
         let stage_res: Result<_, SyscallError> = (|| {
             let descriptor =
@@ -3771,7 +3774,7 @@ fn sys_clone_with_extra(
                 let p = parent_arc.lock();
                 prepare_cap_allocation_authorized(&p, pidfd_cap_authority.as_ref().unwrap(), auth)?
             };
-            let pfd = crate::event_fd::create_pidfd(child_pid, child_gen, false)?;
+            let pfd = crate::event_fd::create_pidfd(child_pid, child_gen, child_group, false)?;
             Ok((descriptor, fd_res, cap_res, pfd))
         })();
         match stage_res {
@@ -5346,7 +5349,10 @@ pub(in crate::syscall) mod selective_wait_tests {
             120,
         )
         .unwrap();
-        let child_gen = child.lock().generation;
+        let (child_gen, child_group) = {
+            let task = child.lock();
+            (task.generation, Arc::downgrade(&task.thread_group))
+        };
         {
             let mut p = parent.lock();
             p.pid_ns_chain.try_reserve(1).unwrap();
@@ -5382,7 +5388,8 @@ pub(in crate::syscall) mod selective_wait_tests {
             table[child_pid] = Some(child.clone());
         }
 
-        let pfd = crate::event_fd::create_pidfd(child_pid, child_gen, true).expect("pidfd");
+        let pfd =
+            crate::event_fd::create_pidfd(child_pid, child_gen, child_group, true).expect("pidfd");
 
         struct CleanupGuard {
             prev_pid: Option<ProcessId>,

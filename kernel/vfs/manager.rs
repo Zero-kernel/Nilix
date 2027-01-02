@@ -1796,11 +1796,11 @@ pub fn register_syscall_callbacks() {
                 )
                 .map_err(fs_error_to_syscall)
             },
-            listmount: |mnt_id, last_mnt_id, reverse, out| {
-                VFS.listmount_ns(mnt_id, last_mnt_id, reverse, out)
+            listmount: |target, mnt_id, last_mnt_id, reverse, out| {
+                VFS.listmount_query(target, mnt_id, last_mnt_id, reverse, out)
                     .map_err(fs_error_to_syscall)
             },
-            statmount: |mnt_id, mask, out| VFS.statmount_ns(mnt_id, mask, out),
+            statmount: |target, mnt_id, mask, out| VFS.statmount_query(target, mnt_id, mask, out),
             file_getattr: |dirfd, path, at_flags| VFS.file_getattr_at(dirfd, path, at_flags),
             file_setattr: |dirfd, path, at_flags, attr| {
                 VFS.file_setattr_at(dirfd, path, at_flags, attr)

@@ -22,7 +22,7 @@
 //!   `epoll::detach_watches_for_wait_key`, or locking any `Process`.
 
 use crate::resource_owner::{current_effective_host_principal, resolve_process_host_euid};
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use mm::resource_ledger::{
     LedgerError, LedgerGuard, OwnerKey, QuotaPolicy, ResourceClass, ResourceLedger,
@@ -2787,6 +2787,8 @@ pub struct PidFdInstance {
     pub id: u64,
     pub target_tgid: crate::process::ProcessId,
     pub target_generation: u64,
+    // Preserve group identity without keeping an exited group or its JobSlot live.
+    target_group: Weak<crate::process::ThreadGroup>,
     quota_host_uid: u32,
     nonblock: AtomicBool,
     refcount: AtomicUsize,
@@ -2794,10 +2796,22 @@ pub struct PidFdInstance {
 }
 
 impl PidFdInstance {
+    /// Call with the target PCB locked, before inspecting its memory or files.
+    pub(crate) fn matches_target(&self, target: &crate::process::Process) -> bool {
+        target.pid == self.target_tgid
+            && target.tgid == self.target_tgid
+            && target.generation == self.target_generation
+            && self
+                .target_group
+                .upgrade()
+                .is_some_and(|group| Arc::ptr_eq(&target.thread_group, &group))
+    }
+
     fn try_new_arc(
         id: u64,
         target_tgid: crate::process::ProcessId,
         target_generation: u64,
+        target_group: Weak<crate::process::ThreadGroup>,
         nonblock: bool,
         quota_host_uid: u32,
     ) -> Result<Arc<Self>, SyscallError> {
@@ -2809,6 +2823,7 @@ impl PidFdInstance {
             id,
             target_tgid,
             target_generation,
+            target_group,
             quota_host_uid,
             nonblock: AtomicBool::new(nonblock),
             refcount: AtomicUsize::new(1),
@@ -2874,9 +2889,9 @@ impl PidFdInstance {
                 rdhup: false,
             };
         };
-        let (same_gen, exited) = {
+        let (same_target, exited) = {
             let p = proc_arc.lock();
-            if p.generation != self.target_generation || p.pid != p.tgid {
+            if !self.matches_target(&p) {
                 (false, true)
             } else {
                 let done = p.state == crate::process::ProcessState::Terminated
@@ -2887,7 +2902,7 @@ impl PidFdInstance {
                 (true, done)
             }
         };
-        if !same_gen {
+        if !same_target {
             PollStatus {
                 readable: true,
                 writable: false,
@@ -2955,11 +2970,13 @@ pub fn get_pidfd(id: u64) -> Option<Arc<PidFdInstance>> {
 pub fn create_pidfd(
     target_tgid: crate::process::ProcessId,
     target_generation: u64,
+    target_group: Weak<crate::process::ThreadGroup>,
     nonblock: bool,
 ) -> Result<Arc<PidFdInstance>, SyscallError> {
     create_pidfd_for_principal(
         target_tgid,
         target_generation,
+        target_group,
         nonblock,
         current_effective_host_principal(),
     )
@@ -2975,6 +2992,7 @@ fn create_pidfd_for_host_uid(
     create_pidfd_for_principal(
         target_tgid,
         target_generation,
+        Weak::new(),
         nonblock,
         ResourcePrincipal::effective_host_uid(host_uid, true),
     )
@@ -2983,6 +3001,7 @@ fn create_pidfd_for_host_uid(
 fn create_pidfd_for_principal(
     target_tgid: crate::process::ProcessId,
     target_generation: u64,
+    target_group: Weak<crate::process::ThreadGroup>,
     nonblock: bool,
     principal: ResourcePrincipal,
 ) -> Result<Arc<PidFdInstance>, SyscallError> {
@@ -2997,7 +3016,14 @@ fn create_pidfd_for_principal(
     let id = NEXT_PIDFD_ID
         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1))
         .map_err(|_| SyscallError::ENFILE)?;
-    let pfd = PidFdInstance::try_new_arc(id, target_tgid, target_generation, nonblock, host_uid)?;
+    let pfd = PidFdInstance::try_new_arc(
+        id,
+        target_tgid,
+        target_generation,
+        target_group,
+        nonblock,
+        host_uid,
+    )?;
     let retired = {
         let mut table = PIDFD_TABLE.write();
         match table.try_register(id, pfd.clone(), principal) {
@@ -3327,7 +3353,7 @@ mod tests {
         mm::publish_heap_budgets();
 
         // PidFd referencing a non-existent/reaped PID reports POLLIN | POLLHUP.
-        let pfd = create_pidfd(999_999, 42, true).expect("pidfd");
+        let pfd = create_pidfd(999_999, 42, Weak::new(), true).expect("pidfd");
         assert!(pfd.is_nonblock());
         pfd.set_nonblock(false);
         assert!(!pfd.is_nonblock());

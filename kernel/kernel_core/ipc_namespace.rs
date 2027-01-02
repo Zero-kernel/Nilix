@@ -117,6 +117,9 @@ pub struct IpcNamespace {
     /// Parent namespace (None for root)
     parent: Option<Arc<IpcNamespace>>,
 
+    /// User namespace governing this IPC namespace's capability checks.
+    owner_user_ns: Arc<crate::user_namespace::UserNamespace>,
+
     /// Nesting level (0 = root)
     level: u8,
 
@@ -151,6 +154,7 @@ impl IpcNamespace {
         Self {
             id: NamespaceId::new(0),
             parent: None,
+            owner_user_ns: Arc::clone(&crate::user_namespace::ROOT_USER_NAMESPACE),
             level: 0,
             refcount: AtomicU32::new(1),
             next_key: AtomicU64::new(1),
@@ -180,12 +184,13 @@ impl IpcNamespace {
     /// `owner_user_ns`, and its ancestor user-namespace creators.
     pub fn new_child_in_user_ns(
         parent: Arc<IpcNamespace>,
-        owner_user_ns: &crate::user_namespace::UserNamespace,
+        owner_user_ns: &Arc<crate::user_namespace::UserNamespace>,
         creator_host_uid: u32,
     ) -> Result<Arc<Self>, IpcNsError> {
         let charge_set = NamespaceChargeSet::from_user_ns(owner_user_ns, creator_host_uid);
-        Self::new_child_with_context(
+        Self::new_child_with_owner(
             parent,
+            Arc::clone(owner_user_ns),
             &NamespaceCreateContext::with_quota(
                 &IPC_NS_COUNT,
                 &NEXT_IPC_NS_ID,
@@ -198,6 +203,15 @@ impl IpcNamespace {
 
     fn new_child_with_context(
         parent: Arc<IpcNamespace>,
+        context: &NamespaceCreateContext,
+    ) -> Result<Arc<Self>, IpcNsError> {
+        let owner = Arc::clone(&parent.owner_user_ns);
+        Self::new_child_with_owner(parent, owner, context)
+    }
+
+    fn new_child_with_owner(
+        parent: Arc<IpcNamespace>,
+        owner_user_ns: Arc<crate::user_namespace::UserNamespace>,
         context: &NamespaceCreateContext,
     ) -> Result<Arc<Self>, IpcNsError> {
         if parent.level >= MAX_IPC_NS_LEVEL {
@@ -223,6 +237,7 @@ impl IpcNamespace {
             .try_arc(Self {
                 id: NamespaceId::new(id),
                 parent: Some(parent.clone()),
+                owner_user_ns,
                 level: parent.level.saturating_add(1),
                 refcount: AtomicU32::new(1),
                 next_key: AtomicU64::new(1),
@@ -257,6 +272,10 @@ impl IpcNamespace {
     #[inline]
     pub fn id(&self) -> NamespaceId {
         self.id
+    }
+
+    pub fn owner_user_ns(&self) -> &crate::user_namespace::UserNamespace {
+        &self.owner_user_ns
     }
 
     /// Get the parent namespace.
@@ -441,7 +460,7 @@ pub fn clone_ipc_namespace(parent: Arc<IpcNamespace>) -> Result<Arc<IpcNamespace
 
 pub fn clone_ipc_namespace_in_user_ns(
     parent: Arc<IpcNamespace>,
-    owner_user_ns: &crate::user_namespace::UserNamespace,
+    owner_user_ns: &Arc<crate::user_namespace::UserNamespace>,
     creator_host_uid: u32,
 ) -> Result<Arc<IpcNamespace>, IpcNsError> {
     IpcNamespace::new_child_in_user_ns(parent, owner_user_ns, creator_host_uid)

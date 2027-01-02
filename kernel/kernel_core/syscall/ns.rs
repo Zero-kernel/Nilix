@@ -132,7 +132,7 @@ fn translate_credentials_for_user_ns(
 ///
 /// Supports `CLONE_NEWPID`, `CLONE_NEWNS`, `CLONE_NEWUTS`, `CLONE_NEWIPC`,
 /// `CLONE_NEWNET`, `CLONE_NEWCGROUP`, `CLONE_NEWUSER`, `CLONE_FS`, and
-/// `CLONE_SYSVSEM`.
+/// `CLONE_SYSVSEM`. A standalone `CLONE_FILES` splits the descriptor table.
 ///
 /// All requested namespaces are prepared and validated before acquiring the
 /// process table lock, and committed atomically in a single publication step.
@@ -150,7 +150,7 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
         | CLONE_SYSVSEM;
     let unsupported = flags & !supported;
 
-    if unsupported != 0 {
+    if unsupported != 0 && flags != CLONE_FILES {
         kprintln!("[sys_unshare] Unsupported flags: 0x{:x}", unsupported);
         return Err(SyscallError::EINVAL);
     }
@@ -171,6 +171,13 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
         if lsm::hook_task_unshare(&ctx, flags).is_err() {
             return Err(SyscallError::EPERM);
         }
+    }
+
+    // Run the same fallible table split as CLOSE_RANGE_UNSHARE, after
+    // the LSM hook. Mixed requests would need a joint namespace commit.
+    if flags == CLONE_FILES {
+        unshare_files(&proc_arc, None)?;
+        return Ok(0);
     }
 
     // Privilege gate: CLONE_NEWUSER does not require CAP_SYS_ADMIN (and when

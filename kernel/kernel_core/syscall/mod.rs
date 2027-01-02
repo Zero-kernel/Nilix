@@ -107,6 +107,8 @@ pub(crate) fn register_syscall_kprobe_symbols() {
     trace::probes::register_kernel_symbol("sys_kill", sys_kill as *const () as usize as u64);
 }
 mod pty_ioctl;
+#[cfg(all(test, feature = "host_harness", not(target_os = "none")))]
+mod regression_906;
 mod sandbox;
 mod signal;
 mod socket;
@@ -229,9 +231,9 @@ pub use helpers::{
     AuthorizedCapReservation, DirEntry, ExecReadResult, FdCloseCallback, FdReadCallback,
     FdWriteCallback, FileType, FutexCallback, GetFrameBindingCallback, GetSyscallFrameCallback,
     GetSyscallFrameMutCallback, MountNsMaterializeCallback, MountNsMaterializeRollbackCallback,
-    PipeCreateCallback, PowerControlHooks, PreparedVfsOpen, SetFrameBindingCallback,
-    SetFrameOwnerCallback, StagePendingTlsBasesCallback, SyscallFrame, VfsBpfCallbacks,
-    VfsCoredumpCallbacks, VfsCreateCallback, VfsDirCopyout, VfsExtendedCallbacks,
+    MountQueryTarget, PipeCreateCallback, PowerControlHooks, PreparedVfsOpen,
+    SetFrameBindingCallback, SetFrameOwnerCallback, StagePendingTlsBasesCallback, SyscallFrame,
+    VfsBpfCallbacks, VfsCoredumpCallbacks, VfsCreateCallback, VfsDirCopyout, VfsExtendedCallbacks,
     VfsFastAbsCallbacks, VfsFileAttr, VfsLeaseHandleCallbacks, VfsLseekCallback,
     VfsModernMountCallbacks, VfsOpenCallback, VfsOpenProcessSnapshot, VfsOpenWithResolveCallback,
     VfsPosixLockCallbacks, VfsPreadCallback, VfsProcessContextCallbacks, VfsPwriteCallback,
@@ -3476,6 +3478,7 @@ fn try_dispatch_tier1_leaf(
         }
         424 => {
             let files_ptr = slot.files_table_ptr();
+            let cap_ptr = slot.cap_table_ptr();
             let tgid_pid = tgid as ProcessId;
             if !slot.verify_seqlock() {
                 return None;
@@ -3484,6 +3487,7 @@ fn try_dispatch_tier1_leaf(
                 cpu,
                 pid,
                 files_ptr,
+                cap_ptr,
                 tgid_pid,
                 arg0 as i32,
                 arg1 as i32,
@@ -3998,7 +4002,12 @@ fn try_dispatch_tier1_leaf(
             }
         }
         242 => {
+            if !slot.is_root_user_ns() {
+                return None;
+            }
             let files_ptr = slot.files_table_ptr();
+            let sender_tgid = tgid as usize;
+            let sender_host_uid = slot.uid_gid() as u32;
             if !slot.verify_seqlock() {
                 return None;
             }
@@ -4006,6 +4015,8 @@ fn try_dispatch_tier1_leaf(
                 cpu,
                 pid,
                 files_ptr,
+                sender_tgid,
+                sender_host_uid,
                 arg0 as i32,
                 arg1 as *const u8,
                 arg2 as usize,
@@ -9961,7 +9972,9 @@ mod extended_syscall_tests {
         assert_eq!(p1, e1);
         ctx.push_front_infallible(p1);
         assert_eq!(ctx.pop_front(), Some(e1));
+        ctx.commit_popped();
         assert_eq!(ctx.pop_front(), Some(e2));
+        ctx.commit_popped();
         assert_eq!(ctx.pop_front(), None);
         ctx.mark_destroyed();
         assert_eq!(ctx.try_reserve_slot(), Err(SyscallError::EINVAL));
