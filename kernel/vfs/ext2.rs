@@ -15094,7 +15094,7 @@ impl Ext2Fs {
             self.write_physical_block(entry.home, image)?;
         }
         if !overlay.is_empty() {
-            self.flush_device()?;
+            self.flush_internal_barrier()?;
         }
         self.revalidate_overlay_homes(overlay, &plan.post_images, &mut scratch)?;
         Ok(())
@@ -15107,7 +15107,7 @@ impl Ext2Fs {
     ) -> Result<(), FsError> {
         let mut scratch = Ext2MutationScratch::try_new(self.block_size)?;
         self.write_journal_state(journal, plan.next_sequence, 0, &mut scratch)?;
-        self.flush_device()?;
+        self.flush_internal_barrier()?;
         self.read_journal_block(journal, 0, scratch.block_mut())?;
         let superblock = scratch.block();
         if read_be_u32(superblock, 0)? != JBD2_MAGIC
@@ -15800,7 +15800,7 @@ impl Ext2Fs {
             self.journal_unflushed.store(true, Ordering::Release);
             return Ok(());
         }
-        self.flush_device()
+        self.flush_internal_barrier()
     }
 
     /// Optional durability for standalone writes and delayed commits.
@@ -17424,7 +17424,7 @@ impl Ext2Fs {
     ) -> JournalTxFailure {
         let cleared = self
             .write_journal_state(journal, sequence, 0, scratch)
-            .and_then(|_| self.flush_device());
+            .and_then(|_| self.flush_internal_barrier());
         if cleared.is_ok() {
             journal.start = 0;
             JournalTxFailure {
@@ -17696,7 +17696,7 @@ impl Ext2Fs {
                         | JournalMetadataPlan::InodeUpdate { .. }
                 );
             if exposes_prior_data {
-                if let Err(error) = self.flush_device() {
+                if let Err(error) = self.flush_internal_barrier() {
                     let poison = ordered_data.is_some() || !Self::is_clean_presubmit_error(error);
                     return Err(JournalTxFailure {
                         error: if poison && Self::is_clean_presubmit_error(error) {
@@ -17741,7 +17741,7 @@ impl Ext2Fs {
             // mutations: enforce a real hardware barrier before publishing freed
             // blocks so reallocation cannot overtake mapping removal (even under
             // `async_commit` or `nobarrier`).
-            if self.flush_device().is_err() {
+            if self.flush_internal_barrier().is_err() {
                 return Err(JournalTxFailure {
                     error: FsError::Io,
                     committed: true,
@@ -20036,7 +20036,7 @@ impl Ext2Fs {
             mutated.pending = true;
         }
         if mutated.pending {
-            if let Err(error) = self.flush_device() {
+            if let Err(error) = self.flush_internal_barrier() {
                 return Err(if Self::is_clean_presubmit_error(error) {
                     FsError::Io
                 } else {
@@ -23377,7 +23377,7 @@ impl Ext2Inode {
                     return Err(error);
                 }
                 publication.pending = true;
-                if let Err(error) = fs.flush_device() {
+                if let Err(error) = fs.flush_internal_barrier() {
                     fs.io_faulted.store(true, Ordering::Release);
                     return Err(if Ext2Fs::is_clean_presubmit_error(error) {
                         FsError::Io
@@ -23800,7 +23800,7 @@ impl Ext2Inode {
         }
         let zeroed_any = zeroed_guard.pending;
         if zeroed_guard.pending {
-            if let Err(error) = fs.flush_device() {
+            if let Err(error) = fs.flush_internal_barrier() {
                 return Err(if Ext2Fs::is_clean_presubmit_error(error) {
                     FsError::Io
                 } else {
@@ -29447,11 +29447,12 @@ mod ext2_fastpath_tests {
             nobarrier: true,
             ..Default::default()
         };
-        let fs = Ext2Fs::mount_with_options(dev, key, 0, opts).unwrap();
+        let fs = Ext2Fs::mount_with_options(dev.clone(), key, 0, opts).unwrap();
         assert!(fs.has_journal.load(Ordering::Acquire));
-        // Writable operations (including eager commits like create + unlink)
-        // must succeed under `-o nobarrier` without poisoning `io_faulted`,
-        // while explicit `sync()` still fails closed with `FsError::Io`.
+        // Writable operations (including indirect-block allocation, unaligned
+        // tail-zero truncate, and eager unlink commits) must succeed under
+        // `-o nobarrier` without poisoning `io_faulted`, while explicit
+        // `sync()` still fails closed with `FsError::Io`.
         let root = fs.root_inode();
         {
             let topo = crate::topology::write();
@@ -29460,6 +29461,18 @@ mod ext2_fastpath_tests {
                 .create(&root, "nobarrier-test", FileMode::regular(0o644), &ctx)
                 .expect("create under nobarrier on unsupported durability");
             let created_ino = created.ino();
+            // 13 blocks (52 KiB) forces indirect-block allocation (`tree.rs`).
+            let payload = alloc::vec![0x5au8; 13 * BLK];
+            assert_eq!(
+                created
+                    .write_at(0, &payload)
+                    .expect("13-block indirect write under nobarrier"),
+                payload.len()
+            );
+            // Non-block-aligned truncate triggers tail-block zeroing barrier.
+            created
+                .truncate(5000)
+                .expect("unaligned truncate under nobarrier");
             drop(created);
             fs.unlink(&root, "nobarrier-test", created_ino, Some(false), &ctx)
                 .expect("eager unlink commit under nobarrier must not poison mount");
@@ -29469,6 +29482,45 @@ mod ext2_fastpath_tests {
             "nobarrier eager commit must not poison the filesystem"
         );
         assert_eq!(fs.sync(), Err(FsError::Io));
+        drop(fs);
+
+        // `-o nojournal` on `Unsupported` durability must likewise allow normal
+        // create/write/unlink mutations without poisoning `io_faulted`, while
+        // explicit `sync()` continues to fail closed with `FsError::Io`.
+        let mut nj_disk = CoalescingCrashDevice::new(synthetic_4k_ext3_image());
+        nj_disk.durability = DurabilityGuarantee::Unsupported;
+        let nj_dev = Arc::try_new(nj_disk).unwrap();
+        let nj_key = Arc::as_ptr(&nj_dev) as usize;
+        let nojournal_opts = Ext2MountOptions {
+            nojournal: true,
+            ..Default::default()
+        };
+        let nj_fs = Ext2Fs::mount_with_options(nj_dev, nj_key, 0, nojournal_opts).unwrap();
+        assert!(nj_fs.nojournal);
+        let nj_root = nj_fs.root_inode();
+        {
+            let topo = crate::topology::write();
+            let ctx = topo.setup(0, 0);
+            let created = nj_fs
+                .create(&nj_root, "nojournal-test", FileMode::regular(0o644), &ctx)
+                .expect("create under nojournal on unsupported durability");
+            let created_ino = created.ino();
+            assert_eq!(
+                created
+                    .write_at(0, b"hello-nojournal")
+                    .expect("write under nojournal"),
+                15
+            );
+            drop(created);
+            nj_fs
+                .unlink(&nj_root, "nojournal-test", created_ino, Some(false), &ctx)
+                .expect("unlink under nojournal must not poison mount");
+        }
+        assert!(
+            !nj_fs.io_faulted.load(Ordering::Acquire),
+            "nojournal mutations must not poison the filesystem"
+        );
+        assert_eq!(nj_fs.sync(), Err(FsError::Io));
     }
 
     #[test]

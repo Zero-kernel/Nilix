@@ -760,7 +760,7 @@ impl Ext2Fs {
                 }
                 return Err(error);
             }
-            if let Err(error) = self.flush_device() {
+            if let Err(error) = self.flush_internal_barrier() {
                 self.io_faulted.store(true, Ordering::Release);
                 return Err(if Self::is_clean_presubmit_error(error) {
                     FsError::Io
@@ -879,7 +879,7 @@ impl Ext2Fs {
             }
             return Err(error);
         }
-        if let Err(error) = self.flush_device() {
+        if let Err(error) = self.flush_internal_barrier() {
             self.io_faulted.store(true, Ordering::Release);
             return Err(if Self::is_clean_presubmit_error(error) {
                 FsError::Io

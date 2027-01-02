@@ -2527,11 +2527,7 @@ impl Ext2Fs {
         // constant work per step. Use zero-based bits for one-based inodes.
         let mut seen = OwnershipWork::try_new(0, sb.inodes_count)?;
         while ino != 0 {
-            if chain.len() >= sb.inodes_count as usize
-                || ino < sb.first_ino
-                || ino > sb.inodes_count
-                || ino == sb.journal_inum
-            {
+            if chain.len() >= sb.inodes_count as usize || !sb.can_create_inode(ino) {
                 return Err(FsError::Invalid);
             }
             seen.push_owner(ino - 1)?;
@@ -2874,12 +2870,7 @@ impl Ext2Fs {
         }
         let ino = u32::try_from(expected_ino).map_err(|_| FsError::Invalid)?;
         let sb = *self.superblock.read();
-        let has_resize = sb.feature_compat & EXT2_FEATURE_COMPAT_RESIZE_INODE != 0;
-        if ino == parent.ino
-            || ino < sb.first_ino
-            || ino == sb.journal_inum
-            || (has_resize && ino == 7)
-        {
+        if ino == parent.ino || !sb.can_create_inode(ino) {
             return Err(FsError::PermDenied);
         }
         let fs = parent.fs.upgrade().ok_or(FsError::Invalid)?;
@@ -3421,12 +3412,10 @@ impl Ext2Fs {
         let has_resize = sb_snap.feature_compat & EXT2_FEATURE_COMPAT_RESIZE_INODE != 0;
         if source_ino == old_parent.ino
             || source_ino == new_parent.ino
-            || source_ino < sb_snap.first_ino
-            || source_ino > sb_snap.inodes_count
-            || source_ino == sb_snap.journal_inum
+            || !sb_snap.can_create_inode(source_ino)
             || old_parent.ino == sb_snap.journal_inum
             || new_parent.ino == sb_snap.journal_inum
-            || (has_resize && (source_ino == 7 || old_parent.ino == 7 || new_parent.ino == 7))
+            || (has_resize && (old_parent.ino == 7 || new_parent.ino == 7))
         {
             return Err(FsError::PermDenied);
         }
@@ -3866,15 +3855,12 @@ impl Ext2Fs {
         }
         let sb_snap = *self.superblock.read();
         let has_resize = sb_snap.feature_compat & EXT2_FEATURE_COMPAT_RESIZE_INODE != 0;
-        if source_ino < sb_snap.first_ino
-            || dest_ino < sb_snap.first_ino
+        if !sb_snap.can_create_inode(source_ino)
+            || !sb_snap.can_create_inode(dest_ino)
             || dest_ino == new_p.ino
-            || source_ino == sb_snap.journal_inum
-            || dest_ino == sb_snap.journal_inum
             || old_p.ino == sb_snap.journal_inum
             || new_p.ino == sb_snap.journal_inum
-            || (has_resize
-                && (source_ino == 7 || dest_ino == 7 || old_p.ino == 7 || new_p.ino == 7))
+            || (has_resize && (old_p.ino == 7 || new_p.ino == 7))
         {
             return Err(FsError::PermDenied);
         }
@@ -4103,10 +4089,9 @@ impl Ext2Fs {
         let sb_snap = *self.superblock.read();
         let has_resize = sb_snap.feature_compat & EXT2_FEATURE_COMPAT_RESIZE_INODE != 0;
         if target.ino == parent.ino
-            || target.ino < sb_snap.first_ino
-            || target.ino == sb_snap.journal_inum
+            || !sb_snap.can_create_inode(target.ino)
             || parent.ino == sb_snap.journal_inum
-            || (has_resize && (target.ino == 7 || parent.ino == 7))
+            || (has_resize && parent.ino == 7)
         {
             return Err(FsError::PermDenied);
         }

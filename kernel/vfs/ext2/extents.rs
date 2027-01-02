@@ -2337,7 +2337,7 @@ impl Ext2Fs {
                                 }
                                 return Err(error);
                             }
-                            if let Err(error) = self.flush_device() {
+                            if let Err(error) = self.flush_internal_barrier() {
                                 self.io_faulted.store(true, Ordering::Release);
                                 return Err(if Self::is_clean_presubmit_error(error) {
                                     FsError::Io
@@ -2401,7 +2401,7 @@ impl Ext2Fs {
                         }
                     }
                     if wrote_any {
-                        if let Err(error) = self.flush_device() {
+                        if let Err(error) = self.flush_internal_barrier() {
                             if !Self::is_clean_presubmit_error(error) {
                                 self.io_faulted.store(true, Ordering::Release);
                             }
@@ -2672,7 +2672,8 @@ impl Ext2Fs {
                 cur_blk = last;
             }
             if publication.pending {
-                self.flush_device().map_err(|e| publication.fail(e))?;
+                self.flush_internal_barrier()
+                    .map_err(|e| publication.fail(e))?;
             }
             let commit_result = tx.commit_staged_inode_outcome(
                 self, journal, inode.ino, raw_guard, &next_raw, None, scratch,
@@ -3123,7 +3124,7 @@ impl Ext2Fs {
         }
         let zeroed_any = zeroed_guard.pending;
         if zeroed_guard.pending {
-            if let Err(error) = self.flush_device() {
+            if let Err(error) = self.flush_internal_barrier() {
                 return Err(if Self::is_clean_presubmit_error(error) {
                     FsError::Io
                 } else {
