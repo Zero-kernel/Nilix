@@ -615,6 +615,28 @@ pub fn ecam_windows_ready() -> bool {
         .is_some_and(|r| r.bases[..r.count].iter().all(Option::is_some))
 }
 
+fn ecam_registry_covers_full_segment(r: &EcamRegistry, segment: u16) -> bool {
+    if !r.bases[..r.count].iter().all(Option::is_some) {
+        return false;
+    }
+    let mut covered = [0u64; 4];
+    for s in &r.segments[..r.count] {
+        if s.segment_group == segment {
+            for bus in s.start_bus..=s.end_bus {
+                covered[usize::from(bus >> 6)] |= 1u64 << (bus & 63);
+            }
+        }
+    }
+    covered == [u64::MAX; 4]
+}
+
+/// Return true iff every bus (`0..=255`) of `segment` is backed by a permanently
+/// mapped ECAM window (and no registered MCFG segment failed to map).
+pub fn ecam_segment_fully_mapped(segment: u16) -> bool {
+    ECAM.get()
+        .is_some_and(|r| ecam_registry_covers_full_segment(r, segment))
+}
+
 /// Return a snapshot of discovered ECAM segments (for diagnostics and scanning).
 pub fn ecam_segments() -> ([EcamSegment; MAX_ECAM_SEGMENTS], usize) {
     ECAM.get()
@@ -1663,6 +1685,26 @@ mod tests {
             |_| panic!("full segment zero ECAM must not fall back to legacy CF8/CFC"),
         ));
         assert_eq!(ecam_count, 256);
+        assert!(ecam_registry_covers_full_segment(&full_registry, 0));
+        assert!(!ecam_registry_covers_full_segment(&full_registry, 1));
+        assert!(!ecam_registry_covers_full_segment(&registry, 0));
+        assert!(!ecam_registry_covers_full_segment(&registry, 7));
+
+        // Split MCFG windows that jointly cover all 256 buses of segment 1 pass.
+        let split_raw = build_mcfg(&[(0xb000_0000, 1, 0, 127), (0xc000_0000, 1, 128, 255)]);
+        let (split_segments, split_count) = parse_mcfg_table(&split_raw).unwrap();
+        let mut split_bases = [None; MAX_ECAM_SEGMENTS];
+        split_bases[0] = Some(0x3000_0000);
+        split_bases[1] = Some(0x4000_0000);
+        let split_registry = EcamRegistry {
+            segments: split_segments,
+            count: split_count,
+            bases: split_bases,
+        };
+        assert!(ecam_registry_covers_full_segment(&split_registry, 1));
+        let mut missing_base = split_registry;
+        missing_base.bases[1] = None;
+        assert!(!ecam_registry_covers_full_segment(&missing_base, 1));
     }
 
     #[test]

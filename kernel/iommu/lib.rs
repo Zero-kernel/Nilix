@@ -806,6 +806,48 @@ fn publish_shutdown_units(units: &[Arc<VtdUnit>]) {
     SHUTDOWN_UNITS_COMPLETE.store(true, Ordering::Release);
 }
 
+/// Boot preflight for terminal kexec VT-d shutdown.
+///
+/// Verifies that every published VT-d unit can be quiesced cleanly:
+/// - fails closed if IOMMU initialization failed or is incomplete without a
+///   complete shutdown registry;
+/// - fails closed if any unit has an ambiguous prior GCMD state;
+/// - for nonzero PCI segments, requires `segment_fully_mapped(unit.segment())`
+///   to prove full `0..=255` permanent ECAM coverage before arming those units
+///   for terminal kexec shutdown (which only runs after `quiesce_pci_bus_masters`
+///   succeeds).
+///
+/// Two-pass: no unit is armed unless every published unit passes preflight.
+pub fn kexec_prepare_ecam_segments(mut segment_fully_mapped: impl FnMut(u16) -> bool) -> bool {
+    let complete = SHUTDOWN_UNITS_COMPLETE.load(Ordering::Acquire);
+    if !complete
+        && (IOMMU_INIT_FAILED.load(Ordering::Acquire)
+            || IOMMU_INIT_IN_PROGRESS.load(Ordering::Acquire))
+    {
+        return false;
+    }
+    for slot in &SHUTDOWN_UNIT_PTRS {
+        // SAFETY: shutdown pointers are permanently retained for this boot.
+        if let Some(unit) = unsafe { slot.load(Ordering::Acquire).as_ref() } {
+            if unit.is_gcmd_ambiguous() {
+                return false;
+            }
+            if unit.segment() != 0 && !segment_fully_mapped(unit.segment()) {
+                return false;
+            }
+        }
+    }
+    for slot in &SHUTDOWN_UNIT_PTRS {
+        // SAFETY: shutdown pointers are permanently retained for this boot.
+        if let Some(unit) = unsafe { slot.load(Ordering::Acquire).as_ref() } {
+            if unit.segment() != 0 {
+                unit.allow_kexec_nonzero_segment_shutdown();
+            }
+        }
+    }
+    true
+}
+
 /// Best-effort terminal shutdown for kexec, including partial initialization.
 /// The C symbol lets the architecture trampoline call this kernel-linked crate
 /// without introducing a dependency from arch.

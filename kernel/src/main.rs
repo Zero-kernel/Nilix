@@ -1640,26 +1640,34 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
 
     // Phase C: PCIe ECAM, MSI/MSI-X, and Block Layer
     klog_always!("[7.55/8] Initializing Block Layer...");
-    let pci_quiesce_ready = if let Some(mcfg_bytes) = arch::smp::find_acpi_table(b"MCFG") {
-        match block::pcie::init_ecam_from_mcfg(mcfg_bytes) {
-            Ok(seg_count) => {
-                klog_always!(
-                    "      ✓ PCIe ECAM initialized from ACPI MCFG ({} segment(s))",
-                    seg_count
-                );
-                block::pcie::ecam_windows_ready()
-            }
-            Err(err) => {
-                klog!(
-                    Warn,
-                    "      ! ACPI MCFG invalid ({:?}); using legacy PCI CF8/CFC",
-                    err
-                );
-                false
+    let pci_quiesce_ready = match arch::smp::probe_acpi_table(b"MCFG") {
+        arch::smp::AcpiTableProbe::Found(mcfg_bytes) => {
+            match block::pcie::init_ecam_from_mcfg(mcfg_bytes) {
+                Ok(seg_count) => {
+                    klog_always!(
+                        "      ✓ PCIe ECAM initialized from ACPI MCFG ({} segment(s))",
+                        seg_count
+                    );
+                    block::pcie::ecam_windows_ready()
+                }
+                Err(err) => {
+                    klog!(
+                        Warn,
+                        "      ! ACPI MCFG invalid ({:?}); using legacy PCI CF8/CFC",
+                        err
+                    );
+                    false
+                }
             }
         }
-    } else {
-        true // No MCFG: scan legacy segment zero.
+        arch::smp::AcpiTableProbe::Absent => true, // Verified absent MCFG: scan legacy segment zero.
+        arch::smp::AcpiTableProbe::Invalid => {
+            klog!(
+                Warn,
+                "      ! ACPI MCFG discovery or validation failed; disabling kexec"
+            );
+            false
+        }
     };
     // Parse ACPI FADT + DSDT \_S5/_S3 AFTER HPET/MADT/DMAR/MCFG so critical boot
     // tables always get first claim on the firmware arena, then wire sys_reboot(2).
@@ -1753,13 +1761,15 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
         reboot: arch::reboot,
         power_off: arch::shutdown,
     });
-    if pci_quiesce_ready {
+    let kexec_dma_quiesce_ready = pci_quiesce_ready
+        && iommu::kexec_prepare_ecam_segments(block::pcie::ecam_segment_fully_mapped);
+    if kexec_dma_quiesce_ready {
         arch::kexec::register_pci_quiesce_hook(block::pcie::quiesce_pci_bus_masters);
         kernel_core::kexec::register_machine_kexec_hooks(arch::kexec::machine_kexec_hooks());
     } else {
         klog!(
             Warn,
-            "      ! Incomplete PCI ECAM coverage, disabling kexec"
+            "      ! Incomplete PCI ECAM or IOMMU kexec quiescence coverage, disabling kexec"
         );
     }
     block::register_monotonic_ns_clock(kernel_core::time::monotonic_ns);

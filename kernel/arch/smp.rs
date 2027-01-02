@@ -2171,6 +2171,130 @@ pub(crate) fn phys_slice(phys: u64, len: usize) -> Option<&'static [u8]> {
     mm::read_firmware_bytes(phys, len)
 }
 
+/// Result of strictly probing ACPI root tables (RSDP -> XSDT/RSDT) for a table.
+///
+/// Unlike `find_acpi_table` (which collapses missing tables and firmware
+/// validation errors into `None`), `probe_acpi_table` only reports `Absent`
+/// when RSDP and the root SDT(s) validated cleanly and every entry header was
+/// readable without matching `sig`. Any discovery, unreadable entry, bounds, or
+/// checksum error returns `Invalid` so kexec fails closed instead of falling
+/// back to segment-0 legacy PCI quiescence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcpiTableProbe<'a> {
+    Found(&'a [u8]),
+    Absent,
+    Invalid,
+}
+
+fn probe_acpi_root_with<'a, F>(
+    root_phys: u64,
+    expected_sig: &[u8; 4],
+    entry_size: usize,
+    target_sig: &[u8; 4],
+    read: &F,
+) -> AcpiTableProbe<'a>
+where
+    F: Fn(u64, usize) -> Option<&'a [u8]>,
+{
+    let header_len = core::mem::size_of::<SdtHeader>();
+    let Some(hdr_bytes) = read(root_phys, header_len) else {
+        return AcpiTableProbe::Invalid;
+    };
+    let header = unsafe { ptr::read_unaligned(hdr_bytes.as_ptr() as *const SdtHeader) };
+    if &header.signature != expected_sig {
+        return AcpiTableProbe::Invalid;
+    }
+    let total_len = header.length as usize;
+    if total_len < header_len || total_len > MAX_ACPI_ROOT_TABLE_BYTES {
+        return AcpiTableProbe::Invalid;
+    }
+    let body_len = total_len - header_len;
+    if body_len % entry_size != 0 {
+        return AcpiTableProbe::Invalid;
+    }
+    let Some(body) = read(root_phys, total_len) else {
+        return AcpiTableProbe::Invalid;
+    };
+    if !validate_checksum(body) {
+        return AcpiTableProbe::Invalid;
+    }
+    let entries = body_len / entry_size;
+    for i in 0..entries {
+        let off = header_len + i * entry_size;
+        let entry_phys = if entry_size == 8 {
+            let Ok(raw) = body[off..off + 8].try_into() else {
+                return AcpiTableProbe::Invalid;
+            };
+            u64::from_le_bytes(raw)
+        } else {
+            let Ok(raw) = body[off..off + 4].try_into() else {
+                return AcpiTableProbe::Invalid;
+            };
+            u32::from_le_bytes(raw) as u64
+        };
+        if entry_phys == 0 {
+            return AcpiTableProbe::Invalid;
+        }
+        let Some(child_hdr_bytes) = read(entry_phys, header_len) else {
+            return AcpiTableProbe::Invalid;
+        };
+        let child_hdr =
+            unsafe { ptr::read_unaligned(child_hdr_bytes.as_ptr() as *const SdtHeader) };
+        if &child_hdr.signature != target_sig {
+            continue;
+        }
+        let child_len = child_hdr.length as usize;
+        if child_len < header_len || child_len > MAX_ACPI_CHILD_TABLE_BYTES {
+            return AcpiTableProbe::Invalid;
+        }
+        let Some(bytes) = read(entry_phys, child_len) else {
+            return AcpiTableProbe::Invalid;
+        };
+        if !validate_checksum(bytes) {
+            return AcpiTableProbe::Invalid;
+        }
+        return AcpiTableProbe::Found(bytes);
+    }
+    AcpiTableProbe::Absent
+}
+
+fn probe_acpi_table_with<'a, F>(
+    rsdp: Option<(u64, u64)>,
+    sig: &[u8; 4],
+    read: F,
+) -> AcpiTableProbe<'a>
+where
+    F: Fn(u64, usize) -> Option<&'a [u8]>,
+{
+    let Some((rsdt_phys, xsdt_phys)) = rsdp else {
+        return AcpiTableProbe::Invalid;
+    };
+    if xsdt_phys != 0 {
+        match probe_acpi_root_with(xsdt_phys, b"XSDT", 8, sig, &read) {
+            AcpiTableProbe::Found(bytes) => AcpiTableProbe::Found(bytes),
+            AcpiTableProbe::Invalid => AcpiTableProbe::Invalid,
+            AcpiTableProbe::Absent => {
+                if rsdt_phys != 0 {
+                    probe_acpi_root_with(rsdt_phys, b"RSDT", 4, sig, &read)
+                } else {
+                    AcpiTableProbe::Absent
+                }
+            }
+        }
+    } else if rsdt_phys != 0 {
+        probe_acpi_root_with(rsdt_phys, b"RSDT", 4, sig, &read)
+    } else {
+        AcpiTableProbe::Invalid
+    }
+}
+
+/// Strictly probe ACPI root tables for `sig`, distinguishing verified absence
+/// from discovery, readability, bounds, or checksum failures.
+pub fn probe_acpi_table(sig: &[u8; 4]) -> AcpiTableProbe<'static> {
+    let rsdp = unsafe { find_rsdp() };
+    probe_acpi_table_with(rsdp, sig, phys_slice)
+}
+
 /// Locate an ACPI SDT table by 4-byte signature (e.g., `b"MCFG"`), validate its
 /// header bounds and byte checksum, and return its raw firmware byte slice.
 pub fn find_acpi_table(sig: &[u8; 4]) -> Option<&'static [u8]> {
@@ -2433,5 +2557,88 @@ mod topology_tests {
         assert_eq!(code[0xC1], 0xBB);
         let data_virt = u64::from_le_bytes(code[0xC2..0xCA].try_into().unwrap());
         assert_eq!(data_virt, super::TRAMPOLINE_DATA_PHYS);
+    }
+
+    fn make_sdt(sig: &[u8; 4], payload: &[u8]) -> alloc::vec::Vec<u8> {
+        let len = core::mem::size_of::<super::SdtHeader>() + payload.len();
+        let mut buf = alloc::vec![0u8; len];
+        buf[0..4].copy_from_slice(sig);
+        buf[4..8].copy_from_slice(&(len as u32).to_le_bytes());
+        buf[core::mem::size_of::<super::SdtHeader>()..].copy_from_slice(payload);
+        let sum = buf.iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
+        buf[9] = 0u8.wrapping_sub(sum);
+        buf
+    }
+
+    #[test]
+    fn probe_acpi_table_distinguishes_absent_from_corrupt_or_unreadable() {
+        let fadt = make_sdt(b"FACP", &[1, 2, 3, 4]);
+        let mcfg_ok = make_sdt(b"MCFG", &[0u8; 24]);
+        let mut mcfg_bad_cksum = mcfg_ok.clone();
+        mcfg_bad_cksum[9] ^= 0xff;
+        let mut mcfg_bad_len = mcfg_ok.clone();
+        mcfg_bad_len[4..8].copy_from_slice(&12u32.to_le_bytes()); // < SdtHeader
+
+        let xsdt_absent = make_sdt(b"XSDT", &0x1000u64.to_le_bytes());
+        let xsdt_found = make_sdt(b"XSDT", &0x2000u64.to_le_bytes());
+        let xsdt_bad_cksum = make_sdt(b"XSDT", &0x3000u64.to_le_bytes());
+        let xsdt_bad_len = make_sdt(b"XSDT", &0x4000u64.to_le_bytes());
+        let xsdt_unreadable_child = make_sdt(b"XSDT", &0x5000u64.to_le_bytes());
+        let mut xsdt_corrupt = xsdt_absent.clone();
+        xsdt_corrupt[9] ^= 1;
+
+        let read = |phys: u64, len: usize| -> Option<&[u8]> {
+            let tbl: &[u8] = match phys {
+                0x1000 => &fadt,
+                0x2000 => &mcfg_ok,
+                0x3000 => &mcfg_bad_cksum,
+                0x4000 => &mcfg_bad_len,
+                0x1_0000 => &xsdt_absent,
+                0x2_0000 => &xsdt_found,
+                0x3_0000 => &xsdt_bad_cksum,
+                0x4_0000 => &xsdt_bad_len,
+                0x5_0000 => &xsdt_unreadable_child,
+                0x6_0000 => &xsdt_corrupt,
+                _ => return None,
+            };
+            (len <= tbl.len()).then_some(&tbl[..len])
+        };
+
+        // Missing RSDP or zero root pointers fail closed.
+        assert_eq!(
+            super::probe_acpi_table_with(None, b"MCFG", read),
+            super::AcpiTableProbe::Invalid
+        );
+        assert_eq!(
+            super::probe_acpi_table_with(Some((0, 0)), b"MCFG", read),
+            super::AcpiTableProbe::Invalid
+        );
+        // Valid XSDT with only FACP reports verified Absent.
+        assert_eq!(
+            super::probe_acpi_table_with(Some((0, 0x1_0000)), b"MCFG", read),
+            super::AcpiTableProbe::Absent
+        );
+        // Valid MCFG returns Found.
+        assert_eq!(
+            super::probe_acpi_table_with(Some((0, 0x2_0000)), b"MCFG", read),
+            super::AcpiTableProbe::Found(mcfg_ok.as_slice())
+        );
+        // Bad MCFG checksum, bad MCFG length, unreadable child, or corrupt XSDT -> Invalid.
+        assert_eq!(
+            super::probe_acpi_table_with(Some((0, 0x3_0000)), b"MCFG", read),
+            super::AcpiTableProbe::Invalid
+        );
+        assert_eq!(
+            super::probe_acpi_table_with(Some((0, 0x4_0000)), b"MCFG", read),
+            super::AcpiTableProbe::Invalid
+        );
+        assert_eq!(
+            super::probe_acpi_table_with(Some((0, 0x5_0000)), b"MCFG", read),
+            super::AcpiTableProbe::Invalid
+        );
+        assert_eq!(
+            super::probe_acpi_table_with(Some((0, 0x6_0000)), b"MCFG", read),
+            super::AcpiTableProbe::Invalid
+        );
     }
 }
