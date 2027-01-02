@@ -483,10 +483,20 @@ fn fd_read_callback(
         // `start_offset` under a brief lock, copy out unlocked, and advance the
         // shared offset only after a successful commit (leaving it byte-exact on fault).
         let start_offset = *file_clone.offset.lock();
+        if file_clone.seekable {
+            vfs::traits::checked_file_offset(start_offset).map_err(fs_error_to_syscall)?;
+        }
+        let read_len = vfs::traits::clamp_seekable_read_len(
+            file_clone.seekable,
+            start_offset,
+            buf.len(),
+            None,
+        );
+        let read_buf = &mut buf[..read_len];
         let mut commit_error = None;
         let mut committed_len = None;
-        let mut committed_advance = None;
-        let staging_capacity = buf.len();
+        let mut committed_next_offset = None;
+        let staging_capacity = read_buf.len();
         let mut commit = |bytes: &[u8]| {
             // The transaction contract is exactly one output commit. Reject a
             // buggy device's second callback before it can duplicate user-visible
@@ -503,23 +513,32 @@ fn fd_read_callback(
                 commit_error = Some(SyscallError::EIO);
                 return Err(vfs::types::FsError::Io);
             }
-            // Resolve offset overflow before copyout and therefore before a
-            // consuming inode dequeues its source.
-            let advance = match u64::try_from(bytes.len()) {
-                Ok(advance) => advance,
-                Err(_) => {
-                    commit_error = Some(SyscallError::EOVERFLOW);
-                    return Err(vfs::types::FsError::Io);
+            // Resolve signed/unsigned offset overflow before copyout and
+            // therefore before a consuming inode dequeues its source.
+            let next_offset = if file_clone.seekable {
+                match vfs::traits::advance_file_offset(start_offset, bytes.len()) {
+                    Ok(next) => next,
+                    Err(err) => {
+                        commit_error = Some(fs_error_to_syscall(err));
+                        return Err(vfs::types::FsError::Io);
+                    }
+                }
+            } else {
+                match u64::try_from(bytes.len())
+                    .ok()
+                    .and_then(|advance| start_offset.checked_add(advance))
+                {
+                    Some(next) => next,
+                    None => {
+                        commit_error = Some(SyscallError::EOVERFLOW);
+                        return Err(vfs::types::FsError::Io);
+                    }
                 }
             };
-            if start_offset.checked_add(advance).is_none() {
-                commit_error = Some(SyscallError::EOVERFLOW);
-                return Err(vfs::types::FsError::Io);
-            }
             match copyout(bytes) {
                 Ok(()) => {
                     committed_len = Some(bytes.len());
-                    committed_advance = Some(advance);
+                    committed_next_offset = Some(next_offset);
                     Ok(())
                 }
                 Err(error) => {
@@ -529,7 +548,7 @@ fn fd_read_callback(
             }
         };
         let count_result =
-            file_clone.read_at_with_commit_for_handle(start_offset, buf, &mut commit);
+            file_clone.read_at_with_commit_for_handle(start_offset, read_buf, &mut commit);
         drop(commit);
         if let Some(error) = commit_error {
             return Err(error);
@@ -542,15 +561,15 @@ fn fd_read_callback(
         // implementation and must not advance the shared offset silently.
         let count = match (count_result, committed_len) {
             (Ok(0), None) => 0,
-            (Ok(_), Some(committed)) | (Err(_), Some(committed)) => committed.min(buf.len()),
+            (Ok(_), Some(committed)) | (Err(_), Some(committed)) => committed.min(read_buf.len()),
             (Ok(_), None) => return Err(fs_error_to_syscall(vfs::types::FsError::Io)),
             (Err(error), None) => return Err(fs_error_to_syscall(error)),
         };
-        if let Some(advance) = committed_advance {
+        if let Some(next_offset) = committed_next_offset {
             if file_clone.seekable {
                 let mut offset = file_clone.offset.lock();
                 if *offset == start_offset {
-                    *offset = start_offset.saturating_add(advance);
+                    *offset = next_offset;
                 }
             }
         }

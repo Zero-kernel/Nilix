@@ -666,7 +666,11 @@ enum UnlockedMutationKind {
         emit_fs_notify: bool,
         created_inode: Option<Arc<dyn Inode>>,
         created_nodeid: Option<u64>,
-        entry_track_slot: Option<Arc<Mutex<Option<crate::devpts::ExternalPtmxLeafTrack>>>>,
+        entry_track_slot: Option<(
+            crate::devpts::PreparedExternalPtmxLeafTrack,
+            crate::traits::PinnedLeafName,
+            Arc<Mutex<Option<crate::devpts::ExternalPtmxLeafTrack>>>,
+        )>,
     },
 }
 
@@ -2161,7 +2165,7 @@ struct CreatedEntry {
     name: String,
     inode: Arc<dyn Inode>,
     identity: (u64, u64),
-    entry_track: Option<crate::devpts::ExternalPtmxLeafTrack>,
+    entry_track: crate::devpts::ExternalPtmxLeafTrack,
 }
 
 impl CreatedEntry {
@@ -2174,7 +2178,7 @@ impl CreatedEntry {
             self.identity,
             PinnedUnlink::Open {
                 context,
-                entry_track: self.entry_track.as_ref(),
+                entry_track: &self.entry_track,
             },
         );
     }
@@ -2186,12 +2190,12 @@ type SocketRecheck<'a> = dyn Fn(&mut path::ViewLock<'_>) -> Result<(ResolvedPath
 enum PinnedUnlink<'a> {
     Open {
         context: &'a OperationContext,
-        entry_track: Option<&'a crate::devpts::ExternalPtmxLeafTrack>,
+        entry_track: &'a crate::devpts::ExternalPtmxLeafTrack,
     },
     FastOpen {
         euid: u32,
         egid: u32,
-        entry_track: Option<&'a crate::devpts::ExternalPtmxLeafTrack>,
+        entry_track: &'a crate::devpts::ExternalPtmxLeafTrack,
     },
     Socket {
         context: &'a OperationContext,
@@ -16117,6 +16121,7 @@ impl Vfs {
             return Ok(None);
         };
         let prepared = PreparedFileHandle::try_new()?;
+        let prepared_track = crate::devpts::PreparedExternalPtmxLeafTrack::try_new()?;
         let (parent, inode, leaf, writer_guard, entry_track) = {
             let topology = topology::write_targeted();
             let view = table.view.read();
@@ -16166,6 +16171,8 @@ impl Vfs {
             if euid != 0 {
                 eff_perm &= !0o6000;
             }
+            let leaf_pinned =
+                crate::traits::PinnedLeafName::from_name(leaf).ok_or(FsError::NameTooLong)?;
             let mutation = topology.setup(euid, egid);
             crate::cache::invalidate_for_create(&parent.mount.fs, parent.inode.ino(), leaf);
             let inode = parent.mount.fs.create(
@@ -16176,13 +16183,12 @@ impl Vfs {
             )?;
             crate::cache::on_inode_created(&parent.mount.fs, inode.ino(), inode.is_dir());
             parent.mount.clear_expire_mark();
-            let entry_track = crate::devpts::register_mount_leaf_tracker(
+            let entry_track = prepared_track.activate(
                 parent.inode.fs_id(),
                 parent.inode.ino(),
                 inode.ino(),
-                crate::traits::PinnedLeafName::from_name(leaf),
-            )
-            .ok();
+                leaf_pinned,
+            );
             (parent, inode, leaf, writer_guard, entry_track)
         };
         let identity = (inode.fs_id(), inode.ino());
@@ -16216,7 +16222,7 @@ impl Vfs {
                 PinnedUnlink::FastOpen {
                     euid,
                     egid,
-                    entry_track: entry_track.as_ref(),
+                    entry_track: &entry_track,
                 },
             );
         }
@@ -19042,6 +19048,9 @@ impl Vfs {
         let create_writer_guard = crate::path::MountWriterGuard::try_acquire(&parent.mount)?;
         let unlocked = topology::unlocked_for_userspace_fs();
         let mutation = unlocked.try_create_context_on_mount(context, &parent.mount)?;
+        let prepared_track = crate::devpts::PreparedExternalPtmxLeafTrack::try_new()?;
+        let leaf_pinned =
+            crate::traits::PinnedLeafName::from_name(&create_name).ok_or(FsError::NameTooLong)?;
         let entry_track_slot = Arc::try_new(Mutex::new(None)).map_err(|_| FsError::NoMem)?;
         let create_plan = UnlockedCommitPlan {
             shared,
@@ -19057,7 +19066,11 @@ impl Vfs {
                 emit_fs_notify: true,
                 created_inode: None,
                 created_nodeid: None,
-                entry_track_slot: Some(Arc::clone(&entry_track_slot)),
+                entry_track_slot: Some((
+                    prepared_track,
+                    leaf_pinned,
+                    Arc::clone(&entry_track_slot),
+                )),
             },
             _writer_guard: create_writer_guard,
             _entry_guard: create_entry_guard,
@@ -19082,7 +19095,7 @@ impl Vfs {
                 }
                 Err(other) => return Err(other),
             };
-        let entry_track = entry_track_slot.lock().take();
+        let entry_track = entry_track_slot.lock().take().ok_or(FsError::Io)?;
         let identity = (inode.fs_id(), inode.ino());
         let resolved = ResolvedPath {
             mount: Arc::clone(&parent.mount),
@@ -19129,6 +19142,7 @@ impl Vfs {
         ),
         FsError,
     > {
+        let prepared_track = crate::devpts::PreparedExternalPtmxLeafTrack::try_new()?;
         let topology = topology::write_targeted();
         let view = table.view.read();
         context.revalidate()?;
@@ -19203,6 +19217,8 @@ impl Vfs {
                         *landlock_allow_truncate = allow_trunc;
                     }
                 }
+                let leaf_pinned =
+                    crate::traits::PinnedLeafName::from_name(&name).ok_or(FsError::NameTooLong)?;
                 let mutation = topology.try_create_context_on_mount(context, &parent.mount)?;
                 *open_parent_dir = Some(Arc::clone(&parent.inode));
                 let mode = context.creation_mode(FileMode::regular(mode & 0o7777));
@@ -19213,13 +19229,12 @@ impl Vfs {
                     .fs
                     .create(&parent.inode, &name, mode, &mutation)?;
                 crate::cache::on_inode_created(&parent.mount.fs, inode.ino(), inode.is_dir());
-                let entry_track = crate::devpts::register_mount_leaf_tracker(
+                let entry_track = prepared_track.activate(
                     parent.inode.fs_id(),
                     parent.inode.ino(),
                     inode.ino(),
-                    crate::traits::PinnedLeafName::from_name(&name),
-                )
-                .ok();
+                    leaf_pinned,
+                );
                 let identity = (inode.fs_id(), inode.ino());
                 Ok((
                     ResolvedPath {
@@ -19304,10 +19319,11 @@ impl Vfs {
         authorized_stat_summary: &mut Option<(u64, u64, u32)>,
     ) -> Result<Option<crate::path::MountWriterGuard>, PostCreateRevalidateError> {
         resolved.mount.clear_expire_mark();
-        let stat = resolved
-            .inode
-            .stat()
-            .map_err(PostCreateRevalidateError::Fatal)?;
+        let stat = match resolved.inode.stat() {
+            Ok(st) => st,
+            Err(FsError::Again) => return Err(PostCreateRevalidateError::TransientAgain),
+            Err(err) => return Err(PostCreateRevalidateError::Fatal(err)),
+        };
         if flags.is_directory() && !stat.mode.is_dir() {
             return Err(PostCreateRevalidateError::Fatal(FsError::NotDir));
         }
@@ -21857,14 +21873,11 @@ impl Vfs {
                 created_nodeid,
                 entry_track_slot,
             } => {
-                if let (Some(slot), Some(ref inode)) = (entry_track_slot, created_inode.as_ref()) {
-                    *slot.lock() = crate::devpts::register_mount_leaf_tracker(
-                        fs_id,
-                        parent_ino,
-                        inode.ino(),
-                        crate::traits::PinnedLeafName::from_name(name.as_str()),
-                    )
-                    .ok();
+                if let (Some((prepared_track, leaf, slot)), Some(ref inode)) =
+                    (entry_track_slot, created_inode.as_ref())
+                {
+                    *slot.lock() =
+                        Some(prepared_track.activate(fs_id, parent_ino, inode.ino(), leaf));
                 }
                 if parent_mount.fs.is_userspace_blocking() {
                     topology::notify_unlocked_mutation();
@@ -27172,7 +27185,7 @@ impl Vfs {
         let failed_open = !matches!(origin, PinnedUnlink::Socket { .. });
         let created_entry_track = match origin {
             PinnedUnlink::Open { entry_track, .. } | PinnedUnlink::FastOpen { entry_track, .. } => {
-                entry_track
+                Some(entry_track)
             }
             PinnedUnlink::Socket { .. } => None,
         };
@@ -37326,6 +37339,113 @@ mod tests {
         );
         assert_eq!(chmod_calls, 3);
         assert!(lookup(&vfs, "/work/chmod-again", &ctx()).is_ok());
+
+        // Transient `FsError::Again` from initial post-create `stat()` (e.g.
+        // FUSE `GETATTR`) must also retry in place without deleting the file.
+        struct TransientStatInode {
+            inner: Arc<dyn Inode>,
+            stat_attempts: core::sync::atomic::AtomicUsize,
+        }
+        impl Inode for TransientStatInode {
+            fn ino(&self) -> u64 {
+                self.inner.ino()
+            }
+            fn fs_id(&self) -> u64 {
+                self.inner.fs_id()
+            }
+            fn stat(&self) -> Result<Stat, FsError> {
+                if self
+                    .stat_attempts
+                    .fetch_add(1, core::sync::atomic::Ordering::AcqRel)
+                    < 2
+                {
+                    return Err(FsError::Again);
+                }
+                self.inner.stat()
+            }
+            fn open(
+                self: Arc<Self>,
+                flags: OpenFlags,
+                prepared: PreparedFileHandle,
+            ) -> Result<FileDescriptor, FsError> {
+                Arc::clone(&self.inner).open(flags, prepared)
+            }
+            fn as_any(&self) -> &dyn core::any::Any {
+                self
+            }
+            fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
+                self
+            }
+        }
+        struct TransientStatFs {
+            inner: Arc<RamFs>,
+        }
+        impl FileSystem for TransientStatFs {
+            fn fs_id(&self) -> u64 {
+                self.inner.fs_id()
+            }
+            fn fs_type(&self) -> &'static str {
+                "transient-stat"
+            }
+            fn root_inode(&self) -> Arc<dyn Inode> {
+                self.inner.root_inode()
+            }
+            fn lookup(
+                &self,
+                parent: &Arc<dyn Inode>,
+                name: &str,
+            ) -> Result<Arc<dyn Inode>, FsError> {
+                self.inner.lookup(parent, name)
+            }
+            fn create(
+                &self,
+                parent: &Arc<dyn Inode>,
+                name: &str,
+                mode: FileMode,
+                context: &topology::MutationContext<'_>,
+            ) -> Result<Arc<dyn Inode>, FsError> {
+                let inner = self.inner.create(parent, name, mode, context)?;
+                Ok(Arc::new(TransientStatInode {
+                    inner,
+                    stat_attempts: core::sync::atomic::AtomicUsize::new(0),
+                }))
+            }
+            fn unlink(
+                &self,
+                parent: &Arc<dyn Inode>,
+                name: &str,
+                expected_ino: u64,
+                must_dir: Option<bool>,
+                context: &topology::MutationContext<'_>,
+            ) -> Result<(), FsError> {
+                self.inner
+                    .unlink(parent, name, expected_ino, must_dir, context)
+            }
+        }
+        vfs.create_trusted("/stat-mnt", FileMode::directory(0o755))
+            .unwrap();
+        vfs.mount_in_namespace(
+            &ROOT_MNT_NAMESPACE,
+            "/stat-mnt",
+            Arc::new(TransientStatFs {
+                inner: RamFs::try_new().unwrap(),
+            }),
+        )
+        .unwrap();
+        let stat_retried = vfs.open_authorized(
+            "/stat-mnt/file",
+            create,
+            0o600,
+            ResolveFlags::empty(),
+            PreparedFileHandle::try_new,
+            ctx(),
+            |_, _, _| Ok(()),
+        );
+        assert!(
+            stat_retried.is_ok(),
+            "transient Again on initial post-create stat() must retry without rollback"
+        );
+        assert!(lookup(&vfs, "/stat-mnt/file", &ctx()).is_ok());
     }
 
     #[test]

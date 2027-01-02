@@ -4639,21 +4639,27 @@ fn vfs_pread_callback(fd: i32, buf: &mut [u8], offset: u64) -> Result<usize, Sys
     .ok_or(SyscallError::ESRCH)??;
     // Process lock released before positioned read
 
+    crate::traits::checked_file_offset(offset).map_err(fs_error_to_syscall)?;
+    let max_len = crate::traits::clamp_seekable_read_len(true, offset, buf.len(), None);
+    let read_buf = &mut buf[..max_len];
     let count = if let Some((fh, open_id)) = file.fuse_open_handle() {
-        match crate::fuse::fuse_inode_read_fh(file.inode.as_ref(), fh, open_id, offset, buf) {
+        match crate::fuse::fuse_inode_read_fh(file.inode.as_ref(), fh, open_id, offset, read_buf) {
             Some(res) => res.map_err(fs_error_to_syscall)?,
             None => file
                 .inode
-                .read_at(offset, buf)
+                .read_at(offset, read_buf)
                 .map_err(fs_error_to_syscall)?,
         }
     } else {
         file.inode
-            .read_at(offset, buf)
+            .read_at(offset, read_buf)
             .map_err(fs_error_to_syscall)?
     };
-    if count > buf.len() {
+    if count > read_buf.len() {
         return Err(SyscallError::EIO);
+    }
+    if count > 0 {
+        crate::traits::advance_file_offset(offset, count).map_err(fs_error_to_syscall)?;
     }
     Ok(count)
 }

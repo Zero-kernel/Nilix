@@ -200,6 +200,44 @@ pub(crate) fn register_external_ptmx_tracker(
     register_leaf_tracker_inner(fs_id, parent_ino, ptmx_ino, leaf, false)
 }
 
+pub(crate) struct PreparedExternalPtmxLeafTrack {
+    inner: Arc<ExternalPtmxLeafTrackInner>,
+}
+
+impl PreparedExternalPtmxLeafTrack {
+    /// Pre-allocate and pre-register an inert tracker slot BEFORE publishing a
+    /// new directory entry so post-create activation is infallible and never
+    /// leaves an untracked file behind on VFS heap exhaustion.
+    pub(crate) fn try_new() -> Result<Self, FsError> {
+        let track = register_leaf_tracker_inner(0, 0, 0, None, true)?;
+        Ok(Self { inner: track.inner })
+    }
+
+    /// Infallibly bind this pre-registered slot to the newly published link
+    /// while the caller still holds the creation lock (`topology` or
+    /// `UnlockedEntryGuard`).
+    pub(crate) fn activate(
+        self,
+        fs_id: u64,
+        parent_ino: u64,
+        ptmx_ino: u64,
+        leaf: crate::traits::PinnedLeafName,
+    ) -> ExternalPtmxLeafTrack {
+        if let Some(state) = self.inner.state.as_ref() {
+            let mut st = state.lock();
+            st.fs_id = fs_id;
+            st.parent_ino = parent_ino;
+            st.ptmx_ino = ptmx_ino;
+            st.leaf = Some(leaf);
+            st.generation = 0;
+            st.invalidated = false;
+            st.moved = false;
+            st.follow_cross_dir = true;
+        }
+        ExternalPtmxLeafTrack { inner: self.inner }
+    }
+}
+
 /// Register a dentry tracker for single-file mountpoints or `O_PATH` handles
 /// that follows both same-directory and cross-directory renames/exchanges while
 /// still invalidating immediately on unlink or overwrite.
