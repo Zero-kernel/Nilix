@@ -5390,6 +5390,23 @@ impl BlockDevInode {
     }
 }
 
+fn block_io_error(error: block::BlockError) -> FsError {
+    use block::BlockError;
+    match error {
+        BlockError::ReadOnly => FsError::ReadOnly,
+        BlockError::NoMem => FsError::NoMem,
+        BlockError::Busy | BlockError::Suspended => FsError::Busy,
+        BlockError::PermissionDenied => FsError::PermDenied,
+        BlockError::Invalid => FsError::Invalid,
+        _ => FsError::Io,
+    }
+}
+
+enum BlockTransfer<'a> {
+    Read(&'a mut [u8]),
+    Write(&'a [u8], Option<&'a AtomicBool>),
+}
+
 impl BlockDevInode {
     fn write_at_inner(
         &self,
@@ -5403,95 +5420,117 @@ impl BlockDevInode {
                     flag.store(true, Ordering::Release);
                 }
             }
-            return res.map_err(|e| match e {
+            return res.map_err(|error| match error {
                 block::BlockError::TooLarge => FsError::NoSpace,
-                block::BlockError::ReadOnly => FsError::ReadOnly,
-                block::BlockError::NoMem => FsError::NoMem,
-                block::BlockError::Invalid => FsError::Invalid,
-                block::BlockError::Busy | block::BlockError::Suspended => FsError::Busy,
-                _ => FsError::Io,
+                other => block_io_error(other),
             });
         }
-        let geometry = self.device.geometry().map_err(|_| FsError::Invalid)?;
-        let sector_size = u64::from(geometry.sector_size());
-        let capacity_bytes = geometry.capacity_bytes();
+        self.transfer_sectors(offset, BlockTransfer::Write(data, dirty_flag))
+    }
 
-        // Check bounds
-        if offset >= capacity_bytes {
-            return Err(FsError::NoSpace);
+    /// Count only bytes delivered to the caller or committed by the device.
+    /// After a successful prefix, even a failed tail allocation is a short I/O.
+    fn transfer_sectors(
+        &self,
+        offset: u64,
+        mut transfer: BlockTransfer<'_>,
+    ) -> Result<usize, FsError> {
+        let geometry = self.device.geometry().map_err(block_io_error)?;
+        let sector_size = geometry.sector_size() as usize;
+        let remaining = geometry.capacity_bytes().saturating_sub(offset);
+        let len = match &transfer {
+            BlockTransfer::Read(buf) => buf.len(),
+            BlockTransfer::Write(_, _) if remaining == 0 => return Err(FsError::NoSpace),
+            BlockTransfer::Write(data, _) => data.len(),
         }
-
-        let max_write = (capacity_bytes - offset) as usize;
-        let to_write = data.len().min(max_write);
-        if to_write == 0 {
+        .min(remaining as usize);
+        let max_bio =
+            (self.device.max_sectors_per_bio().max(1) as usize).saturating_mul(sector_size);
+        if len == 0 {
             return Ok(0);
         }
 
-        // Serialize RMW operations with voluntary preemption disabled so
-        // stacked backing swap-in cannot schedule while `rw_lock` is held.
-        let _preempt = kernel_core::scheduler_hook::PreemptDisableGuard::new();
-        let _guard = self.rw_lock.lock();
-        let mut file_offset = offset;
-        let mut data_pos = 0usize;
-        let mut sector_buf = Vec::new();
-        sector_buf
-            .try_reserve_exact(sector_size as usize)
-            .map_err(|_| FsError::NoMem)?;
-        sector_buf.resize(sector_size as usize, 0);
-
-        while data_pos < to_write && file_offset < capacity_bytes {
-            let sector_idx = file_offset / sector_size;
-            let sector_off = (file_offset % sector_size) as usize;
-            let bytes_until_eof = (capacity_bytes - file_offset) as usize;
-            let available = (sector_size as usize - sector_off)
-                .min(to_write - data_pos)
-                .min(bytes_until_eof);
-
-            // If sector-aligned and have at least one whole sector, batch the write
-            if sector_off == 0
-                && available == sector_size as usize
-                && (to_write - data_pos) >= sector_size as usize
-            {
-                let max_bio_bytes = (self.device.max_sectors_per_bio().max(1) as usize)
-                    .saturating_mul(sector_size as usize);
-                let max_full = (to_write - data_pos)
-                    .min(bytes_until_eof)
-                    .min(max_bio_bytes);
-                let full_len = max_full - (max_full % sector_size as usize);
-                if full_len > 0 {
-                    let aligned_data = &data[data_pos..data_pos + full_len];
-                    if let Some(flag) = dirty_flag {
-                        flag.store(true, Ordering::Release);
+        // Serialize writes only. Disable preemption before taking rw_lock so
+        // stacked backing swap-in cannot schedule in the middle of an RMW.
+        let writing = matches!(transfer, BlockTransfer::Write(..));
+        let _preempt = writing.then(kernel_core::scheduler_hook::PreemptDisableGuard::new);
+        let _guard = writing.then(|| self.rw_lock.lock());
+        let mut sector_buf = mm::AdmittedVec::new(mm::HeapClass::FilesystemIo);
+        let mut pos = 0;
+        while pos < len {
+            let file_offset = offset + pos as u64;
+            let sector = file_offset / sector_size as u64;
+            let sector_off = (file_offset % sector_size as u64) as usize;
+            let available = len - pos;
+            let partial = sector_off != 0 || available < sector_size;
+            let count = if partial {
+                available.min(sector_size - sector_off)
+            } else {
+                let batch = available.min(max_bio);
+                batch - batch % sector_size
+            };
+            let result = (|| {
+                if partial {
+                    if sector_buf.is_empty() {
+                        sector_buf =
+                            mm::AdmittedVec::try_zeroed(mm::HeapClass::FilesystemIo, sector_size)
+                                .map_err(|_| FsError::NoMem)?;
                     }
-                    self.device
-                        .write_sync(sector_idx, aligned_data)
-                        .map_err(|_| FsError::Io)?;
-                    data_pos += full_len;
-                    file_offset += full_len as u64;
-                    continue;
+                    // Only reads may sleep. Writes hold rw_lock across the RMW.
+                    let read = match transfer {
+                        BlockTransfer::Read(_) => {
+                            self.device.read_sync_sleepable(sector, &mut sector_buf)
+                        }
+                        BlockTransfer::Write(..) => self.device.read_sync(sector, &mut sector_buf),
+                    }
+                    .map_err(block_io_error)?;
+                    if read != sector_size {
+                        return Err(FsError::Io);
+                    }
                 }
+                match &mut transfer {
+                    BlockTransfer::Read(buf) => {
+                        let dst = &mut buf[pos..pos + count];
+                        if partial {
+                            dst.copy_from_slice(&sector_buf[sector_off..sector_off + count]);
+                            Ok(count)
+                        } else {
+                            self.device
+                                .read_sync_sleepable(sector, dst)
+                                .map_err(block_io_error)
+                        }
+                    }
+                    BlockTransfer::Write(data, dirty_flag) => {
+                        let src = &data[pos..pos + count];
+                        let bytes = if partial {
+                            sector_buf[sector_off..sector_off + count].copy_from_slice(src);
+                            sector_buf.as_slice()
+                        } else {
+                            src
+                        };
+                        if let Some(flag) = dirty_flag {
+                            flag.store(true, Ordering::Release);
+                        }
+                        let written = self
+                            .device
+                            .write_sync(sector, bytes)
+                            .map_err(block_io_error)?;
+                        if written > bytes.len() {
+                            return Err(FsError::Io);
+                        }
+                        Ok(written.saturating_sub(sector_off).min(count))
+                    }
+                }
+            })();
+            match result {
+                Ok(n) if n == count => pos += n,
+                Ok(n) if n > 0 && n < count => return Ok(pos + n),
+                _ if pos > 0 => return Ok(pos),
+                Err(error) => return Err(error),
+                _ => return Err(FsError::Io),
             }
-
-            // Handle partial sector with read-modify-write
-            self.device
-                .read_sync(sector_idx, &mut sector_buf)
-                .map_err(|_| FsError::Io)?;
-
-            sector_buf[sector_off..sector_off + available]
-                .copy_from_slice(&data[data_pos..data_pos + available]);
-
-            if let Some(flag) = dirty_flag {
-                flag.store(true, Ordering::Release);
-            }
-            self.device
-                .write_sync(sector_idx, &sector_buf)
-                .map_err(|_| FsError::Io)?;
-
-            data_pos += available;
-            file_offset += available as u64;
         }
-
-        Ok(data_pos)
+        Ok(pos)
     }
 }
 
@@ -5505,7 +5544,7 @@ impl Inode for BlockDevInode {
     }
 
     fn stat(&self) -> Result<Stat, FsError> {
-        let geometry = self.device.geometry().map_err(|_| FsError::Invalid)?;
+        let geometry = self.device.geometry().map_err(block_io_error)?;
         let minor = self
             .device
             .dev_minor_override()
@@ -5538,6 +5577,9 @@ impl Inode for BlockDevInode {
         prepared: PreparedFileHandle,
     ) -> Result<FileDescriptor, FsError> {
         let (prepared, loop_guard) = if !flags.is_path() {
+            if flags.is_writable() && self.device.is_read_only() {
+                return Err(FsError::ReadOnly);
+            }
             let prepared = prepared.try_reserve_extra()?;
             let guard = crate::loopdev::acquire_loop_open_guard(&self.device);
             (prepared, guard)
@@ -5738,72 +5780,9 @@ impl Inode for BlockDevInode {
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
         if let Some(res) = self.device.read_bytes_at(offset, buf) {
-            return res.map_err(|e| match e {
-                block::BlockError::NoMem => FsError::NoMem,
-                block::BlockError::Invalid => FsError::Invalid,
-                block::BlockError::Busy | block::BlockError::Suspended => FsError::Busy,
-                _ => FsError::Io,
-            });
+            return res.map_err(block_io_error);
         }
-        let geometry = self.device.geometry().map_err(|_| FsError::Invalid)?;
-        let sector_size = u64::from(geometry.sector_size());
-        let capacity_bytes = geometry.capacity_bytes();
-
-        // Check bounds and empty buffer
-        if offset >= capacity_bytes || buf.is_empty() {
-            return Ok(0); // EOF
-        }
-
-        let mut file_offset = offset;
-        let mut buf_pos = 0usize;
-        let mut sector_buf = Vec::new();
-        sector_buf
-            .try_reserve_exact(sector_size as usize)
-            .map_err(|_| FsError::NoMem)?;
-        sector_buf.resize(sector_size as usize, 0);
-        let limit = (capacity_bytes - offset) as usize;
-        let to_read = buf.len().min(limit);
-
-        while buf_pos < to_read && file_offset < capacity_bytes {
-            let sector_idx = file_offset / sector_size;
-            let sector_off = (file_offset % sector_size) as usize;
-            let bytes_until_eof = (capacity_bytes - file_offset) as usize;
-            let available = (sector_size as usize - sector_off)
-                .min(to_read - buf_pos)
-                .min(bytes_until_eof);
-
-            // If sector-aligned and have at least one whole sector, batch the read
-            if sector_off == 0
-                && available == sector_size as usize
-                && (to_read - buf_pos) >= sector_size as usize
-            {
-                let max_bio_bytes = (self.device.max_sectors_per_bio().max(1) as usize)
-                    .saturating_mul(sector_size as usize);
-                let max_full = (to_read - buf_pos).min(bytes_until_eof).min(max_bio_bytes);
-                let full_len = max_full - (max_full % sector_size as usize);
-                if full_len > 0 {
-                    let aligned_buf = &mut buf[buf_pos..buf_pos + full_len];
-                    self.device
-                        .read_sync_sleepable(sector_idx, aligned_buf)
-                        .map_err(|_| FsError::Io)?;
-                    buf_pos += full_len;
-                    file_offset += full_len as u64;
-                    continue;
-                }
-            }
-
-            // Handle partial sector read
-            self.device
-                .read_sync_sleepable(sector_idx, &mut sector_buf)
-                .map_err(|_| FsError::Io)?;
-            buf[buf_pos..buf_pos + available]
-                .copy_from_slice(&sector_buf[sector_off..sector_off + available]);
-
-            buf_pos += available;
-            file_offset += available as u64;
-        }
-
-        Ok(buf_pos)
+        self.transfer_sectors(offset, BlockTransfer::Read(buf))
     }
 
     fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize, FsError> {
@@ -5916,6 +5895,134 @@ pub(crate) mod block_geometry_tests {
             .commit()
             .unwrap();
         BlockDevInode::new(1, 100, 0, device, charge)
+    }
+
+    #[test]
+    fn issue_910_block_read_only_opens_and_device_errors() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let fs = DevFs::new();
+        let mut device_inode = inode(Arc::new(GeometryDevice::new(alloc::vec![0; 4096], true)));
+        device_inode.fs_id = fs.fs_id();
+        let ro = Arc::new(device_inode);
+        let open = |flags| {
+            ro.clone().open(
+                OpenFlags::new(flags),
+                PreparedFileHandle::try_new()
+                    .unwrap()
+                    .bind_filesystem(fs.clone()),
+            )
+        };
+        assert_eq!(open(OpenFlags::O_WRONLY).err(), Some(FsError::ReadOnly));
+        assert_eq!(
+            open(OpenFlags::O_RDWR | OpenFlags::O_EXCL).err(),
+            Some(FsError::ReadOnly)
+        );
+        assert!(open(OpenFlags::O_RDONLY).is_ok());
+        assert!(open(OpenFlags::O_PATH | OpenFlags::O_WRONLY).is_ok());
+        assert_eq!(ro.write_at(0, &[1; 4096]), Err(FsError::ReadOnly));
+        assert_eq!(ro.write_at(5, &[1]), Err(FsError::ReadOnly));
+        for (error, expected) in [
+            (BlockError::ReadOnly, FsError::ReadOnly),
+            (BlockError::NoMem, FsError::NoMem),
+            (BlockError::Busy, FsError::Busy),
+            (BlockError::Suspended, FsError::Busy),
+            (BlockError::PermissionDenied, FsError::PermDenied),
+            (BlockError::Invalid, FsError::Invalid),
+            (BlockError::MediaError, FsError::Io),
+        ] {
+            assert_eq!(block_io_error(error), expected);
+        }
+    }
+
+    #[test]
+    fn issue_910_block_write_bytes_at_eof_preserves_enospc() {
+        struct DirectEofDevice;
+        impl block::BlockDevice for DirectEofDevice {
+            fn name(&self) -> &str {
+                "direct-eof"
+            }
+            fn capacity_sectors(&self) -> u64 {
+                1
+            }
+            fn geometry(&self) -> Result<block::BlockGeometry, block::BlockError> {
+                block::BlockGeometry::from_logical(512, 1)
+            }
+            fn submit_bio(&self, _bio: block::Bio) -> Result<(), block::BlockError> {
+                Err(block::BlockError::NotSupported)
+            }
+            fn write_bytes_at(
+                &self,
+                offset: u64,
+                data: &[u8],
+            ) -> Option<Result<usize, block::BlockError>> {
+                if offset >= 512 && !data.is_empty() {
+                    Some(Err(block::BlockError::TooLarge))
+                } else {
+                    Some(Ok(data.len()))
+                }
+            }
+        }
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let file = inode(Arc::try_new(DirectEofDevice).unwrap());
+        assert_eq!(file.write_at(512, &[1]), Err(FsError::NoSpace));
+        assert_eq!(file.write_at(0, &[1, 2]), Ok(2));
+    }
+
+    #[test]
+    fn issue_910_block_later_failures_return_only_the_transferred_prefix() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        // The second sector is addressable but has no backing bytes.
+        let mut dev = GeometryDevice::new(alloc::vec![0x31; 4096], false);
+        dev.sectors = 2;
+        let dev = Arc::new(dev);
+        let file = inode(dev.clone());
+        let mut buf = [0xaa; 4097];
+        assert_eq!(file.read_at(0, &mut buf), Ok(4096));
+        assert_eq!(&buf[..4096], &[0x31; 4096]);
+        assert_eq!(buf[4096], 0xaa);
+        assert_eq!(file.write_at(0, &[0x22; 4097]), Ok(4096));
+        assert_eq!(file.write_at(4095, &[0x55; 4097]), Ok(1));
+        assert_eq!(dev.bytes.lock()[4095], 0x55);
+        assert_eq!(file.read_at(4095, &mut buf), Ok(1));
+        assert_eq!(buf[0], 0x55);
+        assert_eq!(file.read_at(4096, &mut buf), Err(FsError::Invalid));
+        assert_eq!(file.write_at(4096, &[1; 4096]), Err(FsError::Invalid));
+    }
+
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn issue_910_block_aligned_io_avoids_scratch_and_tail_oom_keeps_progress() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let dev = Arc::new(GeometryDevice::new(alloc::vec![0; 8192], false));
+        // Exclude the fixture's own recorder from the allocation probe.
+        dev.calls.lock().try_reserve(8).unwrap();
+        let file = inode(dev);
+        let mut buf = [0; 4097];
+        // Initialize the hosted thread's preemption state outside the probe.
+        assert_eq!(file.write_at(0, &[0; 4096]), Ok(4096));
+        assert_eq!(file.read_at(0, &mut buf[..4096]), Ok(4096));
+        crate::allocation_probe::begin_counting();
+        let written = file.write_at(0, &[0x33; 4096]);
+        let read = file.read_at(0, &mut buf[..4096]);
+        let allocations = crate::allocation_probe::end_counting();
+        assert_eq!((written, read, allocations), (Ok(4096), Ok(4096), 0));
+        assert_eq!(buf[0], 0x33);
+
+        crate::allocation_probe::fail_allocations_from(0);
+        let written = file.write_at(0, &[0x44; 4097]);
+        let read = file.read_at(0, &mut buf);
+        let head = file.write_at(1, &[0x55]);
+        assert!(crate::allocation_probe::finish_failure());
+        assert_eq!(
+            (written, read, head),
+            (Ok(4096), Ok(4096), Err(FsError::NoMem))
+        );
+        assert_eq!(buf[0], 0x44);
+        assert_eq!(buf[4096], 0);
     }
 
     #[test]

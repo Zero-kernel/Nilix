@@ -71,6 +71,7 @@ struct ExternalPtmxLeafState {
     leaf: Option<crate::traits::PinnedLeafName>,
     generation: u64,
     invalidated: bool,
+    moved: bool,
     /// When `true` (mount-placement / `O_PATH` entry trackers), cross-directory
     /// renames and `RENAME_EXCHANGE` update `(parent_ino, leaf)` in place
     /// instead of invalidating the tracker. External `devpts` `ptmx` trackers
@@ -113,6 +114,15 @@ impl ExternalPtmxLeafTrack {
             .state
             .as_ref()
             .is_none_or(|s| s.lock().invalidated)
+    }
+
+    /// Return `true` only while the tracked link has neither been invalidated
+    /// (unlinked/overwritten) nor moved/exchanged away since registration.
+    pub(crate) fn is_unmoved_original(&self) -> bool {
+        self.inner.state.as_ref().is_some_and(|s| {
+            let st = s.lock();
+            !st.invalidated && !st.moved
+        })
     }
 }
 
@@ -190,6 +200,44 @@ pub(crate) fn register_external_ptmx_tracker(
     register_leaf_tracker_inner(fs_id, parent_ino, ptmx_ino, leaf, false)
 }
 
+pub(crate) struct PreparedExternalPtmxLeafTrack {
+    inner: Arc<ExternalPtmxLeafTrackInner>,
+}
+
+impl PreparedExternalPtmxLeafTrack {
+    /// Pre-allocate and pre-register an inert tracker slot BEFORE publishing a
+    /// new directory entry so post-create activation is infallible and never
+    /// leaves an untracked file behind on VFS heap exhaustion.
+    pub(crate) fn try_new() -> Result<Self, FsError> {
+        let track = register_leaf_tracker_inner(0, 0, 0, None, true)?;
+        Ok(Self { inner: track.inner })
+    }
+
+    /// Infallibly bind this pre-registered slot to the newly published link
+    /// while the caller still holds the creation lock (`topology` or
+    /// `UnlockedEntryGuard`).
+    pub(crate) fn activate(
+        self,
+        fs_id: u64,
+        parent_ino: u64,
+        ptmx_ino: u64,
+        leaf: crate::traits::PinnedLeafName,
+    ) -> ExternalPtmxLeafTrack {
+        if let Some(state) = self.inner.state.as_ref() {
+            let mut st = state.lock();
+            st.fs_id = fs_id;
+            st.parent_ino = parent_ino;
+            st.ptmx_ino = ptmx_ino;
+            st.leaf = Some(leaf);
+            st.generation = 0;
+            st.invalidated = false;
+            st.moved = false;
+            st.follow_cross_dir = true;
+        }
+        ExternalPtmxLeafTrack { inner: self.inner }
+    }
+}
+
 /// Register a dentry tracker for single-file mountpoints or `O_PATH` handles
 /// that follows both same-directory and cross-directory renames/exchanges while
 /// still invalidating immediately on unlink or overwrite.
@@ -223,6 +271,7 @@ fn register_leaf_tracker_inner(
         leaf,
         generation: 0,
         invalidated: leaf.is_none(),
+        moved: false,
         follow_cross_dir,
     }))
     .map_err(|_| FsError::NoMem)?;
@@ -342,11 +391,13 @@ pub(crate) fn notify_external_ptmx_rename(
                     st.parent_ino = new_parent_ino;
                     st.leaf = crate::traits::PinnedLeafName::from_path(new_name);
                     st.generation = st.generation.wrapping_add(1);
+                    st.moved = true;
                     if st.leaf.is_none() {
                         st.invalidated = true;
                     }
                 } else {
                     st.invalidated = true;
+                    st.moved = true;
                     st.leaf = None;
                 }
             }
@@ -390,11 +441,13 @@ pub(crate) fn notify_external_ptmx_rename_exchange(
                     st.parent_ino = parent_b;
                     st.leaf = crate::traits::PinnedLeafName::from_path(name_b);
                     st.generation = st.generation.wrapping_add(1);
+                    st.moved = true;
                     if st.leaf.is_none() {
                         st.invalidated = true;
                     }
                 } else {
                     st.invalidated = true;
+                    st.moved = true;
                     st.leaf = None;
                 }
             } else if st.parent_ino == parent_b
@@ -409,11 +462,13 @@ pub(crate) fn notify_external_ptmx_rename_exchange(
                     st.parent_ino = parent_a;
                     st.leaf = crate::traits::PinnedLeafName::from_path(name_a);
                     st.generation = st.generation.wrapping_add(1);
+                    st.moved = true;
                     if st.leaf.is_none() {
                         st.invalidated = true;
                     }
                 } else {
                     st.invalidated = true;
+                    st.moved = true;
                     st.leaf = None;
                 }
             }

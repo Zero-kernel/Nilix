@@ -24840,9 +24840,7 @@ impl Ext2Inode {
             } else {
                 (data.len(), None)
             };
-            let end_offset = offset
-                .checked_add(active_len as u64)
-                .ok_or(FsError::Invalid)?;
+            let end_offset = crate::traits::advance_file_offset(offset, active_len)?;
             fs.check_tree_size(&raw_guard, end_offset)?;
 
             // Sparse writes beyond current EOF fall back to the synchronous
@@ -25361,12 +25359,8 @@ impl Ext2Inode {
             data
         };
         let preflight_raw = *raw_guard;
-        fs.check_tree_size(
-            &preflight_raw,
-            offset
-                .checked_add(data.len() as u64)
-                .ok_or(FsError::Invalid)?,
-        )?;
+        let end_offset = crate::traits::advance_file_offset(offset, data.len())?;
+        fs.check_tree_size(&preflight_raw, end_offset)?;
         preflight_write_range(
             offset,
             data.len(),

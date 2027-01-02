@@ -443,7 +443,7 @@ pub(crate) struct VfsSharedRegistry {
     /// Lock order: `mt_state -> topology -> mount_tables -> table.view -> detached_trees -> tree.nodes`.
     pub(crate) detached_trees:
         RwLock<mm::AdmittedVec<alloc::sync::Weak<operations::PinnedMountTree>>>,
-    pub(crate) unlocked_mutations: spin::Mutex<mm::AdmittedVec<operations::UnlockedEntryKey>>,
+    pub(crate) unlocked_mutations: spin::Mutex<operations::UnlockedMutationsPool>,
     /// Zero-allocation intrusive retirement list for `Arc<ExecFileHandle>` (and
     /// their displaced parent inodes) when `ForeignDetachGuard` encounters OOM
     /// on post-RPC publication; drained strictly outside `topology`.
@@ -1061,6 +1061,7 @@ fn vfs_lseek_callback(
             }
             FsError::NoDevice => SyscallError::ENXIO,
             FsError::Invalid => SyscallError::EINVAL,
+            FsError::Overflow => SyscallError::EOVERFLOW,
             _ => SyscallError::EIO,
         })
     } else {
@@ -4638,21 +4639,27 @@ fn vfs_pread_callback(fd: i32, buf: &mut [u8], offset: u64) -> Result<usize, Sys
     .ok_or(SyscallError::ESRCH)??;
     // Process lock released before positioned read
 
+    crate::traits::checked_file_offset(offset).map_err(fs_error_to_syscall)?;
+    let max_len = crate::traits::clamp_seekable_read_len(true, offset, buf.len(), None);
+    let read_buf = &mut buf[..max_len];
     let count = if let Some((fh, open_id)) = file.fuse_open_handle() {
-        match crate::fuse::fuse_inode_read_fh(file.inode.as_ref(), fh, open_id, offset, buf) {
+        match crate::fuse::fuse_inode_read_fh(file.inode.as_ref(), fh, open_id, offset, read_buf) {
             Some(res) => res.map_err(fs_error_to_syscall)?,
             None => file
                 .inode
-                .read_at(offset, buf)
+                .read_at(offset, read_buf)
                 .map_err(fs_error_to_syscall)?,
         }
     } else {
         file.inode
-            .read_at(offset, buf)
+            .read_at(offset, read_buf)
             .map_err(fs_error_to_syscall)?
     };
-    if count > buf.len() {
+    if count > read_buf.len() {
         return Err(SyscallError::EIO);
+    }
+    if count > 0 {
+        crate::traits::advance_file_offset(offset, count).map_err(fs_error_to_syscall)?;
     }
     Ok(count)
 }
@@ -4715,6 +4722,28 @@ fn vfs_readlink_callback(path: &str) -> Result<alloc::string::String, SyscallErr
 mod manager_tests {
     use super::*;
     use kernel_core::ROOT_MNT_NAMESPACE;
+
+    #[test]
+    fn issue_910_lseek_callback_preserves_overflow_and_position() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let vfs = Vfs::new();
+        vfs.mount_in_namespace(&ROOT_MNT_NAMESPACE, "/", RamFs::try_new().unwrap())
+            .unwrap();
+        vfs.create_trusted("/file", FileMode::regular(0o600))
+            .unwrap()
+            .write_at(0, b"x")
+            .unwrap();
+        let fd = vfs
+            .open_trusted("/file", OpenFlags::new(OpenFlags::O_RDONLY), 0)
+            .unwrap();
+        let seek = |offset, whence| vfs_lseek_callback(fd.as_any(), offset, whence);
+        assert_eq!(seek(0, 2), Ok(1));
+        assert_eq!(seek(i64::MAX, 2), Err(SyscallError::EOVERFLOW));
+        assert_eq!(seek(i64::MAX, 1), Err(SyscallError::EOVERFLOW));
+        assert_eq!(seek(-2, 2), Err(SyscallError::EINVAL));
+        assert_eq!(seek(0, 1), Ok(1));
+    }
 
     #[test]
     fn sync_file_range_arguments_match_the_linux_checks() {

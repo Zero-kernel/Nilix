@@ -1081,8 +1081,9 @@ impl Inode for VirtioFsInode {
         else {
             return Ok(None);
         };
+        crate::traits::advance_file_offset(st.size, allowed)?;
         let n = self.write_at(st.size, &data[..allowed])?;
-        let new_end = st.size.checked_add(n as u64).ok_or(FsError::Invalid)?;
+        let new_end = crate::traits::advance_file_offset(st.size, n)?;
         Ok(Some((n, new_end)))
     }
 
@@ -1258,8 +1259,9 @@ impl Inode for VirtioFsOpenInode {
         else {
             return Ok(None);
         };
+        crate::traits::advance_file_offset(st.size, allowed)?;
         let n = self.write_at(st.size, &data[..allowed])?;
-        let new_end = st.size.checked_add(n as u64).ok_or(FsError::Invalid)?;
+        let new_end = crate::traits::advance_file_offset(st.size, n)?;
         Ok(Some((n, new_end)))
     }
 

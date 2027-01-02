@@ -701,16 +701,16 @@ impl Inode for InitramfsInode {
         flags: OpenFlags,
         prepared: PreparedFileHandle,
     ) -> Result<FileDescriptor, FsError> {
-        // Reject write operations on read-only filesystem
+        let is_dir = matches!(&self.kind, NodeKind::Directory { .. });
+        if is_dir && (flags.is_writable() || flags.is_truncate()) {
+            return Err(FsError::IsDir);
+        }
         if flags.is_writable() || flags.is_truncate() || flags.is_append() {
             return Err(FsError::ReadOnly);
         }
-        if matches!(&self.kind, NodeKind::Directory { .. }) {
-            return Err(FsError::IsDir);
-        }
 
         let inode: Arc<dyn Inode> = self;
-        Ok(prepared.finalize(inode, flags, true))
+        Ok(prepared.finalize(inode, flags, !is_dir))
     }
 
     fn is_dir(&self) -> bool {
@@ -1067,6 +1067,47 @@ mod tests {
         while out.len() % 4 != 0 {
             out.push(0);
         }
+    }
+
+    #[test]
+    fn issue_910_read_only_directory_open_and_readdir() {
+        let _lock = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let mut archive = Vec::new();
+        append_cpio_entry(&mut archive, 1, 0o040755, 2, "sbin", &[]);
+        append_cpio_entry(&mut archive, 2, 0o100755, 1, "sbin/init", b"init");
+        append_cpio_entry(&mut archive, 0, 0, 1, "TRAILER!!!", &[]);
+        let fs = Initramfs::from_cpio(&archive).unwrap();
+        let root = fs.root_inode();
+        let dir = fs.lookup(&root, "sbin").unwrap();
+        let open = |flags| {
+            dir.clone().open(
+                OpenFlags::new(flags),
+                PreparedFileHandle::try_new()
+                    .unwrap()
+                    .bind_filesystem(fs.clone()),
+            )
+        };
+        for flags in [OpenFlags::O_RDONLY, OpenFlags::O_DIRECTORY] {
+            let fd = open(flags).unwrap();
+            let handle = fd
+                .as_any()
+                .downcast_ref::<crate::traits::FileHandle>()
+                .unwrap();
+            assert!(!handle.seekable);
+            assert!(handle.flags().allows_readdir());
+            let mut offset = 0;
+            for (name, ino) in [(".", dir.ino()), ("..", root.ino()), ("init", 2)] {
+                let (next, entry) = handle.inode.readdir(offset).unwrap().unwrap();
+                assert_eq!((entry.name.as_str(), entry.ino), (name, ino));
+                offset = next;
+            }
+            assert!(handle.inode.readdir(offset).unwrap().is_none());
+        }
+        for flags in [OpenFlags::O_WRONLY, OpenFlags::O_RDWR, OpenFlags::O_TRUNC] {
+            assert_eq!(open(flags).err(), Some(FsError::IsDir));
+        }
+        assert_eq!(open(OpenFlags::O_APPEND).err(), Some(FsError::ReadOnly));
     }
 
     #[test]

@@ -3952,6 +3952,58 @@ pub(crate) fn cgroup_io_finish(lease: Option<kernel_core::cgroup::IoChargeLease>
     }
 }
 
+/// File descriptions expose signed Linux loff_t positions even though
+/// filesystem byte offsets are u64.
+/// Maximum representable signed file offset (`loff_t` = `i64::MAX`).
+pub const MAX_FILE_OFFSET: u64 = i64::MAX as u64;
+
+#[inline]
+pub fn checked_file_offset(offset: u64) -> Result<u64, FsError> {
+    if offset > MAX_FILE_OFFSET {
+        return Err(FsError::Overflow);
+    }
+    Ok(offset)
+}
+
+#[inline]
+pub fn advance_file_offset(start: u64, bytes: usize) -> Result<u64, FsError> {
+    checked_file_offset(start.checked_add(bytes as u64).ok_or(FsError::Overflow)?)
+}
+
+/// Bound a seekable read buffer length so reads starting strictly below
+/// `MAX_FILE_OFFSET` stop cleanly at `MAX_FILE_OFFSET` (returning a partial
+/// read instead of spurious `EOVERFLOW`), while reads starting at
+/// `MAX_FILE_OFFSET` pass through so EOF (`0`) vs overflow (`> 0`) is preserved.
+#[inline]
+pub fn clamp_seekable_read_len(
+    seekable: bool,
+    offset: u64,
+    len: usize,
+    direct_align: Option<usize>,
+) -> usize {
+    if !seekable || offset >= MAX_FILE_OFFSET {
+        return len;
+    }
+    let max = (MAX_FILE_OFFSET - offset).min(len as u64) as usize;
+    if let Some(align) = direct_align {
+        let aligned = max - (max % align);
+        if aligned > 0 {
+            aligned
+        } else {
+            len
+        }
+    } else {
+        max
+    }
+}
+
+#[inline]
+fn relative_file_offset(base: u64, off: i64) -> Result<u64, FsError> {
+    let base = i64::try_from(base).map_err(|_| FsError::Overflow)?;
+    let new = base.checked_add(off).ok_or(FsError::Overflow)?;
+    u64::try_from(new).map_err(|_| FsError::Invalid)
+}
+
 impl FileHandle {
     #[inline(always)]
     pub(crate) fn landlock_allows_truncate(&self) -> bool {
@@ -4205,12 +4257,23 @@ impl FileHandle {
         buf: &mut [u8],
         commit: &mut dyn FnMut(&[u8]) -> Result<(), FsError>,
     ) -> Result<usize, FsError> {
+        if self.seekable {
+            checked_file_offset(offset)?;
+        }
+        let max_len = clamp_seekable_read_len(self.seekable, offset, buf.len(), None);
+        let buf = &mut buf[..max_len];
         if let Some((fh, open_id)) = self.fuse_open_handle() {
             if let Some(res) =
                 crate::fuse::fuse_inode_read_fh(self.inode.as_ref(), fh, open_id, offset, buf)
             {
                 let count = res?;
+                if count > buf.len() {
+                    return Err(FsError::Io);
+                }
                 if count > 0 {
+                    if self.seekable {
+                        advance_file_offset(offset, count)?;
+                    }
                     commit(&buf[..count])?;
                 }
                 return Ok(count);
@@ -4244,6 +4307,9 @@ impl FileHandle {
         let mut backing_bytes = 0usize;
         let mut wrapped_commit = |bytes: &[u8]| {
             backing_bytes = bytes.len();
+            if self.seekable && !bytes.is_empty() {
+                advance_file_offset(offset, bytes.len())?;
+            }
             commit(bytes)
         };
         let res =
@@ -4342,19 +4408,23 @@ impl FileHandle {
         // FUSE regular files: NEVER hold SharedFileOffset spinlock across blocking IPC.
         if let Some((fh, open_id)) = self.fuse_open_handle() {
             let cur_off = *self.offset.lock();
+            if self.seekable {
+                checked_file_offset(cur_off)?;
+            }
+            let read_len = clamp_seekable_read_len(self.seekable, cur_off, buf.len(), None);
+            let read_buf = &mut buf[..read_len];
             let n = match crate::fuse::fuse_inode_read_fh(
                 self.inode.as_ref(),
                 fh,
                 open_id,
                 cur_off,
-                buf,
+                read_buf,
             ) {
                 Some(res) => res?,
-                None => self.inode.read_at(cur_off, buf)?,
+                None => self.inode.read_at(cur_off, read_buf)?,
             };
             if self.seekable && n > 0 {
-                let mut offset = self.offset.lock();
-                *offset = cur_off.saturating_add(n as u64);
+                *self.offset.lock() = advance_file_offset(cur_off, n)?;
             }
             if n > 0 {
                 crate::manager::operations::invalidate_exec_image_cache_ino(self.inode.ino());
@@ -4381,6 +4451,9 @@ impl FileHandle {
         let throttled =
             inode_is_block_io_throttled(&read_inode, kernel_core::cgroup::IoDirection::Read);
         let mut snap_off = *self.offset.lock();
+        if self.seekable {
+            checked_file_offset(snap_off)?;
+        }
         if let Some(align) = direct_align {
             if !buf.is_empty()
                 && (!buf.len().is_multiple_of(align) || !snap_off.is_multiple_of(align as u64))
@@ -4418,6 +4491,9 @@ impl FileHandle {
                 None
             };
             let read_start = *self.offset.lock();
+            if self.seekable {
+                checked_file_offset(read_start)?;
+            }
             if let Some(align) = direct_align {
                 if !buf.is_empty()
                     && (!read_start.is_multiple_of(align as u64)
@@ -4442,7 +4518,9 @@ impl FileHandle {
                 snap_off = read_start;
                 continue;
             }
-            let slice = &mut buf[..charge_len];
+            let slice_len =
+                clamp_seekable_read_len(self.seekable, read_start, charge_len, direct_align);
+            let slice = &mut buf[..slice_len];
             let n = if let Some(align) = direct_align {
                 if !slice.is_empty()
                     && (!read_start.is_multiple_of(align as u64)
@@ -4454,8 +4532,20 @@ impl FileHandle {
             } else {
                 read_inode.read_at(read_start, slice)?
             };
-            if self.seekable && n > 0 {
-                *self.offset.lock() = read_start.saturating_add(n as u64);
+            let next_offset = if self.seekable && n > 0 {
+                match advance_file_offset(read_start, n) {
+                    Ok(next) => Some(next),
+                    Err(err) => {
+                        drop(_pos_guard);
+                        cgroup_io_finish(io_lease, n);
+                        return Err(err);
+                    }
+                }
+            } else {
+                None
+            };
+            if let Some(next) = next_offset {
+                *self.offset.lock() = next;
             }
             drop(_pos_guard);
             cgroup_io_finish(io_lease, n);
@@ -4533,7 +4623,10 @@ impl FileHandle {
         } else {
             self.inode.append_write_buffered_aligned(data, align)?
         };
-        *self.offset.lock() = final_offset;
+        let offset_res = checked_file_offset(final_offset);
+        if let Ok(next) = offset_res {
+            *self.offset.lock() = next;
+        }
         drop(_pos_guard);
         if n > 0 {
             maybe_clear_setid_on_modify(&self.inode);
@@ -4548,6 +4641,7 @@ impl FileHandle {
         if sync && n > 0 {
             finish_open_sync_write_barrier(&self.inode, &self.offset, flags)?;
         }
+        offset_res?;
         Ok(n)
     }
 
@@ -4604,6 +4698,9 @@ impl FileHandle {
                 }
             } else {
                 let cur_off = *self.offset.lock();
+                if self.seekable {
+                    advance_file_offset(cur_off, data.len())?;
+                }
                 let written = match crate::fuse::fuse_inode_write_fh(
                     self.inode.as_ref(),
                     fh,
@@ -4614,10 +4711,20 @@ impl FileHandle {
                     Some(res) => res?,
                     None => self.inode.write_at(cur_off, data)?,
                 };
-                (written, cur_off.saturating_add(written as u64))
+                let end = if self.seekable {
+                    advance_file_offset(cur_off, written)?
+                } else {
+                    cur_off
+                };
+                (written, end)
             };
-            if self.seekable {
-                *self.offset.lock() = final_offset;
+            let offset_res = if self.seekable {
+                checked_file_offset(final_offset).map(Some)
+            } else {
+                Ok(None)
+            };
+            if let Ok(Some(next)) = offset_res {
+                *self.offset.lock() = next;
             }
             if n > 0 {
                 maybe_clear_setid_on_modify(&self.inode);
@@ -4632,6 +4739,7 @@ impl FileHandle {
             if run_sync_barrier && sync && n > 0 {
                 finish_open_sync_write_barrier(&self.inode, &self.offset, flags)?;
             }
+            offset_res?;
             return Ok(n);
         }
 
@@ -4686,7 +4794,10 @@ impl FileHandle {
             } else {
                 self.inode.append_write_buffered(data)?
             };
-            *self.offset.lock() = final_offset;
+            let offset_res = checked_file_offset(final_offset);
+            if let Ok(next) = offset_res {
+                *self.offset.lock() = next;
+            }
             drop(_pos_guard);
             cgroup_io_finish(io_lease, n);
             if n > 0 {
@@ -4702,6 +4813,7 @@ impl FileHandle {
             if run_sync_barrier && sync && n > 0 {
                 finish_open_sync_write_barrier(&self.inode, &self.offset, flags)?;
             }
+            offset_res?;
             return Ok(n);
         }
 
@@ -4711,6 +4823,10 @@ impl FileHandle {
             None
         };
         let write_pos = *self.offset.lock();
+        // Refuse an unrepresentable write before modifying the backing file.
+        if self.seekable {
+            advance_file_offset(write_pos, data.len())?;
+        }
         let n = if let Some(align) = direct_align {
             if !data.is_empty() && !write_pos.is_multiple_of(align as u64) {
                 return Err(FsError::Invalid);
@@ -4724,7 +4840,7 @@ impl FileHandle {
             self.inode.write_buffered_at(write_pos, data)?
         };
         if self.seekable && n > 0 {
-            *self.offset.lock() = write_pos.saturating_add(n as u64);
+            *self.offset.lock() = advance_file_offset(write_pos, n)?;
         }
         drop(_pos_guard);
         cgroup_io_finish(io_lease, n);
@@ -4790,64 +4906,76 @@ impl FileHandle {
                 }
             }
         }
+        let append = flags.is_append();
+        if !append {
+            advance_file_offset(offset, data.len())?;
+        }
         let io_lease = cgroup_io_begin(
             &self.inode,
             data.len(),
             kernel_core::cgroup::IoDirection::Write,
             true,
         )?;
-        let res = if flags.is_append() {
-            if let Some((fh, open_id)) = self.fuse_open_handle() {
+        let res: Result<(usize, Option<u64>), FsError> = if append {
+            let pair = if let Some((fh, open_id)) = self.fuse_open_handle() {
                 match crate::fuse::fuse_inode_append_write_fh(
                     self.inode.as_ref(),
                     fh,
                     open_id,
                     data,
                 ) {
-                    Some(r) => r.map(|(count, _)| count),
-                    None => self.inode.append_write(data).map(|(count, _)| count),
+                    Some(r) => r,
+                    None => self.inode.append_write(data),
                 }
             } else if direct_align.is_some() {
-                self.inode
-                    .append_write_direct(data, false)
-                    .map(|(count, _)| count)
+                self.inode.append_write_direct(data, false)
             } else if sync {
-                self.inode.append_write(data).map(|(count, _)| count)
+                self.inode.append_write(data)
             } else {
-                self.inode
-                    .append_write_buffered(data)
-                    .map(|(count, _)| count)
-            }
+                self.inode.append_write_buffered(data)
+            };
+            pair.map(|(count, final_offset)| (count, Some(final_offset)))
         } else if let Some((fh, open_id)) = self.fuse_open_handle() {
             match crate::fuse::fuse_inode_write_fh(self.inode.as_ref(), fh, open_id, offset, data) {
                 Some(res) => res,
                 None if sync => self.inode.write_at(offset, data),
                 None => self.inode.write_buffered_at(offset, data),
             }
+            .map(|count| (count, None))
         } else if direct_align.is_some() {
-            self.inode.write_direct_at(offset, data, false)
+            self.inode
+                .write_direct_at(offset, data, false)
+                .map(|count| (count, None))
         } else if sync {
-            self.inode.write_at(offset, data)
+            self.inode.write_at(offset, data).map(|count| (count, None))
         } else {
-            self.inode.write_buffered_at(offset, data)
+            self.inode
+                .write_buffered_at(offset, data)
+                .map(|count| (count, None))
         };
-        if let Ok(n) = res {
-            cgroup_io_finish(io_lease, n);
-            if n > 0 {
-                maybe_clear_setid_on_modify(&self.inode);
-                crate::manager::operations::invalidate_exec_image_cache_ino(self.inode.ino());
-                emit_file_io_notify(
-                    &self.inode,
-                    &self.offset,
-                    self.flags,
-                    kernel_core::fs_notify::IN_MODIFY,
-                );
+        match res {
+            Ok((n, append_final_offset)) => {
+                cgroup_io_finish(io_lease, n);
+                if n > 0 {
+                    maybe_clear_setid_on_modify(&self.inode);
+                    crate::manager::operations::invalidate_exec_image_cache_ino(self.inode.ino());
+                    emit_file_io_notify(
+                        &self.inode,
+                        &self.offset,
+                        self.flags,
+                        kernel_core::fs_notify::IN_MODIFY,
+                    );
+                }
+                if run_sync_barrier && sync && n > 0 {
+                    finish_open_sync_write_barrier(&self.inode, &self.offset, flags)?;
+                }
+                if let Some(final_offset) = append_final_offset {
+                    checked_file_offset(final_offset)?;
+                }
+                Ok(n)
             }
-            if run_sync_barrier && sync && n > 0 {
-                finish_open_sync_write_barrier(&self.inode, &self.offset, flags)?;
-            }
+            Err(err) => Err(err),
         }
-        res
     }
 
     /// Seek to new offset
@@ -4874,12 +5002,7 @@ impl FileHandle {
             let new_offset = match whence {
                 crate::types::SeekWhence::End => {
                     let stat = self.inode.stat()?;
-                    let size = stat.size as i64;
-                    let new = size.checked_add(off).ok_or(FsError::Invalid)?;
-                    if new < 0 {
-                        return Err(FsError::Invalid);
-                    }
-                    new as u64
+                    relative_file_offset(stat.size, off)?
                 }
                 crate::types::SeekWhence::Data => {
                     if off < 0 {
@@ -4895,6 +5018,7 @@ impl FileHandle {
                 }
                 _ => unreachable!(),
             };
+            checked_file_offset(new_offset)?;
             let mut offset = self.offset.lock();
             *offset = new_offset;
             if dir_seek {
@@ -4912,14 +5036,7 @@ impl FileHandle {
                 }
                 off as u64
             }
-            crate::types::SeekWhence::Cur => {
-                let cur = *offset as i64;
-                let new = cur.checked_add(off).ok_or(FsError::Invalid)?;
-                if new < 0 {
-                    return Err(FsError::Invalid);
-                }
-                new as u64
-            }
+            crate::types::SeekWhence::Cur => relative_file_offset(*offset, off)?,
             crate::types::SeekWhence::End
             | crate::types::SeekWhence::Data
             | crate::types::SeekWhence::Hole => unreachable!(),
@@ -5065,6 +5182,28 @@ struct FileDirectRw {
     is_dir: bool,
     is_special: bool,
     enforces_rlimit_fsize: bool,
+}
+
+impl FileDirectRw {
+    /// Preserve the syscall error across the inode commit callback. Stream
+    /// reads can advance a local chunk cursor without changing a file position.
+    #[inline]
+    fn next_read_offset(
+        &self,
+        start: u64,
+        count: usize,
+        commit_error: &mut Option<SyscallError>,
+    ) -> Result<u64, FsError> {
+        let next = if self.seekable {
+            advance_file_offset(start, count)
+        } else {
+            start.checked_add(count as u64).ok_or(FsError::Overflow)
+        };
+        next.map_err(|error| {
+            *commit_error = Some(error.into());
+            FsError::Io
+        })
+    }
 }
 
 const READAHEAD_QUEUE_CAP: usize = 32;
@@ -5464,6 +5603,9 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
                 None
             };
             let read_start = *self.offset.lock();
+            if self.seekable {
+                checked_file_offset(read_start)?;
+            }
             if let Some(align) = direct_align {
                 if !buf.is_empty()
                     && (!read_start.is_multiple_of(align as u64)
@@ -5490,7 +5632,9 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
                 snap_off = read_start;
                 continue;
             }
-            let slice = &mut buf[..charge_len];
+            let slice_len =
+                clamp_seekable_read_len(self.seekable, read_start, charge_len, direct_align);
+            let slice = &mut buf[..slice_len];
             if let Some(align) = direct_align {
                 if !slice.is_empty()
                     && (!read_start.is_multiple_of(align as u64)
@@ -5513,13 +5657,32 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
                     return Err(FsError::Io);
                 }
                 backing_read_len = bytes.len();
+                let deliverable = if self.seekable {
+                    let max_bytes = MAX_FILE_OFFSET
+                        .saturating_sub(read_start)
+                        .min(bytes.len() as u64) as usize;
+                    if !bytes.is_empty() && max_bytes == 0 {
+                        let _ =
+                            self.next_read_offset(read_start, bytes.len(), &mut commit_error)?;
+                    }
+                    if self.is_special {
+                        let _ =
+                            self.next_read_offset(read_start, bytes.len(), &mut commit_error)?;
+                        bytes
+                    } else {
+                        &bytes[..max_bytes]
+                    }
+                } else {
+                    let _ = self.next_read_offset(read_start, bytes.len(), &mut commit_error)?;
+                    bytes
+                };
                 let _suspend_pre_admitted = kernel_core::cgroup::SuspendPreAdmittedIoGuard::enter();
-                let copy_res = copyout(bytes);
+                let copy_res = copyout(deliverable);
                 drop(_suspend_pre_admitted);
                 match copy_res {
                     Ok(copied) => {
-                        let copied = copied.min(bytes.len());
-                        if (!self.seekable || self.is_special) && copied < bytes.len() {
+                        let copied = copied.min(deliverable.len());
+                        if (!self.seekable || self.is_special) && copied < deliverable.len() {
                             // Destructive/non-seekable stream inodes (such as console/tty
                             // input) consume the entire peeked buffer when `commit` returns
                             // `Ok(())`. Reject a short scatter copyout so unread suffix bytes
@@ -5527,20 +5690,8 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
                             commit_error = Some(SyscallError::EFAULT);
                             return Err(FsError::Io);
                         }
-                        let advance = match u64::try_from(copied) {
-                            Ok(advance) => advance,
-                            Err(_) => {
-                                commit_error = Some(SyscallError::EOVERFLOW);
-                                return Err(FsError::Io);
-                            }
-                        };
-                        let next_offset = match read_start.checked_add(advance) {
-                            Some(next) => next,
-                            None => {
-                                commit_error = Some(SyscallError::EOVERFLOW);
-                                return Err(FsError::Io);
-                            }
-                        };
+                        let next_offset =
+                            self.next_read_offset(read_start, copied, &mut commit_error)?;
                         committed_len = Some(copied);
                         committed_next_offset = Some(next_offset);
                         Ok(())
@@ -5709,6 +5860,9 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
                 None
             };
             let read_start = *self.offset.lock();
+            if self.seekable {
+                checked_file_offset(read_start)?;
+            }
             if let Some(align) = direct_align {
                 if !buf.is_empty()
                     && (!read_start.is_multiple_of(align as u64)
@@ -5735,7 +5889,9 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
                 snap_off = read_start;
                 continue;
             }
-            let slice = &mut buf[..charge_len];
+            let slice_len =
+                clamp_seekable_read_len(self.seekable, read_start, charge_len, direct_align);
+            let slice = &mut buf[..slice_len];
             if let Some(align) = direct_align {
                 if !slice.is_empty()
                     && (!read_start.is_multiple_of(align as u64)
@@ -5758,20 +5914,8 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
                     return Err(FsError::Io);
                 }
                 backing_read_len = bytes.len();
-                let advance = match u64::try_from(bytes.len()) {
-                    Ok(advance) => advance,
-                    Err(_) => {
-                        commit_error = Some(SyscallError::EOVERFLOW);
-                        return Err(FsError::Io);
-                    }
-                };
-                let next_offset = match read_start.checked_add(advance) {
-                    Some(next) => next,
-                    None => {
-                        commit_error = Some(SyscallError::EOVERFLOW);
-                        return Err(FsError::Io);
-                    }
-                };
+                let next_offset =
+                    self.next_read_offset(read_start, bytes.len(), &mut commit_error)?;
                 let _suspend_pre_admitted = kernel_core::cgroup::SuspendPreAdmittedIoGuard::enter();
                 let copy_res = copyout(bytes);
                 drop(_suspend_pre_admitted);
@@ -5979,6 +6123,9 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
                 None
             };
             let initial_start = *self.offset.lock();
+            if self.seekable {
+                checked_file_offset(initial_start)?;
+            }
             if let Some(align) = direct_align {
                 if !initial_start.is_multiple_of(align as u64) {
                     return Err(SyscallError::EINVAL);
@@ -6011,7 +6158,12 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
             let mut fatal_err: Option<SyscallError> = None;
 
             while total_read < target_len {
-                let mut chunk = (target_len - total_read).min(chunk_cap);
+                if self.seekable && cur_off == MAX_FILE_OFFSET && total_read > 0 {
+                    break;
+                }
+                let raw_chunk = (target_len - total_read).min(chunk_cap);
+                let mut chunk =
+                    clamp_seekable_read_len(self.seekable, cur_off, raw_chunk, direct_align);
                 if let Some(align) = direct_align {
                     if align > 1 {
                         chunk -= chunk % align;
@@ -6036,20 +6188,8 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
                             return Err(FsError::Io);
                         }
                         backing_read_len = bytes.len();
-                        let advance = match u64::try_from(bytes.len()) {
-                            Ok(advance) => advance,
-                            Err(_) => {
-                                commit_error = Some(SyscallError::EOVERFLOW);
-                                return Err(FsError::Io);
-                            }
-                        };
-                        let next_offset = match cur_off.checked_add(advance) {
-                            Some(next) => next,
-                            None => {
-                                commit_error = Some(SyscallError::EOVERFLOW);
-                                return Err(FsError::Io);
-                            }
-                        };
+                        let next_offset =
+                            self.next_read_offset(cur_off, bytes.len(), &mut commit_error)?;
                         let _suspend_pre_admitted =
                             kernel_core::cgroup::SuspendPreAdmittedIoGuard::enter();
                         let copy_res = copyout(total_read, bytes);
@@ -6357,8 +6497,13 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
                     .append_write_buffered(buf)
                     .map_err(SyscallError::from)?
             };
-            if self.seekable {
-                *self.offset.lock() = final_offset;
+            let offset_res = if self.seekable {
+                checked_file_offset(final_offset).map(Some)
+            } else {
+                Ok(None)
+            };
+            if let Ok(Some(next)) = offset_res {
+                *self.offset.lock() = next;
             }
             drop(_pos_guard);
             cgroup_io_finish(io_lease, written);
@@ -6372,6 +6517,7 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
                     kernel_core::fs_notify::IN_MODIFY,
                 );
             }
+            offset_res.map_err(SyscallError::from)?;
             return Ok(written);
         }
         let write_pos = *self.offset.lock();
@@ -6403,6 +6549,9 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         } else {
             buf
         };
+        if self.seekable {
+            advance_file_offset(write_pos, buf.len())?;
+        }
         let written = if direct_align.is_some() {
             self.inode.write_direct_at(write_pos, buf, false)
         } else if !self.seekable && cur_flags.is_nonblock() {
@@ -6414,7 +6563,7 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         }
         .map_err(SyscallError::from)?;
         if self.seekable && written > 0 {
-            *self.offset.lock() = write_pos.saturating_add(written as u64);
+            *self.offset.lock() = advance_file_offset(write_pos, written)?;
         }
         drop(_pos_guard);
         cgroup_io_finish(io_lease, written);
@@ -6443,6 +6592,7 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         if !self.seekable {
             return Err(SyscallError::ESPIPE);
         }
+        checked_file_offset(offset).map_err(SyscallError::from)?;
         let read_inode = self
             .inode
             .pin_data_backing()
@@ -6459,19 +6609,21 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
                 return Err(SyscallError::EINVAL);
             }
         }
+        let max_len = clamp_seekable_read_len(true, offset, buf.len(), direct_align);
+        let bounded_buf = &mut buf[..max_len];
         let charge_len =
             if inode_is_block_io_throttled(&read_inode, kernel_core::cgroup::IoDirection::Read) {
                 estimate_read_charge_bytes(
                     &read_inode,
                     offset,
-                    buf.len(),
+                    bounded_buf.len(),
                     direct_align,
                     self.is_special,
                 )
             } else {
-                buf.len()
+                bounded_buf.len()
             };
-        if charge_len == 0 && !buf.is_empty() {
+        if charge_len == 0 && !bounded_buf.is_empty() {
             return Ok(0);
         }
         let io_lease = cgroup_io_begin(
@@ -6481,7 +6633,7 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
             true,
         )
         .map_err(SyscallError::from)?;
-        let slice = &mut buf[..charge_len];
+        let slice = &mut bounded_buf[..charge_len];
         let count = if direct_align.is_some() {
             read_inode
                 .read_direct_at(offset, slice)
@@ -6496,6 +6648,7 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         }
         cgroup_io_finish(io_lease, count);
         if count > 0 {
+            advance_file_offset(offset, count).map_err(SyscallError::from)?;
             if direct_align.is_none() && self.seekable && !self.is_special && !self.is_dir {
                 trigger_adaptive_readahead(&self.inode, &self.offset, offset, count);
             }
@@ -6573,6 +6726,9 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         // Linux 6.9+ RWF_NOAPPEND overrides O_APPEND for this positioned write.
         let append = (cur_flags.is_append() || (rwf_flags & RWF_APPEND != 0))
             && (rwf_flags & RWF_NOAPPEND == 0);
+        if !append {
+            checked_file_offset(offset).map_err(SyscallError::from)?;
+        }
         let rlim_fsize = if self.enforces_rlimit_fsize() && !data.is_empty() {
             rlimit_fsize
         } else {
@@ -6626,6 +6782,9 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         } else {
             (data, data.len())
         };
+        if !append {
+            advance_file_offset(offset, data.len()).map_err(SyscallError::from)?;
+        }
         let io_lease = cgroup_io_begin(
             &self.inode,
             charge_len,
@@ -6633,13 +6792,13 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
             true,
         )
         .map_err(SyscallError::from)?;
-        let count = if append {
-            if rlim_fsize != kernel_core::process::RLIM_INFINITY {
+        let (count, append_final_offset) = if append {
+            let (c, final_offset) = if rlim_fsize != kernel_core::process::RLIM_INFINITY {
                 match self
                     .inode
                     .append_write_limited(data, rlim_fsize, direct_align, sync)
                 {
-                    Ok(Some((c, _))) => c,
+                    Ok(Some(pair)) => pair,
                     Ok(None) => {
                         drop(io_lease);
                         if let Some(pid) = sigxfsz_pid {
@@ -6653,27 +6812,29 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
                 self.inode
                     .append_write_direct(data, false)
                     .map_err(SyscallError::from)?
-                    .0
             } else if sync {
-                self.inode.append_write(data).map_err(SyscallError::from)?.0
+                self.inode.append_write(data).map_err(SyscallError::from)?
             } else {
                 self.inode
                     .append_write_buffered(data)
                     .map_err(SyscallError::from)?
-                    .0
-            }
-        } else if direct_align.is_some() {
-            self.inode
-                .write_direct_at(offset, data, false)
-                .map_err(SyscallError::from)?
-        } else if sync {
-            self.inode
-                .write_at(offset, data)
-                .map_err(SyscallError::from)?
+            };
+            (c, Some(final_offset))
         } else {
-            self.inode
-                .write_buffered_at(offset, data)
-                .map_err(SyscallError::from)?
+            let c = if direct_align.is_some() {
+                self.inode
+                    .write_direct_at(offset, data, false)
+                    .map_err(SyscallError::from)?
+            } else if sync {
+                self.inode
+                    .write_at(offset, data)
+                    .map_err(SyscallError::from)?
+            } else {
+                self.inode
+                    .write_buffered_at(offset, data)
+                    .map_err(SyscallError::from)?
+            };
+            (c, None)
         };
         if count > data.len() {
             return Err(SyscallError::EIO);
@@ -6688,6 +6849,9 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
                 self.flags,
                 kernel_core::fs_notify::IN_MODIFY,
             );
+        }
+        if let Some(final_offset) = append_final_offset {
+            checked_file_offset(final_offset).map_err(SyscallError::from)?;
         }
         Ok(count)
     }
@@ -7010,13 +7174,10 @@ impl FileOps for FileHandle {
                     }
                     offset as u64
                 }
-                1 => {
-                    let cur = *cur_val as i64;
-                    match cur.checked_add(offset) {
-                        Some(v) if v >= 0 => v as u64,
-                        _ => return Some(Err(SyscallError::EINVAL)),
-                    }
-                }
+                1 => match relative_file_offset(*cur_val, offset) {
+                    Ok(v) => v,
+                    Err(err) => return Some(Err(err.into())),
+                },
                 _ => return Some(Err(SyscallError::EINVAL)),
             };
             *cur_val = new_offset;
@@ -7534,13 +7695,18 @@ impl FileOps for FileHandle {
         }
         self.offset.with_offset_mut(|offset| {
             let old_offset = *offset;
-            match self.inode.read_at_uninit(old_offset, dst) {
+            if self.seekable && old_offset > MAX_FILE_OFFSET {
+                return Some(Err(SyscallError::EOVERFLOW));
+            }
+            let read_len = clamp_seekable_read_len(self.seekable, old_offset, dst.len(), None);
+            let read_dst = &mut dst[..read_len];
+            match self.inode.read_at_uninit(old_offset, read_dst) {
                 Ok(n) => {
-                    if n > dst.len() {
+                    if n > read_dst.len() {
                         return Some(Err(SyscallError::EIO));
                     }
                     if self.seekable {
-                        let Some(next) = old_offset.checked_add(n as u64) else {
+                        let Ok(next) = advance_file_offset(old_offset, n) else {
                             return Some(Err(SyscallError::EOVERFLOW));
                         };
                         *offset = next;
@@ -8027,15 +8193,19 @@ impl FileOps for FileHandle {
                                 self.inode.ino(),
                             );
                         }
-                        if self.seekable {
-                            *offset = final_offset;
+                        if final_offset > MAX_FILE_OFFSET {
+                            return Some(Err(SyscallError::EOVERFLOW));
                         }
+                        *offset = final_offset;
                         return Some(Ok(written));
                     }
                     Err(e) => return Some(Err(SyscallError::from(e))),
                 }
             }
             let write_pos = *offset;
+            if self.seekable && advance_file_offset(write_pos, data.len()).is_err() {
+                return Some(Err(SyscallError::EOVERFLOW));
+            }
             match self.inode.write_at(write_pos, data) {
                 Ok(written) => {
                     if written > 0 {
@@ -8044,7 +8214,10 @@ impl FileOps for FileHandle {
                         );
                     }
                     if self.seekable {
-                        *offset = write_pos.saturating_add(written as u64);
+                        let Ok(next) = advance_file_offset(write_pos, written) else {
+                            return Some(Err(SyscallError::EOVERFLOW));
+                        };
+                        *offset = next;
                     }
                     Some(Ok(written))
                 }
@@ -8619,6 +8792,262 @@ mod tests {
 
     fn file_handle(descriptor: &FileDescriptor) -> &FileHandle {
         descriptor.as_any().downcast_ref::<FileHandle>().unwrap()
+    }
+
+    #[test]
+    fn issue_910_seek_and_io_respect_signed_file_offsets() {
+        use crate::types::SeekWhence::{Cur, End, Set};
+
+        // A sparse fixture can expose both the last valid byte and oversized
+        // backend metadata without allocating a file of that size.
+        struct Sparse(u64);
+        impl Inode for Sparse {
+            fn ino(&self) -> u64 {
+                1
+            }
+            fn fs_id(&self) -> u64 {
+                1
+            }
+            fn stat(&self) -> Result<Stat, FsError> {
+                Ok(Stat {
+                    size: self.0,
+                    ..TestInode.stat()?
+                })
+            }
+            fn open(
+                self: Arc<Self>,
+                flags: OpenFlags,
+                prepared: PreparedFileHandle,
+            ) -> Result<FileDescriptor, FsError> {
+                Ok(prepared.finalize(self, flags, true))
+            }
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+                assert!(offset <= MAX_FILE_OFFSET);
+                Ok(buf.len())
+            }
+            fn write_at(&self, offset: u64, buf: &[u8]) -> Result<usize, FsError> {
+                assert!(offset <= MAX_FILE_OFFSET - buf.len() as u64);
+                Ok(buf.len())
+            }
+            fn append_write(&self, data: &[u8]) -> Result<(usize, u64), FsError> {
+                Ok((data.len(), self.0 + data.len() as u64))
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn as_any_mut(&mut self) -> &mut dyn Any {
+                self
+            }
+        }
+
+        let _serial = HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let fd = open_test_file(
+            Arc::try_new(Sparse(MAX_FILE_OFFSET)).unwrap(),
+            OpenFlags::O_RDWR,
+        );
+        let file = file_handle(&fd);
+        assert_eq!(file.seek(-1, Cur), Err(FsError::Invalid));
+        assert_eq!(file.seek(-1, End), Ok(MAX_FILE_OFFSET - 1));
+        assert_eq!(file.write(b"x"), Ok(1));
+        assert_eq!(file.seek(1, Cur), Err(FsError::Overflow));
+        assert_eq!(file.seek(1, End), Err(FsError::Overflow));
+        assert_eq!(fd.try_seek_fast(1, 1), Some(Err(SyscallError::EOVERFLOW)));
+        assert_eq!(file.write(b"x"), Err(FsError::Overflow));
+        assert_eq!(file.read(&mut [0]), Err(FsError::Overflow));
+        let direct = fd.direct_rw_arm().unwrap();
+        assert_eq!(direct.write_flags(b"x", 0), Err(SyscallError::EOVERFLOW));
+        assert_eq!(
+            direct.pwrite_flags(MAX_FILE_OFFSET, b"x", 0),
+            Err(SyscallError::EOVERFLOW)
+        );
+        assert_eq!(
+            direct.pwrite_flags(MAX_FILE_OFFSET - 1, b"xy", 0),
+            Err(SyscallError::EOVERFLOW)
+        );
+        assert_eq!(direct.pwrite_flags(MAX_FILE_OFFSET - 1, b"x", 0), Ok(1));
+        assert_eq!(
+            direct.pread(MAX_FILE_OFFSET, &mut [0]),
+            Err(SyscallError::EOVERFLOW)
+        );
+        assert_eq!(
+            direct.pread(MAX_FILE_OFFSET + 1, &mut [0]),
+            Err(SyscallError::EOVERFLOW)
+        );
+        assert_eq!(direct.pread(MAX_FILE_OFFSET - 1, &mut [0; 4]), Ok(1));
+        let mut copyout_calls = 0usize;
+        assert_eq!(
+            direct.read_with_commit(&mut [0], &mut |_| {
+                copyout_calls += 1;
+                Ok(())
+            }),
+            Err(SyscallError::EOVERFLOW)
+        );
+        assert_eq!(copyout_calls, 0);
+        assert_eq!(
+            direct.read_uninit_with_commit(&mut [core::mem::MaybeUninit::uninit()], &mut |_| {
+                copyout_calls += 1;
+                Ok(())
+            }),
+            Err(SyscallError::EOVERFLOW)
+        );
+        assert_eq!(copyout_calls, 0);
+        assert_eq!(
+            direct.read_chunked_with_commit(&mut [0], 1, &mut |_, _| {
+                copyout_calls += 1;
+                Ok(())
+            }),
+            Err(SyscallError::EOVERFLOW)
+        );
+        assert_eq!(copyout_calls, 0);
+        assert_eq!(file.current_offset(), MAX_FILE_OFFSET);
+        assert_eq!(file.seek(-1, Cur), Ok(MAX_FILE_OFFSET - 1));
+        let mut partial_copied = 0usize;
+        assert_eq!(
+            direct.read_with_commit(&mut [0; 4], &mut |bytes| {
+                partial_copied += bytes.len();
+                Ok(())
+            }),
+            Ok(1)
+        );
+        assert_eq!(partial_copied, 1);
+        assert_eq!(file.current_offset(), MAX_FILE_OFFSET);
+        assert_eq!(file.seek(-1, Cur), Ok(MAX_FILE_OFFSET - 1));
+        let mut uninit_copied = 0usize;
+        assert_eq!(
+            direct.read_uninit_with_commit(
+                &mut [core::mem::MaybeUninit::uninit(); 4],
+                &mut |bytes| {
+                    uninit_copied += bytes.len();
+                    Ok(())
+                }
+            ),
+            Ok(1)
+        );
+        assert_eq!(uninit_copied, 1);
+        assert_eq!(file.current_offset(), MAX_FILE_OFFSET);
+        assert_eq!(file.seek(-1, Cur), Ok(MAX_FILE_OFFSET - 1));
+        let mut chunked_copied = 0usize;
+        assert_eq!(
+            direct.read_chunked_with_commit(&mut [0; 4], 4, &mut |_, bytes| {
+                chunked_copied += bytes.len();
+                Ok(())
+            }),
+            Ok(1)
+        );
+        assert_eq!(chunked_copied, 1);
+        assert_eq!(file.current_offset(), MAX_FILE_OFFSET);
+        assert_eq!(file.seek(-5, Cur), Ok(MAX_FILE_OFFSET - 5));
+        let mut cross_chunk_copied = 0usize;
+        assert_eq!(
+            direct.read_chunked_with_commit(&mut [0; 4], 8, &mut |_, bytes| {
+                cross_chunk_copied += bytes.len();
+                Ok(())
+            }),
+            Ok(5)
+        );
+        assert_eq!(cross_chunk_copied, 5);
+        assert_eq!(file.current_offset(), MAX_FILE_OFFSET);
+        assert_eq!(file.seek(-1, Cur), Ok(MAX_FILE_OFFSET - 1));
+        assert_eq!(file.read(&mut [0; 4]), Ok(1));
+        assert_eq!(file.current_offset(), MAX_FILE_OFFSET);
+        assert_eq!(file.pwrite(MAX_FILE_OFFSET, b"x"), Err(FsError::Overflow));
+        assert_eq!(
+            file.pwrite(MAX_FILE_OFFSET - 1, b"xy"),
+            Err(FsError::Overflow)
+        );
+        assert_eq!(file.pwrite(MAX_FILE_OFFSET - 1, b"x"), Ok(1));
+        let mut fallback_calls = 0usize;
+        assert_eq!(
+            file.read_at_with_commit_for_handle(MAX_FILE_OFFSET, &mut [0; 4], &mut |_| {
+                fallback_calls += 1;
+                Ok(())
+            }),
+            Err(FsError::Overflow)
+        );
+        assert_eq!(fallback_calls, 0);
+        assert_eq!(
+            file.read_at_with_commit_for_handle(MAX_FILE_OFFSET - 1, &mut [0; 4], &mut |b| {
+                fallback_calls += b.len();
+                Ok(())
+            }),
+            Ok(1)
+        );
+        assert_eq!(fallback_calls, 1);
+        *file.offset.lock() = MAX_FILE_OFFSET + 1;
+        assert_eq!(file.seek(-1, Cur), Err(FsError::Overflow));
+        assert_eq!(file.read(&mut []), Err(FsError::Overflow));
+        assert_eq!(file.write(b""), Err(FsError::Overflow));
+        assert_eq!(file.current_offset(), MAX_FILE_OFFSET + 1);
+        assert_eq!(file.seek(0, Set), Ok(0));
+        fd.set_status_flags(OpenFlags::O_APPEND).unwrap();
+        assert_eq!(file.write(b"x"), Err(FsError::Overflow));
+        assert_eq!(file.current_offset(), 0);
+
+        // Even if a custom backend appends past MAX_FILE_OFFSET, FileHandle must
+        // still clear SUID/SGID on modify before returning Overflow.
+        struct SetidSparse {
+            size: u64,
+            perm: core::sync::atomic::AtomicU16,
+        }
+        impl Inode for SetidSparse {
+            fn ino(&self) -> u64 {
+                TestInode.ino()
+            }
+            fn fs_id(&self) -> u64 {
+                TestInode.fs_id()
+            }
+            fn stat(&self) -> Result<Stat, FsError> {
+                let mut st = TestInode.stat()?;
+                st.size = self.size;
+                st.mode = FileMode::regular(self.perm.load(Ordering::Acquire));
+                Ok(st)
+            }
+            fn setattr(
+                &self,
+                attr: &SetAttr,
+                _context: &crate::topology::MutationContext<'_>,
+            ) -> Result<(), FsError> {
+                if let Some(m) = attr.mode {
+                    self.perm.store(m, Ordering::Release);
+                } else if attr.clear_setid {
+                    self.perm.fetch_and(!0o6000, Ordering::AcqRel);
+                }
+                Ok(())
+            }
+            fn open(
+                self: Arc<Self>,
+                flags: OpenFlags,
+                prepared: PreparedFileHandle,
+            ) -> Result<FileDescriptor, FsError> {
+                Ok(prepared.finalize(self, flags, true))
+            }
+            fn append_write(&self, data: &[u8]) -> Result<(usize, u64), FsError> {
+                Ok((data.len(), self.size + data.len() as u64))
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn as_any_mut(&mut self) -> &mut dyn Any {
+                self
+            }
+        }
+        let setid_inode = Arc::try_new(SetidSparse {
+            size: MAX_FILE_OFFSET,
+            perm: core::sync::atomic::AtomicU16::new(0o4755),
+        })
+        .unwrap();
+        let setid_fd = open_test_file(
+            Arc::clone(&setid_inode) as Arc<dyn Inode>,
+            OpenFlags::O_RDWR | OpenFlags::O_APPEND,
+        );
+        assert_eq!(file_handle(&setid_fd).write(b"x"), Err(FsError::Overflow));
+        assert_eq!(file_handle(&setid_fd).current_offset(), 0);
+        assert_eq!(setid_inode.perm.load(Ordering::Acquire) & 0o6000, 0);
+
+        let huge = open_test_file(Arc::try_new(Sparse(u64::MAX)).unwrap(), OpenFlags::O_RDONLY);
+        assert_eq!(file_handle(&huge).seek(1, End), Err(FsError::Overflow));
+        assert_eq!(file_handle(&huge).current_offset(), 0);
     }
 
     #[test]
