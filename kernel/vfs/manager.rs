@@ -443,7 +443,7 @@ pub(crate) struct VfsSharedRegistry {
     /// Lock order: `mt_state -> topology -> mount_tables -> table.view -> detached_trees -> tree.nodes`.
     pub(crate) detached_trees:
         RwLock<mm::AdmittedVec<alloc::sync::Weak<operations::PinnedMountTree>>>,
-    pub(crate) unlocked_mutations: spin::Mutex<mm::AdmittedVec<operations::UnlockedEntryKey>>,
+    pub(crate) unlocked_mutations: spin::Mutex<operations::UnlockedMutationsPool>,
     /// Zero-allocation intrusive retirement list for `Arc<ExecFileHandle>` (and
     /// their displaced parent inodes) when `ForeignDetachGuard` encounters OOM
     /// on post-RPC publication; drained strictly outside `topology`.
