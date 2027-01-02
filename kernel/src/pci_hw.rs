@@ -2449,16 +2449,16 @@ pub fn init_xhci_hw(iommu_required: bool) -> Option<XhciRuntimeSummary> {
             return None;
         }
         let mut dma = DmaPageRollbackGuard::<_, { 4 + 1 + MAX_SCRATCHPADS }>::new(free_dma_page);
-        let (dcbaa_phys, dcbaa_va_u8) = dma.allocate(alloc_zeroed_dma_page)?;
-        let (cmd_phys, cmd_va_u8) = dma.allocate(alloc_zeroed_dma_page)?;
-        let (evt_phys, evt_va_u8) = dma.allocate(alloc_zeroed_dma_page)?;
-        let (erst_phys, erst_va_u8) = dma.allocate(alloc_zeroed_dma_page)?;
+        let (dcbaa_phys, dcbaa_va_u8) = dma.alloc_page(alloc_zeroed_dma_page)?;
+        let (cmd_phys, cmd_va_u8) = dma.alloc_page(alloc_zeroed_dma_page)?;
+        let (evt_phys, evt_va_u8) = dma.alloc_page(alloc_zeroed_dma_page)?;
+        let (erst_phys, erst_va_u8) = dma.alloc_page(alloc_zeroed_dma_page)?;
         let cmd_ring = drivers::usb_xhci::XhciRing::new(64, cmd_phys)?;
         let dcbaa_va = dcbaa_va_u8.cast::<u64>();
         if max_scratchpads != 0 {
-            let (array_phys, array_va) = dma.allocate(alloc_zeroed_dma_page)?;
+            let (array_phys, array_va) = dma.alloc_page(alloc_zeroed_dma_page)?;
             for i in 0..max_scratchpads {
-                let (buf_phys, _) = dma.allocate(alloc_zeroed_dma_page)?;
+                let (buf_phys, _) = dma.alloc_page(alloc_zeroed_dma_page)?;
                 ptr::write_volatile(array_va.cast::<u64>().add(i), buf_phys);
             }
             ptr::write_volatile(dcbaa_va, array_phys);

@@ -45,7 +45,7 @@ impl<F: FnMut(u64), const N: usize> DmaPageRollbackGuard<F, N> {
     }
 
     /// Track a newly allocated page before returning its mapping to the caller.
-    pub fn allocate(
+    pub fn alloc_page(
         &mut self,
         alloc: impl FnOnce() -> Option<(u64, *mut u8)>,
     ) -> Option<(u64, *mut u8)> {
@@ -159,7 +159,7 @@ mod tests {
             let mut freed = Vec::new();
             let mut guard = DmaPageRollbackGuard::<_, PAGES>::new(|p| freed.push(p));
             for i in 0..PAGES {
-                let page = guard.allocate(|| {
+                let page = guard.alloc_page(|| {
                     (i != fail_at).then_some(((i + 1) as u64 * 4096, ptr::null_mut()))
                 });
                 if page.is_none() {
@@ -177,10 +177,10 @@ mod tests {
             DmaPageRollbackGuard::<_, PAGES>::new(|_| panic!("published page freed"));
         for i in 1..=PAGES {
             published
-                .allocate(|| Some((i as u64 * 4096, ptr::null_mut())))
+                .alloc_page(|| Some((i as u64 * 4096, ptr::null_mut())))
                 .unwrap();
         }
-        assert!(published.allocate(|| panic!("guard full")).is_none());
+        assert!(published.alloc_page(|| panic!("guard full")).is_none());
         published.disarm();
     }
 

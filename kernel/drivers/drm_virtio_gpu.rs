@@ -173,7 +173,7 @@ impl<S> GpuBacking<S> {
     /// Allocate power-of-two page counts, advertising only the pixel bytes.
     pub fn try_new(
         mut bytes: usize,
-        mut allocate: impl FnMut(usize) -> Option<(u64, S)>,
+        mut alloc_seg: impl FnMut(usize) -> Option<(u64, S)>,
     ) -> Option<Self> {
         if !(1..=GPU_MAX_SCANOUT_BYTES).contains(&bytes) {
             return None;
@@ -186,7 +186,7 @@ impl<S> GpuBacking<S> {
         while bytes != 0 {
             let len = bytes.min(GPU_SEGMENT_BYTES);
             let pages = len.div_ceil(4096).next_power_of_two();
-            let (phys, segment) = allocate(pages)?;
+            let (phys, segment) = alloc_seg(pages)?;
             backing.segments[backing.count] = Some(segment);
             backing.entries[backing.count] = (phys, len as u32);
             backing.count += 1;
