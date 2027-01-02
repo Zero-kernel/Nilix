@@ -90,11 +90,10 @@ const LOAD_IMBALANCE_THRESHOLD: usize = 1;
 /// Assumes 1ms tick interval (PIT/APIC timer). Used for cgroup CPU accounting.
 const TICK_NS: u64 = 1_000_000;
 
-/// Hard cap on PCB observations in one scheduling decision.
-///
-/// Timer-return scheduling runs with IF=0, so this bound is a security
-/// invariant rather than a tuning hint. A rotating cursor guarantees progress
-/// across a queue containing arbitrarily many blocked or contended PCBs.
+/// Hard cap on PCB observations per selection window. The priority prefix
+/// and rotating window each have this bound, and explicit wake hints are
+/// separately capped by WAKE_HINT_SLOTS. Timer-return scheduling runs with
+/// IF=0, so oversized scans must resume across scheduling entries.
 const SELECT_VISIT_BUDGET: usize = 16;
 
 /// C3 (#90): bounded selection windows a thief runs in one hold of a source
@@ -203,6 +202,7 @@ impl<'a, T> PriorityBucketRef<'a, T> {
 struct PriorityBucketMut<'a, T> {
     entries: &'a mut AdmittedMap<QueueEntryKey, T>,
     mutation_seq: &'a mut u64,
+    priority_mutation_seq: &'a mut u64,
     runnable_count: &'a mut usize,
     timed_count: &'a mut usize,
     lane: u8,
@@ -210,6 +210,14 @@ struct PriorityBucketMut<'a, T> {
 }
 
 impl<T> PriorityBucketMut<'_, T> {
+    #[inline]
+    fn bump_mutation_seqs(&mut self) {
+        *self.mutation_seq = self.mutation_seq.wrapping_add(1);
+        if self.lane == LANE_RUNNABLE && self.priority < 100 {
+            *self.priority_mutation_seq = self.priority_mutation_seq.wrapping_add(1);
+        }
+    }
+
     #[inline]
     fn on_inserted(&mut self) {
         match self.lane {
@@ -235,7 +243,8 @@ impl<T> PriorityBucketMut<'_, T> {
         if res.is_none() {
             self.on_inserted();
         }
-        *self.mutation_seq = self.mutation_seq.wrapping_add(1);
+        steal_hint::hint().set_pid_priority(pid, self.priority < 100);
+        self.bump_mutation_seqs();
         Ok(res)
     }
 
@@ -244,7 +253,8 @@ impl<T> PriorityBucketMut<'_, T> {
             .insert_unique_reserved((self.lane, self.priority, pid), value)
             .map_err(|((_lane, _priority, pid), value)| (pid, value))?;
         self.on_inserted();
-        *self.mutation_seq = self.mutation_seq.wrapping_add(1);
+        steal_hint::hint().set_pid_priority(pid, self.priority < 100);
+        self.bump_mutation_seqs();
         Ok(())
     }
 
@@ -254,7 +264,7 @@ impl<T> PriorityBucketMut<'_, T> {
             .remove_retaining_capacity(&(self.lane, self.priority, *pid));
         if removed.is_some() {
             self.on_removed();
-            *self.mutation_seq = self.mutation_seq.wrapping_add(1);
+            self.bump_mutation_seqs();
         }
         removed
     }
@@ -279,6 +289,10 @@ struct PriorityQueues<T> {
     /// so process-context batch scans (`query_task_rq_fair_load`) can
     /// revalidate queue coherence after dropping the queue lock (A5-MINOR-05 / B5-M03).
     mutation_seq: u64,
+    /// Monotonic counter bumped only when `LANE_RUNNABLE` EDF/RT buckets
+    /// (`priority < 100`) change, so Fair/Idle unparking cannot starve a
+    /// multi-window priority prefix scan.
+    priority_mutation_seq: u64,
     /// Exact count of active runnable entries (`LANE_RUNNABLE`, i.e. `nr_running`).
     runnable_count: usize,
     /// Exact count of parked sleeping/throttled entries (`LANE_TIMED`).
@@ -291,6 +305,7 @@ impl<T> PriorityQueues<T> {
             entries: AdmittedMap::new(HeapClass::Scheduler),
             rollback_slots: 0,
             mutation_seq: 0,
+            priority_mutation_seq: 0,
             runnable_count: 0,
             timed_count: 0,
         }
@@ -310,6 +325,7 @@ impl<T> PriorityQueues<T> {
         PriorityBucketMut {
             entries: &mut self.entries,
             mutation_seq: &mut self.mutation_seq,
+            priority_mutation_seq: &mut self.priority_mutation_seq,
             runnable_count: &mut self.runnable_count,
             timed_count: &mut self.timed_count,
             lane,
@@ -591,11 +607,9 @@ const _: () = assert!(
 
 const READY_INSERT_RETRY_LIMIT: usize = 4;
 
-/// Shadow buffer for the next task's context.
-///
-/// Per-CPU storage to hold a copy of the target task's Context while the PCB
-/// lock is released. This prevents use-after-unlock when calling enter_usermode
-/// or switch_context, fixing the root cause of kick IPI double-fault.
+/// Per-CPU assembly save/restore storage. Neither switch pointer can refer
+/// into a PCB: once its guard drops, another CPU can borrow the entire
+/// Process mutably, even while `on_cpu` still prevents a second dispatch.
 ///
 /// Safety: Each CPU only mutates its own slot in reschedule_now() with
 /// interrupts disabled, so cross-CPU aliasing cannot occur.
@@ -638,6 +652,25 @@ impl ContextShadow {
                 HEADER_BYTES,
             );
             self.buf.get() as *const ArchContext
+        }
+    }
+
+    /// Commit the assembly save under the outgoing PCB lock. Both save
+    /// halves write every register through SS. Lazy FPU save already updated
+    /// the PCB in place and must never be overwritten by the shadow.
+    #[inline]
+    fn commit_registers(&self, dst: &mut process::Context) {
+        const REG_BYTES: usize =
+            core::mem::offset_of!(process::Context, ss) + core::mem::size_of::<u64>();
+        // SAFETY: this CPU owns its outgoing slot with IF clear. The switch
+        // has completed and a failed finish_pending_prev prevents another
+        // switch from reusing the slot. The locked PCB is disjoint storage.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                self.buf.get().cast::<u8>(),
+                core::ptr::from_mut(dst).cast::<u8>(),
+                REG_BYTES,
+            );
         }
     }
 
@@ -691,12 +724,27 @@ fn next_context_shadow() -> &'static ContextShadow {
     &NEXT_CONTEXT_SHADOW[cpu.min(cpu_local::MAX_CPUS - 1)]
 }
 
+/// Keep the outgoing save separate from the incoming restore, including
+/// while a contended switch tail waits for the outgoing PCB. No PCB grows.
+static PREV_CONTEXT_SHADOW: [ContextShadow; cpu_local::MAX_CPUS] =
+    [const { ContextShadow::new() }; cpu_local::MAX_CPUS];
+
+#[inline]
+fn prev_context_shadow() -> &'static ContextShadow {
+    let cpu = current_cpu_id();
+    &PREV_CONTEXT_SHADOW[cpu.min(cpu_local::MAX_CPUS - 1)]
+}
+
 // Static assert: ensure process::Context and arch::Context have identical size/align
 // This guards against future drift between the two types which would cause UB.
 const _: () = {
     use core::mem::{align_of, size_of};
     assert!(size_of::<process::Context>() == size_of::<ArchContext>());
     assert!(align_of::<process::Context>() == align_of::<ArchContext>());
+    // Both naked assembly save halves end with the 8-byte store at 0x98.
+    assert!(core::mem::offset_of!(process::Context, ss) == 0x98);
+    assert!(core::mem::offset_of!(process::Context, ss) == core::mem::offset_of!(ArchContext, ss));
+    assert!(core::mem::offset_of!(process::Context, fx) == core::mem::offset_of!(ArchContext, fx));
 };
 
 /// Per-CPU no-process context parked while this CPU runs tasks. Its original
@@ -837,6 +885,11 @@ enum EffectiveMaskLookup {
 /// registry lookup when intersecting with `task_affinity` yields zero.
 #[inline]
 fn try_effective_allowed_cpus_state_inner(proc: &process::Process) -> EffectiveMaskLookup {
+    effective_mask_for(proc, proc.allowed_cpus)
+}
+
+#[inline]
+fn effective_mask_for(proc: &Process, requested: u64) -> EffectiveMaskLookup {
     let online = cpuset::online_cpu_mask();
     let Some(cg_cpus) = kernel_core::cgroup::try_effective_cpuset_cpus(proc.cgroup_id, online)
     else {
@@ -851,20 +904,16 @@ fn try_effective_allowed_cpus_state_inner(proc: &process::Process) -> EffectiveM
         return EffectiveMaskLookup::Contended;
     };
 
-    let affinity = if proc.allowed_cpus == 0 {
-        online
-    } else {
-        proc.allowed_cpus
-    };
+    let affinity = if requested == 0 { online } else { requested };
     let effective = online & cpuset_mask & cg_cpus & affinity;
     if effective != 0 {
         return EffectiveMaskLookup::Allowed(effective);
     }
 
-    // Explicitly pinned kthreads (`is_kthread && allowed_cpus != 0`) must never
+    // Explicitly pinned kthreads (`is_kthread && requested != 0`) must never
     // fall back to `cpuset_only` on an empty intersection, which would select or
     // migrate them onto a different CPU.
-    if proc.is_kthread && proc.allowed_cpus != 0 {
+    if proc.is_kthread && requested != 0 {
         return EffectiveMaskLookup::Empty;
     }
 
@@ -878,8 +927,8 @@ fn try_effective_allowed_cpus_state_inner(proc: &process::Process) -> EffectiveM
 
 /// Status readers need to distinguish an empty set from lock contention.
 /// Use the same task, cpuset and cgroup decision as the scheduler's picks.
-pub(crate) fn try_task_cpu_mask(task: &Process) -> Option<u64> {
-    match try_effective_allowed_cpus_state_inner(task) {
+pub(crate) fn try_task_cpu_mask(task: &Process, affinity: u64) -> Option<u64> {
+    match effective_mask_for(task, affinity) {
         EffectiveMaskLookup::Allowed(mask) => Some(mask),
         EffectiveMaskLookup::Empty => Some(0),
         EffectiveMaskLookup::Contended => None,
@@ -1241,7 +1290,7 @@ fn finish_pending_prev() -> bool {
     let mut reaper = None;
     let mut reap_pcb = None;
     if let Some(pcb) = pcb {
-        let proc = match pcb.try_lock() {
+        let mut proc = match pcb.try_lock() {
             Some(proc) => proc,
             None => return false,
         };
@@ -1254,7 +1303,10 @@ fn finish_pending_prev() -> bool {
                 reaper = Some(proc.ppid);
                 reap_pcb = Some(pcb.clone());
             }
-            proc.on_cpu.store(false, Ordering::Release);
+            if proc.on_cpu.load(Ordering::Acquire) {
+                prev_context_shadow().commit_registers(&mut proc.context);
+                proc.on_cpu.store(false, Ordering::Release);
+            }
             // C3 (#90): a task that became Ready while it was still on this
             // CPU was not published then, because nobody could steal it.
             // Now another CPU can.
@@ -1598,15 +1650,38 @@ static RQ_PUBLISHED_FAIR_LOAD: [PerCpuPublishedFairLoad; cpu_local::max_cpus()] 
 static CURRENT_GENERATION: [CacheAlignedAtomicU64; cpu_local::max_cpus()] =
     [const { CacheAlignedAtomicU64::new(0) }; cpu_local::max_cpus()];
 
+/// Resume an oversized EDF or RT prefix without retaining a PCB reference
+/// across unlock. Changes to `LANE_RUNNABLE` EDF/RT buckets (`priority_mutation_seq`),
+/// RT/DL/cgroup throttle replenishment transitions, or a different current task
+/// (`skip`) invalidate the prefix. Unrelated Fair/Idle wakeups or unparking
+/// cannot starve forward progress; any freshly woken higher-class peer is still
+/// evaluated by `Pass::Wake` from `wake_hints`. The previous winner is always
+/// revalidated.
+#[derive(Clone, Copy)]
+struct PriorityResume {
+    next: ReadyMapKey,
+    best: Option<ReadyMapKey>,
+    priority_mutation_seq: u64,
+    skip: Option<Pid>,
+    rt_throttled: bool,
+    rt_bw_epoch: u64,
+    cgroup_elig_epoch: u64,
+    prio_overflow_epoch: u64,
+    min_replenish_ns: u64,
+    min_sleep_tick: u64,
+    min_sleep_mono_ns: u64,
+}
+
 /// Persistent bounded-scan state for one physical ready queue.
 ///
 /// `cycle_start` survives across scheduling entries, allowing a 17/32/N-entry
 /// empty scan to prove completion after multiple bounded windows.
 #[derive(Clone, Copy)]
 struct SelectionCursorState {
+    priority_resume: Option<PriorityResume>,
+    deferred_idle: Option<ReadyMapKey>,
     after: Option<(Priority, Pid)>,
     cycle_start: Option<(Priority, Pid)>,
-    dl_after: Option<Pid>,
     observed_epoch: u64,
     sleep_scan_epoch: u64,
     throttle_scan_epoch: u64,
@@ -1621,9 +1696,10 @@ struct SelectionCursorState {
 impl SelectionCursorState {
     const fn new() -> Self {
         Self {
+            priority_resume: None,
+            deferred_idle: None,
             after: None,
             cycle_start: None,
-            dl_after: None,
             observed_epoch: 0,
             sleep_scan_epoch: 0,
             throttle_scan_epoch: 0,
@@ -1660,18 +1736,33 @@ static QUEUE_MUTATION_EPOCH: [CacheAlignedAtomicU64; cpu_local::max_cpus()] =
 #[derive(Clone, Copy)]
 struct ParkedReconcileState {
     synced_blocked_epoch: u64,
+    synced_priority_blocked_epoch: u64,
     blocked_sweep_target_epoch: u64,
+    blocked_sweep_target_prio_epoch: u64,
+    blocked_sweep_includes_priority: bool,
     blocked_cursor: Option<ReadyMapKey>,
     blocked_sweep_contended: bool,
+    blocked_priority_contended: bool,
+    blocked_sweep_prio_overflow_epoch: Option<u64>,
     synced_timed_epoch: u64,
+    synced_priority_timed_epoch: u64,
     timed_sweep_target_epoch: u64,
+    timed_sweep_target_prio_epoch: u64,
+    timed_sweep_includes_priority: bool,
+    timed_priority_restart_needed: bool,
     timed_cursor: Option<ReadyMapKey>,
     timed_sweep_contended: bool,
+    timed_priority_contended: bool,
+    timed_sweep_rt_throttled: bool,
+    timed_sweep_rt_bw_epoch: u64,
+    timed_sweep_cgroup_elig_epoch: Option<u64>,
+    timed_sweep_prio_overflow_epoch: Option<u64>,
     earliest_sleep_tick: u64,
     earliest_sleep_mono_ns: u64,
     earliest_throttle_ns: u64,
     earliest_rt_ns: u64,
     sweep_next_sleep_tick: u64,
+    sweep_next_real_sleep_tick: u64,
     sweep_next_sleep_mono_ns: u64,
     sweep_next_throttle_ns: u64,
     sweep_next_rt_ns: u64,
@@ -1681,18 +1772,33 @@ impl ParkedReconcileState {
     const fn new() -> Self {
         Self {
             synced_blocked_epoch: 0,
+            synced_priority_blocked_epoch: 0,
             blocked_sweep_target_epoch: 0,
+            blocked_sweep_target_prio_epoch: 0,
+            blocked_sweep_includes_priority: false,
             blocked_cursor: None,
             blocked_sweep_contended: false,
+            blocked_priority_contended: false,
+            blocked_sweep_prio_overflow_epoch: None,
             synced_timed_epoch: 0,
+            synced_priority_timed_epoch: 0,
             timed_sweep_target_epoch: 0,
+            timed_sweep_target_prio_epoch: 0,
+            timed_sweep_includes_priority: false,
+            timed_priority_restart_needed: false,
             timed_cursor: None,
             timed_sweep_contended: false,
+            timed_priority_contended: false,
+            timed_sweep_rt_throttled: false,
+            timed_sweep_rt_bw_epoch: 0,
+            timed_sweep_cgroup_elig_epoch: None,
+            timed_sweep_prio_overflow_epoch: None,
             earliest_sleep_tick: 0,
             earliest_sleep_mono_ns: 0,
             earliest_throttle_ns: 0,
             earliest_rt_ns: 0,
             sweep_next_sleep_tick: 0,
+            sweep_next_real_sleep_tick: 0,
             sweep_next_sleep_mono_ns: 0,
             sweep_next_throttle_ns: 0,
             sweep_next_rt_ns: 0,
@@ -1712,6 +1818,7 @@ impl ParkedReconcileState {
     fn record_timed_watermark(
         &mut self,
         sleep_tick: Option<u64>,
+        real_sleep_tick: Option<u64>,
         sleep_mono_ns: Option<u64>,
         throttle_ns: Option<u64>,
         rt_ns: Option<u64>,
@@ -1722,10 +1829,16 @@ impl ParkedReconcileState {
         Self::fold_min(&mut self.earliest_rt_ns, rt_ns);
         if self.timed_cursor.is_some() {
             // A resumable `LANE_TIMED` sweep is mid-flight; fold any newly
-            // inserted timed task's deadline into the in-progress sweep minimum
-            // so completing the sweep cannot overwrite an earlier deadline
-            // inserted behind `timed_cursor`.
-            self.record_sweep_watermark(sleep_tick, sleep_mono_ns, throttle_ns, rt_ns);
+            // inserted timed task's deadline (including its real tick deadline)
+            // into the in-progress sweep minimum so completing the sweep cannot
+            // overwrite or miss an earlier deadline inserted behind `timed_cursor`.
+            self.record_sweep_watermark(
+                sleep_tick,
+                real_sleep_tick,
+                sleep_mono_ns,
+                throttle_ns,
+                rt_ns,
+            );
         }
     }
 
@@ -1733,14 +1846,23 @@ impl ParkedReconcileState {
     fn record_sweep_watermark(
         &mut self,
         sleep_tick: Option<u64>,
+        real_sleep_tick: Option<u64>,
         sleep_mono_ns: Option<u64>,
         throttle_ns: Option<u64>,
         rt_ns: Option<u64>,
     ) {
         Self::fold_min(&mut self.sweep_next_sleep_tick, sleep_tick);
+        Self::fold_min(&mut self.sweep_next_real_sleep_tick, real_sleep_tick);
         Self::fold_min(&mut self.sweep_next_sleep_mono_ns, sleep_mono_ns);
         Self::fold_min(&mut self.sweep_next_throttle_ns, throttle_ns);
         Self::fold_min(&mut self.sweep_next_rt_ns, rt_ns);
+        if rt_ns.is_some() {
+            // An RT task parked into `LANE_TIMED` while a sweep is active
+            // (possibly behind `timed_cursor` after starting unthrottled);
+            // arm `timed_sweep_rt_throttled` so sub-tick replenishment
+            // invalidates and restarts the sweep from priority 0.
+            self.timed_sweep_rt_throttled = true;
+        }
     }
 
     #[inline]
@@ -1752,17 +1874,40 @@ impl ParkedReconcileState {
     }
 
     #[inline]
+    fn fold_sweep_watermarks_into_earliest(&mut self) {
+        Self::fold_min(
+            &mut self.earliest_sleep_tick,
+            (self.sweep_next_sleep_tick != 0).then_some(self.sweep_next_sleep_tick),
+        );
+        Self::fold_min(
+            &mut self.earliest_sleep_mono_ns,
+            (self.sweep_next_sleep_mono_ns != 0).then_some(self.sweep_next_sleep_mono_ns),
+        );
+        Self::fold_min(
+            &mut self.earliest_throttle_ns,
+            (self.sweep_next_throttle_ns != 0).then_some(self.sweep_next_throttle_ns),
+        );
+        Self::fold_min(
+            &mut self.earliest_rt_ns,
+            (self.sweep_next_rt_ns != 0).then_some(self.sweep_next_rt_ns),
+        );
+    }
+
+    #[inline]
     fn clear_timed_watermarks(&mut self) {
         self.earliest_sleep_tick = 0;
         self.earliest_sleep_mono_ns = 0;
         self.earliest_throttle_ns = 0;
         self.earliest_rt_ns = 0;
         self.sweep_next_sleep_tick = 0;
+        self.sweep_next_real_sleep_tick = 0;
         self.sweep_next_sleep_mono_ns = 0;
         self.sweep_next_throttle_ns = 0;
         self.sweep_next_rt_ns = 0;
         self.timed_cursor = None;
         self.timed_sweep_contended = false;
+        self.timed_priority_contended = false;
+        self.timed_priority_restart_needed = false;
     }
 }
 
@@ -1781,11 +1926,47 @@ static PARKED_RECONCILE_STATE: [PerCpuParkedReconcile; cpu_local::max_cpus()] =
     [const { PerCpuParkedReconcile::new() }; cpu_local::max_cpus()];
 
 #[derive(Clone, Copy)]
+struct PreParkEpochs {
+    blocked: u64,
+    priority_blocked: u64,
+    timed: u64,
+    priority_timed: u64,
+}
+
+impl PreParkEpochs {
+    #[inline]
+    fn sample(cpu: usize) -> Self {
+        if cpu >= max_cpus() {
+            return Self {
+                blocked: 0,
+                priority_blocked: 0,
+                timed: 0,
+                priority_timed: 0,
+            };
+        }
+        let hint = steal_hint::hint();
+        // Sample general epochs before priority epochs (reverse of publish order)
+        // so any concurrent thaw/quota-relax/priority-overflow that fires during
+        // classification leaves at least one epoch mismatched.
+        let blocked = hint.reconcile_blocked_epoch(cpu);
+        let priority_blocked = hint.reconcile_priority_blocked_epoch(cpu);
+        let timed = hint.reconcile_timed_epoch(cpu);
+        let priority_timed = hint.reconcile_priority_timed_epoch(cpu);
+        Self {
+            blocked,
+            priority_blocked,
+            timed,
+            priority_timed,
+        }
+    }
+}
+
 enum TaskLaneClassification {
     Runnable,
     Blocked,
     Timed {
         sleep_tick: Option<u64>,
+        real_sleep_tick: Option<u64>,
         sleep_mono_ns: Option<u64>,
         throttle_ns: Option<u64>,
         rt_ns: Option<u64>,
@@ -1930,7 +2111,10 @@ enum PrepareSwitchOutcome {
     Contended,
 }
 
+#[derive(Default)]
 struct SelectionResult {
+    /// A lower class cannot run until another bounded window completes.
+    priority_retry: bool,
     candidate: Option<(Pid, ProcessControlBlock, Priority)>,
     selected_candidate: Option<SchedCandidate>,
     avg_vruntime: i64,
@@ -2030,7 +2214,8 @@ struct StealHold {
 /// Fully prepared context switch. PCB/table/cpuset locks have all been
 /// released. The outgoing PCB remains pinned by PROCESS_TABLE while `on_cpu`
 /// is true; deferred teardown now refuses to proceed until finish-task-switch
-/// clears that publication. The incoming context is copied to a per-CPU shadow.
+/// clears that publication. Assembly only accesses CPU-local shadows or
+/// the CPU's permanent bootstrap context.
 struct PreparedSwitch {
     old_pid: Pid,
     old_generation: u64,
@@ -2693,10 +2878,14 @@ impl Scheduler {
             if !probe_only {
                 process::note_sleep_wake_tick(cpu, wake_tick);
             }
+            let raw_sleep_tick = proc.sleep_until_tick.load(Ordering::Acquire);
+            let real_sleep_tick =
+                (raw_sleep_tick != 0 && now_tick < raw_sleep_tick).then_some(raw_sleep_tick);
             let sleep_ns = proc.sleep_until_ns.load(Ordering::Acquire);
             let sleep_mono_ns = (sleep_ns != 0 && mono_ns < sleep_ns).then_some(sleep_ns);
             return Some(TaskLaneClassification::Timed {
                 sleep_tick: Some(wake_tick),
+                real_sleep_tick,
                 sleep_mono_ns,
                 throttle_ns: None,
                 rt_ns: None,
@@ -2711,6 +2900,7 @@ impl Scheduler {
                 cgroup::CpuQuotaEligibility::ThrottledUntil(until) => {
                     return Some(TaskLaneClassification::Timed {
                         sleep_tick: None,
+                        real_sleep_tick: None,
                         sleep_mono_ns: None,
                         throttle_ns: Some(until),
                         rt_ns: None,
@@ -2731,17 +2921,27 @@ impl Scheduler {
             }
             return Some(TaskLaneClassification::Timed {
                 sleep_tick: None,
+                real_sleep_tick: None,
                 sleep_mono_ns: None,
                 throttle_ns: Some(proc.dl.replenish_ns),
                 rt_ns: None,
             });
         }
         if dispatch_class(proc, cpu, rt_now_ns).is_none() {
+            let rt_deadline =
+                sched_policy::rt_bandwidth_throttled_until_ns(cpu).unwrap_or_else(|| {
+                    if sched_policy::rt_bandwidth_is_throttled(cpu, rt_now_ns) {
+                        rt_now_ns.saturating_add(TICK_NS)
+                    } else {
+                        rt_now_ns.max(1)
+                    }
+                });
             return Some(TaskLaneClassification::Timed {
                 sleep_tick: None,
+                real_sleep_tick: None,
                 sleep_mono_ns: None,
                 throttle_ns: None,
-                rt_ns: Some(rt_now_ns.saturating_add(TICK_NS)),
+                rt_ns: Some(rt_deadline),
             });
         }
         Some(TaskLaneClassification::Runnable)
@@ -2759,8 +2959,7 @@ impl Scheduler {
         pid: Pid,
         priority_hint: Option<Priority>,
         classification: TaskLaneClassification,
-        pre_blocked_epoch: u64,
-        pre_timed_epoch: u64,
+        pre_epochs: PreParkEpochs,
     ) -> bool {
         if cpu >= max_cpus() || steal_hint::hint().queue_cpu(pid) != Some(cpu) {
             return false;
@@ -2796,22 +2995,33 @@ impl Scheduler {
             if target_lane == LANE_BLOCKED {
                 state.blocked_cursor = None;
                 state.blocked_sweep_contended = false;
-                state.synced_blocked_epoch = pre_blocked_epoch;
+                state.blocked_priority_contended = false;
+                state.synced_blocked_epoch = pre_epochs.blocked;
+                state.synced_priority_blocked_epoch = pre_epochs.priority_blocked;
             } else if target_lane == LANE_TIMED {
                 state.timed_cursor = None;
                 state.timed_sweep_contended = false;
-                state.synced_timed_epoch = pre_timed_epoch;
+                state.timed_priority_contended = false;
+                state.synced_timed_epoch = pre_epochs.timed;
+                state.synced_priority_timed_epoch = pre_epochs.priority_timed;
                 state.clear_timed_watermarks();
             }
         }
         if let TaskLaneClassification::Timed {
             sleep_tick,
+            real_sleep_tick,
             sleep_mono_ns,
             throttle_ns,
             rt_ns,
         } = classification
         {
-            state.record_timed_watermark(sleep_tick, sleep_mono_ns, throttle_ns, rt_ns);
+            state.record_timed_watermark(
+                sleep_tick,
+                real_sleep_tick,
+                sleep_mono_ns,
+                throttle_ns,
+                rt_ns,
+            );
         }
         Self::mark_queue_mutated(cpu);
         steal_hint::hint().set_runnable_len(cpu, queue.runnable_len());
@@ -2836,20 +3046,54 @@ impl Scheduler {
         rt_now_ns: u64,
         probe_only: bool,
     ) -> bool {
+        let mut pids = [0; steal_hint::WAKE_HINT_SLOTS];
+        Self::sync_runnable_index_with_wakes(
+            queue,
+            cpu,
+            now_tick,
+            now_ns,
+            mono_ns,
+            rt_now_ns,
+            cgroup::cpu_eligibility_epoch(),
+            probe_only,
+            &mut pids,
+        )
+        .0
+    }
+
+    /// Return the same batch to the picker that was used to unpark tasks.
+    /// Probes (including migration, stealing and load queries) leave it live.
+    #[allow(clippy::too_many_arguments)]
+    fn sync_runnable_index_with_wakes(
+        queue: &mut ReadyQueues,
+        cpu: usize,
+        now_tick: u64,
+        now_ns: u64,
+        mono_ns: u64,
+        rt_now_ns: u64,
+        cgroup_elig_epoch: Option<u64>,
+        probe_only: bool,
+        wake_pids: &mut [Pid; steal_hint::WAKE_HINT_SLOTS],
+    ) -> (bool, usize, bool) {
         if cpu >= max_cpus() {
-            return false;
+            return (false, 0, false);
         }
         let hint = steal_hint::hint();
         // SAFETY: caller holds `READY_QUEUE[cpu]`.
         let state = unsafe { &mut *PARKED_RECONCILE_STATE[cpu].0.get() };
         let mut mutated = false;
         let mut incomplete = false;
+        let mut timed_priority_pending = false;
+        let mut blocked_priority_pending = false;
 
         // 1. O(k) fast path: drain per-CPU lock-free wake ring and unpark
         //    explicitly woken PIDs unconditionally (zero PCB lock required so
         //    concurrent wakers still holding PCB lock can never lose a wake).
-        let mut wake_pids = [0usize; steal_hint::WAKE_HINT_SLOTS];
-        let (wake_count, ring_overflow) = hint.drain_wake_hints_with_overflow(cpu, &mut wake_pids);
+        let (wake_count, ring_overflow) = if probe_only {
+            (hint.peek_wake_hints(cpu, wake_pids), false)
+        } else {
+            hint.drain_wake_hints_with_overflow(cpu, wake_pids)
+        };
         if ring_overflow {
             hint.mark_overflow_reconcile(cpu);
         }
@@ -2866,18 +3110,64 @@ impl Scheduler {
         //    in progress). Skipped in O(1) when no timed tasks exist or no
         //    deadline has been reached.
         let live_timed_epoch = hint.reconcile_timed_epoch(cpu);
+        let live_prio_timed_epoch = hint.reconcile_priority_timed_epoch(cpu);
         if queue.timed_len() == 0 {
             state.clear_timed_watermarks();
             state.synced_timed_epoch = live_timed_epoch;
+            state.synced_priority_timed_epoch = live_prio_timed_epoch;
         } else {
+            let timed_deadline_due_now =
+                state.timed_deadline_due(now_tick, now_ns, mono_ns, rt_now_ns);
             let timed_needed = state.timed_cursor.is_some()
+                || state.timed_priority_restart_needed
                 || state.synced_timed_epoch != live_timed_epoch
-                || state.timed_deadline_due(now_tick, now_ns, mono_ns, rt_now_ns);
+                || state.synced_priority_timed_epoch != live_prio_timed_epoch
+                || timed_deadline_due_now;
             if timed_needed {
+                let rt_throttled_now = sched_policy::rt_bandwidth_is_throttled(cpu, rt_now_ns);
+                let rt_bw_epoch_now = sched_policy::rt_bandwidth_eligibility_epoch(cpu);
+                let prio_overflow_now = hint.priority_overflow_epoch(cpu);
+                let need_priority_timed_now = state.timed_priority_restart_needed
+                    || state.synced_priority_timed_epoch != live_prio_timed_epoch
+                    || timed_deadline_due_now
+                    || prio_overflow_now.is_none();
+                let elig_invalidated_entry = state.timed_cursor.is_some()
+                    && ((!state.timed_sweep_includes_priority && need_priority_timed_now)
+                        || (state.timed_sweep_includes_priority
+                            && ((state.timed_sweep_rt_throttled && !rt_throttled_now)
+                                || state.timed_sweep_rt_bw_epoch != rt_bw_epoch_now
+                                || (state.sweep_next_real_sleep_tick != 0
+                                    && now_tick >= state.sweep_next_real_sleep_tick)
+                                || (state.sweep_next_sleep_mono_ns != 0
+                                    && mono_ns >= state.sweep_next_sleep_mono_ns)
+                                || (state.sweep_next_throttle_ns != 0
+                                    && now_ns >= state.sweep_next_throttle_ns)
+                                || state.timed_sweep_prio_overflow_epoch.is_none()
+                                || prio_overflow_now != state.timed_sweep_prio_overflow_epoch
+                                || state.timed_sweep_cgroup_elig_epoch.is_none()
+                                || cgroup_elig_epoch != state.timed_sweep_cgroup_elig_epoch)));
+                if elig_invalidated_entry {
+                    // Restart from priority 0 on genuine RT/DL/sleep/cgroup
+                    // eligibility transitions or an evicted priority wake
+                    // (never on Fair wake-ring overflow or synthetic 1-tick polling).
+                    state.timed_cursor = None;
+                }
                 if state.timed_cursor.is_none() {
+                    let include_priority = need_priority_timed_now || elig_invalidated_entry;
                     state.timed_sweep_target_epoch = live_timed_epoch;
+                    state.timed_sweep_target_prio_epoch = live_prio_timed_epoch;
+                    state.timed_sweep_includes_priority = include_priority;
+                    if include_priority {
+                        state.timed_priority_restart_needed = false;
+                    }
                     state.timed_sweep_contended = false;
+                    state.timed_priority_contended = false;
+                    state.timed_sweep_rt_throttled = rt_throttled_now;
+                    state.timed_sweep_rt_bw_epoch = rt_bw_epoch_now;
+                    state.timed_sweep_cgroup_elig_epoch = cgroup_elig_epoch;
+                    state.timed_sweep_prio_overflow_epoch = prio_overflow_now;
                     state.sweep_next_sleep_tick = 0;
+                    state.sweep_next_real_sleep_tick = 0;
                     state.sweep_next_sleep_mono_ns = 0;
                     state.sweep_next_throttle_ns = 0;
                     state.sweep_next_rt_ns = 0;
@@ -2891,7 +3181,13 @@ impl Scheduler {
                         Excluded((LANE_TIMED, ap, apid)),
                         Excluded((LANE_BLOCKED, 0, 0)),
                     ),
-                    None => (Included((LANE_TIMED, 0, 0)), Excluded((LANE_BLOCKED, 0, 0))),
+                    None if state.timed_sweep_includes_priority => {
+                        (Included((LANE_TIMED, 0, 0)), Excluded((LANE_BLOCKED, 0, 0)))
+                    }
+                    None => (
+                        Included((LANE_TIMED, 100, 0)),
+                        Excluded((LANE_BLOCKED, 0, 0)),
+                    ),
                 };
                 for (visited, (&(_lane, prio, pid), pcb)) in queue.entries.range(bounds).enumerate()
                 {
@@ -2903,6 +3199,10 @@ impl Scheduler {
                     let Some(mut proc) = pcb.try_lock() else {
                         state.timed_sweep_contended = true;
                         incomplete = true;
+                        if prio < 100 {
+                            state.timed_priority_contended = true;
+                            timed_priority_pending = true;
+                        }
                         continue;
                     };
                     // Always record sleep/throttle/DL deadlines when scanning
@@ -2915,11 +3215,19 @@ impl Scheduler {
                         None => {
                             state.timed_sweep_contended = true;
                             incomplete = true;
+                            if prio < 100 {
+                                state.timed_priority_contended = true;
+                                timed_priority_pending = true;
+                            }
                         }
                         Some(TaskLaneClassification::Runnable) => {
                             if probe_only {
                                 state.timed_sweep_contended = true;
                                 incomplete = true;
+                                if prio < 100 {
+                                    state.timed_priority_contended = true;
+                                    timed_priority_pending = true;
+                                }
                             } else if proc.sleep_until_tick.load(Ordering::Acquire) != 0
                                 || proc.sleep_until_ns.load(Ordering::Acquire) != 0
                             {
@@ -2941,12 +3249,14 @@ impl Scheduler {
                         }
                         Some(TaskLaneClassification::Timed {
                             sleep_tick,
+                            real_sleep_tick,
                             sleep_mono_ns,
                             throttle_ns,
                             rt_ns,
                         }) => {
                             state.record_sweep_watermark(
                                 sleep_tick,
+                                real_sleep_tick,
                                 sleep_mono_ns,
                                 throttle_ns,
                                 rt_ns,
@@ -2959,24 +3269,132 @@ impl Scheduler {
                         mutated = true;
                     }
                 }
-                if reached_end {
-                    let latest_timed = hint.reconcile_timed_epoch(cpu);
-                    let clean = !state.timed_sweep_contended
-                        && latest_timed == state.timed_sweep_target_epoch;
-                    state.timed_cursor = None;
-                    state.timed_sweep_contended = false;
-                    if clean {
-                        state.synced_timed_epoch = state.timed_sweep_target_epoch;
-                        state.earliest_sleep_tick = state.sweep_next_sleep_tick;
-                        state.earliest_sleep_mono_ns = state.sweep_next_sleep_mono_ns;
-                        state.earliest_throttle_ns = state.sweep_next_throttle_ns;
-                        state.earliest_rt_ns = state.sweep_next_rt_ns;
+                let latest_timed = hint.reconcile_timed_epoch(cpu);
+                let latest_prio_timed = hint.reconcile_priority_timed_epoch(cpu);
+                let epoch_changed = latest_timed != state.timed_sweep_target_epoch;
+                let tick_after = kernel_core::get_ticks();
+                let now_ns_after = tick_after.saturating_mul(TICK_NS);
+                let mono_ns_after = kernel_core::time::monotonic_ns();
+                let rt_now_after = sched_policy::rt_clock_now_ns(mono_ns_after, now_ns_after);
+                let rt_throttled_after = sched_policy::rt_bandwidth_is_throttled(cpu, rt_now_after);
+                let rt_bw_epoch_after = sched_policy::rt_bandwidth_eligibility_epoch(cpu);
+                let prio_overflow_after = hint.priority_overflow_epoch(cpu);
+                let has_priority_timed = queue
+                    .entries
+                    .range((LANE_TIMED, 0, 0)..(LANE_TIMED, 100, 0))
+                    .next()
+                    .is_some();
+                if state.timed_sweep_includes_priority {
+                    let elig_invalidated_exit = (state.timed_sweep_rt_throttled
+                        && !rt_throttled_after)
+                        || state.timed_sweep_rt_bw_epoch != rt_bw_epoch_after
+                        || (state.sweep_next_real_sleep_tick != 0
+                            && tick_after >= state.sweep_next_real_sleep_tick)
+                        || (state.sweep_next_sleep_mono_ns != 0
+                            && mono_ns_after >= state.sweep_next_sleep_mono_ns)
+                        || (state.sweep_next_throttle_ns != 0
+                            && now_ns_after >= state.sweep_next_throttle_ns)
+                        || state.timed_sweep_prio_overflow_epoch.is_none()
+                        || prio_overflow_after != state.timed_sweep_prio_overflow_epoch
+                        || state.timed_sweep_cgroup_elig_epoch.is_none()
+                        || cgroup::cpu_eligibility_epoch() != state.timed_sweep_cgroup_elig_epoch;
+                    let prio_prefix_clean =
+                        !state.timed_priority_contended && !elig_invalidated_exit;
+                    if reached_end {
+                        let prio_contended = state.timed_priority_contended;
+                        let clean = !state.timed_sweep_contended
+                            && !epoch_changed
+                            && !elig_invalidated_exit;
+                        state.timed_cursor = None;
+                        state.timed_sweep_contended = false;
+                        state.timed_priority_contended = false;
+                        if prio_prefix_clean {
+                            // Always merge scanned priority deadline minima into
+                            // persistent watermarks before acknowledging the
+                            // priority epoch so shortened deadlines cannot be
+                            // discarded if `!clean` triggers a Fair-only retry.
+                            state.fold_sweep_watermarks_into_earliest();
+                            state.synced_priority_timed_epoch = latest_prio_timed;
+                        }
+                        if clean {
+                            state.synced_timed_epoch = state.timed_sweep_target_epoch;
+                            state.earliest_sleep_tick = state.sweep_next_sleep_tick;
+                            state.earliest_sleep_mono_ns = state.sweep_next_sleep_mono_ns;
+                            state.earliest_throttle_ns = state.sweep_next_throttle_ns;
+                            state.earliest_rt_ns = state.sweep_next_rt_ns;
+                        } else {
+                            incomplete = true;
+                            if prio_contended || (elig_invalidated_exit && has_priority_timed) {
+                                state.timed_priority_restart_needed = true;
+                                timed_priority_pending = true;
+                            }
+                        }
                     } else {
                         incomplete = true;
+                        if elig_invalidated_exit {
+                            state.timed_cursor = None;
+                            state.timed_sweep_contended = false;
+                            state.timed_priority_contended = false;
+                            if has_priority_timed {
+                                state.timed_priority_restart_needed = true;
+                                timed_priority_pending = true;
+                            }
+                        } else if state.timed_priority_contended {
+                            // A priority entry (< 100) hit contention earlier in
+                            // this sweep; restart cleanly from the beginning on
+                            // the next pass before dispatching any lower-priority task.
+                            state.timed_cursor = None;
+                            state.timed_sweep_contended = false;
+                            state.timed_priority_contended = false;
+                            state.timed_priority_restart_needed = true;
+                            timed_priority_pending = true;
+                        } else {
+                            state.timed_cursor = last_key;
+                            if last_key.is_some_and(|(p, _)| p < 100) {
+                                timed_priority_pending = true;
+                            } else if prio_prefix_clean {
+                                state.fold_sweep_watermarks_into_earliest();
+                                state.synced_priority_timed_epoch = latest_prio_timed;
+                            }
+                        }
                     }
                 } else {
-                    state.timed_cursor = last_key;
-                    incomplete = true;
+                    // Fair-only overflow sweep starting at priority 100: never
+                    // overwrite `< 100` earliest watermarks and never trigger
+                    // priority-pending retries unless a real priority timed
+                    // event arrived mid-sweep.
+                    let prio_timed_arrived = latest_prio_timed != state.synced_priority_timed_epoch
+                        || state.timed_deadline_due(
+                            tick_after,
+                            now_ns_after,
+                            mono_ns_after,
+                            rt_now_after,
+                        )
+                        || prio_overflow_after.is_none();
+                    if prio_timed_arrived {
+                        state.timed_cursor = None;
+                        state.timed_sweep_contended = false;
+                        state.timed_priority_contended = false;
+                        incomplete = true;
+                        if has_priority_timed {
+                            state.timed_priority_restart_needed = true;
+                            timed_priority_pending = true;
+                        }
+                    } else if reached_end {
+                        let clean = !state.timed_sweep_contended && !epoch_changed;
+                        state.timed_cursor = None;
+                        state.timed_sweep_contended = false;
+                        state.timed_priority_contended = false;
+                        if clean {
+                            state.synced_timed_epoch = state.timed_sweep_target_epoch;
+                            state.fold_sweep_watermarks_into_earliest();
+                        } else {
+                            incomplete = true;
+                        }
+                    } else {
+                        incomplete = true;
+                        state.timed_cursor = last_key;
+                    }
                 }
             }
         }
@@ -2986,15 +3404,37 @@ impl Scheduler {
         //    reconcile. Zero cost in steady state even with thousands of
         //    blocked threads.
         let live_blocked_epoch = hint.reconcile_blocked_epoch(cpu);
+        let live_prio_blocked_epoch = hint.reconcile_priority_blocked_epoch(cpu);
         if queue.blocked_len() == 0 {
             state.blocked_cursor = None;
             state.blocked_sweep_contended = false;
+            state.blocked_priority_contended = false;
             state.synced_blocked_epoch = live_blocked_epoch;
-        } else if state.blocked_cursor.is_some() || state.synced_blocked_epoch != live_blocked_epoch
+            state.synced_priority_blocked_epoch = live_prio_blocked_epoch;
+        } else if state.blocked_cursor.is_some()
+            || state.synced_blocked_epoch != live_blocked_epoch
+            || state.synced_priority_blocked_epoch != live_prio_blocked_epoch
         {
+            let blocked_prio_overflow_now = hint.priority_overflow_epoch(cpu);
+            let need_priority_blocked_now = state.synced_priority_blocked_epoch
+                != live_prio_blocked_epoch
+                || blocked_prio_overflow_now.is_none();
+            if state.blocked_cursor.is_some()
+                && ((!state.blocked_sweep_includes_priority && need_priority_blocked_now)
+                    || (state.blocked_sweep_includes_priority
+                        && (state.blocked_sweep_prio_overflow_epoch.is_none()
+                            || blocked_prio_overflow_now
+                                != state.blocked_sweep_prio_overflow_epoch)))
+            {
+                state.blocked_cursor = None;
+            }
             if state.blocked_cursor.is_none() {
                 state.blocked_sweep_target_epoch = live_blocked_epoch;
+                state.blocked_sweep_target_prio_epoch = live_prio_blocked_epoch;
+                state.blocked_sweep_includes_priority = need_priority_blocked_now;
                 state.blocked_sweep_contended = false;
+                state.blocked_priority_contended = false;
+                state.blocked_sweep_prio_overflow_epoch = blocked_prio_overflow_now;
             }
             let mut moves = [(0u8, 0u8, 0usize); SELECT_VISIT_BUDGET];
             let mut move_len = 0usize;
@@ -3005,8 +3445,12 @@ impl Scheduler {
                     Excluded((LANE_BLOCKED, ap, apid)),
                     Included((LANE_BLOCKED, Priority::MAX, Pid::MAX)),
                 ),
-                None => (
+                None if state.blocked_sweep_includes_priority => (
                     Included((LANE_BLOCKED, 0, 0)),
+                    Included((LANE_BLOCKED, Priority::MAX, Pid::MAX)),
+                ),
+                None => (
+                    Included((LANE_BLOCKED, 100, 0)),
                     Included((LANE_BLOCKED, Priority::MAX, Pid::MAX)),
                 ),
             };
@@ -3019,6 +3463,10 @@ impl Scheduler {
                 let Some(proc) = pcb.try_lock() else {
                     state.blocked_sweep_contended = true;
                     incomplete = true;
+                    if prio < 100 {
+                        state.blocked_priority_contended = true;
+                        blocked_priority_pending = true;
+                    }
                     continue;
                 };
                 match Self::classify_task_lane_locked(
@@ -3027,6 +3475,10 @@ impl Scheduler {
                     None => {
                         state.blocked_sweep_contended = true;
                         incomplete = true;
+                        if prio < 100 {
+                            state.blocked_priority_contended = true;
+                            blocked_priority_pending = true;
+                        }
                     }
                     Some(TaskLaneClassification::Runnable) => {
                         if move_len < moves.len() {
@@ -3036,11 +3488,18 @@ impl Scheduler {
                     }
                     Some(TaskLaneClassification::Timed {
                         sleep_tick,
+                        real_sleep_tick,
                         sleep_mono_ns,
                         throttle_ns,
                         rt_ns,
                     }) => {
-                        state.record_timed_watermark(sleep_tick, sleep_mono_ns, throttle_ns, rt_ns);
+                        state.record_timed_watermark(
+                            sleep_tick,
+                            real_sleep_tick,
+                            sleep_mono_ns,
+                            throttle_ns,
+                            rt_ns,
+                        );
                         if move_len < moves.len() {
                             moves[move_len] = (LANE_TIMED, prio, pid);
                             move_len += 1;
@@ -3054,20 +3513,99 @@ impl Scheduler {
                     mutated = true;
                 }
             }
-            if reached_end {
-                let latest_blocked = hint.reconcile_blocked_epoch(cpu);
-                let clean = !state.blocked_sweep_contended
-                    && latest_blocked == state.blocked_sweep_target_epoch;
-                state.blocked_cursor = None;
-                state.blocked_sweep_contended = false;
-                if clean {
-                    state.synced_blocked_epoch = state.blocked_sweep_target_epoch;
+            let latest_blocked = hint.reconcile_blocked_epoch(cpu);
+            let latest_prio_blocked = hint.reconcile_priority_blocked_epoch(cpu);
+            let blocked_prio_overflow_after = hint.priority_overflow_epoch(cpu);
+            let has_priority_blocked = queue
+                .entries
+                .range((LANE_BLOCKED, 0, 0)..(LANE_BLOCKED, 100, 0))
+                .next()
+                .is_some();
+            if state.blocked_sweep_includes_priority {
+                let blocked_prio_invalidated = state.blocked_sweep_prio_overflow_epoch.is_none()
+                    || blocked_prio_overflow_after != state.blocked_sweep_prio_overflow_epoch;
+                let prio_prefix_clean = !state.blocked_priority_contended
+                    && !blocked_prio_invalidated
+                    && latest_prio_blocked == state.blocked_sweep_target_prio_epoch;
+                if reached_end {
+                    let prio_contended = state.blocked_priority_contended;
+                    let prio_epoch_changed =
+                        latest_prio_blocked != state.blocked_sweep_target_prio_epoch;
+                    let clean = !state.blocked_sweep_contended
+                        && latest_blocked == state.blocked_sweep_target_epoch
+                        && !prio_epoch_changed
+                        && !blocked_prio_invalidated;
+                    state.blocked_cursor = None;
+                    state.blocked_sweep_contended = false;
+                    state.blocked_priority_contended = false;
+                    if prio_prefix_clean {
+                        state.synced_priority_blocked_epoch = state.blocked_sweep_target_prio_epoch;
+                    }
+                    if clean {
+                        state.synced_blocked_epoch = state.blocked_sweep_target_epoch;
+                    } else {
+                        incomplete = true;
+                        if prio_contended
+                            || ((blocked_prio_invalidated || prio_epoch_changed)
+                                && has_priority_blocked)
+                        {
+                            blocked_priority_pending = true;
+                        }
+                    }
                 } else {
                     incomplete = true;
+                    if blocked_prio_invalidated {
+                        state.blocked_cursor = None;
+                        state.blocked_sweep_contended = false;
+                        state.blocked_priority_contended = false;
+                        if has_priority_blocked {
+                            blocked_priority_pending = true;
+                        }
+                    } else if state.blocked_priority_contended {
+                        state.blocked_cursor = None;
+                        state.blocked_sweep_contended = false;
+                        state.blocked_priority_contended = false;
+                        blocked_priority_pending = true;
+                    } else {
+                        state.blocked_cursor = last_key;
+                        if last_key.is_some_and(|(p, _)| p < 100) {
+                            blocked_priority_pending = true;
+                        } else if prio_prefix_clean {
+                            state.synced_priority_blocked_epoch =
+                                state.blocked_sweep_target_prio_epoch;
+                        }
+                    }
                 }
             } else {
-                state.blocked_cursor = last_key;
-                incomplete = true;
+                // Fair-only overflow sweep starting at priority 100: never
+                // stall priority dispatch unless a real priority blocked
+                // reconcile event arrived mid-sweep.
+                let prio_blocked_arrived = latest_prio_blocked
+                    != state.synced_priority_blocked_epoch
+                    || blocked_prio_overflow_after.is_none();
+                if prio_blocked_arrived {
+                    state.blocked_cursor = None;
+                    state.blocked_sweep_contended = false;
+                    state.blocked_priority_contended = false;
+                    incomplete = true;
+                    if has_priority_blocked {
+                        blocked_priority_pending = true;
+                    }
+                } else if reached_end {
+                    let clean = !state.blocked_sweep_contended
+                        && latest_blocked == state.blocked_sweep_target_epoch;
+                    state.blocked_cursor = None;
+                    state.blocked_sweep_contended = false;
+                    state.blocked_priority_contended = false;
+                    if clean {
+                        state.synced_blocked_epoch = state.blocked_sweep_target_epoch;
+                    } else {
+                        incomplete = true;
+                    }
+                } else {
+                    incomplete = true;
+                    state.blocked_cursor = last_key;
+                }
             }
         }
 
@@ -3079,10 +3617,16 @@ impl Scheduler {
             hint.clear_pending_reconcile_if_synced(
                 cpu,
                 state.synced_blocked_epoch,
+                state.synced_priority_blocked_epoch,
                 state.synced_timed_epoch,
+                state.synced_priority_timed_epoch,
             );
         }
-        incomplete
+        (
+            incomplete,
+            wake_count,
+            timed_priority_pending || blocked_priority_pending,
+        )
     }
 
     /// Advance one persistent, bounded window over a queue.
@@ -3184,27 +3728,60 @@ impl Scheduler {
         let mono_ns = kernel_core::time::monotonic_ns();
         let rt_now_ns_entry = sched_policy::rt_clock_now_ns(mono_ns, now_ns);
         let mut transient_reject = false;
+        // Sample cgroup CPU eligibility epoch strictly BEFORE reconciling
+        // parked lanes so a thaw or quota relaxation landing between
+        // `sync_runnable_index_with_wakes()` and selection still triggers
+        // retry and unparks newly eligible higher-priority tasks.
+        let cgroup_elig_epoch_before = cgroup::cpu_eligibility_epoch();
+        let prio_overflow_epoch_before =
+            queue_cpu.and_then(|cpu| steal_hint::hint().priority_overflow_epoch(cpu));
 
         // Reconcile lock-free wake publications and timed/throttled expiries
         // into `LANE_RUNNABLE` before scanning so newly woken tasks are found
         // in O(1) while blocked/sleeping/throttled residents stay off the hot
         // runnable scan path (#460 / sched-3).
-        let incomplete_reconcile = if let Some(cpu) = queue_cpu {
-            Self::sync_runnable_index_locked(
-                queue,
-                cpu,
-                now_tick,
-                now_ns,
-                mono_ns,
-                rt_now_ns_entry,
-                probe_only,
-            )
-        } else {
-            false
-        };
+        let mut wake_hints = [0; steal_hint::WAKE_HINT_SLOTS];
+        let (incomplete_reconcile, hint_count, timed_priority_pending) =
+            if let Some(cpu) = queue_cpu {
+                Self::sync_runnable_index_with_wakes(
+                    queue,
+                    cpu,
+                    now_tick,
+                    now_ns,
+                    mono_ns,
+                    rt_now_ns_entry,
+                    cgroup_elig_epoch_before,
+                    probe_only,
+                    &mut wake_hints,
+                )
+            } else {
+                (false, 0, false)
+            };
         if incomplete_reconcile {
             transient_reject = true;
             cursor.scan_epochs_valid = false;
+        }
+        let local_pick_entry = !probe_only || queue_cpu.is_none_or(|cpu| cpu == target_cpu);
+        if local_pick_entry && timed_priority_pending {
+            // Preserve `cursor.priority_resume`: if reconciliation unparked a
+            // `< 100` task into `LANE_RUNNABLE`, `queue.priority_mutation_seq`
+            // already incremented and `PriorityResume` validation will restart
+            // automatically; otherwise an unrelated parked-sweep retry keeps
+            // validated runnable forward progress intact.
+            cursor.deferred_idle = None;
+            cursor.cycle_start = None;
+            cursor.scan_epochs_valid = false;
+            if let Some(cpu) = queue_cpu.filter(|_| !probe_only) {
+                for &wake in &wake_hints[..hint_count] {
+                    steal_hint::hint().repush_wake_hint(cpu, wake);
+                }
+            }
+            return SelectionResult {
+                priority_retry: true,
+                visited: SELECT_VISIT_BUDGET,
+                transient_reject: true,
+                ..Default::default()
+            };
         }
         let queue_epoch = match queue_cpu {
             Some(cpu) if cpu < max_cpus() && incomplete_reconcile => {
@@ -3254,10 +3831,9 @@ impl Scheduler {
             }
         }
 
-        // Single unified bounded cursor scan across all buckets (0..100 RT,
-        // 100..139 Fair/Idle, and any PI-boosted RT tasks residing in Fair buckets).
-        // Guarantees O(visit_budget) progress, zero duplicate visits, exact `visited`
-        // counts for steal hints, and no livelock even with >= 16 blocked RT tasks.
+        // The bounded cursor keeps making progress across every bucket,
+        // including stale keys and PI fallback. Extra class and wake probes
+        // must not inflate the cursor's coverage or certify a partial scan.
         let mut observed: [Option<(SchedCandidate, ProcessControlBlock, bool)>;
             SELECT_VISIT_BUDGET] = [const { None }; SELECT_VISIT_BUDGET];
         let mut observed_len = 0usize;
@@ -3269,7 +3845,7 @@ impl Scheduler {
         let note_throttle_cpu = if probe_only { None } else { queue_cpu };
 
         // Drain any per-CPU deferred cgroup execution debt BEFORE the
-        // `SCHED_DEADLINE` early-return scan so a higher-priority DL sibling
+        // priority scan so a higher-priority DL sibling
         // sharing a constrained ancestor never bypasses uncommitted quota
         // consumption from a blocked or sleeping peer, and run a bounded
         // independent overflow recovery pass whenever the 8-slot tracker has
@@ -3355,141 +3931,167 @@ impl Scheduler {
             }
         }
 
-        // P2-2: Bounded global EDF across exclusive bucket 0 (`SCHED_DEADLINE`).
-        // Fast-path skips this loop entirely (`dl_total_bw_units() == 0`) when
-        // no `SCHED_DEADLINE` tasks exist in the system. Scanning up to
-        // `dl_budget` entries per scheduling pass with a persistent `dl_after`
-        // cursor guarantees strict EDF when bucket 0 fits within the budget
-        // while keeping IRQ-off scan time strictly O(1) even if many sleeping
-        // or low-bandwidth DL tasks accumulate in bucket 0.
-        if sched_policy::dl_total_bw_units() != 0 {
-            if cursor.observed_epoch != queue_epoch {
-                cursor.observed_epoch = queue_epoch;
-                cursor.cycle_start = None;
-                cursor.dl_after = None;
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Pass {
+            Priority,
+            Window,
+            Wake,
+        }
+        let mut scan_had_blind_skip = false;
+        let mut priority_blind_skip = false;
+        let priority_min_replenish_ns = core::cell::Cell::new(u64::MAX);
+        let priority_min_sleep_tick = core::cell::Cell::new(u64::MAX);
+        let priority_min_sleep_mono_ns = core::cell::Cell::new(u64::MAX);
+        let mut eval_candidate = |pid: Pid,
+                                  pcb: &ProcessControlBlock,
+                                  pass: Pass|
+         -> Result<SchedClass, SelectReject> {
+            if Some(pid) == skip_pid {
+                return Err(SelectReject::Skipped);
             }
-            let dl_budget = visit_budget.max(SELECT_VISIT_BUDGET);
-            let mut dl_best: Option<(SchedCandidate, ProcessControlBlock)> = None;
-            let mut dl_visited = 0usize;
-            let mut dl_last_pid: Option<Pid> = None;
-            let mut dl_truncated = false;
-            let dl_start_after = cursor.dl_after;
+            if pass == Pass::Wake
+                && observed
+                    .iter()
+                    .take(observed_len)
+                    .any(|slot| slot.as_ref().is_some_and(|(c, _, _)| c.pid == pid))
+            {
+                return Err(SelectReject::Skipped);
+            }
+            if process::is_pending_irq_kill(pid) {
+                return Err(SelectReject::PendingIrqKill);
+            }
+            let Some(mut proc) = pcb.try_lock() else {
+                return Err(SelectReject::PcbContended);
+            };
+            // Retry deferred cgroup debt even for blocked/sleeping tasks so
+            // their cgroup's cpuacct & quota settle without waiting for wakeup.
+            let mut debt_throttled_until: Option<u64> = None;
+            if !probe_only && sched_policy::has_pending_cgroup_debt(&proc) {
+                match sched_policy::retry_cgroup_exec_debt_locked(&mut proc, now_ns) {
+                    cgroup::CpuQuotaStatus::Throttled(until) => {
+                        if let Some(cpu) = note_throttle_cpu {
+                            cgroup::note_throttle_expiry_on_cpu(cpu, until);
+                        }
+                        debt_throttled_until = Some(until);
+                    }
+                    cgroup::CpuQuotaStatus::ContentionDeferred(_) => {
+                        if let Some(cpu) = note_throttle_cpu {
+                            cgroup::note_throttle_expiry_on_cpu(
+                                cpu,
+                                now_ns.saturating_add(TICK_NS),
+                            );
+                        }
+                        if !proc.is_cgroup_throttle_exempt() {
+                            return Err(SelectReject::CpusetUnavailable);
+                        }
+                    }
+                    cgroup::CpuQuotaStatus::UsageContentionDeferred => {
+                        if let Some(cpu) = note_throttle_cpu {
+                            sched_policy::record_deferred_cgroup_debt(cpu, proc.pid);
+                        }
+                    }
+                    cgroup::CpuQuotaStatus::Allowed | cgroup::CpuQuotaStatus::Unlimited => {}
+                }
+            }
+            if proc.state != ProcessState::Ready
+                || proc.is_sched_stopped()
+                || proc.on_cpu.load(Ordering::Acquire)
+            {
+                return Err(SelectReject::NotRunnable);
+            }
+            if let Some(wake_tick) = proc.active_sleep_deadline(now_tick) {
+                if !probe_only {
+                    if let Some(cpu) = queue_cpu {
+                        process::note_sleep_wake_tick(cpu, wake_tick);
+                    }
+                }
+                if pass == Pass::Priority {
+                    let raw_sleep_tick = proc.sleep_until_tick.load(Ordering::Acquire);
+                    let raw_sleep_ns = proc.sleep_until_ns.load(Ordering::Acquire);
+                    let mut recorded = false;
+                    if raw_sleep_tick != 0 && now_tick < raw_sleep_tick {
+                        priority_min_sleep_tick
+                            .set(priority_min_sleep_tick.get().min(raw_sleep_tick));
+                        recorded = true;
+                    }
+                    if raw_sleep_ns != 0 && mono_ns < raw_sleep_ns {
+                        priority_min_sleep_mono_ns
+                            .set(priority_min_sleep_mono_ns.get().min(raw_sleep_ns));
+                        recorded = true;
+                    }
+                    if !recorded {
+                        priority_min_sleep_tick.set(now_tick);
+                    }
+                }
+                return Err(SelectReject::Sleeping);
+            }
+            if !probe_only
+                && (proc.sleep_until_tick.load(Ordering::Acquire) != 0
+                    || proc.sleep_until_ns.load(Ordering::Acquire) != 0)
+            {
+                proc.clear_sleep_deadlines_locked(now_tick);
+                if proc.sched_policy == sched_policy::SCHED_DEADLINE {
+                    proc.dl.needs_cbs_wakeup = true;
+                }
+            }
 
-            let mut visit_dl = |pid: Pid, pcb: &ProcessControlBlock| -> bool {
-                if dl_visited >= dl_budget {
-                    return false;
-                }
-                dl_visited += 1;
-                dl_last_pid = Some(pid);
-                if Some(pid) == skip_pid || process::is_pending_irq_kill(pid) {
-                    return true;
-                }
-                let Some(mut proc) = pcb.try_lock() else {
-                    transient_reject = true;
-                    cursor.scan_epochs_valid = false;
-                    return true;
-                };
-                // Retry deferred cgroup debt even for blocked/sleeping tasks so
-                // their cgroup's cpuacct & quota settle without waiting for wakeup.
-                let mut debt_throttled = false;
-                if !probe_only && sched_policy::has_pending_cgroup_debt(&proc) {
-                    match sched_policy::retry_cgroup_exec_debt_locked(&mut proc, now_ns) {
-                        cgroup::CpuQuotaStatus::Throttled(until) => {
-                            if let Some(cpu) = note_throttle_cpu {
-                                cgroup::note_throttle_expiry_on_cpu(cpu, until);
-                            }
-                            debt_throttled = true;
-                        }
-                        cgroup::CpuQuotaStatus::ContentionDeferred(_) => {
-                            transient_reject = true;
-                            cursor.scan_epochs_valid = false;
-                            if let Some(cpu) = note_throttle_cpu {
-                                cgroup::note_throttle_expiry_on_cpu(
-                                    cpu,
-                                    now_ns.saturating_add(TICK_NS),
-                                );
-                            }
-                            if !proc.is_cgroup_throttle_exempt() {
-                                return true;
-                            }
-                        }
-                        cgroup::CpuQuotaStatus::UsageContentionDeferred => {
-                            if let Some(cpu) = note_throttle_cpu {
-                                sched_policy::record_deferred_cgroup_debt(cpu, proc.pid);
-                            }
-                        }
-                        cgroup::CpuQuotaStatus::Allowed | cgroup::CpuQuotaStatus::Unlimited => {}
-                    }
-                }
-                if proc.state != ProcessState::Ready
-                    || proc.is_sched_stopped()
-                    || proc.on_cpu.load(Ordering::Acquire)
-                {
-                    return true;
-                }
-                if let Some(wake_tick) = proc.active_sleep_deadline(now_tick) {
-                    if !probe_only {
-                        if let Some(cpu) = queue_cpu {
-                            process::note_sleep_wake_tick(cpu, wake_tick);
-                        }
-                    }
-                    return true;
-                }
-                if !probe_only
-                    && (proc.sleep_until_tick.load(Ordering::Acquire) != 0
-                        || proc.sleep_until_ns.load(Ordering::Acquire) != 0)
-                {
-                    proc.clear_sleep_deadlines_locked(now_tick);
-                    if proc.sched_policy == sched_policy::SCHED_DEADLINE {
-                        proc.dl.needs_cbs_wakeup = true;
-                    }
-                }
-                let Some(effective_mask) = Self::try_effective_allowed_cpus(&proc) else {
-                    transient_reject = true;
-                    cursor.scan_epochs_valid = false;
-                    return true;
-                };
-                if !Self::cpu_allowed(target_cpu, effective_mask) {
-                    return true;
-                }
-                if debt_throttled && !proc.is_cgroup_throttle_exempt() {
-                    return true;
-                }
+            proc.age_wait_ticks_to(now_tick);
+            let effective_mask = match try_effective_allowed_cpus_state_inner(&proc) {
+                EffectiveMaskLookup::Allowed(mask) => mask,
+                EffectiveMaskLookup::Empty => return Err(SelectReject::NotAllowed),
+                EffectiveMaskLookup::Contended => return Err(SelectReject::CpusetUnavailable),
+            };
+            if !Self::cpu_allowed(target_cpu, effective_mask) {
+                return Err(SelectReject::NotAllowed);
+            }
+            if let Some(until) = debt_throttled_until {
                 if !proc.is_cgroup_throttle_exempt() {
-                    match cgroup::check_cpu_quota_eligibility_for_cpu(
-                        proc.cgroup_id,
-                        now_ns,
-                        note_throttle_cpu,
-                    ) {
-                        cgroup::CpuQuotaEligibility::ThrottledUntil(_) => return true,
-                        cgroup::CpuQuotaEligibility::Contended => {
-                            transient_reject = true;
-                            cursor.scan_epochs_valid = false;
-                            if !probe_only {
-                                if let Some(cpu) = note_throttle_cpu {
-                                    cgroup::note_throttle_expiry_on_cpu(
-                                        cpu,
-                                        now_ns.saturating_add(TICK_NS),
-                                    );
-                                }
-                                return true;
-                            }
-                        }
-                        cgroup::CpuQuotaEligibility::Eligible => {}
+                    if pass == Pass::Priority {
+                        priority_min_replenish_ns.set(priority_min_replenish_ns.get().min(until));
                     }
+                    return Err(SelectReject::Throttled);
                 }
-                if proc.sched_policy != sched_policy::SCHED_DEADLINE {
-                    return true;
+            }
+            if !proc.is_cgroup_throttle_exempt() {
+                match cgroup::check_cpu_quota_eligibility_for_cpu(
+                    proc.cgroup_id,
+                    now_ns,
+                    note_throttle_cpu,
+                ) {
+                    cgroup::CpuQuotaEligibility::ThrottledUntil(until_ns) => {
+                        if pass == Pass::Priority {
+                            priority_min_replenish_ns
+                                .set(priority_min_replenish_ns.get().min(until_ns));
+                        }
+                        return Err(SelectReject::Throttled);
+                    }
+                    cgroup::CpuQuotaEligibility::Contended if !probe_only => {
+                        if let Some(cpu) = note_throttle_cpu {
+                            cgroup::note_throttle_expiry_on_cpu(
+                                cpu,
+                                now_ns.saturating_add(TICK_NS),
+                            );
+                        }
+                        return Err(SelectReject::CpusetUnavailable);
+                    }
+                    cgroup::CpuQuotaEligibility::Eligible
+                    | cgroup::CpuQuotaEligibility::Contended => {}
                 }
+            }
+            let mut effective_dl_deadline = proc.dl.abs_deadline_ns;
+            if proc.sched_policy == sched_policy::SCHED_DEADLINE {
                 if proc.dl.is_throttled_at(now_ns) {
+                    if pass == Pass::Priority {
+                        priority_min_replenish_ns
+                            .set(priority_min_replenish_ns.get().min(proc.dl.replenish_ns));
+                    }
                     if !probe_only {
                         if let Some(cpu) = queue_cpu {
                             process::note_dl_replenish_ns(cpu, proc.dl.replenish_ns);
                         }
                     }
-                    return true;
+                    return Err(SelectReject::Throttled);
                 }
-                let mut effective_dl_deadline = proc.dl.abs_deadline_ns;
                 if !probe_only {
                     let (dl_rt, dl_dl, dl_per) =
                         (proc.sched_runtime, proc.sched_deadline, proc.sched_period);
@@ -3510,311 +4112,257 @@ impl Scheduler {
                 } else if proc.dl.abs_deadline_ns == 0 {
                     effective_dl_deadline = now_ns.saturating_add(proc.sched_deadline);
                 }
-                let mut cand = build_sched_candidate(&proc, SchedClass::Deadline);
-                cand.dl_abs_deadline_ns = effective_dl_deadline;
-                let better = match dl_best.as_ref() {
+            }
+            proc.refresh_eevdf_weight();
+            let rt_now_ns =
+                sched_policy::rt_clock_now_ns(kernel_core::time::monotonic_ns(), now_ns);
+            let class =
+                dispatch_class(&proc, target_cpu, rt_now_ns).ok_or(SelectReject::Throttled)?;
+            if pass == Pass::Priority
+                && !matches!(class, SchedClass::Deadline | SchedClass::RealTime)
+            {
+                return Err(SelectReject::Skipped);
+            }
+            if !probe_only && class == SchedClass::RealTime && proc.eevdf.rt_enqueue_seq == 0 {
+                if let Some(cpu) = queue_cpu.filter(|&c| c < max_cpus()) {
+                    let rq = unsafe { &mut *EEVDF_RQ_STATE[cpu].0.get() };
+                    proc.eevdf.rt_enqueue_seq = rq.alloc_rt_seq();
+                }
+            }
+            let mut needs_place = proc.eevdf.needs_vruntime_place;
+            if observed_len >= SELECT_VISIT_BUDGET
+                && needs_place
+                && !matches!(class, SchedClass::Deadline | SchedClass::RealTime)
+                && !probe_only
+            {
+                let cmp_avg = if class == SchedClass::Idle {
+                    fallback_idle_avg
+                } else {
+                    fallback_avg
+                };
+                let _ = sched_policy::place_eevdf_and_apply_unplaced(
+                    &mut proc, cmp_avg, false, TICK_NS,
+                );
+                needs_place = false;
+            }
+            let mut cand = build_sched_candidate(&proc, class);
+            cand.dl_abs_deadline_ns = effective_dl_deadline;
+            drop(proc);
+
+            if pass != Pass::Priority && observed_len < SELECT_VISIT_BUDGET {
+                if !needs_place {
+                    match cand.class {
+                        SchedClass::Fair => {
+                            placed_fair[placed_len] = (cand.vruntime, cand.weight);
+                            placed_len += 1;
+                        }
+                        SchedClass::Idle => {
+                            placed_idle[placed_idle_len] = (cand.vruntime, cand.weight);
+                            placed_idle_len += 1;
+                        }
+                        SchedClass::Deadline | SchedClass::RealTime => {}
+                    }
+                }
+                observed[observed_len] = Some((cand, Arc::clone(pcb), needs_place));
+                observed_len += 1;
+            } else {
+                let cmp_avg = if cand.class == SchedClass::Idle {
+                    fallback_idle_avg
+                } else {
+                    fallback_avg
+                };
+                if needs_place && !matches!(cand.class, SchedClass::Deadline | SchedClass::RealTime)
+                {
+                    cand.vruntime = cmp_avg;
+                    cand.vdeadline = sched_policy::calc_vdeadline(
+                        cmp_avg,
+                        sched_policy::DEFAULT_SLICE_NS,
+                        cand.weight,
+                    );
+                }
+                let better = match overflow_best.as_ref() {
                     None => true,
                     Some((cur, _)) => {
-                        sched_policy::compare_candidates(&cand, cur, fallback_avg)
+                        sched_policy::compare_candidates(&cand, cur, cmp_avg)
                             == core::cmp::Ordering::Less
                     }
                 };
                 if better {
-                    dl_best = Some((cand, Arc::clone(pcb)));
-                }
-                true
-            };
-
-            if let Some(after_pid) = dl_start_after {
-                for (&(_lane, _prio, pid), pcb) in queue.entries.range((
-                    Bound::Excluded((LANE_RUNNABLE, 0, after_pid)),
-                    Bound::Excluded((LANE_RUNNABLE, 1, 0)),
-                )) {
-                    if !visit_dl(pid, pcb) {
-                        dl_truncated = true;
-                        break;
-                    }
-                }
-                if !dl_truncated {
-                    for (&(_lane, _prio, pid), pcb) in queue.entries.range((
-                        Bound::Included((LANE_RUNNABLE, 0, 0)),
-                        Bound::Included((LANE_RUNNABLE, 0, after_pid)),
-                    )) {
-                        if !visit_dl(pid, pcb) {
-                            dl_truncated = true;
-                            break;
-                        }
-                    }
-                }
-            } else {
-                for (&(_lane, _prio, pid), pcb) in queue
-                    .entries
-                    .range((LANE_RUNNABLE, 0, 0)..(LANE_RUNNABLE, 1, 0))
-                {
-                    if !visit_dl(pid, pcb) {
-                        dl_truncated = true;
-                        break;
-                    }
+                    overflow_best = Some((cand, Arc::clone(pcb)));
                 }
             }
-
-            if dl_truncated {
-                cursor.dl_after = dl_last_pid;
-            } else {
-                cursor.dl_after = None;
-            }
-
-            if let Some((cand, pcb)) = dl_best {
-                cursor.cycle_start = None;
-                cursor.scan_epochs_valid = false;
-                return SelectionResult {
-                    candidate: Some((cand.pid, pcb, cand.effective_priority)),
-                    selected_candidate: Some(cand),
-                    avg_vruntime: fallback_avg,
-                    idle_avg_vruntime: fallback_idle_avg,
-                    peer_fair_avg: fallback_avg,
-                    peer_fair_weight: 0,
-                    peer_idle_avg: fallback_idle_avg,
-                    peer_idle_weight: 0,
-                    visited: dl_visited,
-                    complete_cycle: false,
-                    transient_reject: transient_reject || dl_truncated,
-                };
-            }
-        }
-
-        let mut scan_had_blind_skip = false;
-        let mut eval_candidate =
-            |pid: Pid, pcb: &ProcessControlBlock, dedup: bool| -> Result<(), SelectReject> {
-                if Some(pid) == skip_pid {
-                    return Err(SelectReject::Skipped);
-                }
-                if dedup
-                    && observed
-                        .iter()
-                        .take(observed_len)
-                        .any(|slot| slot.as_ref().is_some_and(|(c, _, _)| c.pid == pid))
-                {
-                    return Err(SelectReject::Skipped);
-                }
-                if process::is_pending_irq_kill(pid) {
-                    return Err(SelectReject::PendingIrqKill);
-                }
-                let Some(mut proc) = pcb.try_lock() else {
-                    return Err(SelectReject::PcbContended);
-                };
-                // Retry deferred cgroup debt even for blocked/sleeping tasks so
-                // their cgroup's cpuacct & quota settle without waiting for wakeup.
-                let mut debt_throttled = false;
-                if !probe_only && sched_policy::has_pending_cgroup_debt(&proc) {
-                    match sched_policy::retry_cgroup_exec_debt_locked(&mut proc, now_ns) {
-                        cgroup::CpuQuotaStatus::Throttled(until) => {
-                            if let Some(cpu) = note_throttle_cpu {
-                                cgroup::note_throttle_expiry_on_cpu(cpu, until);
-                            }
-                            debt_throttled = true;
-                        }
-                        cgroup::CpuQuotaStatus::ContentionDeferred(_) => {
-                            if let Some(cpu) = note_throttle_cpu {
-                                cgroup::note_throttle_expiry_on_cpu(
-                                    cpu,
-                                    now_ns.saturating_add(TICK_NS),
-                                );
-                            }
-                            if !proc.is_cgroup_throttle_exempt() {
-                                return Err(SelectReject::CpusetUnavailable);
-                            }
-                        }
-                        cgroup::CpuQuotaStatus::UsageContentionDeferred => {
-                            if let Some(cpu) = note_throttle_cpu {
-                                sched_policy::record_deferred_cgroup_debt(cpu, proc.pid);
-                            }
-                        }
-                        cgroup::CpuQuotaStatus::Allowed | cgroup::CpuQuotaStatus::Unlimited => {}
-                    }
-                }
-                if proc.state != ProcessState::Ready
-                    || proc.is_sched_stopped()
-                    || proc.on_cpu.load(Ordering::Acquire)
-                {
-                    return Err(SelectReject::NotRunnable);
-                }
-                if let Some(wake_tick) = proc.active_sleep_deadline(now_tick) {
-                    if !probe_only {
-                        if let Some(cpu) = queue_cpu {
-                            process::note_sleep_wake_tick(cpu, wake_tick);
-                        }
-                    }
-                    return Err(SelectReject::Sleeping);
-                }
-                if !probe_only
-                    && (proc.sleep_until_tick.load(Ordering::Acquire) != 0
-                        || proc.sleep_until_ns.load(Ordering::Acquire) != 0)
-                {
-                    proc.clear_sleep_deadlines_locked(now_tick);
-                    if proc.sched_policy == sched_policy::SCHED_DEADLINE {
-                        proc.dl.needs_cbs_wakeup = true;
-                    }
-                }
-
-                proc.age_wait_ticks_to(now_tick);
-                let Some(effective_mask) = Self::try_effective_allowed_cpus(&proc) else {
-                    return Err(SelectReject::CpusetUnavailable);
-                };
-                if !Self::cpu_allowed(target_cpu, effective_mask) {
-                    return Err(SelectReject::NotAllowed);
-                }
-                if debt_throttled && !proc.is_cgroup_throttle_exempt() {
-                    return Err(SelectReject::Throttled);
-                }
-                if !proc.is_cgroup_throttle_exempt() {
-                    match cgroup::check_cpu_quota_eligibility_for_cpu(
-                        proc.cgroup_id,
-                        now_ns,
-                        note_throttle_cpu,
-                    ) {
-                        cgroup::CpuQuotaEligibility::ThrottledUntil(_) => {
-                            return Err(SelectReject::Throttled);
-                        }
-                        cgroup::CpuQuotaEligibility::Contended if !probe_only => {
-                            if let Some(cpu) = note_throttle_cpu {
-                                cgroup::note_throttle_expiry_on_cpu(
-                                    cpu,
-                                    now_ns.saturating_add(TICK_NS),
-                                );
-                            }
-                            return Err(SelectReject::CpusetUnavailable);
-                        }
-                        cgroup::CpuQuotaEligibility::Eligible
-                        | cgroup::CpuQuotaEligibility::Contended => {}
-                    }
-                }
-                let mut effective_dl_deadline = proc.dl.abs_deadline_ns;
-                if proc.sched_policy == sched_policy::SCHED_DEADLINE {
-                    if proc.dl.is_throttled_at(now_ns) {
-                        if !probe_only {
-                            if let Some(cpu) = queue_cpu {
-                                process::note_dl_replenish_ns(cpu, proc.dl.replenish_ns);
-                            }
-                        }
-                        return Err(SelectReject::Throttled);
-                    }
-                    if !probe_only {
-                        let (dl_rt, dl_dl, dl_per) =
-                            (proc.sched_runtime, proc.sched_deadline, proc.sched_period);
-                        if proc.dl.throttled {
-                            proc.dl.replenish(now_ns, dl_rt, dl_dl);
-                        } else if proc.dl.needs_cbs_wakeup {
-                            proc.dl.check_cbs_wakeup(now_ns, dl_rt, dl_dl, dl_per);
-                        } else if proc.dl.abs_deadline_ns == 0 {
-                            proc.dl.init_cbs(now_ns, dl_rt, dl_dl);
-                        }
-                        effective_dl_deadline = proc.dl.abs_deadline_ns;
-                    } else if proc.dl.throttled {
-                        if proc.dl.remaining_runtime_ns > 0 && proc.dl.abs_deadline_ns > now_ns {
-                            effective_dl_deadline = proc.dl.abs_deadline_ns;
-                        } else {
-                            effective_dl_deadline = now_ns.saturating_add(proc.sched_deadline);
-                        }
-                    } else if proc.dl.abs_deadline_ns == 0 {
-                        effective_dl_deadline = now_ns.saturating_add(proc.sched_deadline);
-                    }
-                }
-                proc.refresh_eevdf_weight();
-                let rt_now_ns =
-                    sched_policy::rt_clock_now_ns(kernel_core::time::monotonic_ns(), now_ns);
-                let class =
-                    dispatch_class(&proc, target_cpu, rt_now_ns).ok_or(SelectReject::Throttled)?;
-                if !probe_only && class == SchedClass::RealTime && proc.eevdf.rt_enqueue_seq == 0 {
-                    if let Some(cpu) = queue_cpu.filter(|&c| c < max_cpus()) {
-                        let rq = unsafe { &mut *EEVDF_RQ_STATE[cpu].0.get() };
-                        proc.eevdf.rt_enqueue_seq = rq.alloc_rt_seq();
-                    }
-                }
-                let mut needs_place = proc.eevdf.needs_vruntime_place;
-                if observed_len >= SELECT_VISIT_BUDGET
-                    && needs_place
-                    && !matches!(class, SchedClass::Deadline | SchedClass::RealTime)
-                    && !probe_only
-                {
-                    let cmp_avg = if class == SchedClass::Idle {
-                        fallback_idle_avg
-                    } else {
-                        fallback_avg
-                    };
-                    let _ = sched_policy::place_eevdf_and_apply_unplaced(
-                        &mut proc, cmp_avg, false, TICK_NS,
-                    );
-                    needs_place = false;
-                }
-                let mut cand = build_sched_candidate(&proc, class);
-                cand.dl_abs_deadline_ns = effective_dl_deadline;
-                drop(proc);
-
-                if observed_len < SELECT_VISIT_BUDGET {
-                    if !needs_place {
-                        match cand.class {
-                            SchedClass::Fair => {
-                                placed_fair[placed_len] = (cand.vruntime, cand.weight);
-                                placed_len += 1;
-                            }
-                            SchedClass::Idle => {
-                                placed_idle[placed_idle_len] = (cand.vruntime, cand.weight);
-                                placed_idle_len += 1;
-                            }
-                            SchedClass::Deadline | SchedClass::RealTime => {}
-                        }
-                    }
-                    observed[observed_len] = Some((cand, Arc::clone(pcb), needs_place));
-                    observed_len += 1;
-                } else {
-                    let cmp_avg = if cand.class == SchedClass::Idle {
-                        fallback_idle_avg
-                    } else {
-                        fallback_avg
-                    };
-                    if needs_place
-                        && !matches!(cand.class, SchedClass::Deadline | SchedClass::RealTime)
-                    {
-                        cand.vruntime = cmp_avg;
-                        cand.vdeadline = sched_policy::calc_vdeadline(
-                            cmp_avg,
-                            sched_policy::DEFAULT_SLICE_NS,
-                            cand.weight,
-                        );
-                    }
-                    let better = match overflow_best.as_ref() {
-                        None => true,
-                        Some((cur, _)) => {
-                            sched_policy::compare_candidates(&cand, cur, cmp_avg)
-                                == core::cmp::Ordering::Less
-                        }
-                    };
-                    if better {
-                        overflow_best = Some((cand, Arc::clone(pcb)));
-                    }
-                }
-                Ok(())
-            };
+            Ok(class)
+        };
 
         // Sample `wake_seq` BEFORE scanning so a previously inspected blocked
         // task waking mid-scan invalidates `PublishedFairLoadSnapshot` (B9-M02).
         let wake_seq_before = queue_cpu
             .map(|cpu| steal_hint::hint().wake_seq(cpu))
             .unwrap_or(0);
+
+        // A cursor starting in the middle of a long Fair lane cannot
+        // establish class precedence. Walk the sorted runnable prefix first:
+        // all EDF peers (bucket 0), then FIFO/RR (1..=99) through the first
+        // eligible priority. Equal-priority tasks are ordered by enqueue
+        // sequence, not by their PID keys. Use the very same eligibility
+        // checks as the window (including CBS, quota, PI and RT throttling).
+        let partial_window = queue.runnable_len() > visit_budget || cursor.cycle_start.is_some();
+        // A thief only samples a remote queue. Preserve its hard limit on
+        // PCB visits per hold. Local dispatch enforces class ordering.
+        let local_pick = !probe_only || queue_cpu.is_none_or(|cpu| cpu == target_cpu);
+        let mut winning_bucket = None;
+        let resume = cursor.priority_resume.take();
+        if partial_window && local_pick {
+            let rt_now_ns_before =
+                sched_policy::rt_clock_now_ns(kernel_core::time::monotonic_ns(), now_ns);
+            let rt_throttled_now =
+                sched_policy::rt_bandwidth_is_throttled(target_cpu, rt_now_ns_before);
+            let rt_bw_epoch_now = sched_policy::rt_bandwidth_eligibility_epoch(target_cpu);
+            let mut start = (LANE_RUNNABLE, 0, 0);
+            let mut checked = 0;
+            if let Some(scan) = resume.filter(|scan| {
+                scan.priority_mutation_seq == queue.priority_mutation_seq
+                    && scan.skip == skip_pid
+                    && (!scan.rt_throttled || rt_throttled_now)
+                    && scan.rt_bw_epoch == rt_bw_epoch_now
+                    && cgroup_elig_epoch_before == Some(scan.cgroup_elig_epoch)
+                    && queue_cpu.is_none_or(|_| {
+                        prio_overflow_epoch_before == Some(scan.prio_overflow_epoch)
+                    })
+                    && now_ns < scan.min_replenish_ns
+                    && now_tick < scan.min_sleep_tick
+                    && mono_ns < scan.min_sleep_mono_ns
+            }) {
+                let valid = scan.best.is_none_or(|(prio, pid)| {
+                    checked += 1;
+                    queue
+                        .bucket(prio)
+                        .get(&pid)
+                        .is_some_and(|pcb| eval_candidate(pid, pcb, Pass::Priority).is_ok())
+                });
+                if valid {
+                    winning_bucket = scan.best.map(|key| key.0);
+                    priority_min_replenish_ns
+                        .set(priority_min_replenish_ns.get().min(scan.min_replenish_ns));
+                    priority_min_sleep_tick
+                        .set(priority_min_sleep_tick.get().min(scan.min_sleep_tick));
+                    priority_min_sleep_mono_ns
+                        .set(priority_min_sleep_mono_ns.get().min(scan.min_sleep_mono_ns));
+                    start = (LANE_RUNNABLE, scan.next.0, scan.next.1);
+                }
+            }
+            for (&(_, prio, pid), pcb) in queue.entries.range(start..(LANE_RUNNABLE, 100, 0)) {
+                if winning_bucket.is_some_and(|winner| prio != winner) {
+                    break;
+                }
+                if checked == SELECT_VISIT_BUDGET {
+                    let elig_after = cgroup::cpu_eligibility_epoch();
+                    let elig_coherent =
+                        cgroup_elig_epoch_before.is_some_and(|before| elig_after == Some(before));
+                    let prio_overflow_after =
+                        queue_cpu.and_then(|cpu| steal_hint::hint().priority_overflow_epoch(cpu));
+                    let prio_overflow_coherent = queue_cpu.is_none_or(|_| {
+                        prio_overflow_epoch_before
+                            .is_some_and(|before| prio_overflow_after == Some(before))
+                    });
+                    if elig_coherent && prio_overflow_coherent && !scan_had_blind_skip {
+                        if let Some(cgroup_elig_epoch) = elig_after {
+                            cursor.priority_resume = Some(PriorityResume {
+                                next: (prio, pid),
+                                best: winning_bucket
+                                    .zip(overflow_best.as_ref().map(|(cand, _)| cand.pid)),
+                                priority_mutation_seq: queue.priority_mutation_seq,
+                                skip: skip_pid,
+                                rt_throttled: rt_throttled_now,
+                                rt_bw_epoch: rt_bw_epoch_now,
+                                cgroup_elig_epoch,
+                                prio_overflow_epoch: prio_overflow_after.unwrap_or(0),
+                                min_replenish_ns: priority_min_replenish_ns.get(),
+                                min_sleep_tick: priority_min_sleep_tick.get(),
+                                min_sleep_mono_ns: priority_min_sleep_mono_ns.get(),
+                            });
+                        }
+                    } else if !elig_coherent || !prio_overflow_coherent {
+                        cursor.deferred_idle = None;
+                        cursor.cycle_start = None;
+                        if let Some(cpu) = queue_cpu.filter(|&cpu| !probe_only && cpu < max_cpus())
+                        {
+                            // SAFETY: caller holds `READY_QUEUE[cpu]`.
+                            let rstate = unsafe { &mut *PARKED_RECONCILE_STATE[cpu].0.get() };
+                            if !elig_coherent || !prio_overflow_coherent {
+                                rstate.timed_cursor = None;
+                                rstate.timed_sweep_contended = false;
+                                rstate.timed_priority_contended = false;
+                                steal_hint::hint().mark_timed_reconcile(cpu);
+                            }
+                            if !prio_overflow_coherent {
+                                rstate.blocked_cursor = None;
+                                rstate.blocked_sweep_contended = false;
+                                rstate.blocked_priority_contended = false;
+                                steal_hint::hint().mark_blocked_reconcile(cpu);
+                            }
+                        }
+                    }
+                    cursor.scan_epochs_valid = false;
+                    if let Some(cpu) = queue_cpu.filter(|_| !probe_only) {
+                        for &wake in &wake_hints[..hint_count] {
+                            steal_hint::hint().repush_wake_hint(cpu, wake);
+                        }
+                    }
+                    return SelectionResult {
+                        priority_retry: true,
+                        visited: checked,
+                        transient_reject: true,
+                        ..Default::default()
+                    };
+                }
+                checked += 1;
+                match eval_candidate(pid, pcb, Pass::Priority) {
+                    Ok(_) => winning_bucket = Some(prio),
+                    Err(reason) => {
+                        transient_reject |= reason.ends_without_publication();
+                        if matches!(
+                            reason,
+                            SelectReject::PcbContended | SelectReject::CpusetUnavailable
+                        ) {
+                            scan_had_blind_skip = true;
+                            priority_blind_skip = true;
+                        }
+                    }
+                }
+            }
+        }
+
         // Track non-runnable entries observed in `LANE_RUNNABLE` for tracked
         // PIDs on live CPUs so they are lazily parked into `LANE_BLOCKED` or
         // `LANE_TIMED` under their PCB lock immediately after the window scan.
         let mut to_park = [(0u8, 0usize); SELECT_VISIT_BUDGET];
         let mut to_park_len = 0usize;
+        let mut idle_key = cursor
+            .deferred_idle
+            .take()
+            .filter(|_| !starting_fresh_cycle);
+        let mut saw_idle = false;
+        let mut saw_non_idle = winning_bucket.is_some();
         let (visited, complete_cycle) =
             Self::scan_queue_window(queue, cursor, queue_epoch, visit_budget, |key, pcb| {
-                if let Err(reason) = eval_candidate(key.1, pcb, false) {
+                let result = eval_candidate(key.1, pcb, Pass::Window);
+                if let Ok(class) = result {
+                    if class == SchedClass::Idle {
+                        saw_idle = true;
+                        idle_key = Some(key);
+                    } else {
+                        saw_non_idle = true;
+                    }
+                } else if let Err(reason) = result {
                     if matches!(
                         reason,
                         SelectReject::PcbContended | SelectReject::CpusetUnavailable
                     ) {
                         scan_had_blind_skip = true;
+                        if key.0 < 100 {
+                            priority_blind_skip = true;
+                        }
                     }
                     if matches!(
                         reason,
@@ -3839,7 +4387,6 @@ impl Scheduler {
         // holding BOTH `queue` (L3) and its PCB lock (L5), then move it out of
         // `LANE_RUNNABLE` before releasing its PCB lock so no concurrent wake
         // can ever be lost.
-        let mut parked_any = false;
         if !probe_only {
             if let Some(cpu) = queue_cpu {
                 if to_park_len > 0 {
@@ -3858,8 +4405,7 @@ impl Scheduler {
                         // Sample reconcile epochs BEFORE classifying so a
                         // concurrent SMP thaw / quota relax cannot be hidden by
                         // `was_empty_parked` epoch initialization.
-                        let pre_blocked_epoch = hint.reconcile_blocked_epoch(cpu);
-                        let pre_timed_epoch = hint.reconcile_timed_epoch(cpu);
+                        let pre_epochs = PreParkEpochs::sample(cpu);
                         let Some(classification) = Self::classify_task_lane_locked(
                             &proc,
                             cpu,
@@ -3872,23 +4418,19 @@ impl Scheduler {
                         ) else {
                             continue;
                         };
-                        if Self::park_locked_task_in_queue(
+                        let _ = Self::park_locked_task_in_queue(
                             queue,
                             cpu,
                             pid,
                             Some(prio),
                             classification,
-                            pre_blocked_epoch,
-                            pre_timed_epoch,
-                        ) {
-                            parked_any = true;
-                        }
+                            pre_epochs,
+                        );
                         drop(proc);
                     }
                 }
             }
         }
-        let runnable_after_park = queue.runnable_len();
 
         // O(1) fast-wakeup discovery: when this CPU's active runnable lane
         // holds more tasks than one bounded cursor window, probe recently woken
@@ -3896,32 +4438,10 @@ impl Scheduler {
         // interactive tasks are dispatched immediately.
         let mut live_wake_hints = [0usize; kernel_core::steal_hint::WAKE_HINT_SLOTS];
         let mut live_wake_hint_len = 0usize;
-        if !probe_only && runnable_after_park > visit_budget {
+        // Use the original coverage: parking rejected entries may have
+        // shrunk the lane without ever visiting a hinted task.
+        if !probe_only && partial_window {
             if let Some(cpu) = queue_cpu {
-                let mut wake_hints = [0usize; kernel_core::steal_hint::WAKE_HINT_SLOTS];
-                let (hint_count, ring_overflow) = kernel_core::steal_hint::hint()
-                    .drain_wake_hints_with_overflow(cpu, &mut wake_hints);
-                if ring_overflow {
-                    kernel_core::steal_hint::hint().mark_overflow_reconcile(cpu);
-                    cursor.scan_epochs_valid = false;
-                    transient_reject = true;
-                }
-                // Always unpark every drained PID BEFORE filtering `skip_pid`
-                // so a destructive drain can never swallow a wake for a task
-                // parked in `LANE_BLOCKED` / `LANE_TIMED`.
-                let mut unparked_any = false;
-                if hint_count > 0 && queue.parked_len() > 0 {
-                    for &pid in wake_hints.iter().take(hint_count) {
-                        if pid != 0 && queue.unpark_pid(pid) > 0 {
-                            unparked_any = true;
-                        }
-                    }
-                }
-                if unparked_any {
-                    cursor.scan_epochs_valid = false;
-                    Self::mark_queue_mutated(cpu);
-                    kernel_core::steal_hint::hint().set_runnable_len(cpu, queue.runnable_len());
-                }
                 for &pid in wake_hints.iter().take(hint_count) {
                     if pid == 0 || Some(pid) == skip_pid {
                         continue;
@@ -3933,16 +4453,23 @@ impl Scheduler {
                     }
                     match process::try_get_process(pid) {
                         Some(Some(pcb)) => {
-                            let res = eval_candidate(pid, &pcb, true);
+                            let res = eval_candidate(pid, &pcb, Pass::Wake);
+                            if let Ok(class) = res {
+                                saw_idle |= class == SchedClass::Idle;
+                                saw_non_idle |= class != SchedClass::Idle;
+                            }
                             if matches!(
                                 res,
                                 Err(SelectReject::PcbContended | SelectReject::CpusetUnavailable)
                             ) {
                                 transient_reject = true;
+                                if kernel_core::steal_hint::hint().is_priority_pid(pid) {
+                                    priority_blind_skip = true;
+                                }
                             }
                             if matches!(
                                 res,
-                                Ok(())
+                                Ok(_)
                                     | Err(SelectReject::Skipped)
                                     | Err(SelectReject::PcbContended)
                                     | Err(SelectReject::CpusetUnavailable)
@@ -3957,6 +4484,9 @@ impl Scheduler {
                             // preserve the drained wake hint and mark the scan
                             // inconclusive so it is retried on the next pass.
                             transient_reject = true;
+                            if kernel_core::steal_hint::hint().is_priority_pid(pid) {
+                                priority_blind_skip = true;
+                            }
                             if live_wake_hint_len < live_wake_hints.len() {
                                 live_wake_hints[live_wake_hint_len] = pid;
                                 live_wake_hint_len += 1;
@@ -3967,7 +4497,23 @@ impl Scheduler {
                 }
             }
         }
-        let _ = parked_any;
+
+        // Fair and Idle can share bucket 139. Defer an idle-only window
+        // until the cursor rules out Fair, rechecking a prior idle peer
+        // if the final window has no candidate.
+        let priority_retry =
+            local_pick && !saw_non_idle && !complete_cycle && (saw_idle || idle_key.is_some());
+        if priority_retry {
+            cursor.deferred_idle = idle_key;
+        } else if complete_cycle && !saw_idle && !saw_non_idle {
+            if let Some((prio, pid)) = idle_key {
+                if let Some(pcb) = queue.bucket(prio).get(&pid) {
+                    if let Err(reason) = eval_candidate(pid, pcb, Pass::Wake) {
+                        transient_reject |= reason.ends_without_publication();
+                    }
+                }
+            }
+        }
 
         if scan_had_blind_skip {
             cursor.scan_epochs_valid = false;
@@ -4245,7 +4791,51 @@ impl Scheduler {
             }
         }
 
-        let (candidate, selected_candidate) = match best {
+        let cgroup_elig_stable = cgroup_elig_epoch_before
+            .is_some_and(|before| cgroup::cpu_eligibility_epoch() == Some(before));
+        let prio_overflow_stable = queue_cpu.is_none_or(|cpu| {
+            prio_overflow_epoch_before.is_some_and(|before| {
+                steal_hint::hint().priority_overflow_epoch(cpu) == Some(before)
+            })
+        });
+        if local_pick && (!cgroup_elig_stable || !prio_overflow_stable || priority_blind_skip) {
+            // A cgroup thaw, CPU quota relaxation, priority wake-ring overflow,
+            // or unresolved priority (`< 100`) PCB/cpuset contention overlapped
+            // candidate selection. Discard the potentially skewed winner,
+            // reset parked sweeps as needed, preserve drained wake hints, and
+            // require a mandatory retry before accepting a lower-priority task.
+            cursor.priority_resume = None;
+            cursor.deferred_idle = None;
+            cursor.cycle_start = None;
+            cursor.scan_epochs_valid = false;
+            if let Some(cpu) = queue_cpu.filter(|_| !probe_only) {
+                if (!cgroup_elig_stable || !prio_overflow_stable) && cpu < max_cpus() {
+                    // SAFETY: caller holds `READY_QUEUE[cpu]`.
+                    let rstate = unsafe { &mut *PARKED_RECONCILE_STATE[cpu].0.get() };
+                    rstate.timed_cursor = None;
+                    rstate.timed_sweep_contended = false;
+                    rstate.timed_priority_contended = false;
+                    steal_hint::hint().mark_timed_reconcile(cpu);
+                    if !prio_overflow_stable {
+                        rstate.blocked_cursor = None;
+                        rstate.blocked_sweep_contended = false;
+                        rstate.blocked_priority_contended = false;
+                        steal_hint::hint().mark_blocked_reconcile(cpu);
+                    }
+                }
+                for &wake in &wake_hints[..hint_count] {
+                    steal_hint::hint().repush_wake_hint(cpu, wake);
+                }
+            }
+            return SelectionResult {
+                priority_retry: true,
+                visited,
+                transient_reject: true,
+                ..Default::default()
+            };
+        }
+
+        let (candidate, selected_candidate) = match best.filter(|_| !priority_retry) {
             Some((cand, pcb)) => (Some((cand.pid, pcb, cand.effective_priority)), Some(cand)),
             None => (None, None),
         };
@@ -4265,6 +4855,7 @@ impl Scheduler {
         }
 
         SelectionResult {
+            priority_retry,
             candidate,
             selected_candidate,
             avg_vruntime: post_place_avg,
@@ -4337,10 +4928,10 @@ impl Scheduler {
             true,
             None,
         );
-        if result.candidate.is_some() {
+        if result.candidate.is_some() || result.priority_retry {
             *cursor = before;
         }
-        result.candidate.is_some()
+        result.candidate.is_some() || result.priority_retry
     }
 
     /// Select from queue `queue_cpu` for execution on `target_cpu`.
@@ -4480,20 +5071,27 @@ impl Scheduler {
     /// Record under queue `cpu_id`'s lock that `pid` entered `cpu_id`'s queue
     /// in `lane`, publishing `queue.runnable_len()` (`nr_running`).
     #[inline]
-    fn note_enqueued_in_lane(queue: &ReadyQueues, cpu_id: usize, pid: Pid, lane: u8) {
-        steal_hint::hint().note_enqueued_with_runnable(
+    fn note_enqueued_in_lane(
+        queue: &ReadyQueues,
+        cpu_id: usize,
+        pid: Pid,
+        lane: u8,
+        priority: Priority,
+    ) {
+        steal_hint::hint().note_enqueued_with_priority(
             pid,
             cpu_id,
             queue.runnable_len(),
             lane == LANE_RUNNABLE,
+            priority < 100,
         );
     }
 
     /// Record under queue `cpu_id`'s lock that `pid` is now one of its
     /// runnable residents.
     #[inline]
-    fn note_enqueued(queue: &ReadyQueues, cpu_id: usize, pid: Pid) {
-        Self::note_enqueued_in_lane(queue, cpu_id, pid, LANE_RUNNABLE);
+    fn note_enqueued(queue: &ReadyQueues, cpu_id: usize, pid: Pid, priority: Priority) {
+        Self::note_enqueued_in_lane(queue, cpu_id, pid, LANE_RUNNABLE, priority);
     }
 
     /// Record under queue `cpu_id`'s lock that `pid` has left it, publishing
@@ -5482,17 +6080,7 @@ impl Scheduler {
                 let tracked = queue_cpu < max_cpus() && steal_hint::hint().tracks_pid(pid);
                 let lock_owner = if tracked { Some(entry.clone()) } else { None };
                 let proc_guard = lock_owner.as_ref().and_then(|arc| arc.try_lock());
-                let hint = steal_hint::hint();
-                let pre_blocked_epoch = if queue_cpu < max_cpus() {
-                    hint.reconcile_blocked_epoch(queue_cpu)
-                } else {
-                    0
-                };
-                let pre_timed_epoch = if queue_cpu < max_cpus() {
-                    hint.reconcile_timed_epoch(queue_cpu)
-                } else {
-                    0
-                };
+                let pre_epochs = PreParkEpochs::sample(queue_cpu);
                 let (initial_lane, timed_watermarks) = if let Some(ref proc) = proc_guard {
                     let now_tick = kernel_core::get_ticks();
                     let now_ns = now_tick.saturating_mul(TICK_NS);
@@ -5504,12 +6092,19 @@ impl Scheduler {
                         Some(TaskLaneClassification::Blocked) => (LANE_BLOCKED, None),
                         Some(TaskLaneClassification::Timed {
                             sleep_tick,
+                            real_sleep_tick,
                             sleep_mono_ns,
                             throttle_ns,
                             rt_ns,
                         }) => (
                             LANE_TIMED,
-                            Some((sleep_tick, sleep_mono_ns, throttle_ns, rt_ns)),
+                            Some((
+                                sleep_tick,
+                                real_sleep_tick,
+                                sleep_mono_ns,
+                                throttle_ns,
+                                rt_ns,
+                            )),
                         ),
                         Some(TaskLaneClassification::Runnable) | None => (LANE_RUNNABLE, None),
                     }
@@ -5537,21 +6132,32 @@ impl Scheduler {
                         if initial_lane == LANE_BLOCKED {
                             state.blocked_cursor = None;
                             state.blocked_sweep_contended = false;
-                            state.synced_blocked_epoch = pre_blocked_epoch;
+                            state.blocked_priority_contended = false;
+                            state.synced_blocked_epoch = pre_epochs.blocked;
+                            state.synced_priority_blocked_epoch = pre_epochs.priority_blocked;
                         } else if initial_lane == LANE_TIMED {
                             state.timed_cursor = None;
                             state.timed_sweep_contended = false;
-                            state.synced_timed_epoch = pre_timed_epoch;
+                            state.timed_priority_contended = false;
+                            state.synced_timed_epoch = pre_epochs.timed;
+                            state.synced_priority_timed_epoch = pre_epochs.priority_timed;
                             state.clear_timed_watermarks();
                         }
                     }
-                    if let Some((sleep_tick, sleep_mono_ns, throttle_ns, rt_ns)) = timed_watermarks
+                    if let Some((sleep_tick, real_sleep_tick, sleep_mono_ns, throttle_ns, rt_ns)) =
+                        timed_watermarks
                     {
-                        state.record_timed_watermark(sleep_tick, sleep_mono_ns, throttle_ns, rt_ns);
+                        state.record_timed_watermark(
+                            sleep_tick,
+                            real_sleep_tick,
+                            sleep_mono_ns,
+                            throttle_ns,
+                            rt_ns,
+                        );
                     }
                 }
                 Self::mark_queue_mutated(queue_cpu);
-                Self::note_enqueued_in_lane(&queue, queue_cpu, pid, initial_lane);
+                Self::note_enqueued_in_lane(&queue, queue_cpu, pid, initial_lane, priority);
                 drop(proc_guard);
                 drop(lock_owner);
                 // Publish transferred deferred cgroup debt and throttle expiry
@@ -6114,7 +6720,7 @@ impl Scheduler {
                 "failed migration must restore retained source slot"
             );
             Self::mark_queue_mutated(source_cpu);
-            Self::note_enqueued(&source, source_cpu, pid);
+            Self::note_enqueued(&source, source_cpu, pid, source_priority);
             // Publish restored debt and throttle expiry BEFORE releasing the
             // source queue lock so `source_cpu` sees it atomically on its next
             // scheduling pass (R8-1 / R8-01).
@@ -6896,9 +7502,16 @@ impl Scheduler {
                 } else {
                     (None, false)
                 };
-            let cgroup_replenished = cgroup::poll_throttle_replenishment(now_ns);
-            if cgroup_replenished {
-                steal_hint::hint().mark_timed_reconcile(cpu_id);
+            let cgroup_poll = cgroup::poll_throttle_replenishment_status(now_ns);
+            if cgroup_poll != sched_policy::DeadlinePollOutcome::None {
+                if cgroup_poll == sched_policy::DeadlinePollOutcome::Fired {
+                    steal_hint::hint().mark_timed_reconcile(cpu_id);
+                } else {
+                    // Overflow-only tick poll: wake scheduling/thieves without
+                    // bumping reconcile epochs when no tracked deadline fired
+                    // (`ParkedReconcileState` watermarks handle parked expiries).
+                    steal_hint::hint().publish_cpu(cpu_id);
+                }
                 if cpu_id < max_cpus() {
                     LOCAL_NO_PEER_SEEN_SEQ[cpu_id].0.store(0, Ordering::Release);
                 }
@@ -6959,10 +7572,22 @@ impl Scheduler {
                 fallback_now_ns: now_ns,
                 was_due: rt_was_due,
             };
-            if process::poll_sleep_wake_tick(cpu_id, now_tick)
-                || process::poll_dl_replenish_ns(cpu_id, now_ns)
+            let sleep_poll = process::poll_sleep_wake_tick_status(cpu_id, now_tick);
+            let dl_poll = process::poll_dl_replenish_ns_status(cpu_id, now_ns);
+            if sleep_poll != sched_policy::DeadlinePollOutcome::None
+                || dl_poll != sched_policy::DeadlinePollOutcome::None
             {
-                steal_hint::hint().mark_timed_reconcile(cpu_id);
+                if sleep_poll == sched_policy::DeadlinePollOutcome::Fired
+                    || dl_poll == sched_policy::DeadlinePollOutcome::Fired
+                {
+                    steal_hint::hint().mark_timed_reconcile(cpu_id);
+                } else {
+                    // Overflow-only tick poll: avoid bumping timed reconcile
+                    // epochs on every tick while a multi-pass priority sweep
+                    // is in flight; `ParkedReconcileState` watermarks trigger
+                    // reconciliation on genuine deadline expiry.
+                    steal_hint::hint().publish_cpu(cpu_id);
+                }
                 if cpu_id < max_cpus() {
                     LOCAL_NO_PEER_SEEN_SEQ[cpu_id].0.store(0, Ordering::Release);
                 }
@@ -7433,7 +8058,16 @@ impl Scheduler {
         origin: kernel_core::ReschedOrigin,
         debt_dl_exhausted: bool,
     ) -> PrepareSwitchOutcome {
-        Self::prepare_switch_inner(origin, debt_dl_exhausted, || {})
+        let mut dl_yield_applied = false;
+        Self::prepare_switch_inner(origin, debt_dl_exhausted, &mut dl_yield_applied, || {})
+    }
+
+    fn prepare_switch_with_dl_yield_state(
+        origin: kernel_core::ReschedOrigin,
+        debt_dl_exhausted: bool,
+        dl_yield_applied: &mut bool,
+    ) -> PrepareSwitchOutcome {
+        Self::prepare_switch_inner(origin, debt_dl_exhausted, dl_yield_applied, || {})
     }
 
     #[cfg(test)]
@@ -7442,12 +8076,19 @@ impl Scheduler {
         debt_dl_exhausted: bool,
         on_before_recheck_clock: impl FnOnce(),
     ) -> PrepareSwitchOutcome {
-        Self::prepare_switch_inner(origin, debt_dl_exhausted, on_before_recheck_clock)
+        let mut dl_yield_applied = false;
+        Self::prepare_switch_inner(
+            origin,
+            debt_dl_exhausted,
+            &mut dl_yield_applied,
+            on_before_recheck_clock,
+        )
     }
 
     fn prepare_switch_inner(
         origin: kernel_core::ReschedOrigin,
         debt_dl_exhausted: bool,
+        dl_yield_applied: &mut bool,
         on_before_recheck_clock: impl FnOnce(),
     ) -> PrepareSwitchOutcome {
         let current_slot = Self::current_process_slot();
@@ -7531,6 +8172,12 @@ impl Scheduler {
                 }
                 dl_exhausted |= outcome.dl_throttled;
             }
+            if dl_exhausted {
+                // Once CBS accounting has exhausted the current period on any
+                // attempt, never surrender a subsequently replenished period
+                // on a priority/contention retry of the same voluntary yield.
+                *dl_yield_applied = true;
+            }
 
             if old_terminal {
                 sched_policy::disarm_task_exec_on_switch_out(&mut old, local_cpu);
@@ -7547,6 +8194,7 @@ impl Scheduler {
                         old.dl.replenish(settle_now_ns, dl_rt, dl_dl);
                     }
                     if voluntary_yield
+                        && !*dl_yield_applied
                         && !dl_exhausted
                         && !old.dl.throttled
                         && old.dl.remaining_runtime_ns > 0
@@ -7554,6 +8202,7 @@ impl Scheduler {
                         let (dl_rt, dl_dl, dl_per) =
                             (old.sched_runtime, old.sched_deadline, old.sched_period);
                         old.dl.yield_period(settle_now_ns, dl_rt, dl_dl, dl_per);
+                        *dl_yield_applied = true;
                     }
                     if old.dl.is_throttled_at(settle_now_ns) {
                         old_dl_throttled_phase1 = true;
@@ -7585,9 +8234,11 @@ impl Scheduler {
                             ),
                             cgroup::CpuQuotaEligibility::Eligible
                         ));
+                let old_stopped = old.is_sched_stopped();
+                old_must_desched |= old_stopped && old.on_cpu.load(Ordering::Acquire);
                 let old_runnable_state =
                     matches!(old.state, ProcessState::Running | ProcessState::Ready)
-                        && !old.is_sched_stopped()
+                        && !old_stopped
                         && !old.is_sleeping_at(settle_tick);
                 if old_runnable_state
                     && (old_dl_throttled_phase1
@@ -7647,6 +8298,12 @@ impl Scheduler {
             old_pid.is_some(),
         );
         let force_idle_for_drain = old_needs_drain || disallowed_drain_handoff;
+        if selection.priority_retry && !force_idle_for_drain {
+            // Release queue and PCB locks and let the IRQ/process boundary
+            // retry with interrupts enabled between bounded passes.
+            kernel_core::scheduler_hook::mark_mandatory_desched_retry();
+            return PrepareSwitchOutcome::Contended;
+        }
         let candidate_deferred = force_idle_for_drain && selection.candidate.is_some();
         let candidate = if force_idle_for_drain {
             if queue.runnable_len() > SELECT_VISIT_BUDGET {
@@ -7800,17 +8457,15 @@ impl Scheduler {
                         let old_spec_ib = (old.spec_ctrl_flags.load(Ordering::Acquire)
                             & process::SPEC_FLAG_IB)
                             != 0;
-                        let old_ctx_ptr = &mut old.context as *mut _ as *mut ArchContext;
+                        let old_ctx_ptr = prev_context_shadow().buf.get().cast::<ArchContext>();
                         current_cpu().clear_fpu_owner_if(old_pid);
-                        let hint = steal_hint::hint();
                         let _ = Self::park_locked_task_in_queue(
                             &mut queue,
                             local_cpu,
                             old_pid,
                             Some(old.sched_queue_bucket()),
                             TaskLaneClassification::Blocked,
-                            hint.reconcile_blocked_epoch(local_cpu),
-                            hint.reconcile_timed_epoch(local_cpu),
+                            PreParkEpochs::sample(local_cpu),
                         );
                         drop(old);
                         drop(queue);
@@ -7875,7 +8530,11 @@ impl Scheduler {
                         && old.cgroup_id == old_quota_deferred_cgid
                         && old.cpu_quota_debt_ns > 0;
                     let mut old_affinity_contended = false;
-                    if old_runnable && !old.is_sched_stopped() && old_on_cpu {
+                    // A remote stop is mandatory even when this CPU has no
+                    // successor. Recheck under the lock in case SIGCONT raced
+                    // selection. Preserve an underlying blocking wait.
+                    let old_stopped = old.is_sched_stopped();
+                    if old_on_cpu && (old_runnable || old_stopped) {
                         let need_affinity_idle = match try_effective_allowed_cpus_state_inner(&old)
                         {
                             EffectiveMaskLookup::Contended => {
@@ -7929,7 +8588,8 @@ impl Scheduler {
                         }
                         let old_cgroup_throttled = old_still_quota_deferred
                             || !matches!(old_cgroup_elig, cgroup::CpuQuotaEligibility::Eligible);
-                        if need_affinity_idle
+                        if old_stopped
+                            || need_affinity_idle
                             || disallowed_drain_handoff
                             || old_dl_throttled
                             || old_rt_throttled
@@ -7954,16 +8614,38 @@ impl Scheduler {
                                     old.rseq_preempt_seq = old.rseq_preempt_seq.wrapping_add(1);
                                 }
                                 sched_policy::disarm_task_exec_on_switch_out(&mut old, local_cpu);
-                                old.enter_ready_at(kernel_core::get_ticks());
-                                if !need_affinity_idle
-                                    && !disallowed_drain_handoff
-                                    && (old_dl_throttled
-                                        || old_rt_throttled
-                                        || old_cgroup_throttled)
+                                if old_stopped {
+                                    // As on a switch to a peer, a stop rejoins
+                                    // the RT tail or saves Fair/Idle lag. With
+                                    // no eligible peers the lag is zero.
+                                    match old_class {
+                                        Some(SchedClass::Fair | SchedClass::Idle) => {
+                                            let avg = old.eevdf.vruntime;
+                                            let reason = sched_policy::DequeueReason::Stop;
+                                            old.eevdf.save_lag_for_reason(avg, reason);
+                                            if old.exec_ext().has_unresolved_weight_work() {
+                                                sched_policy::record_deferred_dequeue_lag_locked(
+                                                    &mut old, avg, 0, reason,
+                                                );
+                                            }
+                                        }
+                                        Some(SchedClass::Deadline) => {}
+                                        Some(SchedClass::RealTime) | None => {
+                                            old.eevdf.rt_enqueue_seq = 0
+                                        }
+                                    }
+                                }
+                                if old_runnable {
+                                    old.enter_ready_at(now_tick);
+                                }
+                                if old_stopped
+                                    || (!need_affinity_idle
+                                        && !disallowed_drain_handoff
+                                        && (old_dl_throttled
+                                            || old_rt_throttled
+                                            || old_cgroup_throttled))
                                 {
-                                    let hint = steal_hint::hint();
-                                    let pre_blocked_epoch = hint.reconcile_blocked_epoch(local_cpu);
-                                    let pre_timed_epoch = hint.reconcile_timed_epoch(local_cpu);
+                                    let pre_epochs = PreParkEpochs::sample(local_cpu);
                                     let park_mono = kernel_core::time::monotonic_ns();
                                     let park_rt = sched_policy::rt_clock_now_ns(park_mono, now_ns);
                                     if let Some(cls) = Self::classify_task_lane_locked(
@@ -7976,8 +8658,7 @@ impl Scheduler {
                                             old_pid,
                                             Some(old.sched_queue_bucket()),
                                             cls,
-                                            pre_blocked_epoch,
-                                            pre_timed_epoch,
+                                            pre_epochs,
                                         );
                                     }
                                 } else if queue.runnable_len() > SELECT_VISIT_BUDGET
@@ -7989,7 +8670,8 @@ impl Scheduler {
                                 {
                                     steal_hint::hint().repush_wake_hint(local_cpu, old_pid);
                                 }
-                                let old_ctx_ptr = &mut old.context as *mut _ as *mut ArchContext;
+                                let old_ctx_ptr =
+                                    prev_context_shadow().buf.get().cast::<ArchContext>();
                                 drop(old);
                                 drop(queue);
                                 *current_guard = None;
@@ -8041,6 +8723,12 @@ impl Scheduler {
                                     next_ptrace_first_stop: false,
                                     security_switch_flags,
                                 });
+                            }
+                            // No valid parked frame yet. Never acknowledge a
+                            // mandatory stop by returning to Ring 3.
+                            if old_stopped {
+                                kernel_core::scheduler_hook::mark_mandatory_desched_retry();
+                                return PrepareSwitchOutcome::Contended;
                             }
                         }
                     }
@@ -8105,6 +8793,10 @@ impl Scheduler {
                         current_cpu().set_need_resched();
                         return PrepareSwitchOutcome::Contended;
                     }
+                    // Clear while still holding `old`'s PCB guard so a remote
+                    // SIGSTOP cannot arm a fresh obligation after unlock and
+                    // have it wiped out here.
+                    kernel_core::scheduler_hook::clear_mandatory_desched_retry();
                 } else {
                     LOCAL_NO_PEER_SEEN_SEQ[local_cpu]
                         .0
@@ -8116,6 +8808,8 @@ impl Scheduler {
                     }
                     return PrepareSwitchOutcome::Contended;
                 }
+            } else {
+                kernel_core::scheduler_hook::clear_mandatory_desched_retry();
             }
             if old_pid.is_some()
                 && !force_idle_for_drain
@@ -8136,7 +8830,6 @@ impl Scheduler {
             if !selection.complete_cycle || candidate_rejected {
                 current_cpu().set_need_resched();
             }
-            kernel_core::scheduler_hook::clear_mandatory_desched_retry();
             return PrepareSwitchOutcome::VerifiedContinue;
         };
 
@@ -8328,9 +9021,9 @@ impl Scheduler {
             Self::save_outgoing_tls_and_fpu(old_pid, old);
         }
 
-        let (old_ctx_ptr, old_generation, old_space) = if let Some(old) = old.as_mut() {
+        let (old_ctx_ptr, old_generation, old_space) = if let Some(old) = old.as_ref() {
             (
-                &mut old.context as *mut _ as *mut ArchContext,
+                prev_context_shadow().buf.get().cast::<ArchContext>(),
                 old.generation,
                 old.active_switch_memory_spaces().0,
             )
@@ -8568,9 +9261,7 @@ impl Scheduler {
                 // task from `LANE_RUNNABLE` while holding BOTH `queue` (L3) and
                 // `old` PCB lock (L5) so it never slows down future pick/steal
                 // scans and no concurrent wake can race ahead of parking (#460).
-                let hint = steal_hint::hint();
-                let pre_blocked_epoch = hint.reconcile_blocked_epoch(local_cpu);
-                let pre_timed_epoch = hint.reconcile_timed_epoch(local_cpu);
+                let pre_epochs = PreParkEpochs::sample(local_cpu);
                 let park_mono = kernel_core::time::monotonic_ns();
                 let park_rt = sched_policy::rt_clock_now_ns(park_mono, now_ns);
                 if let Some(cls) = Self::classify_task_lane_locked(
@@ -8582,8 +9273,7 @@ impl Scheduler {
                         old.pid,
                         Some(old.sched_queue_bucket()),
                         cls,
-                        pre_blocked_epoch,
-                        pre_timed_epoch,
+                        pre_epochs,
                     );
                 }
             }
@@ -8633,6 +9323,12 @@ impl Scheduler {
         let next_has_syscall_iretq = next.ptrace_irq_rip_rflags.is_syscall();
         let next_tg_slow_event_slot = next.thread_group.slow_event_slot();
 
+        // Clear any prior mandatory-desched obligation for `old` strictly
+        // BEFORE releasing `next`'s PCB lock, so a remote SIGSTOP targeting
+        // `next` (which requires `next`'s lock after `next.on_cpu = true`)
+        // can never have its fresh obligation erased.
+        kernel_core::scheduler_hook::clear_mandatory_desched_retry();
+
         drop(old);
         drop(next);
         drop(queue);
@@ -8652,7 +9348,6 @@ impl Scheduler {
         process::note_context_switch(local_cpu);
         emit_sched_switch_tracepoint(old_pid.unwrap_or(0), next_pid);
         record_sched_stat_switch(local_cpu);
-        kernel_core::scheduler_hook::clear_mandatory_desched_retry();
 
         PrepareSwitchOutcome::Switch(PreparedSwitch {
             old_pid: old_pid.unwrap_or(0),
@@ -8937,14 +9632,16 @@ impl Scheduler {
         kernel_core::scheduler_hook::assert_kernel_entry_state();
 
         let entry_if_enabled = interrupts::are_enabled();
-        let mut attempt_origin = origin;
+        let attempt_origin = origin;
         let mut attempt_force = force;
+        let mut dl_yield_applied = false;
         loop {
             let mut attempt_result =
                 kernel_core::scheduler_hook::ReschedAttemptResult::VerifiedContinue;
             let mut attempt_preemptible = true;
             interrupts::without_interrupts(|| {
                 let debt = drain_tick_debt_before_switch();
+                dl_yield_applied |= debt.dl_exhausted;
                 if !debt.ready || !finish_pending_prev() {
                     current_cpu().set_need_resched();
                     attempt_result = kernel_core::scheduler_hook::ReschedAttemptResult::Contended;
@@ -8971,7 +9668,11 @@ impl Scheduler {
                 // even after migrating to another CPU.
                 let (departing_fp, departing_owner) =
                     kernel_core::syscall::current_syscall_frame_binding();
-                match Self::prepare_switch(attempt_origin, debt.dl_exhausted) {
+                match Self::prepare_switch_with_dl_yield_state(
+                    attempt_origin,
+                    debt.dl_exhausted,
+                    &mut dl_yield_applied,
+                ) {
                     PrepareSwitchOutcome::Switch(prepared) => {
                         // F6: these locals live on the outgoing task's own stack,
                         // so after execute_switch returns they name the task that was
@@ -9018,10 +9719,9 @@ impl Scheduler {
                     // Process context (IF=1 outside `without_interrupts`): all
                     // scheduler locks are released and IRQs are unmasked so
                     // remote PCB lock holders / TLB shootdowns complete without
-                    // deadlocking. Never re-apply voluntary DL yield on retry.
-                    if attempt_origin == kernel_core::ReschedOrigin::VoluntaryYield {
-                        attempt_origin = kernel_core::ReschedOrigin::Process;
-                    }
+                    // deadlocking. Preserve `VoluntaryYield` across priority
+                    // retries while `dl_yield_applied` prevents duplicate CBS
+                    // period surrender.
                     attempt_force = true;
                     core::hint::spin_loop();
                 }
@@ -10553,6 +11253,7 @@ impl Scheduler {
                                 Ok(()) => {
                                     if let Some(TaskLaneClassification::Timed {
                                         sleep_tick,
+                                        real_sleep_tick,
                                         sleep_mono_ns,
                                         throttle_ns,
                                         rt_ns,
@@ -10564,6 +11265,7 @@ impl Scheduler {
                                             };
                                             state.record_timed_watermark(
                                                 sleep_tick,
+                                                real_sleep_tick,
                                                 sleep_mono_ns,
                                                 throttle_ns,
                                                 rt_ns,
@@ -12919,11 +13621,17 @@ mod exact_exec_integration_tests {
                     let _ = hint.drain_wake_hints_with_overflow(self.cpu, &mut scratch);
                     let mut reset = ParkedReconcileState::new();
                     reset.synced_blocked_epoch = hint.reconcile_blocked_epoch(self.cpu);
+                    reset.synced_priority_blocked_epoch =
+                        hint.reconcile_priority_blocked_epoch(self.cpu);
                     reset.synced_timed_epoch = hint.reconcile_timed_epoch(self.cpu);
+                    reset.synced_priority_timed_epoch =
+                        hint.reconcile_priority_timed_epoch(self.cpu);
                     hint.clear_pending_reconcile_if_synced(
                         self.cpu,
                         reset.synced_blocked_epoch,
+                        reset.synced_priority_blocked_epoch,
                         reset.synced_timed_epoch,
+                        reset.synced_priority_timed_epoch,
                     );
                     unsafe {
                         *PARKED_RECONCILE_STATE[self.cpu].0.get() = reset;
@@ -12933,6 +13641,419 @@ mod exact_exec_integration_tests {
                 drop(retired_list);
             }
         }
+    }
+
+    #[test]
+    fn deadline_and_fifo_rr_precede_a_full_fair_window_without_losing_wakes() {
+        let _serial = SCHED_INTEGRATION_LOCK.lock().expect("sched test lock");
+        let _guard = SchedTestGuard::new(0);
+        let q = Scheduler::current_ready_queue();
+        let mut cleanup = MultiPidQueueCleanupGuard {
+            cpu: 0,
+            entries: std::vec::Vec::new(),
+        };
+        let ids = process::reserve_test_pids::<25>();
+        let mut tasks = std::vec::Vec::new();
+        for (i, &pid) in ids.iter().enumerate() {
+            let (policy, priority, seq) = match i {
+                0 => (sched_policy::SCHED_DEADLINE, 0, 0),
+                1 => (sched_policy::SCHED_FIFO, 5, 2),
+                2 => (sched_policy::SCHED_RR, 5, 1),
+                3 => (sched_policy::SCHED_FIFO, 40, 1),
+                _ => (sched_policy::SCHED_OTHER, 120, 0),
+            };
+            let pcb = Process::try_new_pcb(
+                pid,
+                0,
+                ProcessNameSnapshot::from_parts("priority", ""),
+                priority,
+            )
+            .unwrap();
+            let bucket = {
+                let mut task = pcb.lock();
+                task.sched_policy = policy;
+                task.allowed_cpus = 1;
+                task.state = if i == 24 {
+                    ProcessState::Blocked
+                } else {
+                    ProcessState::Ready
+                };
+                task.sched_runtime = 100_000;
+                task.sched_deadline = 1_000_000;
+                task.sched_period = 1_000_000;
+                task.eevdf.rt_enqueue_seq = seq;
+                task.eevdf
+                    .place(if i == 24 { 0 } else { 100_000_000 }, false);
+                cleanup.entries.push((pid, task.generation));
+                task.sched_queue_bucket()
+            };
+            process::insert_process_for_test(pid, pcb.clone());
+            Scheduler::insert_ready_detached(q, 0, bucket, pid, pcb.clone()).expect("enqueue");
+            tasks.push(pcb);
+        }
+        let hint = steal_hint::hint();
+        let mut hints = [0; steal_hint::WAKE_HINT_SLOTS];
+        hint.drain_wake_hints(0, &mut hints);
+        // Only the previously parked Fair task has a hint. The cursor
+        // cannot see it or any of the higher classes in its next 16 visits.
+        tasks[24].lock().enter_ready_at(kernel_core::get_ticks());
+        let mut queue = q.lock();
+        let mut pick = |probe_only| {
+            let mut cursor = SelectionCursorState::new();
+            cursor.after = Some((120, ids[4]));
+            let result = Scheduler::select_next_with_cursor_in_queue(
+                &mut queue,
+                Some(0),
+                0,
+                None,
+                &mut cursor,
+                0,
+                SELECT_VISIT_BUDGET,
+                probe_only,
+                None,
+            );
+            assert_eq!(result.visited, SELECT_VISIT_BUDGET);
+            result.candidate.unwrap().0
+        };
+        assert_eq!(pick(true), ids[0]);
+        assert_eq!(hint.peek_wake_hints(0, &mut hints), 1);
+        assert_eq!(hints[0], ids[24]);
+        assert_eq!(pick(false), ids[0]);
+        tasks[0].lock().stopped = true;
+        assert_eq!(
+            pick(false),
+            ids[2],
+            "earlier RR at the highest eligible priority"
+        );
+        tasks[2].lock().stopped = true;
+        assert_eq!(pick(false), ids[1]);
+        tasks[1].lock().stopped = true;
+        assert_eq!(pick(false), ids[3]);
+        tasks[3].lock().stopped = true;
+        assert_eq!(
+            pick(false),
+            ids[24],
+            "unselected wake survives higher-class dispatches"
+        );
+        assert_eq!(hint.peek_wake_hints(0, &mut hints), 0);
+        drop(queue);
+        for (pid, pcb) in ids.into_iter().zip(&tasks) {
+            process::remove_process_for_test(pid, pcb);
+        }
+    }
+
+    #[test]
+    fn long_priority_tie_and_idle_only_window_obey_class_order() {
+        let _serial = SCHED_INTEGRATION_LOCK.lock().expect("sched test lock");
+        let _guard = SchedTestGuard::new(0);
+        for rt in [true, false] {
+            let mut queue = ReadyQueues::new();
+            let last = 30_000 + SELECT_VISIT_BUDGET;
+            for pid in 30_000..=last {
+                let prio = if rt { 31 } else { 139 };
+                let pcb = Process::try_new_pcb(
+                    pid,
+                    0,
+                    ProcessNameSnapshot::from_parts("priority-tie", ""),
+                    prio,
+                )
+                .unwrap();
+                let bucket = {
+                    let mut p = pcb.lock();
+                    p.state = ProcessState::Ready;
+                    p.allowed_cpus = 1;
+                    p.sched_policy = if rt {
+                        // The FIFO head sorts last by PID.
+                        p.eevdf.rt_enqueue_seq = (last - pid + 1) as u64;
+                        sched_policy::SCHED_FIFO
+                    } else if pid == last {
+                        sched_policy::SCHED_OTHER
+                    } else {
+                        sched_policy::SCHED_IDLE
+                    };
+                    p.sched_queue_bucket()
+                };
+                queue.bucket_mut(bucket).try_insert(pid, pcb).unwrap();
+            }
+            let mut cursor = SelectionCursorState::new();
+            let mut pick = || {
+                Scheduler::select_next_with_cursor(
+                    &mut queue,
+                    0,
+                    None,
+                    &mut cursor,
+                    0,
+                    SELECT_VISIT_BUDGET,
+                )
+            };
+            let first = pick();
+            assert_eq!(first.visited, SELECT_VISIT_BUDGET);
+            assert!(first.priority_retry && first.candidate.is_none());
+            assert_eq!(pick().candidate.unwrap().0, last);
+        }
+    }
+
+    #[test]
+    fn priority_resume_not_starved_by_unrelated_wake_seq_bumps() {
+        let _serial = SCHED_INTEGRATION_LOCK.lock().expect("sched test lock");
+        let _guard = SchedTestGuard::new(0);
+        let mut queue = ReadyQueues::new();
+        let last = 31_000 + SELECT_VISIT_BUDGET;
+        for pid in 31_000..=last {
+            let pcb = Process::try_new_pcb(
+                pid,
+                0,
+                ProcessNameSnapshot::from_parts("prio-resume", ""),
+                31,
+            )
+            .unwrap();
+            let bucket = {
+                let mut p = pcb.lock();
+                p.state = ProcessState::Ready;
+                p.allowed_cpus = 1;
+                p.eevdf.rt_enqueue_seq = (last - pid + 1) as u64;
+                p.sched_policy = sched_policy::SCHED_FIFO;
+                p.sched_queue_bucket()
+            };
+            queue.bucket_mut(bucket).try_insert(pid, pcb).unwrap();
+        }
+        let mut cursor = SelectionCursorState::new();
+        let first = Scheduler::select_next_with_cursor_in_queue(
+            &mut queue,
+            Some(0),
+            0,
+            None,
+            &mut cursor,
+            0,
+            SELECT_VISIT_BUDGET,
+            false,
+            None,
+        );
+        assert_eq!(first.visited, SELECT_VISIT_BUDGET);
+        assert!(first.priority_retry && first.candidate.is_none());
+        // Simulate real Fair wakeups: unpark a Fair task from LANE_BLOCKED
+        // into LANE_RUNNABLE (incrementing `queue.mutation_seq` and `wake_seq`)
+        // between bounded priority-prefix windows.
+        let fair_pid = last + 1;
+        let fair_pcb = Process::try_new_pcb(
+            fair_pid,
+            0,
+            ProcessNameSnapshot::from_parts("fair-unpark", ""),
+            120,
+        )
+        .unwrap();
+        {
+            let mut p = fair_pcb.lock();
+            p.state = ProcessState::Ready;
+            p.allowed_cpus = 1;
+            p.sched_policy = sched_policy::SCHED_OTHER;
+        }
+        queue
+            .bucket_mut_in_lane(LANE_BLOCKED, 120)
+            .try_insert(fair_pid, Arc::clone(&fair_pcb))
+            .unwrap();
+        let moved = queue
+            .bucket_mut_in_lane(LANE_BLOCKED, 120)
+            .remove_retaining_capacity(&fair_pid)
+            .unwrap();
+        queue.bucket_mut(120).try_insert(fair_pid, moved).unwrap();
+        steal_hint::hint().publish_cpu(0);
+        // Active unthrottled RT execution charges between passes must also
+        // leave `PriorityResume` intact (only RT unthrottle/replenish events
+        // advance `rt_bandwidth_eligibility_epoch`).
+        let rt_now_ns = sched_policy::rt_clock_now_ns(
+            kernel_core::time::monotonic_ns(),
+            kernel_core::get_ticks().saturating_mul(TICK_NS),
+        );
+        let _ = sched_policy::rt_bandwidth_account(0, rt_now_ns, SchedClass::RealTime, 10_000);
+        let second = Scheduler::select_next_with_cursor_in_queue(
+            &mut queue,
+            Some(0),
+            0,
+            None,
+            &mut cursor,
+            0,
+            SELECT_VISIT_BUDGET,
+            false,
+            None,
+        );
+        assert!(!second.priority_retry);
+        assert_eq!(second.candidate.unwrap().0, last);
+    }
+
+    #[test]
+    fn priority_resume_invalidates_on_rt_bandwidth_replenish() {
+        let _serial = SCHED_INTEGRATION_LOCK.lock().expect("sched test lock");
+        let _guard = SchedTestGuard::new(0);
+        let prev_period = sched_policy::get_rt_period_us();
+        let prev_runtime = sched_policy::get_rt_runtime_us();
+        struct RtCfgRestore(u64, i64);
+        impl Drop for RtCfgRestore {
+            fn drop(&mut self) {
+                let _ = sched_policy::set_rt_period_us(self.0);
+                let _ = sched_policy::set_rt_runtime_us(self.1);
+            }
+        }
+        let _restore = RtCfgRestore(prev_period, prev_runtime);
+
+        let mut queue = ReadyQueues::new();
+        let high_pid = 32_000;
+        let high_pcb = Process::try_new_pcb(
+            high_pid,
+            0,
+            ProcessNameSnapshot::from_parts("rt-high", ""),
+            10,
+        )
+        .unwrap();
+        {
+            let mut p = high_pcb.lock();
+            p.state = ProcessState::Ready;
+            p.allowed_cpus = 1;
+            p.sched_policy = sched_policy::SCHED_FIFO;
+        }
+        queue.bucket_mut(10).try_insert(high_pid, high_pcb).unwrap();
+        for offset in 1..=(SELECT_VISIT_BUDGET + 2) {
+            let pid = high_pid + offset;
+            let pcb =
+                Process::try_new_pcb(pid, 0, ProcessNameSnapshot::from_parts("rt-low", ""), 40)
+                    .unwrap();
+            {
+                let mut p = pcb.lock();
+                p.state = ProcessState::Ready;
+                p.allowed_cpus = 1;
+                p.sched_policy = sched_policy::SCHED_FIFO;
+            }
+            queue.bucket_mut(40).try_insert(pid, pcb).unwrap();
+        }
+
+        // Throttle RT bandwidth during Pass 1 so the high-priority bucket-10
+        // task is rejected as throttled and Pass 1 pauses at SELECT_VISIT_BUDGET.
+        assert!(sched_policy::set_rt_runtime_us(0).is_ok());
+        let mut cursor = SelectionCursorState::new();
+        let first = Scheduler::select_next_with_cursor_in_queue(
+            &mut queue,
+            Some(0),
+            0,
+            None,
+            &mut cursor,
+            0,
+            SELECT_VISIT_BUDGET,
+            false,
+            None,
+        );
+        assert_eq!(first.visited, SELECT_VISIT_BUDGET);
+        assert!(first.priority_retry && first.candidate.is_none());
+
+        // Replenish / unthrottle RT bandwidth between passes without mutating
+        // `queue.entries` or pushing individual wake hints.
+        assert!(sched_policy::set_rt_runtime_us(950_000).is_ok());
+        let second = Scheduler::select_next_with_cursor_in_queue(
+            &mut queue,
+            Some(0),
+            0,
+            None,
+            &mut cursor,
+            0,
+            SELECT_VISIT_BUDGET,
+            false,
+            None,
+        );
+        assert!(!second.priority_retry);
+        assert_eq!(second.candidate.unwrap().0, high_pid);
+    }
+
+    #[test]
+    fn stopped_last_task_hands_off_to_idle_and_commits_isolated_registers() {
+        let _serial = SCHED_INTEGRATION_LOCK.lock().expect("sched test lock");
+        let _guard = SchedTestGuard::new(0);
+        let [pid] = process::reserve_test_pids::<1>();
+        let pcb = Process::try_new_pcb(pid, 0, ProcessNameSnapshot::from_parts("stopped", ""), 120)
+            .expect("stop PCB");
+        let generation = {
+            let mut old = pcb.lock();
+            old.state = ProcessState::Running;
+            old.on_cpu.store(true, Ordering::Release);
+            old.context.rip = 0x4000;
+            old.eevdf.place(100_000, false);
+            old.generation
+        };
+        process::insert_process_for_test(pid, pcb.clone());
+        let q = Scheduler::current_ready_queue();
+        Scheduler::insert_ready_detached(q, 0, 120, pid, pcb.clone()).expect("enqueue");
+        let _cleanup = MultiPidQueueCleanupGuard {
+            cpu: 0,
+            entries: std::vec![(pid, generation)],
+        };
+        let prev = Scheduler::current_process_slot().lock().replace(pid);
+        process::set_current_pid(Some(pid));
+        CURRENT_GENERATION[0].store(generation, Ordering::Release);
+        pcb.lock().stopped = true;
+        let idle = bootstrap_context();
+        // SAFETY: SCHED_INTEGRATION_LOCK owns the simulated CPU, including
+        // both switch shadows and the otherwise unused bootstrap frame.
+        let saved = unsafe { (*idle.buf.get(), *idle.metadata.get()) };
+        let frame = idle.prepare_save(0xffff_ffff_9000_8000, 0, 0);
+        // SAFETY: the hosted fixture models the preceding bootstrap save.
+        unsafe {
+            (*frame).rip = 0;
+        }
+        let attempt = || Scheduler::prepare_switch(kernel_core::ReschedOrigin::IrqReturn, false);
+        assert!(matches!(attempt(), PrepareSwitchOutcome::Contended));
+        assert!(kernel_core::scheduler_hook::is_mandatory_desched_pending());
+        // SAFETY: still the exclusive owner of this simulated CPU.
+        unsafe {
+            *frame = ArchContext::init_for_process(0xffff_ffff_8010_0100, 0x0fff_f000);
+            (*frame).rflags = 2;
+        }
+        let PrepareSwitchOutcome::Switch(sw) = attempt() else {
+            panic!("stopped task must switch to bootstrap without a runnable peer");
+        };
+        assert_eq!(sw.next_ctx_ptr, frame.cast_const());
+        assert!(!kernel_core::scheduler_hook::is_mandatory_desched_pending());
+        assert_eq!(q.lock().blocked_len(), 1);
+        assert_eq!(process::current_pid(), None);
+        stage_prev_on_cpu(sw.old_pid as u64, sw.old_generation);
+        {
+            let mut remote = pcb.lock();
+            let start = core::ptr::from_ref(&*remote).addr();
+            assert!(
+                !(start..start + core::mem::size_of::<Process>()).contains(&sw.old_ctx_ptr.addr())
+            );
+            // SAFETY: simulate the switch assembly while another CPU has
+            // borrowed the whole PCB. Only the outgoing shadow is written.
+            unsafe {
+                (*sw.old_ctx_ptr).rip = 0xffff_ffff_8000_1234;
+                (*sw.old_ctx_ptr).ss = 0x10;
+            }
+            remote.context.fx.data[0] = 0x5a;
+            assert!(
+                !finish_pending_prev(),
+                "contended tail must retain the save"
+            );
+            assert!(remote.on_cpu.load(Ordering::Acquire));
+            assert_eq!(remote.context.rip, 0x4000);
+        }
+        assert!(finish_pending_prev());
+        {
+            let mut old = pcb.lock();
+            assert!(!old.on_cpu.load(Ordering::Acquire));
+            assert_eq!(old.context.rip, 0xffff_ffff_8000_1234);
+            assert_eq!(old.context.ss, 0x10);
+            assert_eq!(old.context.fx.data[0], 0x5a);
+            assert!(old.eevdf.needs_vruntime_place);
+            assert_eq!(old.eevdf.vlag, 0);
+            assert!(old.is_sched_stopped());
+            assert!(process::resume_job_control_locked(
+                &mut old, pid, generation
+            ));
+            assert_eq!(old.state, ProcessState::Ready);
+        }
+        // SAFETY: return the exclusive test slot to its original state.
+        unsafe {
+            (*idle.buf.get(), *idle.metadata.get()) = saved;
+        }
+        *Scheduler::current_process_slot().lock() = prev;
+        process::remove_process_for_test(pid, &pcb);
     }
 
     /// Regression test for #460 (`sched-3`): 2,000 blocked threads + 20 runnable
@@ -13511,6 +14632,333 @@ mod exact_exec_integration_tests {
                 .contains_key(&sleep_pid));
             assert_eq!(guard.runnable_len(), base_runnable + 3);
             assert_eq!(Scheduler::published_queue_len(cpu), base_runnable + 3);
+        }
+    }
+
+    #[test]
+    fn rt_bandwidth_replenish_between_completed_sweeps_unparks_before_timer_irq() {
+        let _serial = SCHED_INTEGRATION_LOCK.lock().expect("sched test lock");
+        let cpu = 0usize;
+        let _guard = SchedTestGuard::new(cpu);
+        let prev_period = sched_policy::get_rt_period_us();
+        let prev_runtime = sched_policy::get_rt_runtime_us();
+        struct RtCfgRestore(u64, i64);
+        impl Drop for RtCfgRestore {
+            fn drop(&mut self) {
+                let _ = sched_policy::set_rt_runtime_us(-1);
+                let _ = sched_policy::set_rt_period_us(self.0);
+                let _ = sched_policy::set_rt_runtime_us(self.1);
+            }
+        }
+        let _restore = RtCfgRestore(prev_period, prev_runtime);
+
+        // Configure a sub-tick RT bandwidth period (500 us < 1 ms TICK_NS) so
+        // replenishment happens strictly before the synthetic `rt_now + TICK_NS`
+        // polling fallback and before any timer IRQ publishes reconciliation.
+        assert!(sched_policy::set_rt_runtime_us(100).is_ok());
+        assert!(sched_policy::set_rt_period_us(500).is_ok());
+        // Advance one tick past the new RT configuration epoch timestamp so
+        // subsequent RT accounting is strictly post-epoch (`now_ns > cfg_epoch_since_ns`).
+        kernel_core::time::on_timer_tick();
+
+        let q = Scheduler::current_ready_queue();
+        let now_tick = kernel_core::get_ticks();
+        let now_ns = now_tick.saturating_mul(TICK_NS);
+        let mono_ns = kernel_core::time::monotonic_ns();
+        let rt_now = sched_policy::rt_clock_now_ns(mono_ns, now_ns);
+        assert!(sched_policy::rt_bandwidth_account(
+            cpu,
+            rt_now,
+            SchedClass::RealTime,
+            150_000,
+        ));
+        let until = sched_policy::rt_bandwidth_throttled_until_ns(cpu)
+            .expect("finite RT bandwidth throttle deadline");
+        assert!(
+            until > rt_now && until < rt_now.saturating_add(TICK_NS),
+            "expected sub-tick RT deadline: rt_now={rt_now} until={until}"
+        );
+
+        let rt_pid = 17_101usize;
+        let fair_pid = 17_102usize;
+        let rt_pcb = Process::try_new_pcb(
+            rt_pid,
+            1,
+            ProcessNameSnapshot::from_parts("rt-subtick", ""),
+            10,
+        )
+        .expect("rt pcb");
+        let rt_gen = {
+            let mut proc = rt_pcb.lock();
+            proc.allowed_cpus = 1u64 << cpu;
+            proc.sched_policy = sched_policy::SCHED_FIFO;
+            proc.enter_ready_at(now_tick);
+            proc.generation
+        };
+        let fair_pcb = Process::try_new_pcb(
+            fair_pid,
+            1,
+            ProcessNameSnapshot::from_parts("fair-peer", ""),
+            120,
+        )
+        .expect("fair pcb");
+        let fair_gen = {
+            let mut proc = fair_pcb.lock();
+            proc.allowed_cpus = 1u64 << cpu;
+            proc.enter_ready_at(now_tick);
+            proc.generation
+        };
+
+        struct Cleanup {
+            cpu: usize,
+            entries: alloc::vec::Vec<(Pid, u64)>,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let mut guard = Scheduler::current_ready_queue().lock();
+                for &(pid, generation) in &self.entries {
+                    let _ = Scheduler::remove_identity_from_ready_queues(
+                        &mut guard,
+                        Some(self.cpu),
+                        pid,
+                        generation,
+                    );
+                }
+            }
+        }
+        let mut cleanup = Cleanup {
+            cpu,
+            entries: alloc::vec::Vec::new(),
+        };
+        Scheduler::insert_ready_detached(q, cpu, 10, rt_pid, Arc::clone(&rt_pcb))
+            .expect("enqueue rt");
+        cleanup.entries.push((rt_pid, rt_gen));
+        Scheduler::insert_ready_detached(q, cpu, 120, fair_pid, Arc::clone(&fair_pcb))
+            .expect("enqueue fair");
+        cleanup.entries.push((fair_pid, fair_gen));
+
+        // Pass 1 (while throttled): RT task parks in `LANE_TIMED` with its real
+        // sub-tick replenishment deadline recorded in `earliest_rt_ns`, and a
+        // completed sweep dispatches the lower-priority Fair peer.
+        let mut cursor = SelectionCursorState::new();
+        {
+            let mut guard = q.lock();
+            let first = Scheduler::select_next_with_cursor_in_queue(
+                &mut guard,
+                Some(cpu),
+                cpu,
+                None,
+                &mut cursor,
+                0,
+                SELECT_VISIT_BUDGET,
+                false,
+                None,
+            );
+            assert_eq!(
+                first.candidate.as_ref().map(|(pid, _, _)| *pid),
+                Some(fair_pid),
+                "throttled RT task must park while Fair peer runs"
+            );
+            assert!(guard.bucket_in_lane(LANE_TIMED, 10).contains_key(&rt_pid));
+            // SAFETY: caller holds `READY_QUEUE[cpu]`.
+            let rstate = unsafe { &*PARKED_RECONCILE_STATE[cpu].0.get() };
+            assert_eq!(
+                rstate.earliest_rt_ns, until,
+                "PARKED_RECONCILE_STATE must persist the real RT replenish deadline"
+            );
+            assert!(rstate.timed_cursor.is_none());
+        }
+
+        // Before `until`, `timed_deadline_due` stays false; the instant the RT
+        // clock reaches `until` (strictly `< rt_now + TICK_NS`, with ZERO tick
+        // advance, ZERO timer IRQ, and ZERO `mark_timed_reconcile`),
+        // `timed_deadline_due` fires and `sync_runnable_index_locked` unparks
+        // `rt_pid` back into `LANE_RUNNABLE` immediately.
+        {
+            let mut guard = q.lock();
+            // SAFETY: caller holds `READY_QUEUE[cpu]`.
+            let rstate = unsafe { &*PARKED_RECONCILE_STATE[cpu].0.get() };
+            assert!(!rstate.timed_deadline_due(now_tick, now_ns, mono_ns, rt_now));
+            assert!(rstate.timed_deadline_due(now_tick, now_ns, mono_ns, until));
+
+            let incomplete = Scheduler::sync_runnable_index_locked(
+                &mut guard, cpu, now_tick, now_ns, mono_ns, until, false,
+            );
+            assert!(!incomplete);
+            assert!(!guard.bucket_in_lane(LANE_TIMED, 10).contains_key(&rt_pid));
+            assert!(guard
+                .bucket_in_lane(LANE_RUNNABLE, 10)
+                .contains_key(&rt_pid));
+            assert_eq!(
+                dispatch_class(&rt_pcb.lock(), cpu, until),
+                Some(SchedClass::RealTime)
+            );
+        }
+
+        // Verify zero-runtime throttling (`rt_runtime_us == 0`, where
+        // `rt_bandwidth_throttled_until_ns` is `None`) retains the synthetic
+        // `rt_now + TICK_NS` polling fallback.
+        assert!(sched_policy::set_rt_runtime_us(0).is_ok());
+        assert_eq!(sched_policy::rt_bandwidth_throttled_until_ns(cpu), None);
+        let fallback_cls = Scheduler::classify_task_lane_locked(
+            &rt_pcb.lock(),
+            cpu,
+            now_tick,
+            now_ns,
+            mono_ns,
+            until,
+            false,
+            false,
+        );
+        assert!(matches!(
+            fallback_cls,
+            Some(TaskLaneClassification::Timed {
+                rt_ns: Some(ns),
+                ..
+            }) if ns == until.saturating_add(TICK_NS)
+        ));
+    }
+
+    #[test]
+    fn rt_bandwidth_replenish_mid_sweep_with_fair_cursor_restarts_and_unparks() {
+        let _serial = SCHED_INTEGRATION_LOCK.lock().expect("sched test lock");
+        let cpu = 0usize;
+        let _guard = SchedTestGuard::new(cpu);
+        let prev_period = sched_policy::get_rt_period_us();
+        let prev_runtime = sched_policy::get_rt_runtime_us();
+        struct RtCfgRestore(u64, i64);
+        impl Drop for RtCfgRestore {
+            fn drop(&mut self) {
+                let _ = sched_policy::set_rt_runtime_us(-1);
+                let _ = sched_policy::set_rt_period_us(self.0);
+                let _ = sched_policy::set_rt_runtime_us(self.1);
+            }
+        }
+        let _restore = RtCfgRestore(prev_period, prev_runtime);
+
+        assert!(sched_policy::set_rt_runtime_us(100).is_ok());
+        assert!(sched_policy::set_rt_period_us(500).is_ok());
+        kernel_core::time::on_timer_tick();
+
+        let q = Scheduler::current_ready_queue();
+        let now_tick = kernel_core::get_ticks();
+        let now_ns = now_tick.saturating_mul(TICK_NS);
+        let mono_ns = kernel_core::time::monotonic_ns();
+        let rt_now = sched_policy::rt_clock_now_ns(mono_ns, now_ns);
+
+        struct Cleanup {
+            cpu: usize,
+            entries: alloc::vec::Vec<(Pid, u64)>,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let mut guard = Scheduler::current_ready_queue().lock();
+                for &(pid, generation) in &self.entries {
+                    let _ = Scheduler::remove_identity_from_ready_queues(
+                        &mut guard,
+                        Some(self.cpu),
+                        pid,
+                        generation,
+                    );
+                }
+            }
+        }
+        let mut cleanup = Cleanup {
+            cpu,
+            entries: alloc::vec::Vec::new(),
+        };
+
+        // Populate `LANE_TIMED` with > SELECT_VISIT_BUDGET sleeping Fair tasks
+        // so a priority-inclusive sweep starts while RT is UNTHROTTLED and
+        // pauses with a Fair-tail `timed_cursor = Some((120, _))`.
+        let base_fair_pid = 17_200usize;
+        for i in 0..(SELECT_VISIT_BUDGET + 4) {
+            let pid = base_fair_pid + i;
+            let pcb = Process::try_new_pcb(
+                pid,
+                1,
+                ProcessNameSnapshot::from_parts("fair-sleep", ""),
+                120,
+            )
+            .expect("fair sleep pcb");
+            let gen = {
+                let mut proc = pcb.lock();
+                proc.allowed_cpus = 1u64 << cpu;
+                proc.enter_ready_at(now_tick);
+                proc.set_sleep_until_tick_locked(now_tick.saturating_add(1_000), now_tick);
+                proc.generation
+            };
+            Scheduler::insert_ready_detached(q, cpu, 120, pid, pcb).expect("enqueue fair sleep");
+            cleanup.entries.push((pid, gen));
+        }
+
+        // Start a priority-inclusive timed sweep while RT is unthrottled.
+        steal_hint::hint().mark_timed_reconcile(cpu);
+        {
+            let mut guard = q.lock();
+            let incomplete = Scheduler::sync_runnable_index_locked(
+                &mut guard, cpu, now_tick, now_ns, mono_ns, rt_now, false,
+            );
+            assert!(incomplete);
+            // SAFETY: caller holds `READY_QUEUE[cpu]`.
+            let rstate = unsafe { &*PARKED_RECONCILE_STATE[cpu].0.get() };
+            assert!(rstate.timed_sweep_includes_priority);
+            assert!(!rstate.timed_sweep_rt_throttled);
+            assert!(rstate.timed_cursor.is_some_and(|(prio, _)| prio == 120));
+        }
+
+        // Mid-sweep: throttle RT with a sub-tick deadline and park a Ready RT
+        // task behind the active Fair-tail `timed_cursor`.
+        assert!(sched_policy::rt_bandwidth_account(
+            cpu,
+            rt_now,
+            SchedClass::RealTime,
+            150_000,
+        ));
+        let until = sched_policy::rt_bandwidth_throttled_until_ns(cpu)
+            .expect("finite RT bandwidth throttle deadline");
+        assert!(until > rt_now && until < rt_now.saturating_add(TICK_NS));
+
+        let rt_pid = 17_299usize;
+        let rt_pcb = Process::try_new_pcb(
+            rt_pid,
+            1,
+            ProcessNameSnapshot::from_parts("rt-midsweep", ""),
+            10,
+        )
+        .expect("rt midsweep pcb");
+        let rt_gen = {
+            let mut proc = rt_pcb.lock();
+            proc.allowed_cpus = 1u64 << cpu;
+            proc.sched_policy = sched_policy::SCHED_FIFO;
+            proc.enter_ready_at(now_tick);
+            proc.generation
+        };
+        Scheduler::insert_ready_detached(q, cpu, 10, rt_pid, Arc::clone(&rt_pcb))
+            .expect("enqueue throttled rt behind fair cursor");
+        cleanup.entries.push((rt_pid, rt_gen));
+
+        {
+            let mut guard = q.lock();
+            assert!(guard.bucket_in_lane(LANE_TIMED, 10).contains_key(&rt_pid));
+            // SAFETY: caller holds `READY_QUEUE[cpu]`.
+            let rstate = unsafe { &*PARKED_RECONCILE_STATE[cpu].0.get() };
+            assert!(
+                rstate.timed_sweep_rt_throttled,
+                "parking RT behind an active Fair-tail cursor must arm timed_sweep_rt_throttled"
+            );
+            assert!(rstate.timed_cursor.is_some_and(|(prio, _)| prio == 120));
+
+            // Sub-tick replenishment before any timer IRQ or `mark_timed_reconcile`:
+            // resuming the sweep at `rt_now_ns = until` must invalidate the
+            // Fair-tail cursor, restart from priority 0, and unpark `rt_pid`.
+            let _ = Scheduler::sync_runnable_index_locked(
+                &mut guard, cpu, now_tick, now_ns, mono_ns, until, false,
+            );
+            assert!(!guard.bucket_in_lane(LANE_TIMED, 10).contains_key(&rt_pid));
+            assert!(guard
+                .bucket_in_lane(LANE_RUNNABLE, 10)
+                .contains_key(&rt_pid));
         }
     }
 }

@@ -3347,6 +3347,7 @@ fn send_signal_inner_with_arc(
     // process_arc already obtained above
     let action = default_action(signal);
     let mut needs_reschedule = false;
+    let mut stop_cpus = 0;
     let mut terminate_code: Option<i32> = None;
     let mut fatal_post = process::FatalExitPost::None;
     let mut fatal_group = None;
@@ -3740,6 +3741,8 @@ fn send_signal_inner_with_arc(
                         job_control_notify_stopped = Some(true);
                         if process::current_pid() == Some(pid) {
                             needs_reschedule = true;
+                        } else {
+                            stop_cpus = process::arm_stop_reschedule_locked(&proc);
                         }
                     }
                     proc.discard_pending(signal);
@@ -3781,6 +3784,10 @@ fn send_signal_inner_with_arc(
             retarget_group = Some(Arc::clone(&proc.thread_group));
         }
     } // Release process lock before calling scheduler functions
+
+    // A running target may never make a syscall. Request an IRQ-return
+    // reschedule even though stopping it did not publish a Ready wake.
+    process::notify_cpuset_kick_cpus(stop_cpus);
 
     // Wake any signalfd watching `signal` strictly outside Process lock
     // (single Acquire load fast-path when no signalfd exists).
@@ -5469,6 +5476,59 @@ fn tty_attach_pin_rejects_stale_sigtstp_after_hangup_and_same_session_reattach()
     let _ = pair.detach_session(ep, job);
     drop(pair);
     drop(master);
+}
+
+#[cfg(all(test, feature = "host_harness"))]
+#[test]
+fn sigstop_kicks_running_target_and_group_sibling_after_unlock() {
+    extern crate std;
+    std::thread_local! {
+        static KICKED: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+    }
+    let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+    mm::publish_heap_budgets();
+    process::register_cpuset_kick_cpus(|mask| KICKED.with(|seen| seen.set(seen.get() | mask)));
+    let ids = process::reserve_test_pids::<3>();
+    let tasks = ids.map(|pid| {
+        process::Process::try_new_pcb(
+            pid,
+            0,
+            process::ProcessNameSnapshot::from_parts("stop", ""),
+            120,
+        )
+        .expect("stop PCB")
+    });
+    let group = Arc::clone(&tasks[0].lock().thread_group);
+    for (i, task) in tasks.iter().enumerate() {
+        {
+            let mut p = task.lock();
+            p.tgid = ids[0];
+            p.thread_group = Arc::clone(&group);
+            p.last_cpu = (i + 1) as u8;
+            p.on_cpu.store(i < 2, Ordering::Release);
+            p.state = if i < 2 {
+                ProcessState::Running
+            } else {
+                ProcessState::Blocked
+            };
+        }
+        process::insert_process_for_test(ids[i], Arc::clone(task));
+        if i > 0 {
+            let _table = process::PROCESS_TABLE.lock();
+            group.join_member_locked(ids[i]);
+        }
+    }
+    let result = send_signal_kernel_thread(ids[0], Signal::SIGSTOP);
+    for (pid, task) in ids.into_iter().zip(&tasks) {
+        process::remove_process_for_test(pid, task);
+    }
+    assert_eq!(result, Ok(SignalAction::Stop));
+    assert!(tasks.iter().all(|task| task.lock().is_sched_stopped()));
+    assert_eq!(tasks[2].lock().state, ProcessState::Blocked);
+    assert_eq!(KICKED.with(|seen| seen.get()), 0b110);
+    assert!(crate::scheduler_hook::take_mandatory_desched_for_test(1));
+    assert!(crate::scheduler_hook::take_mandatory_desched_for_test(2));
+    assert!(!crate::scheduler_hook::take_mandatory_desched_for_test(3));
 }
 
 #[cfg(test)]

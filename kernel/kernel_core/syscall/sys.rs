@@ -568,8 +568,7 @@ pub(super) fn sys_sched_setaffinity(pid: i32, cpusetsize: usize, mask: *const u8
         return Err(SyscallError::EINVAL);
     }
     if proc.sched_policy == SCHED_DEADLINE
-        && online_mask != 0
-        && (new_mask & online_mask) != online_mask
+        && !crate::sched_policy::dl_covers_root_domain(&proc, new_mask, online_mask)
     {
         return Err(SyscallError::EBUSY);
     }
@@ -3081,6 +3080,29 @@ pub(super) fn sys_sched_getparam_self_fast_on_cpu(
     )
 }
 
+/// Both setattr paths hold the PCB through policy publication. Serialize
+/// validation and reservation with cpuset changes so neither can miss the
+/// other. Use the very same online snapshot for the capacity calculation.
+fn admit_deadline_locked(
+    task: &mut crate::process::Process,
+    runtime: u64,
+    period: u64,
+) -> Result<(), SyscallError> {
+    let _config = crate::cgroup::lock_cpuset_config();
+    let online = crate::process::sched_online_cpu_mask();
+    if !crate::sched_policy::dl_covers_root_domain(task, task.allowed_cpus, online) {
+        return Err(SyscallError::EPERM);
+    }
+    let new_bw = crate::sched_policy::dl_task_bw_units(runtime, period);
+    let old_bw = task.dl.reserved_bw_units;
+    if new_bw != old_bw {
+        crate::sched_policy::dl_admission_update(old_bw, new_bw, online.count_ones() as usize)
+            .map_err(|()| SyscallError::EBUSY)?;
+        task.dl.reserved_bw_units = new_bw;
+    }
+    Ok(())
+}
+
 /// Fast-leaf `sched_setattr(0, attr, 0)` (314) for self-target without `PROCESS_TABLE` lookup.
 #[inline(never)]
 pub(super) fn sys_sched_setattr_self_fast_on_cpu(
@@ -3310,21 +3332,7 @@ pub(super) fn sys_sched_setattr_self_fast_on_cpu(
             let now_budget_ns = crate::time::get_ticks().saturating_mul(1_000_000);
             let rt_now_ns = crate::sched_policy::rt_clock_now_ns(now_mono_ns, now_budget_ns);
             if new_policy == SCHED_DEADLINE {
-                let online_mask = crate::process::sched_online_cpu_mask();
-                if online_mask != 0 && (t.allowed_cpus & online_mask) != online_mask {
-                    return Err(SyscallError::EPERM);
-                }
-                let new_bw = crate::sched_policy::dl_task_bw_units(new_runtime, new_period);
-                let old_bw = t.dl.reserved_bw_units;
-                if new_bw != old_bw {
-                    crate::sched_policy::dl_admission_update(
-                        old_bw,
-                        new_bw,
-                        cpu_local::num_online_cpus(),
-                    )
-                    .map_err(|()| SyscallError::EBUSY)?;
-                    t.dl.reserved_bw_units = new_bw;
-                }
+                admit_deadline_locked(t, new_runtime, new_period)?;
                 if policy_or_prio_changed {
                     let _ = crate::process::settle_exec_for_sched_param_locked_at(
                         t,
@@ -3627,21 +3635,7 @@ pub(super) fn sys_sched_setattr(pid: i32, attr_ptr: *mut u8, flags: u32) -> Sysc
         let now_budget_ns = crate::time::get_ticks().saturating_mul(1_000_000);
         let rt_now_ns = crate::sched_policy::rt_clock_now_ns(now_mono_ns, now_budget_ns);
         if new_policy == SCHED_DEADLINE {
-            let online_mask = crate::process::sched_online_cpu_mask();
-            if online_mask != 0 && (t.allowed_cpus & online_mask) != online_mask {
-                return Err(SyscallError::EPERM);
-            }
-            let new_bw = crate::sched_policy::dl_task_bw_units(new_runtime, new_period);
-            let old_bw = t.dl.reserved_bw_units;
-            if new_bw != old_bw {
-                crate::sched_policy::dl_admission_update(
-                    old_bw,
-                    new_bw,
-                    cpu_local::num_online_cpus(),
-                )
-                .map_err(|()| SyscallError::EBUSY)?;
-                t.dl.reserved_bw_units = new_bw;
-            }
+            admit_deadline_locked(&mut t, new_runtime, new_period)?;
             if policy_or_prio_changed {
                 let _ = crate::process::settle_exec_for_sched_param_locked_at(
                     &mut t,
@@ -4584,6 +4578,98 @@ mod kcov_authorization_tests {
 #[cfg(test)]
 mod sysinfo_rusage_priority_tests {
     use super::*;
+
+    #[test]
+    fn deadline_admission_cpuset_narrowing_and_migration_share_one_root_domain() {
+        use crate::cgroup::{self, CgroupControllers, CgroupError};
+        use crate::process::{self, Process, ProcessNameSnapshot};
+        use crate::sched_policy::{dl_total_bw_units, SCHED_DEADLINE, SCHED_OTHER};
+
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let _registry = cgroup::THROTTLE_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        struct RestoreOnline;
+        impl Drop for RestoreOnline {
+            fn drop(&mut self) {
+                process::set_test_online_cpu_mask_override(0);
+            }
+        }
+        let _restore = RestoreOnline;
+        let online = 0b101;
+        process::set_test_online_cpu_mask_override(online);
+        let parent = cgroup::create_cgroup(0, CgroupControllers::all()).unwrap();
+        let src = cgroup::create_cgroup(parent.id(), CgroupControllers::all()).unwrap();
+        let dst = cgroup::create_cgroup(0, CgroupControllers::all()).unwrap();
+        let [pid] = process::reserve_test_pids::<1>();
+        let pcb = Process::try_new_pcb(pid, 0, ProcessNameSnapshot::from_parts("dl-mask", ""), 120)
+            .unwrap();
+        process::insert_process_for_test(pid, pcb.clone());
+        src.attach_task(pid as u64).unwrap();
+        cgroup::set_cpuset_cpus(parent.id(), 1, online).unwrap();
+        {
+            let mut task = pcb.lock();
+            task.cgroup_id = src.id();
+            task.allowed_cpus = online;
+            assert_eq!(
+                admit_deadline_locked(&mut task, 60, 100),
+                Err(SyscallError::EPERM)
+            );
+            assert_eq!(dl_total_bw_units(), 0);
+            cgroup::set_cpuset_cpus(parent.id(), 0, online).unwrap();
+            task.allowed_cpus = 1;
+            assert!(crate::sched_policy::dl_covers_root_domain(
+                &task, online, online
+            ));
+            assert_eq!(
+                admit_deadline_locked(&mut task, 60, 100),
+                Err(SyscallError::EPERM)
+            );
+            task.allowed_cpus = online;
+            task.cpuset_id = 1; // Unknown legacy set must fail closed.
+            assert_eq!(
+                admit_deadline_locked(&mut task, 60, 100),
+                Err(SyscallError::EPERM)
+            );
+            task.cpuset_id = 0;
+            admit_deadline_locked(&mut task, 60, 100).unwrap();
+            task.sched_policy = SCHED_DEADLINE;
+            assert!(!crate::sched_policy::dl_covers_root_domain(
+                &task, 1, online
+            ));
+        }
+        let reserved = dl_total_bw_units();
+        assert!(reserved > 0);
+        for id in [parent.id(), src.id()] {
+            assert_eq!(
+                cgroup::set_cpuset_cpus(id, 1, online),
+                Err(CgroupError::Busy)
+            );
+            assert_eq!(src.effective_cpuset_cpus_mask(online), online);
+        }
+        cgroup::set_cpuset_cpus(dst.id(), 1, online).unwrap();
+        {
+            let mut task = pcb.lock();
+            assert_eq!(
+                cgroup::migrate_locked_task(&task, dst.id(), false),
+                Err(CgroupError::Busy)
+            );
+            assert!(src.has_task(pid as u64));
+            assert!(!dst.has_task(pid as u64));
+            assert_eq!(dl_total_bw_units(), reserved);
+            task.sched_policy = SCHED_OTHER;
+            task.dl.release_bandwidth();
+            cgroup::migrate_locked_task(&task, dst.id(), false).unwrap();
+            task.cgroup_id = dst.id();
+        }
+        assert_eq!(dl_total_bw_units(), 0);
+        dst.detach_task(pid as u64).unwrap();
+        process::remove_process_for_test(pid, &pcb);
+        for node in [src, parent, dst] {
+            let id = node.id();
+            drop(node);
+            cgroup::delete_cgroup(id).unwrap();
+        }
+    }
 
     #[test]
     fn abi_struct_layouts_match_linux_x86_64() {

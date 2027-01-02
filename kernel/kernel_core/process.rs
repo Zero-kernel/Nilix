@@ -550,8 +550,8 @@ pub type CpusetTaskLeftCallback = fn(u32);
 /// Parameter: cpu_mask (u64) of CPUs to reschedule/evict.
 pub type CpusetKickCpusCallback = fn(u64);
 
-/// Nonblocking effective-affinity lookup with the task's PCB already locked.
-pub type TaskCpuMaskCallback = fn(&Process) -> Option<u64>;
+/// Nonblocking lookup under the task's PCB lock for a proposed affinity.
+pub type TaskCpuMaskCallback = fn(&Process, u64) -> Option<u64>;
 
 /// KPTI: Callback to update per-CPU GS-addressable CR3 pair
 ///
@@ -13737,7 +13737,9 @@ pub struct Process {
     /// 时间片（剩余时间片，单位：毫秒）
     pub time_slice: u32,
 
-    /// CPU上下文
+    /// Durable CPU context. All access is PCB-locked. Switch assembly uses
+    /// separate per-CPU storage until finish_pending_prev copies the saved
+    /// registers here under the lock, before releasing `on_cpu`.
     pub context: Context,
 
     /// Has this process ever used FPU/SIMD (lazy FPU tracking).
@@ -14313,9 +14315,9 @@ pub struct Process {
     /// SET (`store(true, Release)`) under the proc lock at every Running->Ready flip of
     /// the running task (`schedule()`, the `on_clock_tick` deferred-preempt flips, and
     /// `sys_yield`), and at the cross-CPU claim itself; CLEARED (`store(false, Release)`)
-    /// ONLY after the outgoing register+FPU save has fully completed — deferred to the
-    /// NEXT `reschedule_now` entry on the switching CPU (the Linux `finish_task_switch`
-    /// model) so the clear can never race the still-in-progress save or alias the old
+    /// ONLY after the outgoing register+FPU save has fully completed in the
+    /// switching CPU's post-switch tail (retried at `reschedule_now` on
+    /// contention) so a claimant never sees stale registers or aliases the old
     /// kernel stack. Accessed lock-free via the PCB's stable address (same discipline as
     /// the timeout markers above), so concurrent readers never need the proc lock.
     pub on_cpu: AtomicBool,
@@ -18792,14 +18794,24 @@ pub fn finish_sleep_full_scan(cpu: usize, start_epoch: u64) {
     SLEEP_WAKE_TRACKERS[cpu].finish_full_scan(start_epoch);
 }
 
+/// Lock-free timer-tick poll distinguishing an actual elapsed sleep deadline
+/// (`Fired`) from overflow fallback polling (`OverflowPoll`).
+#[inline]
+pub fn poll_sleep_wake_tick_status(
+    cpu: usize,
+    now_tick: u64,
+) -> crate::sched_policy::DeadlinePollOutcome {
+    if cpu >= cpu_local::MAX_CPUS {
+        return crate::sched_policy::DeadlinePollOutcome::None;
+    }
+    SLEEP_WAKE_TRACKERS[cpu].poll_status(now_tick)
+}
+
 /// Lock-free timer-tick poll returning `true` when any tracked sleeping task on
 /// `cpu` has reached its wake deadline (or overflow fallback is active).
 #[inline]
 pub fn poll_sleep_wake_tick(cpu: usize, now_tick: u64) -> bool {
-    if cpu >= cpu_local::MAX_CPUS {
-        return false;
-    }
-    SLEEP_WAKE_TRACKERS[cpu].poll(now_tick)
+    poll_sleep_wake_tick_status(cpu, now_tick) != crate::sched_policy::DeadlinePollOutcome::None
 }
 
 /// Per-CPU lock-free `SCHED_DEADLINE` CBS replenishment deadline trackers.
@@ -18833,14 +18845,24 @@ pub fn finish_dl_full_scan(cpu: usize, start_epoch: u64) {
     DL_REPLENISH_TRACKERS[cpu].finish_full_scan(start_epoch);
 }
 
+/// Lock-free timer-tick poll distinguishing an actual elapsed `SCHED_DEADLINE`
+/// replenishment slot (`Fired`) from overflow fallback polling (`OverflowPoll`).
+#[inline]
+pub fn poll_dl_replenish_ns_status(
+    cpu: usize,
+    now_ns: u64,
+) -> crate::sched_policy::DeadlinePollOutcome {
+    if cpu >= cpu_local::MAX_CPUS {
+        return crate::sched_policy::DeadlinePollOutcome::None;
+    }
+    DL_REPLENISH_TRACKERS[cpu].poll_status(now_ns)
+}
+
 /// Lock-free timer-tick poll returning `true` when any tracked `SCHED_DEADLINE`
 /// replenishment window on `cpu` has elapsed.
 #[inline]
 pub fn poll_dl_replenish_ns(cpu: usize, now_ns: u64) -> bool {
-    if cpu >= cpu_local::MAX_CPUS {
-        return false;
-    }
-    DL_REPLENISH_TRACKERS[cpu].poll(now_ns)
+    poll_dl_replenish_ns_status(cpu, now_ns) != crate::sched_policy::DeadlinePollOutcome::None
 }
 
 /// Query the earliest pending `SCHED_DEADLINE` replenishment timestamp (ns) on `cpu`
@@ -26896,6 +26918,19 @@ pub(crate) fn request_process_exit_locked(
         }
     } else {
         FatalExitPost::Posted
+    }
+}
+
+/// Capture the dispatch owner under the same PCB lock as the stop.
+/// `last_cpu` is installed with `on_cpu` and cannot change until the
+/// switch tail releases that gate. Send the reschedule IPI after unlocking.
+#[inline]
+pub(crate) fn arm_stop_reschedule_locked(proc: &Process) -> u64 {
+    if proc.on_cpu.load(Ordering::Acquire) {
+        crate::scheduler_hook::arm_mandatory_desched(proc.last_cpu as usize);
+        1u64.checked_shl(proc.last_cpu.into()).unwrap_or(u64::MAX)
+    } else {
+        0
     }
 }
 
@@ -36384,23 +36419,27 @@ pub fn register_task_cpu_mask(callback: TaskCpuMaskCallback) {
 /// Snapshot a bound task's effective CPU mask without waiting on a registry.
 /// Some(0) means no eligible CPU. None means a snapshot is unavailable.
 pub fn try_task_cpu_mask(task: &Process) -> Option<u64> {
+    try_task_cpu_mask_for(task, task.allowed_cpus)
+}
+
+/// Check a proposed affinity without first publishing it to the task.
+pub(crate) fn try_task_cpu_mask_for(task: &Process, affinity: u64) -> Option<u64> {
     if let Some(lookup) = TASK_CPU_MASK.get() {
-        return lookup(task);
+        return lookup(task, affinity);
     }
 
-    // Before cpuset init (including hosted VFS tests), only the root set
-    // and plain task affinity are known. Never guess at a restricted mask.
-    if task.cpuset_id != 0 || (task.cgroup_id != 0 && crate::cgroup::has_active_cpuset_overrides())
-    {
+    // Before legacy cpuset init only the root set is known. Cgroup
+    // restrictions are already available and still bind the root set.
+    if task.cpuset_id != 0 {
         return None;
     }
-    let online = sched_online_cpu_mask();
-    let eligible = task.allowed_cpus & online;
+    let cpus = crate::cgroup::try_effective_cpuset_cpus(task.cgroup_id, sched_online_cpu_mask())?;
+    let eligible = affinity & cpus;
     // Match the scheduler's root-set fallback. Only an explicit kernel
     // thread pin forbids migration when every requested CPU is offline.
-    let pinned = task.is_kthread && task.allowed_cpus != 0;
+    let pinned = task.is_kthread && affinity != 0;
     Some(if eligible == 0 && !pinned {
-        online
+        cpus
     } else {
         eligible
     })
@@ -36424,7 +36463,8 @@ pub fn notify_cpuset_task_left(cpuset_id: u32) {
     }
 }
 
-/// Cpuset: Kick online CPUs excluded by a cgroup cpuset change or migration.
+/// Request rescheduling on the specified CPUs after a change to running
+/// task eligibility (cpuset, job control, or bandwidth). Call after unlock.
 pub fn notify_cpuset_kick_cpus(cpu_mask: u64) {
     if cpu_mask == 0 {
         return;
@@ -40829,6 +40869,7 @@ pub(crate) fn propagate_pinned_job_control(
     let mut kick = false;
     loop {
         let mut stopped_count = 0usize;
+        let mut stop_cpus = 0;
         let mut done = true;
         {
             let table = PROCESS_TABLE.read();
@@ -40861,6 +40902,7 @@ pub(crate) fn propagate_pinned_job_control(
                         if let Some(stop_sig) = group.peek_stop_event() {
                             proc.ptrace_group_stop_sig = stop_sig;
                         }
+                        stop_cpus |= arm_stop_reschedule_locked(&proc);
                         stopped_siblings[stopped_count] = member;
                         stopped_count += 1;
                         if stopped_count == stopped_siblings.len() && has_more {
@@ -40873,6 +40915,9 @@ pub(crate) fn propagate_pinned_job_control(
                 },
             );
         }
+        // Some group-stop callers have no wake batch to flush. Deliver
+        // these kicks here, outside both the table and member locks.
+        notify_cpuset_kick_cpus(stop_cpus);
         for &member in &stopped_siblings[..stopped_count] {
             notify_job_stopped(member);
         }
@@ -47238,6 +47283,10 @@ mod process_hotpath_tests {
         assert!(cpu_interrupts(1) > before_cpu1);
         assert_eq!(cpu_interrupts(usize::MAX), 0);
         assert!(total_context_switches() >= before_ctxt + 1);
+    }
+
+    #[test]
+    fn pcb_and_arc_charges_fit_the_1x_64_task_boot_fixture() {
         assert!(
             core::mem::size_of::<Process>() <= 3776,
             "Process PCB size must stay within the 3776-byte 1x boot CoreProcess budget"
@@ -47253,6 +47302,13 @@ mod process_hotpath_tests {
         assert!(
             core::mem::size_of::<MmState>() <= 888,
             "MmState size must stay within the 888-byte 1x boot CoreProcess budget"
+        );
+        // The base PCB is 3520 bytes. Its mutex and Arc headers each cost
+        // one aligned cache line. Guard the complete charge used by
+        // try_new_pcb_inner even if the individual limits above have slack.
+        assert!(
+            arc_charge_bytes::<OwnerCpuMutex<Process>>().expect("PCB Arc charge") <= 3648,
+            "The 1x 64-PCB fixture cannot absorb a larger per-task Arc charge"
         );
         const {
             assert!(

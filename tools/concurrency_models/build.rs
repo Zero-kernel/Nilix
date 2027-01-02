@@ -36,7 +36,19 @@ fn main() {
         &mut source,
         "[const { Line(AtomicU64::new(0)) }; CPUS]",
         "core::array::from_fn(|_| Line(AtomicU64::new(0)))",
-        3,
+        6,
+    );
+    replace_exact(
+        &mut source,
+        "[const { Line(WakeHintRing::new()) }; CPUS]",
+        "core::array::from_fn(|_| Line(WakeHintRing::new()))",
+        2,
+    );
+    replace_exact(
+        &mut source,
+        "[const { Line(AtomicUsize::new(0)) }; CPUS]",
+        "core::array::from_fn(|_| Line(AtomicUsize::new(0)))",
+        2,
     );
     for (from, to) in [
         (
@@ -48,20 +60,12 @@ fn main() {
             "core::array::from_fn(|_| AtomicU8::new(NO_QUEUE))",
         ),
         (
-            "[const { Line(WakeHintRing::new()) }; CPUS]",
-            "core::array::from_fn(|_| Line(WakeHintRing::new()))",
-        ),
-        (
             "[const { Line(AtomicBool::new(false)) }; CPUS]",
             "core::array::from_fn(|_| Line(AtomicBool::new(false)))",
         ),
         (
             "[const { [const { AtomicU64::new(0) }; CPUS] }; CPUS]",
             "core::array::from_fn(|_| core::array::from_fn(|_| AtomicU64::new(0)))",
-        ),
-        (
-            "[const { Line(AtomicUsize::new(0)) }; CPUS]",
-            "core::array::from_fn(|_| Line(AtomicUsize::new(0)))",
         ),
         (
             "[const { AtomicBool::new(false) }; CPUS]",

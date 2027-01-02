@@ -1940,12 +1940,9 @@ impl CgroupCtrlInode {
 
                 let task_is_runnable =
                     proc_guard.reconcile_runnable_for_migration_locked(kernel_core::get_ticks());
-                if let Err(error) = cgroup::migrate_task_with_runnable(
-                    pid as u64,
-                    from_id,
-                    self.cgroup_id,
-                    Some(task_is_runnable),
-                ) {
+                if let Err(error) =
+                    cgroup::migrate_locked_task(&proc_guard, self.cgroup_id, task_is_runnable)
+                {
                     cgroup::uncharge_memory(self.cgroup_id, total_charged_bytes);
                     cgroup::uncharge_fds(self.cgroup_id, fd_count);
                     drop(proc_guard);
@@ -2288,6 +2285,7 @@ impl CgroupCtrlInode {
                 cgroup::set_cpuset_cpus(self.cgroup_id, mask, online_cpu_mask()).map_err(
                     |e| match e {
                         CgroupError::NotFound => FsError::NotFound,
+                        CgroupError::Busy => FsError::Busy,
                         CgroupError::PermissionDenied => FsError::PermDenied,
                         _ => FsError::Invalid,
                     },

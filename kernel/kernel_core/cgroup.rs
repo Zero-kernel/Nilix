@@ -15290,15 +15290,22 @@ pub fn reset_throttle_tracker_on_cpu_for_test(cpu: usize) {
     }
 }
 
+/// Lock-free timer-tick poll distinguishing an actual elapsed cgroup CPU-quota
+/// throttle slot (`Fired`) from overflow fallback polling (`OverflowPoll`).
+#[inline]
+pub fn poll_throttle_replenishment_status(now_ns: u64) -> crate::sched_policy::DeadlinePollOutcome {
+    let cpu = cpu_local::current_cpu_id();
+    if cpu >= cpu_local::MAX_CPUS {
+        return crate::sched_policy::DeadlinePollOutcome::None;
+    }
+    THROTTLE_EXPIRY_TRACKERS[cpu].poll_status(now_ns)
+}
+
 /// Lock-free timer-tick poll returning `true` when any tracked cgroup CPU-quota
 /// throttle window on the current CPU has elapsed (or overflow fallback is active).
 #[inline]
 pub fn poll_throttle_replenishment(now_ns: u64) -> bool {
-    let cpu = cpu_local::current_cpu_id();
-    if cpu >= cpu_local::MAX_CPUS {
-        return false;
-    }
-    THROTTLE_EXPIRY_TRACKERS[cpu].poll(now_ns)
+    poll_throttle_replenishment_status(now_ns) != crate::sched_policy::DeadlinePollOutcome::None
 }
 
 /// Query the earliest pending cgroup CPU-quota throttle replenishment deadline
@@ -15533,6 +15540,7 @@ impl CpuQuotaState {
                 inner.period_start_ns = 0;
                 inner.period_usage_ns = 0;
                 let was_throttled = inner.throttled_until_ns != 0;
+                let _elig_guard = was_throttled.then(CpuEligibilityUpdateGuard::enter);
                 inner.finalize_throttle_segment(now_ns);
                 inner.throttled_in_period = false;
                 self.cached_throttled_until_ns.store(0, Ordering::Release);
@@ -15572,12 +15580,14 @@ impl CpuQuotaState {
                     // `period_us` caused the active window to have elapsed.
                     inner.refresh_window_locked(now_ns, new_period_ns);
                     if inner.throttled_until_ns == 0 {
+                        let _elig_guard = CpuEligibilityUpdateGuard::enter();
                         self.cached_throttled_until_ns.store(0, Ordering::Release);
                         true
                     } else if inner.period_usage_ns <= new_max_ns {
                         // Preserve `throttled_in_period` for the remainder of
                         // this period so re-exceeding the raised quota in the
                         // same period does not double-count `nr_throttled`.
+                        let _elig_guard = CpuEligibilityUpdateGuard::enter();
                         inner.finalize_throttle_segment(now_ns);
                         self.cached_throttled_until_ns.store(0, Ordering::Release);
                         true
@@ -15590,10 +15600,12 @@ impl CpuQuotaState {
                             .period_start_ns
                             .saturating_add(new_period_ns)
                             .max(now_ns.saturating_add(1));
+                        let moved_earlier = new_deadline < old_deadline;
+                        let _elig_guard = moved_earlier.then(CpuEligibilityUpdateGuard::enter);
                         inner.throttled_until_ns = new_deadline;
                         self.cached_throttled_until_ns
                             .store(new_deadline, Ordering::Release);
-                        new_deadline < old_deadline
+                        moved_earlier
                     }
                 } else {
                     // Refresh against `new_period_ns` in case shortening the
@@ -22524,6 +22536,10 @@ impl CgroupNode {
                         );
                         self.frozen.store(true, Ordering::Release);
                     } else {
+                        // Bracket thaw visibility with `CpuEligibilityUpdateGuard`
+                        // so no concurrent resumed priority scan can observe the
+                        // thawed state without invalidating its prefix.
+                        let _elig_guard = CpuEligibilityUpdateGuard::enter();
                         // Clear self.frozen BEFORE decrementing global counter so another
                         // frozen node can never see ANY_CGROUP_FROZEN dip to 0 prematurely.
                         self.frozen.store(false, Ordering::Release);
@@ -22539,6 +22555,7 @@ impl CgroupNode {
                 }
             };
             if changed && !freeze {
+                let _elig_guard = CpuEligibilityUpdateGuard::enter();
                 refresh_subtree_quota_active_locked(self.id, false);
             }
             changed
@@ -26585,10 +26602,72 @@ fn delete_cgroup_internal(
 static ACTIVE_CGROUP_CPUSET_OVERRIDES: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);
 
+/// Active count + monotonic epoch bracketing cgroup thaw and `cpu.max` quota
+/// relaxation (strictly excluding I/O limit updates) so priority-prefix
+/// continuations can detect any overlapping or completed eligibility change.
+static CGROUP_CPU_ELIG_ACTIVE: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+static CGROUP_CPU_ELIG_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+struct CpuEligibilityUpdateGuard;
+
+impl CpuEligibilityUpdateGuard {
+    #[inline]
+    fn enter() -> Self {
+        // lint-fetch-add: allow
+        CGROUP_CPU_ELIG_ACTIVE.fetch_add(1, Ordering::SeqCst);
+        // lint-fetch-add: allow
+        CGROUP_CPU_ELIG_EPOCH.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for CpuEligibilityUpdateGuard {
+    #[inline]
+    fn drop(&mut self) {
+        // lint-fetch-add: allow
+        CGROUP_CPU_ELIG_EPOCH.fetch_add(1, Ordering::SeqCst);
+        CGROUP_CPU_ELIG_ACTIVE.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Returns `Some(epoch)` when no cgroup thaw or CPU quota relaxation is
+/// actively publishing, or `None` while an update is in flight.
+#[inline]
+pub fn cpu_eligibility_epoch() -> Option<u64> {
+    if CGROUP_CPU_ELIG_ACTIVE.load(Ordering::SeqCst) != 0 {
+        return None;
+    }
+    let epoch = CGROUP_CPU_ELIG_EPOCH.load(Ordering::SeqCst);
+    if CGROUP_CPU_ELIG_ACTIVE.load(Ordering::SeqCst) != 0 {
+        return None;
+    }
+    Some(epoch)
+}
+
 /// Serializes cgroup `cpuset.cpus`/`cpuset.mems` hierarchy updates, child
 /// inheritance sync on creation, and deletion cleanup (ordered strictly outside
 /// `CGROUP_REGISTRY.read()` and never taken under `CGROUP_REGISTRY.write()`).
 static CGROUP_CPUSET_CONFIG_LOCK: Mutex<()> = Mutex::new(());
+
+/// Serialize CBS admission and migration with both cpuset hierarchies.
+/// Callers holding this guard must only *try* to acquire PCBs, as admission
+/// enters with the target PCB already locked.
+pub fn lock_cpuset_config() -> spin::MutexGuard<'static, ()> {
+    CGROUP_CPUSET_CONFIG_LOCK.lock()
+}
+
+/// ID-only membership paths may see synthetic or already reaped PIDs.
+/// A contended live task cannot safely be assumed to be non-deadline.
+fn check_restricted_member(task: TaskId) -> Result<(), CgroupError> {
+    match crate::process::try_with_process_ref(task as usize, |pcb| {
+        pcb.try_lock()
+            .is_some_and(|p| !crate::sched_policy::dl_requires_root_domain(&p))
+    }) {
+        Some(None | Some(true)) => Ok(()),
+        _ => Err(CgroupError::Busy),
+    }
+}
 
 /// Online memory-node mask for `cpuset.mems` (single NUMA node 0).
 const CGROUP_ONLINE_MEMS_MASK: u64 = 1;
@@ -26680,6 +26759,14 @@ fn validate_descendant_cpuset_cpus(
     online: u64,
     depth: u32,
 ) -> Result<(), CgroupError> {
+    // Validate the node itself, including leaves inheriting a parent's
+    // narrowing, before publishing any effective masks.
+    if parent_eff_online != online && crate::sched_policy::dl_total_bw_units() != 0 {
+        let members = node.processes.try_lock().ok_or(CgroupError::Busy)?;
+        for &task in members.iter() {
+            check_restricted_member(task)?;
+        }
+    }
     if depth >= MAX_CGROUP_DEPTH {
         return Ok(());
     }
@@ -27221,7 +27308,7 @@ fn migrate_task_locked(
 /// and only then releases source-exclusive accounting. Freeze contention returns
 /// [`CgroupError::Busy`] immediately; no caller spins.
 pub fn migrate_task(task: TaskId, from_id: CgroupId, to_id: CgroupId) -> Result<(), CgroupError> {
-    migrate_task_impl(task, from_id, to_id, None, None)
+    migrate_task_impl(task, from_id, to_id, None, None, None)
 }
 
 /// Migrates a task while accepting the caller's already-sampled effective
@@ -27233,7 +27320,25 @@ pub fn migrate_task_with_runnable(
     to_id: CgroupId,
     task_is_runnable: Option<bool>,
 ) -> Result<(), CgroupError> {
-    migrate_task_impl(task, from_id, to_id, None, task_is_runnable)
+    migrate_task_impl(task, from_id, to_id, None, task_is_runnable, None)
+}
+
+/// Both attach ABIs retain the task guard until its cgroup ID is updated.
+/// Carry its policy into the membership transaction without relocking it.
+pub fn migrate_locked_task(
+    task: &crate::process::Process,
+    to_id: CgroupId,
+    runnable: bool,
+) -> Result<(), CgroupError> {
+    let deadline = crate::sched_policy::dl_requires_root_domain(task);
+    migrate_task_impl(
+        task.pid as TaskId,
+        task.cgroup_id,
+        to_id,
+        None,
+        Some(runnable),
+        Some(deadline),
+    )
 }
 
 fn migrate_task_impl(
@@ -27242,6 +27347,7 @@ fn migrate_task_impl(
     to_id: CgroupId,
     probe: Option<&CgroupMigrationProbe<'_>>,
     task_is_runnable: Option<bool>,
+    locked_deadline: Option<bool>,
 ) -> Result<(), CgroupError> {
     let _ = ROOT_CGROUP.id();
     let registry = CGROUP_REGISTRY.read();
@@ -27276,23 +27382,6 @@ fn migrate_task_impl(
 
     let mut prepared_target: Option<PreparedAdmittedSetCapacity<TaskId>> = None;
     loop {
-        let registry = CGROUP_REGISTRY.read();
-        let registered_from = registry
-            .get(&from_id)
-            .filter(|candidate| Arc::ptr_eq(candidate, &from))
-            .ok_or(CgroupError::NotFound)?;
-        let registered_to = registry
-            .get(&to_id)
-            .filter(|candidate| Arc::ptr_eq(candidate, &to))
-            .ok_or(CgroupError::NotFound)?;
-        if registered_from.deleted.load(Ordering::Acquire)
-            || registered_to.deleted.load(Ordering::Acquire)
-        {
-            return Err(CgroupError::NotFound);
-        }
-        let freeze = CgroupMembershipFreeze::try_new(&from, &to).ok_or(CgroupError::Busy)?;
-        drop(registry);
-
         let source_chain = collect_cgroup_ancestry(&from)?;
         let target_chain = collect_cgroup_ancestry(&to)?;
         let (source_exclusive_len, target_exclusive_len) =
@@ -27302,8 +27391,9 @@ fn migrate_task_impl(
         // if PSI stalls are active and `task_is_runnable` was not supplied by a caller
         // holding the target PCB lock:
         // 1. Reconcile any dirty/pending pre-migration full history on exclusive
-        //    source/target nodes BEFORE mutating membership (never caching a stale
-        //    unlocked runnable sample ahead of mutation!).
+        //    source/target nodes BEFORE acquiring `CGROUP_CPUSET_CONFIG_LOCK`,
+        //    because `flush_active_io_psi_for_registration` can call blocking
+        //    `PROCESS_TABLE.read()` and drop retired buffers.
         // 2. If ANY exclusive node STILL remains dirty/pending after bounded flush
         //    retries, unconditionally fail closed with `Err(CgroupError::Busy)`
         //    BEFORE mutating membership so post-mutation contention/sequence drift
@@ -27353,11 +27443,71 @@ fn migrate_task_impl(
                 }
             }
             if any_unsettled {
-                drop(freeze);
                 drop(source_chain);
                 drop(target_chain);
                 drop(prepared_target.take());
                 return Err(CgroupError::Busy);
+            }
+        }
+
+        // Canonical lock order: acquire `CGROUP_CPUSET_CONFIG_LOCK` strictly
+        // BEFORE `CGROUP_REGISTRY.read()`, `CgroupMembershipFreeze`, and
+        // per-cgroup `processes` locks so migration never deadlocks against
+        // concurrent `set_cpuset_cpus` (`CONFIG -> REGISTRY.read()`) and
+        // `delete_cgroup` (`REGISTRY.write() -> wait(freeze)`).
+        let config = if locked_deadline != Some(false) {
+            Some(lock_cpuset_config())
+        } else {
+            None
+        };
+        let freeze = {
+            let registry = CGROUP_REGISTRY.read();
+            let valid = registry
+                .get(&from_id)
+                .is_some_and(|c| Arc::ptr_eq(c, &from) && !c.deleted.load(Ordering::Acquire))
+                && registry
+                    .get(&to_id)
+                    .is_some_and(|c| Arc::ptr_eq(c, &to) && !c.deleted.load(Ordering::Acquire));
+            if !valid {
+                drop(registry);
+                drop(config);
+                drop(source_chain);
+                drop(target_chain);
+                drop(prepared_target.take());
+                return Err(CgroupError::NotFound);
+            }
+            match CgroupMembershipFreeze::try_new(&from, &to) {
+                Some(freeze) => freeze,
+                None => {
+                    drop(registry);
+                    drop(config);
+                    drop(source_chain);
+                    drop(target_chain);
+                    drop(prepared_target.take());
+                    return Err(CgroupError::Busy);
+                }
+            }
+        };
+
+        if config.is_some() {
+            let online = crate::process::sched_online_cpu_mask();
+            if to.effective_cpuset_cpus_mask(online) != online {
+                if locked_deadline == Some(true) {
+                    drop(freeze);
+                    drop(config);
+                    drop(source_chain);
+                    drop(target_chain);
+                    drop(prepared_target.take());
+                    return Err(CgroupError::Busy);
+                }
+                if let Err(err) = check_restricted_member(task) {
+                    drop(freeze);
+                    drop(config);
+                    drop(source_chain);
+                    drop(target_chain);
+                    drop(prepared_target.take());
+                    return Err(err);
+                }
             }
         }
 
@@ -27394,6 +27544,7 @@ fn migrate_task_impl(
             if unsettled_before_commit {
                 drop(mig_producer);
                 drop(freeze);
+                drop(config);
                 drop(source_chain);
                 drop(target_chain);
                 drop(prepared_target.take());
@@ -27431,6 +27582,7 @@ fn migrate_task_impl(
         };
 
         drop(freeze);
+        drop(config);
 
         match outcome {
             LockedMigrationOutcome::Retry {
@@ -36705,6 +36857,7 @@ pub fn run_cgroup_exact_lifetime_self_test() {
         delta_source.id(),
         delta_target.id(),
         Some(&sibling_probe),
+        None,
         None,
     )
     .expect("RF180-45 common-ancestor delta migration");
