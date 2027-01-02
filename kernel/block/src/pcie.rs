@@ -11,6 +11,8 @@
 //! # Lock Ordering
 //! - `iommu::PCI_CONFIG_LOCK` -> `ECAM_STATE` -> `HIGH_MMIO_OFFSET` (never reversed
 //!   within PCIe/NVMe paths).
+//! - Aperture validation briefly reads the boot RAM spans under their own
+//!   lock and releases it before VA allocation or page-table changes.
 //! - All PCI Command register read-modify-write and BAR sizing transactions
 //!   execute atomically under `iommu::PCI_CONFIG_LOCK`.
 //! - Boot-sequential precondition: callers holding a legacy `BlockPciMmioMapping`
@@ -348,7 +350,8 @@ pub fn parse_mcfg_table(
         {
             return Err(PcieError::InvalidEntry);
         }
-        // Validate the entire physical span covered by `start_bus..=end_bus`.
+        // Check the arithmetic for the whole segment. RAM disjointness is
+        // checked per bus on demand, before evicting or mapping any window.
         let bus_count = (end_bus as u64 - start_bus as u64) + 1;
         let span_start = base_address
             .checked_add((start_bus as u64).saturating_mul(ECAM_BYTES_PER_BUS))
@@ -503,6 +506,7 @@ impl EcamState {
             }
         }
         let phys = self.find_bus_phys(segment, bus)?;
+        let window = crate::checked_mmio_aperture(phys, ECAM_BYTES_PER_BUS)?;
         let free_slot = match self.mapped_buses.iter().position(Option::is_none) {
             Some(slot) => slot,
             None => {
@@ -515,7 +519,7 @@ impl EcamState {
                 evict
             }
         };
-        let mapping = crate::map_single_mmio_window(phys, ECAM_BYTES_PER_BUS as usize).ok()?;
+        let mapping = crate::map_checked_mmio_window(window).ok()?;
         let virt = mapping.virt_base();
         self.mapped_buses[free_slot] = Some(MappedEcamBus {
             segment,
@@ -838,7 +842,8 @@ pub fn enable_memory_and_bus_master(bdf: PciBdf) -> bool {
 /// - `bar_index` is not the upper half of a preceding 64-bit BAR
 /// - BAR is MMIO (`bit 0 == 0`) with valid type `0` (32-bit) or `2` (64-bit)
 /// - MSE and BME are cleared and verified `0` before writing sizing all-ones
-/// - Power-of-two size, natural alignment (`phys_base % size == 0`), no overflow
+/// - Power-of-two size, natural alignment, no overflow, and a complete
+///   page-mappable aperture disjoint from usable RAM
 pub fn probe_mmio_bar(bdf: PciBdf, bar_index: u8) -> Option<PciBarInfo> {
     if bar_index >= 6 {
         return None;
@@ -847,14 +852,41 @@ pub fn probe_mmio_bar(bdf: PciBdf, bar_index: u8) -> Option<PciBarInfo> {
     probe_mmio_bar_locked(bdf, bar_index)
 }
 
-fn probe_mmio_bar_locked(bdf: PciBdf, bar_index: u8) -> Option<PciBarInfo> {
+/// Configuration accesses used while sizing a BAR under `PCI_CONFIG_LOCK`.
+/// Hosted tests supply register readback without issuing privileged I/O.
+trait BarConfig {
+    fn read32(&self, offset: u16) -> u32;
+    fn write32(&mut self, offset: u16, value: u32);
+    fn read_command(&self) -> u16;
+    fn write_command(&mut self, value: u16);
+}
+
+impl BarConfig for PciBdf {
+    fn read32(&self, offset: u16) -> u32 {
+        config_read32_locked(*self, offset)
+    }
+
+    fn write32(&mut self, offset: u16, value: u32) {
+        config_write32_locked(*self, offset, value);
+    }
+
+    fn read_command(&self) -> u16 {
+        config_read16_locked(*self, PCI_REG_COMMAND)
+    }
+
+    fn write_command(&mut self, value: u16) {
+        config_write16_locked(*self, PCI_REG_COMMAND, value);
+    }
+}
+
+fn probe_mmio_bar_locked(mut config: impl BarConfig, bar_index: u8) -> Option<PciBarInfo> {
     if bar_index >= 6 {
         return None;
     }
     // Walk BARs 0..bar_index so an upper half of a 64-bit BAR can never be misread as a BAR.
     let mut i = 0u8;
     while i < bar_index {
-        let raw = config_read32_locked(bdf, PCI_REG_BAR0 + (i as u16) * 4);
+        let raw = config.read32(PCI_REG_BAR0 + (i as u16) * 4);
         let is_mem = (raw & 1) == 0;
         let is_64 = is_mem && (((raw >> 1) & 0x3) == 0x2);
         if is_64 {
@@ -868,8 +900,8 @@ fn probe_mmio_bar_locked(bdf: PciBdf, bar_index: u8) -> Option<PciBarInfo> {
     }
 
     let bar_off = PCI_REG_BAR0 + (bar_index as u16) * 4;
-    let orig_cmd = config_read16_locked(bdf, PCI_REG_COMMAND);
-    let orig_lo = config_read32_locked(bdf, bar_off);
+    let orig_cmd = config.read_command();
+    let orig_lo = config.read32(bar_off);
 
     // Must be an MMIO BAR (bit 0 == 0) with valid type 0 (32-bit) or 2 (64-bit).
     if (orig_lo & 1) != 0 {
@@ -887,7 +919,7 @@ fn probe_mmio_bar_locked(bdf: PciBdf, bar_index: u8) -> Option<PciBarInfo> {
         _ => return None,
     };
     let orig_hi = if is_64bit {
-        config_read32_locked(bdf, bar_off + 4)
+        config.read32(bar_off + 4)
     } else {
         0
     };
@@ -899,43 +931,39 @@ fn probe_mmio_bar_locked(bdf: PciBdf, bar_index: u8) -> Option<PciBarInfo> {
 
     // Clear and verify MSE/BME/IOSE before writing all-ones to size the BAR.
     let decode_mask = PCI_CMD_MEMORY_SPACE | PCI_CMD_BUS_MASTER | PCI_CMD_IO_SPACE;
-    config_write16_locked(bdf, PCI_REG_COMMAND, orig_cmd & !decode_mask);
-    if (config_read16_locked(bdf, PCI_REG_COMMAND) & (PCI_CMD_MEMORY_SPACE | PCI_CMD_BUS_MASTER))
-        != 0
-    {
-        config_write16_locked(bdf, PCI_REG_COMMAND, orig_cmd);
+    config.write_command(orig_cmd & !decode_mask);
+    if (config.read_command() & (PCI_CMD_MEMORY_SPACE | PCI_CMD_BUS_MASTER)) != 0 {
+        config.write_command(orig_cmd);
         return None;
     }
 
     // Size 64-bit BARs atomically by writing all-ones to both dwords before
     // reading back, then restore both original dwords and command register.
-    config_write32_locked(bdf, bar_off, u32::MAX);
+    config.write32(bar_off, u32::MAX);
     if is_64bit {
-        config_write32_locked(bdf, bar_off + 4, u32::MAX);
+        config.write32(bar_off + 4, u32::MAX);
     }
-    let size_lo = config_read32_locked(bdf, bar_off);
+    let size_lo = config.read32(bar_off);
     let size_hi = if is_64bit {
-        config_read32_locked(bdf, bar_off + 4)
+        config.read32(bar_off + 4)
     } else {
         u32::MAX
     };
 
     // Restore original BAR registers and command register immediately.
-    config_write32_locked(bdf, bar_off, orig_lo);
+    config.write32(bar_off, orig_lo);
     if is_64bit {
-        config_write32_locked(bdf, bar_off + 4, orig_hi);
+        config.write32(bar_off + 4, orig_hi);
     }
-    config_write16_locked(bdf, PCI_REG_COMMAND, orig_cmd);
+    config.write_command(orig_cmd);
 
     let mask = ((size_hi as u64) << 32) | ((size_lo & !0xFu32) as u64);
     if mask == 0 || mask == u64::MAX {
         return None;
     }
     let size = (!mask).wrapping_add(1);
-    if size == 0 || !size.is_power_of_two() || (phys_base & (size - 1)) != 0 {
-        return None;
-    }
-    mm::checked_physical_range(phys_base, size)?;
+    // Check the full BAR even when the driver will map only a register prefix.
+    crate::checked_mmio_aperture(phys_base, size)?;
 
     Some(PciBarInfo {
         phys_base,
@@ -1168,8 +1196,7 @@ fn configure_msix(
         let Some(window) = msix_separate_bar_window(pre.bar, table_offset, table_bytes) else {
             return Err(ir_handle);
         };
-        let Ok(mapping) = crate::map_single_mmio_window(window.page.as_u64(), window.map_len)
-        else {
+        let Ok(mapping) = crate::map_checked_mmio_window(window) else {
             return Err(ir_handle);
         };
         let Some(virt) = mapping.virt_base().checked_add(window.in_page) else {
@@ -1368,6 +1395,42 @@ mod tests {
     }
 
     #[test]
+    fn ecam_bus_mapping_rejects_ram_before_evicting_a_cached_bus() {
+        let raw = build_mcfg(&[(0xB000_0000, 1, 3, 5)]);
+        let mut state = EcamState::new();
+        (state.segments, state.segment_count) = parse_mcfg_table(&raw).expect("valid MCFG");
+        // Only the last page of bus 4 is RAM. The base and both adjacent
+        // bus windows are disjoint, and start_bus is not zero.
+        crate::tests::with_mmio_test_ram(&[(0xB04F_F000, 0xB050_0000)], || {
+            assert_eq!(state.find_bus_phys(1, 4), Some(0xB040_0000));
+            let next = state.find_bus_phys(1, 5).unwrap();
+            assert!(crate::checked_mmio_aperture(next, ECAM_BYTES_PER_BUS).is_some());
+            assert_eq!(state.get_or_map_bus_virt(1, 4), None);
+            assert!(state.mapped_buses.iter().all(Option::is_none));
+
+            // A full cache makes a too-late check observable even if the
+            // lower-level mapper also rejects the bad window.
+            for (bus, entry) in state.mapped_buses.iter_mut().enumerate() {
+                *entry = Some(MappedEcamBus {
+                    segment: 0,
+                    bus: bus as u8,
+                    virt_base: 0,
+                    mapping: MappedMmioWindow {
+                        reservation_start: 0,
+                        reservation_end: 0,
+                        virt_base: 0,
+                        len: 0,
+                        committed: false,
+                    },
+                    pinned: false,
+                });
+            }
+            assert_eq!(state.get_or_map_bus_virt(1, 4), None);
+            assert!(state.mapped_buses.iter().all(Option::is_some));
+        });
+    }
+
+    #[test]
     fn mcfg_parser_rejects_bad_checksum_alignment_and_bus_order() {
         let mut bad_cksum = build_mcfg(&[(0xB000_0000, 0, 0, 15)]);
         bad_cksum[9] ^= 1;
@@ -1433,6 +1496,84 @@ mod tests {
             Some((0xFEE0_3000, 0, 0x47))
         );
         assert_eq!(encode_direct_msi_message(256, 0x40), None);
+    }
+
+    #[test]
+    fn probe_mmio_bar_locked_rejects_ram_anywhere_in_bar0_or_bar5() {
+        struct Config {
+            bars: [u32; 6],
+            command: u16,
+        }
+
+        impl BarConfig for &mut Config {
+            fn read32(&self, offset: u16) -> u32 {
+                self.bars[usize::from((offset - PCI_REG_BAR0) / 4)]
+            }
+
+            fn write32(&mut self, offset: u16, value: u32) {
+                assert_eq!(
+                    self.command & (PCI_CMD_MEMORY_SPACE | PCI_CMD_BUS_MASTER),
+                    0
+                );
+                let index = usize::from((offset - PCI_REG_BAR0) / 4);
+                // A 128 KiB 64-bit BAR0 and a 16 KiB 32-bit BAR5.
+                self.bars[index] = match (index, value) {
+                    (0, u32::MAX) => 0xFFFE_0004,
+                    (5, u32::MAX) => 0xFFFF_C000,
+                    _ => value,
+                };
+            }
+
+            fn read_command(&self) -> u16 {
+                self.command
+            }
+
+            fn write_command(&mut self, value: u16) {
+                self.command = value;
+            }
+        }
+
+        let bars = [0x0000_0004, 1, 0, 0, 0, 0xFE00_0000];
+        let command = PCI_CMD_MEMORY_SPACE | PCI_CMD_BUS_MASTER;
+        let mut config = Config { bars, command };
+        mm::memory::with_usable_ram_spans_for_test(&[(0x0010_0000, 0x8000_0000)], || {
+            let bar0 = probe_mmio_bar_locked(&mut config, 0).expect("disjoint NVMe BAR0");
+            assert_eq!((bar0.phys_base, bar0.size), (0x1_0000_0000, 0x2_0000));
+            let bar5 = probe_mmio_bar_locked(&mut config, 5).expect("disjoint AHCI ABAR");
+            assert_eq!((bar5.phys_base, bar5.size), (0xFE00_0000, 0x4000));
+        });
+        // Only the last page overlaps, beyond either driver's mapped prefix.
+        mm::memory::with_usable_ram_spans_for_test(
+            &[(0xFE00_3000, 0xFE00_4000), (0x1_0001_F000, 0x1_0002_0000)],
+            || {
+                assert!(probe_mmio_bar_locked(&mut config, 0).is_none());
+                assert!(probe_mmio_bar_locked(&mut config, 5).is_none());
+                assert_eq!(config.bars, bars);
+                assert_eq!(config.command, command);
+            },
+        );
+        mm::memory::with_usable_ram_spans_for_test(&[], || {
+            assert!(probe_mmio_bar_locked(&mut config, 0).is_none());
+        });
+    }
+
+    #[test]
+    fn msix_separate_bar_accepts_offset_table_covering_three_pages() {
+        crate::tests::with_mmio_test_ram(&[(0x0010_0000, 0x8000_0000)], || {
+            let bar = PciBarInfo {
+                phys_base: 0xFE00_0000,
+                size: 0x4000,
+                is_64bit: true,
+            };
+            let window = msix_separate_bar_window(bar, 0x1008, 0x2000).unwrap();
+            assert_eq!(window.page.as_u64(), 0xFE00_1000);
+            assert_eq!((window.in_page, window.map_len), (8, 0x3000));
+            // Mapping must accept the BAR-validated subrange as is.
+            assert!(matches!(
+                crate::map_checked_mmio_window(window),
+                Err(crate::BlockError::NoMem)
+            ));
+        });
     }
 
     #[test]
