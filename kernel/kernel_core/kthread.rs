@@ -221,7 +221,7 @@ impl KthreadControl {
     }
 
     /// Claim the single detached-reap enqueue obligation so a racing handle drop
-    /// and `kthread_exit()` can never enqueue the same kthread ID twice.
+    /// and `on_task_terminate` can never enqueue the same kthread ID twice.
     #[inline]
     fn enqueue_detached_once(&self) {
         if !self.detached_enqueued.swap(true, Ordering::AcqRel) {
@@ -243,6 +243,7 @@ impl KthreadControl {
         if !self.reaped.load(Ordering::Acquire) {
             while self.pcb_still_present() {
                 let epoch = self.wait_q.wake_epoch();
+                crate::process::drain_deferred_kthread_wq_retires();
                 cleanup_zombie_with_generation(self.pid, self.generation);
                 if !self.pcb_still_present() {
                     break;
@@ -262,11 +263,6 @@ impl KthreadControl {
         self.should_stop.store(true, Ordering::Release);
         self.park_requested.store(false, Ordering::Release);
         drop(permit);
-        self.exit_code.store(0, Ordering::Release);
-        self.state
-            .store(KthreadState::Exited as u8, Ordering::Release);
-        self.exited.store(true, Ordering::Release);
-        self.notify_waiters();
         if self.pcb_still_present() {
             terminate_process(self.pid, 0);
         }
@@ -360,7 +356,7 @@ impl Drop for KthreadHandle {
             return;
         }
         // Started kthread detached without `kthread_stop`: publish `detached`
-        // with SeqCst before reading `exited` (paired with `kthread_exit`'s
+        // with SeqCst before reading `exited` (paired with `on_task_terminate`'s
         // SeqCst store `exited = true` + load `detached`) so at least one side
         // observes the handoff and queues deferred zombie reaping.
         ctrl.detached.store(true, Ordering::SeqCst);
@@ -403,6 +399,14 @@ impl KthreadRegistry {
             .iter()
             .flatten()
             .find(|c| c.pid == pid && !c.exited.load(Ordering::Acquire))
+            .cloned()
+    }
+
+    fn get_by_pid_and_gen(&self, pid: ProcessId, generation: u64) -> Option<Arc<KthreadControl>> {
+        self.slots
+            .iter()
+            .flatten()
+            .find(|c| c.pid == pid && c.generation == generation)
             .cloned()
     }
 
@@ -528,19 +532,25 @@ fn enqueue_detached_zombie(kthread_id: u64, pid: ProcessId, generation: u64) {
     }
 }
 
-/// True when detached exited kthreads are awaiting deferred zombie reaping.
+/// True when detached exited kthreads are awaiting deferred zombie reaping or
+/// off-CPU workqueue frame retirement.
 #[inline]
 pub fn has_pending_detached_zombies() -> bool {
     DETACHED_ZOMBIE_PENDING.load(Ordering::Acquire) > 0
+        || crate::process::has_deferred_kthread_wq_retires()
 }
 
 /// Soft-progress reaper for detached exited kthreads.
 ///
-/// Claims entries exclusively under `DETACHED_ZOMBIES`, invokes atomic
-/// `cleanup_zombie_with_generation(pid, generation)` outside locks, and releases
-/// each reaped kthread's [`KTHREAD_REGISTRY`] slot once its PCB disappears.
+/// First retires any remotely terminated zombie kthreads whose workqueue frames
+/// were deferred until `on_cpu == false` (breaking circular ownership where the
+/// workqueue holds the sole `KthreadHandle`), then claims entries exclusively
+/// under `DETACHED_ZOMBIES`, invokes atomic `cleanup_zombie_with_generation`,
+/// and releases each reaped kthread's [`KTHREAD_REGISTRY`] slot once its PCB
+/// disappears.
 pub fn drain_detached_kthread_zombies() -> usize {
-    if !has_pending_detached_zombies() {
+    crate::process::drain_deferred_kthread_wq_retires();
+    if DETACHED_ZOMBIE_PENDING.load(Ordering::Acquire) == 0 {
         return 0;
     }
 
@@ -1120,7 +1130,7 @@ pub fn kthread_stop(mut handle: KthreadHandle) -> Result<i32, KthreadError> {
     };
     if let Some(maybe_permit) = unwoken {
         ctrl.retire_unwoken(maybe_permit);
-        return Ok(0);
+        return Ok(ctrl.exit_code());
     }
 
     let _ = ctrl.state.compare_exchange(
@@ -1156,31 +1166,46 @@ pub fn kthread_stop(mut handle: KthreadHandle) -> Result<i32, KthreadError> {
     Ok(code)
 }
 
+/// Wake any `kthread_stop` caller waiting in `wait_and_reap_checked()` once
+/// deferred off-CPU workqueue retirement completes and clears `wq_retire_pending`.
+pub(crate) fn notify_kthread_reap_ready(pid: ProcessId, generation: u64) {
+    let ctrl = KTHREAD_REGISTRY.lock().get_by_pid_and_gen(pid, generation);
+    if let Some(ctrl) = ctrl {
+        ctrl.notify_waiters();
+    }
+}
+
+/// Publish exit for every termination path while the PCB still pins this PID.
+/// The registry lock serializes the live lookup and publication. Neither
+/// detached reaping nor waiter notification may run under this leaf lock.
+pub(crate) fn on_task_terminate(pid: ProcessId, code: i32) {
+    let ctrl = {
+        let registry = KTHREAD_REGISTRY.lock();
+        let Some(ctrl) = registry.get_live_by_pid(pid) else {
+            // Already published, or creation rolled back before registration.
+            return;
+        };
+        ctrl.exit_code.store(code, Ordering::Release);
+        ctrl.state
+            .store(KthreadState::Exited as u8, Ordering::Release);
+        // Paired with KthreadHandle::drop's SeqCst detached store + exited load.
+        ctrl.exited.store(true, Ordering::SeqCst);
+        ctrl
+    };
+    if ctrl.detached.load(Ordering::SeqCst) {
+        ctrl.enqueue_detached_once();
+    }
+    ctrl.notify_waiters();
+}
+
 /// Terminate the currently executing kernel thread with `code`. Never returns.
 ///
 /// Retains the [`KTHREAD_REGISTRY`] slot until the stopper or detached reaper
 /// actually reaps the zombie PCB so total unreaped kthreads remain strictly
 /// bounded by [`MAX_KTHREADS`].
 pub fn kthread_exit(code: i32) -> ! {
-    {
-        let ctrl = current_pid().and_then(|pid| KTHREAD_REGISTRY.lock().get_live_by_pid(pid));
-        let pid = ctrl.as_ref().map(|c| c.pid).or_else(current_pid);
-        if let Some(p) = pid {
-            terminate_process(p, code);
-        }
-        if let Some(c) = ctrl {
-            c.exit_code.store(code, Ordering::Release);
-            c.state.store(KthreadState::Exited as u8, Ordering::Release);
-            // SeqCst paired with `KthreadHandle::drop`'s `detached.store(SeqCst)`
-            // + `exited.load(SeqCst)`.
-            c.exited.store(true, Ordering::SeqCst);
-            if c.detached.load(Ordering::SeqCst) {
-                c.enqueue_detached_once();
-            }
-            c.notify_waiters();
-            // Drop `Arc<KthreadControl>` before abandoning this kernel stack.
-            drop(c);
-        }
+    if let Some(pid) = current_pid() {
+        terminate_process(pid, code);
     }
 
     loop {
@@ -1226,7 +1251,7 @@ pub fn kthread_snapshot(out: &mut [Option<KthreadInfo>]) -> usize {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn dummy_entry(arg: usize) -> i32 {
@@ -1360,6 +1385,89 @@ mod tests {
         assert!(handle.is_exited());
         assert_eq!(ctrl.exit_code(), 7);
         assert_eq!(kthread_park(&handle), Err(KthreadError::AlreadyStopped));
+    }
+
+    /// Register a real, never-scheduled PCB and simulate the start transition.
+    pub(crate) fn register_test_kthread() -> (ProcessArc, Arc<KthreadControl>, KthreadHandle) {
+        use crate::process::{
+            insert_process_for_test, reserve_test_pids, Process, ProcessNameSnapshot,
+        };
+
+        mm::publish_heap_budgets();
+        let [pid] = reserve_test_pids();
+        let pcb = Process::try_new_pcb(
+            pid,
+            0,
+            ProcessNameSnapshot::from_parts("direct-exit", ""),
+            KTHREAD_DEFAULT_PRIORITY,
+        )
+        .unwrap();
+        pcb.lock().is_kthread = true;
+        let mut ctrl = make_mock_ctrl(alloc_kthread_id().unwrap(), pid, None);
+        Arc::get_mut(&mut ctrl).unwrap().generation = pcb.lock().generation;
+        ctrl.state
+            .store(KthreadState::Running as u8, Ordering::Release);
+        insert_process_for_test(pid, Arc::clone(&pcb));
+        KTHREAD_REGISTRY.lock().insert(Arc::clone(&ctrl)).unwrap();
+        let handle = KthreadHandle {
+            ctrl: Some(Arc::clone(&ctrl)),
+        };
+        (pcb, ctrl, handle)
+    }
+
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn kthread_direct_terminate_wakes_joiners_and_reaps_both_detach_orders() {
+        let _wait = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        let _cpu = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+
+        for detach_first in [true, false] {
+            let (pcb, ctrl, handle) = register_test_kthread();
+            let mut handle = Some(handle);
+            pcb.lock()
+                .switch_reap_pending
+                .store(true, Ordering::Release);
+            if detach_first {
+                drop(handle.take());
+            }
+            let before = ctrl.wait_q.wake_epoch();
+            terminate_process(ctrl.pid, -17);
+            assert!(ctrl.is_exited());
+            assert_eq!(ctrl.state(), KthreadState::Exited);
+            assert_eq!(pcb.lock().state, ProcessState::Zombie);
+            let after = ctrl.wait_q.wake_epoch();
+            assert_ne!(before, after);
+            on_task_terminate(ctrl.pid, 99);
+            assert_eq!(ctrl.exit_code(), -17);
+            assert_eq!(ctrl.wait_q.wake_epoch(), after);
+            drop(handle);
+            assert!(ctrl.detached_enqueued.load(Ordering::Acquire));
+            drain_detached_kthread_zombies();
+            assert!(ctrl.pcb_still_present());
+            assert!(KTHREAD_REGISTRY.lock().get_by_id(ctrl.id).is_some());
+
+            pcb.lock()
+                .switch_reap_pending
+                .store(false, Ordering::Release);
+            drain_detached_kthread_zombies();
+            assert!(!ctrl.pcb_still_present());
+            assert!(ctrl.reaped.load(Ordering::Acquire));
+            assert!(KTHREAD_REGISTRY.lock().get_by_id(ctrl.id).is_none());
+            assert!(!DETACHED_ZOMBIES
+                .lock()
+                .entries
+                .iter()
+                .flatten()
+                .any(|e| e.kthread_id == ctrl.id));
+        }
+
+        let (_pcb, ctrl, handle) = register_test_kthread();
+        terminate_process(ctrl.pid, 42);
+        assert!(handle.is_exited());
+        assert_eq!(kthread_stop(handle), Ok(42));
+        assert!(!ctrl.pcb_still_present());
+        assert!(!ctrl.detached_enqueued.load(Ordering::Acquire));
+        assert!(KTHREAD_REGISTRY.lock().get_by_id(ctrl.id).is_none());
     }
 
     #[test]

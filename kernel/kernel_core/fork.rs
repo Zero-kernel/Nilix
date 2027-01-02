@@ -7912,6 +7912,7 @@ unsafe fn handle_private_anon_page_fault_vma_locked(
     let vma_guard = match proc.mm.try_lock_vma_read(page_base) {
         VmaReadTry::Locked(g) => g,
         VmaReadTry::Contended => return Some(SharedFaultResult::Busy),
+        VmaReadTry::Reentry => return Some(SharedFaultResult::Reentry(SharedFaultLock::MmState)),
         VmaReadTry::Fallback => return None,
     };
     let snap = vma_guard.snapshot();

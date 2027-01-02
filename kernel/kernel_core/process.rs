@@ -36976,7 +36976,227 @@ pub fn run_timeout_marker_self_test() {
     kprintln!("[selftest] run_timeout_marker_self_test: OK (M4-1b + M1-02)");
 }
 
+/// Bounded, zero-heap deferred retirement queue for remotely terminated kthreads
+/// that were still `on_cpu == true` when `publish_zombie_locked` ran.
+///
+/// Capacity equals `MAX_KTHREADS` (128), so every live kthread has a guaranteed
+/// slot without heap allocation on exit. Strict leaf lock: never held across
+/// `PROCESS_TABLE`, `Process::lock`, `KTHREAD_REGISTRY`, or `WorkqueueInner`.
+/// Each slot is `(pid, generation, retiring)`: entries remain in the table with
+/// `retiring == true` while `on_task_terminate_proc` executes so zombie reapers
+/// cannot free the kernel stack before workqueue frame retirement completes,
+/// without adding per-task bytes to `struct Process`.
+struct DeferredKthreadWqRetireTable {
+    slots: [(ProcessId, u64, bool); crate::kthread::MAX_KTHREADS],
+    len: usize,
+}
+
+impl DeferredKthreadWqRetireTable {
+    const fn new() -> Self {
+        Self {
+            slots: [(0, 0, false); crate::kthread::MAX_KTHREADS],
+            len: 0,
+        }
+    }
+
+    fn insert(&mut self, pid: ProcessId, generation: u64) -> usize {
+        if pid == 0 {
+            return self.len;
+        }
+        if self
+            .slots
+            .iter()
+            .any(|&(p, g, _)| p == pid && g == generation)
+        {
+            return self.len;
+        }
+        if let Some(slot) = self.slots.iter_mut().find(|&&mut (p, _, _)| p == 0) {
+            *slot = (pid, generation, false);
+            self.len += 1;
+        }
+        self.len
+    }
+
+    fn contains(&self, pid: ProcessId, generation: u64) -> bool {
+        pid != 0
+            && self
+                .slots
+                .iter()
+                .any(|&(p, g, _)| p == pid && g == generation)
+    }
+
+    fn claim(&mut self, pid: ProcessId, generation: u64) -> bool {
+        if let Some(slot) = self
+            .slots
+            .iter_mut()
+            .find(|&&mut (p, g, retiring)| p == pid && g == generation && !retiring)
+        {
+            slot.2 = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn remove_if_not_retiring(&mut self, pid: ProcessId, generation: u64) -> (bool, usize) {
+        if let Some(slot) = self
+            .slots
+            .iter_mut()
+            .find(|&&mut (p, g, retiring)| p == pid && g == generation && !retiring)
+        {
+            *slot = (0, 0, false);
+            self.len = self.len.saturating_sub(1);
+            (true, self.len)
+        } else {
+            (false, self.len)
+        }
+    }
+
+    fn finish_remove(&mut self, pid: ProcessId, generation: u64) -> usize {
+        if let Some(slot) = self
+            .slots
+            .iter_mut()
+            .find(|&&mut (p, g, _)| p == pid && g == generation)
+        {
+            *slot = (0, 0, false);
+            self.len = self.len.saturating_sub(1);
+        }
+        self.len
+    }
+}
+
+static DEFERRED_KTHREAD_WQ_RETIRE: Mutex<DeferredKthreadWqRetireTable> =
+    Mutex::new(DeferredKthreadWqRetireTable::new());
+static DEFERRED_KTHREAD_WQ_RETIRE_COUNT: AtomicUsize = AtomicUsize::new(0);
+static DEFERRED_KTHREAD_WQ_RETIRE_WAKE: AtomicBool = AtomicBool::new(false);
+
+/// True when any remotely terminated zombie kthread is still awaiting off-CPU
+/// workqueue frame retirement. Lock-free and IRQ-safe.
+#[inline]
+pub fn has_deferred_kthread_wq_retires() -> bool {
+    DEFERRED_KTHREAD_WQ_RETIRE_COUNT.load(Ordering::SeqCst) > 0
+}
+
+/// True while `(pid, generation)` still has a pending or in-flight deferred
+/// remote-kthread workqueue retirement. Pins zombie reaping until retirement
+/// completes without growing `struct Process`.
+#[inline]
+pub fn is_kthread_wq_retire_pending(pid: ProcessId, generation: u64) -> bool {
+    if DEFERRED_KTHREAD_WQ_RETIRE_COUNT.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    DEFERRED_KTHREAD_WQ_RETIRE.lock().contains(pid, generation)
+}
+
+/// Signal that a previously on-CPU zombie kthread has switched off CPU so
+/// process-context drains should retire its workqueue frames promptly.
+#[inline]
+pub fn wake_deferred_kthread_wq_retires() {
+    if has_deferred_kthread_wq_retires() {
+        DEFERRED_KTHREAD_WQ_RETIRE_WAKE.store(true, Ordering::Release);
+        crate::scheduler_hook::notify_deferred_work(
+            crate::scheduler_hook::DEFERRED_BIT_IRQ_TERMINATES,
+        );
+        crate::scheduler_hook::request_soft_progress_from_irq();
+    }
+}
+
+fn record_deferred_kthread_wq_retire_locked(pid: ProcessId, generation: u64) {
+    let mut tbl = DEFERRED_KTHREAD_WQ_RETIRE.lock();
+    let len = tbl.insert(pid, generation);
+    DEFERRED_KTHREAD_WQ_RETIRE_COUNT.store(len, Ordering::SeqCst);
+}
+
+fn notify_deferred_kthread_wq_retire_queued() {
+    DEFERRED_KTHREAD_WQ_RETIRE_WAKE.store(true, Ordering::Release);
+    crate::scheduler_hook::notify_deferred_work(crate::scheduler_hook::DEFERRED_BIT_IRQ_TERMINATES);
+    crate::scheduler_hook::request_soft_progress_from_irq();
+}
+
+/// Retire stack-pinned workqueue frames for remotely terminated zombie kthreads
+/// once they have permanently switched off CPU (`state == Zombie && !on_cpu`).
+/// Runs in process context outside PCB and workqueue locks.
+pub(crate) fn drain_deferred_kthread_wq_retires() {
+    if DEFERRED_KTHREAD_WQ_RETIRE_COUNT.load(Ordering::Acquire) == 0 {
+        DEFERRED_KTHREAD_WQ_RETIRE_WAKE.store(false, Ordering::Release);
+        return;
+    }
+    DEFERRED_KTHREAD_WQ_RETIRE_WAKE.store(false, Ordering::Release);
+
+    let mut snapshot = [(0usize, 0u64); crate::kthread::MAX_KTHREADS];
+    let count = {
+        let tbl = DEFERRED_KTHREAD_WQ_RETIRE.lock();
+        let mut n = 0usize;
+        for &(pid, gen, retiring) in &tbl.slots {
+            if pid != 0 && !retiring {
+                snapshot[n] = (pid, gen);
+                n += 1;
+            }
+        }
+        n
+    };
+
+    let mut kick_mask = 0u64;
+    let mut still_running = false;
+    for &(pid, generation) in &snapshot[..count] {
+        let Some(process) = get_process(pid) else {
+            let mut tbl = DEFERRED_KTHREAD_WQ_RETIRE.lock();
+            let (_, len) = tbl.remove_if_not_retiring(pid, generation);
+            DEFERRED_KTHREAD_WQ_RETIRE_COUNT.store(len, Ordering::SeqCst);
+            continue;
+        };
+        let action = {
+            let proc = process.lock();
+            if proc.generation != generation || proc.state != ProcessState::Zombie {
+                0u8 // stale / recycled -> drop entry
+            } else if proc.on_cpu.load(Ordering::Acquire) {
+                let cpu = proc.last_cpu as usize;
+                if cpu < 64 {
+                    kick_mask |= 1u64 << cpu;
+                }
+                1u8 // still on CPU -> wait for finish_task_switch
+            } else {
+                2u8 // Zombie + !on_cpu -> safe to retire
+            }
+        };
+        match action {
+            0 => {
+                let mut tbl = DEFERRED_KTHREAD_WQ_RETIRE.lock();
+                let (_, len) = tbl.remove_if_not_retiring(pid, generation);
+                DEFERRED_KTHREAD_WQ_RETIRE_COUNT.store(len, Ordering::SeqCst);
+            }
+            1 => {
+                still_running = true;
+            }
+            _ => {
+                let claimed = {
+                    let mut tbl = DEFERRED_KTHREAD_WQ_RETIRE.lock();
+                    tbl.claim(pid, generation)
+                };
+                if claimed {
+                    crate::workqueue::on_task_terminate_proc(&process);
+                    {
+                        let mut tbl = DEFERRED_KTHREAD_WQ_RETIRE.lock();
+                        let len = tbl.finish_remove(pid, generation);
+                        DEFERRED_KTHREAD_WQ_RETIRE_COUNT.store(len, Ordering::SeqCst);
+                    }
+                    crate::kthread::notify_kthread_reap_ready(pid, generation);
+                    crate::scheduler_hook::request_soft_progress_from_irq();
+                }
+            }
+        }
+    }
+
+    if kick_mask != 0 {
+        notify_cpuset_kick_cpus(kick_mask);
+    }
+    if still_running {
+        crate::scheduler_hook::request_soft_progress_from_irq();
+    }
+}
+
 pub fn drain_deferred_irq_terminates() {
+    drain_deferred_kthread_wq_retires();
     // Read before the swap, as in `drain_thread_autoreap`.
     if !DEFERRED_IRQ_KILL_PENDING.load(Ordering::Acquire)
         || !DEFERRED_IRQ_KILL_PENDING.swap(false, Ordering::AcqRel)
@@ -37419,11 +37639,20 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         // Claim before even the first possible yield (workqueue retirement
         // or swap/THP quiescence). Otherwise a frozen task can lose the
         // scheduler exemption when pending_kill is consumed on IRQ return.
-        if !claim_exit_locked(&mut process.lock()) {
-            return;
-        }
-        if current_pid() == Some(pid) {
-            crate::workqueue::on_task_terminate(pid);
+        let self_exit = current_pid() == Some(pid);
+        let is_kthread = {
+            let mut proc = process.lock();
+            if !claim_exit_locked(&mut proc) {
+                return;
+            }
+            proc.is_kthread
+        };
+        // Only self-exit may retire workqueue frames before `publish_zombie_locked`:
+        // a remote `!on_cpu` kthread is still schedulable until `state == Zombie`
+        // is published, so remote kthread retirement runs strictly post-Zombie and
+        // confirmed `!on_cpu` below.
+        if self_exit {
+            crate::workqueue::on_task_terminate_proc(&process);
         }
         // RAII guard holding `mm.swap_out_inhibit` across self-exit teardown so
         // pre-resolved `clear_child_tid` and `robust_list` pages remain resident
@@ -38561,6 +38790,50 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             } else {
                 dec_active_ptrace_count();
             }
+        }
+
+        // Remote kthread workqueue retirement runs strictly AFTER
+        // `publish_zombie_locked()` (so no CPU can ever re-schedule this task)
+        // and strictly AFTER `on_cpu == false` is observed. If the kthread is
+        // still finishing its final slice on another CPU, kick that CPU and
+        // defer retirement until `finish_task_switch` clears `on_cpu` so we
+        // neither UAF an active kernel stack nor deadlock a workqueue that owns
+        // the sole `KthreadHandle`.
+        if is_kthread && !self_exit {
+            let (still_on_cpu, last_cpu) = {
+                let proc = process.lock();
+                debug_assert!(proc.state == ProcessState::Zombie);
+                let on_cpu = proc.on_cpu.load(Ordering::Acquire);
+                if on_cpu {
+                    // Hold zombie reaping and `KTHREAD_REGISTRY` release until
+                    // deferred off-CPU `on_task_terminate_proc` completely finishes.
+                    // `DEFERRED_KTHREAD_WQ_RETIRE` is a strict leaf lock, so
+                    // recording membership under `process.lock()` closes any
+                    // window before `teardown_done` becomes visible to reapers.
+                    record_deferred_kthread_wq_retire_locked(pid, generation);
+                }
+                (on_cpu, proc.last_cpu as usize)
+            };
+            if !still_on_cpu {
+                crate::workqueue::on_task_terminate_proc(&process);
+            } else {
+                notify_deferred_kthread_wq_retire_queued();
+                if last_cpu < 64 {
+                    notify_cpuset_kick_cpus(1u64 << last_cpu);
+                }
+                // Re-check after `SeqCst` enqueue to close any race with a
+                // concurrent `finish_pending_prev` clearing `on_cpu -> false`.
+                if !process.lock().on_cpu.load(Ordering::SeqCst) {
+                    drain_deferred_kthread_wq_retires();
+                }
+            }
+        }
+
+        // Workqueue retirement may already have detached the handle. Publish
+        // exit outside PCB locks while this PID still names our generation.
+        // Reapers must still wait for teardown_done and the final switch off CPU.
+        if is_kthread {
+            crate::kthread::on_task_terminate(pid, exit_code);
         }
 
         // Heavy teardown (cgroup detach / pid-ns detach / clear_child_tid
@@ -41229,6 +41502,7 @@ pub fn run_blocked_wait_drains() {
 #[inline]
 pub fn blocked_wait_work_pending() -> bool {
     DEFERRED_IRQ_KILL_PENDING.load(Ordering::Acquire)
+        || DEFERRED_KTHREAD_WQ_RETIRE_WAKE.load(Ordering::Acquire)
         || THREAD_AUTOREAP_PENDING.load(Ordering::Acquire)
         || blocked_wait_deferred_bits_pending()
 }
@@ -41278,7 +41552,9 @@ pub fn drain_thread_autoreap() {
                     }
                     let ready = proc.teardown_done.load(Ordering::Acquire)
                         && !proc.on_cpu.load(Ordering::Acquire)
-                        && !proc.switch_reap_pending.load(Ordering::Acquire);
+                        && !proc.switch_reap_pending.load(Ordering::Acquire)
+                        && !(proc.is_kthread
+                            && is_kthread_wq_retire_pending(proc.pid, proc.generation));
                     if !ready {
                         deferred = true;
                         continue;
@@ -41829,7 +42105,8 @@ fn try_commit_reaper(
             && child.tgid == child_pid
             && child.thread_group.members() == 1;
         let switching = child.on_cpu.load(Ordering::Acquire)
-            || child.switch_reap_pending.load(Ordering::Acquire);
+            || child.switch_reap_pending.load(Ordering::Acquire)
+            || (child.is_kthread && is_kthread_wq_retire_pending(child.pid, child.generation));
         // For cross-process adoption of an already-notified, unclaimed zombie
         // with no active tracer reservation, atomically transfer the bound
         // notification recipient under `PROCESS_TABLE` and apply the new parent's
@@ -42092,6 +42369,7 @@ pub fn wait_process(pid: ProcessId) -> Option<i32> {
             && proc.teardown_done.load(Ordering::Acquire)
             && !proc.on_cpu.load(Ordering::Acquire)
             && !proc.switch_reap_pending.load(Ordering::Acquire)
+            && !(proc.is_kthread && is_kthread_wq_retire_pending(proc.pid, proc.generation))
         {
             return proc.exit_code;
         }
@@ -42183,6 +42461,7 @@ fn cleanup_zombie_inner(pid: ProcessId, expected_generation: Option<u64>) {
                     && proc.teardown_done.load(Ordering::Acquire)
                     && !proc.on_cpu.load(Ordering::Acquire)
                     && !proc.switch_reap_pending.load(Ordering::Acquire)
+                    && !(proc.is_kthread && is_kthread_wq_retire_pending(proc.pid, proc.generation))
                     && (proc.tgid != pid || proc.thread_group.members() == 1)
                 {
                     let remaining_mm_users = proc.detach_mm_user_locked();

@@ -1305,7 +1305,10 @@ fn finish_pending_prev() -> bool {
             }
             if proc.on_cpu.load(Ordering::Acquire) {
                 prev_context_shadow().commit_registers(&mut proc.context);
-                proc.on_cpu.store(false, Ordering::Release);
+                proc.on_cpu.store(false, Ordering::SeqCst);
+            }
+            if proc.is_kthread && proc.state == ProcessState::Zombie {
+                process::wake_deferred_kthread_wq_retires();
             }
             // C3 (#90): a task that became Ready while it was still on this
             // CPU was not published then, because nobody could steal it.

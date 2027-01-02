@@ -8,7 +8,7 @@
 //!   reader count (`VmaReadGuard`) after validating `mm_lock_seq` (even) with
 //!   Dekker `SeqCst` ordering — completely bypassing `OwnerCpuMutex<MmState>`.
 //! - **Per-VMA write isolation**: `VmaWriteGuard` (`try_lock_vma_write` /
-//!   `lock_vma_write`) exclusively serializes a single VMA (`rw_lock = -1`)
+//!   `lock_vma_write`) exclusively serializes a single VMA (`rw_lock < 0`)
 //!   while concurrent faults on all other VMAs in the same `MmLock` proceed
 //!   unblocked.
 //! - **Automatic structural quiesce & publication**: `MmLock::lock()` returns
@@ -170,7 +170,7 @@ struct VmaLockSlot {
     base: AtomicUsize,
     end: AtomicUsize,
     entry_raw: AtomicUsize,
-    /// `0` = unlocked, `> 0` = active concurrent readers, `-1` = exclusive writer.
+    /// Zero is free, positive values count readers, and `-(cpu + 1)` owns a write.
     rw_lock: AtomicI32,
     /// Bits `[3:0]`: `VMA_POLICY_*`; bits `[31:4]`: per-VMA seqlock counter
     /// (bit 4 == 1 while an in-place per-VMA writer is updating fields).
@@ -178,6 +178,20 @@ struct VmaLockSlot {
 }
 
 impl VmaLockSlot {
+    // Publish ownership in the same CAS as exclusion. A fault on another
+    // slot must not be mistaken for reentry just because we hold a guard.
+    #[inline]
+    fn writer_tag() -> i32 {
+        -(cpu_local::current_cpu_id() as i32 + 1)
+    }
+
+    #[inline]
+    fn try_write(&self) -> bool {
+        self.rw_lock
+            .compare_exchange(0, Self::writer_tag(), Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
     const fn empty() -> Self {
         Self {
             base: AtomicUsize::new(0),
@@ -211,12 +225,30 @@ impl VmaLockSlot {
 pub enum VmaReadTry<'a> {
     /// Acquired per-VMA read lock without taking `MmLock::inner`.
     Locked(VmaReadGuard<'a>),
-    /// Target VMA currently has an exclusive per-VMA writer (`rw_lock == -1`).
-    /// Caller should retry cleanly (`SharedFaultResult::Busy`).
+    /// Another CPU holds the slot or its snapshot changed. Retry the fault.
     Contended,
+    /// This CPU owns the target slot exclusively. Retrying cannot make progress.
+    Reentry,
     /// Structural writer active, MM busy (`fork`/`swap_out`), or address not in
     /// the hot VMA lock table — caller should fall back to `MmLock::try_lock_mut()`.
     Fallback,
+}
+
+/// A fault cannot wait out any local VMA hold while quiescing the whole MM.
+/// Count nested holds across slots, including the interval spent acquiring a
+/// slot after registering with the structural writer.
+struct VmaOwner<'a> {
+    depth: &'a AtomicU32,
+    _no_send: PhantomData<*const ()>,
+}
+
+impl Drop for VmaOwner<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.depth.fetch_sub(1, Ordering::Release);
+        #[cfg(target_os = "none")]
+        cpu_local::current_cpu().preempt_enable();
+    }
 }
 
 /// Per-VMA shared read guard (non-`Send` so it always unlocks on the acquiring CPU).
@@ -224,7 +256,7 @@ pub struct VmaReadGuard<'a> {
     table: &'a VmaLockTable,
     slot_idx: usize,
     snapshot: VmaSnapshot,
-    _no_send: PhantomData<*const ()>,
+    _owner: VmaOwner<'a>,
 }
 
 impl<'a> VmaReadGuard<'a> {
@@ -261,7 +293,7 @@ impl Drop for VmaReadGuard<'_> {
 pub struct VmaWriteGuard<'a> {
     table: &'a VmaLockTable,
     slot_idx: usize,
-    _no_send: PhantomData<*const ()>,
+    _owner: VmaOwner<'a>,
 }
 
 impl<'a> VmaWriteGuard<'a> {
@@ -293,6 +325,7 @@ pub struct VmaLockTable {
     mm_lock_seq: AtomicU64,
     active_readers: AtomicU32,
     active_vma_writers: AtomicU32,
+    owner_depth: [AtomicU32; cpu_local::MAX_CPUS],
     slot_count: AtomicU16,
     mm_flags: AtomicU8,
     pending_lazy_anon_resident_bytes: AtomicU64,
@@ -336,6 +369,8 @@ impl VmaLockTable {
             ptr::addr_of_mut!((*ptr).mm_lock_seq).write(AtomicU64::new(0));
             ptr::addr_of_mut!((*ptr).active_readers).write(AtomicU32::new(0));
             ptr::addr_of_mut!((*ptr).active_vma_writers).write(AtomicU32::new(0));
+            ptr::addr_of_mut!((*ptr).owner_depth)
+                .write([const { AtomicU32::new(0) }; cpu_local::MAX_CPUS]);
             ptr::addr_of_mut!((*ptr).slot_count).write(AtomicU16::new(0));
             ptr::addr_of_mut!((*ptr).mm_flags).write(AtomicU8::new(0));
             ptr::addr_of_mut!((*ptr).pending_lazy_anon_resident_bytes).write(AtomicU64::new(0));
@@ -445,6 +480,24 @@ impl VmaLockTable {
         None
     }
 
+    #[inline]
+    fn track_owner(&self) -> VmaOwner<'_> {
+        #[cfg(target_os = "none")]
+        cpu_local::current_cpu().preempt_disable();
+        let depth = &self.owner_depth[cpu_local::current_cpu_id()];
+        // Bounded by nested holds on this CPU, paired with Drop. lint-fetch-add: allow
+        depth.fetch_add(1, Ordering::AcqRel);
+        VmaOwner {
+            depth,
+            _no_send: PhantomData,
+        }
+    }
+
+    #[inline]
+    fn held_by_current_cpu(&self) -> bool {
+        self.owner_depth[cpu_local::current_cpu_id()].load(Ordering::Acquire) != 0
+    }
+
     /// Attempt to acquire a lockless per-VMA read guard covering `addr` without
     /// acquiring `MmLock::inner` (`OwnerCpuMutex<MmState>`).
     pub fn try_lock_vma_read(&self, addr: usize) -> VmaReadTry<'_> {
@@ -459,6 +512,7 @@ impl VmaLockTable {
         }
         // Register as an active reader BEFORE validating `mm_lock_seq` with a
         // SeqCst Dekker barrier matching `begin_write_quiesce`.
+        let owner = self.track_owner();
         // Active per-VMA reader refcount. lint-fetch-add: allow
         self.active_readers.fetch_add(1, Ordering::AcqRel);
         fence(Ordering::SeqCst);
@@ -488,7 +542,11 @@ impl VmaLockTable {
             if cur < 0 || cur == i32::MAX {
                 self.active_readers.fetch_sub(1, Ordering::Release);
                 record_vma_lock_retry();
-                return VmaReadTry::Contended;
+                return if cur == VmaLockSlot::writer_tag() {
+                    VmaReadTry::Reentry
+                } else {
+                    VmaReadTry::Contended
+                };
             }
             match slot.rw_lock.compare_exchange_weak(
                 cur,
@@ -530,7 +588,7 @@ impl VmaLockTable {
                 entry,
                 policy_flags,
             },
-            _no_send: PhantomData,
+            _owner: owner,
         })
     }
 
@@ -542,6 +600,7 @@ impl VmaLockTable {
         if (seq1 & 1) != 0 {
             return None;
         }
+        let owner = self.track_owner();
         // Active per-VMA writer refcount. lint-fetch-add: allow
         self.active_vma_writers.fetch_add(1, Ordering::AcqRel);
         fence(Ordering::SeqCst);
@@ -554,18 +613,14 @@ impl VmaLockTable {
             self.active_vma_writers.fetch_sub(1, Ordering::Release);
             return None;
         };
-        if self.slots[idx]
-            .rw_lock
-            .compare_exchange(0, -1, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
+        if !self.slots[idx].try_write() {
             self.active_vma_writers.fetch_sub(1, Ordering::Release);
             return None;
         }
         Some(VmaWriteGuard {
             table: self,
             slot_idx: idx,
-            _no_send: PhantomData,
+            _owner: owner,
         })
     }
 
@@ -578,6 +633,7 @@ impl VmaLockTable {
         if (seq1 & 1) != 0 {
             return None;
         }
+        let owner = self.track_owner();
         // Active per-VMA writer refcount. lint-fetch-add: allow
         self.active_vma_writers.fetch_add(1, Ordering::AcqRel);
         fence(Ordering::SeqCst);
@@ -599,16 +655,11 @@ impl VmaLockTable {
                 self.active_vma_writers.fetch_sub(1, Ordering::Release);
                 return None;
             }
-            if cur == 0
-                && slot
-                    .rw_lock
-                    .compare_exchange_weak(0, -1, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-            {
+            if cur == 0 && slot.try_write() {
                 return Some(VmaWriteGuard {
                     table: self,
                     slot_idx: idx,
-                    _no_send: PhantomData,
+                    _owner: owner,
                 });
             }
             core::hint::spin_loop();
@@ -921,6 +972,7 @@ impl MmLock {
     #[inline]
     pub fn held_by_current_cpu(&self) -> bool {
         self.inner.held_by_current_cpu()
+            || self.vma_table().is_some_and(|t| t.held_by_current_cpu())
     }
 
     /// Acquire the address-space lock in process context.
@@ -1049,7 +1101,7 @@ impl MmLock {
 impl OwnerCpuLock for MmLock {
     #[inline]
     fn held_by_current_cpu(&self) -> bool {
-        self.inner.held_by_current_cpu()
+        MmLock::held_by_current_cpu(self)
     }
 }
 
@@ -1196,6 +1248,57 @@ mod tests {
     }
 
     #[test]
+    fn vma_guards_report_nested_fault_reentry_until_last_drop() {
+        assert!(core::mem::size_of::<MmState>() <= 888);
+        let mm = MmLock::new(MmState::new(0x1000_0000));
+        let a = 0x2000_0000;
+        let b = 0x3000_0000;
+        assert!(!mm.held_by_current_cpu());
+        {
+            let mut state = mm.lock();
+            for addr in [a, b] {
+                state
+                    .mmap_regions
+                    .try_insert(addr, make_lazy_vma(4096, 0))
+                    .unwrap();
+            }
+        }
+        let assert_reentry = || {
+            assert!(mm.try_lock_mut_for_fault().is_none());
+            assert!(mm.held_by_current_cpu());
+            assert!(OwnerCpuLock::held_by_current_cpu(&mm));
+        };
+        let VmaReadTry::Locked(first) = mm.try_lock_vma_read(a) else {
+            panic!("first reader")
+        };
+        let VmaReadTry::Locked(second) = mm.try_lock_vma_read(a) else {
+            panic!("nested reader")
+        };
+        assert_reentry();
+        drop(first);
+        assert_reentry();
+        // Simulate a different CPU owning b while this CPU still holds a.
+        let slot_b = &mm.vma_table().unwrap().slots[1];
+        slot_b.rw_lock.store(-2, Ordering::Release);
+        assert!(matches!(mm.try_lock_vma_read(b), VmaReadTry::Contended));
+        slot_b.rw_lock.store(0, Ordering::Release);
+
+        let writer = mm.try_lock_vma_write(b).unwrap();
+        drop(second);
+        assert!(matches!(mm.try_lock_vma_read(b), VmaReadTry::Reentry));
+        assert!(mm.try_lock_vma_write(b).is_none());
+        assert_reentry();
+        drop(writer);
+        assert!(!mm.held_by_current_cpu());
+
+        let writer = mm.lock_vma_write(a).unwrap();
+        assert_reentry();
+        drop(writer);
+        assert!(mm.try_lock_mut_for_fault().is_some());
+        assert!(!OwnerCpuLock::held_by_current_cpu(&mm));
+    }
+
+    #[test]
     fn vma_lock_concurrent_readers_per_vma_write_isolation_and_resident_folding() {
         let mm = MmLock::new(MmState::new(0x1000_0000));
         let vma_a = 0x2000_0000usize;
@@ -1265,7 +1368,7 @@ mod tests {
             .expect("per-VMA write lock on vma_a");
         assert!(matches!(
             mm.try_lock_vma_read(vma_a + 0x1000),
-            VmaReadTry::Contended
+            VmaReadTry::Reentry
         ));
         {
             let r_b2 = match mm.try_lock_vma_read(vma_b + 0x4000) {
@@ -1399,7 +1502,8 @@ mod tests {
                             record_vma_lock_success();
                             local_ok += 1;
                         }
-                        VmaReadTry::Contended | VmaReadTry::Fallback => {
+                        // All hosted threads model the same logical CPU.
+                        VmaReadTry::Contended | VmaReadTry::Reentry | VmaReadTry::Fallback => {
                             if let Some(mut g) = mm_c.try_lock_mut() {
                                 g.lazy_anon_resident_bytes =
                                     g.lazy_anon_resident_bytes.saturating_add(4096);
