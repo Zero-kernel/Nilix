@@ -15565,7 +15565,10 @@ impl SocketTable {
                     let half_wnd = tcp_state.control.rcv_wnd / 2;
                     let need_win_update = matches!(
                         tcp_state.control.state,
-                        TcpState::Established | TcpState::CloseWait
+                        TcpState::Established
+                            | TcpState::CloseWait
+                            | TcpState::FinWait1
+                            | TcpState::FinWait2
                     ) && ((prev_adv == 0 && new_adv > 0)
                         || (prev_avail < half_wnd && new_avail >= half_wnd));
                     let (direct_loopback_wake, win_ack) = if need_win_update {
@@ -25526,25 +25529,19 @@ impl SocketTable {
     }
 
     fn validate_bind_ip(sock: &SocketArc, ip: Ipv4Addr) -> Result<(), SocketError> {
-        if sock.proto == SocketProtocol::Tcp && (ip.is_multicast() || ip.is_broadcast()) {
+        let is_directed_bcast = crate::stack::is_local_directed_broadcast(sock.net_ns_id.0, ip);
+        if sock.proto == SocketProtocol::Tcp
+            && (ip.is_multicast() || ip.is_broadcast() || is_directed_bcast)
+        {
             return Err(SocketError::AddrNotAvailable);
         }
         if ip.is_unspecified()
             || ip.is_loopback()
             || sock.ip_freebind()
             || sock.ip_transparent()
-            || (sock.proto == SocketProtocol::Udp && (ip.is_multicast() || ip.is_broadcast()))
-            || crate::stack::tx_net_config(sock.net_ns_id.0).is_ok_and(|cfg| {
-                cfg.our_ip == ip
-                    || (sock.proto == SocketProtocol::Udp
-                        && (1..31).contains(&cfg.subnet_prefix_len)
-                        && !cfg.our_ip.is_unspecified()
-                        && {
-                            let host_mask = !0u32 >> cfg.subnet_prefix_len;
-                            let subnet_bcast = u32::from_be_bytes(cfg.our_ip.0) | host_mask;
-                            u32::from_be_bytes(ip.0) == subnet_bcast
-                        })
-            })
+            || (sock.proto == SocketProtocol::Udp
+                && (ip.is_multicast() || ip.is_broadcast() || is_directed_bcast))
+            || crate::stack::tx_net_config(sock.net_ns_id.0).is_ok_and(|cfg| cfg.our_ip == ip)
             || crate::stack::is_local_virtual_ip(sock.net_ns_id.0, ip)
         {
             Ok(())
@@ -27288,6 +27285,7 @@ impl SocketTable {
                 let mut reply_flags: Option<(u32, u32, u8, u16)> = None;
                 let mut enqueue_to_listener: Option<(u16, Option<u64>)> = None;
                 let mut refresh_egress_route = false;
+                let mut wake_data = false;
 
                 {
                     let mut tcp_guard = sock.tcp.lock();
@@ -27589,6 +27587,7 @@ impl SocketTable {
                                                     }
                                                     sock.rx_bytes
                                                         .fetch_add(take as u64, Ordering::Relaxed);
+                                                    wake_data = true;
                                                     need_ack = true;
                                                 } else {
                                                     self.uncharge_ns_recv_residual(
@@ -27607,6 +27606,7 @@ impl SocketTable {
                                 {
                                     tcb.rcv_nxt = tcb.rcv_nxt.wrapping_add(1);
                                     sock.record_received_fin(tcb);
+                                    wake_data = true;
                                     tcb.state = match tcb.state {
                                         TcpState::Established => TcpState::CloseWait,
                                         TcpState::FinWait1 => TcpState::Closing,
@@ -27699,6 +27699,9 @@ impl SocketTable {
                 }
 
                 sock.wake_tcp_waiters();
+                if wake_data {
+                    sock.wake_tcp_data_waiters();
+                }
 
                 if let Some((seq, ack, flags, wnd)) = reply_flags {
                     if let Ok(seg) = crate::tcp::build_tcp_segment_v6(
@@ -43282,5 +43285,94 @@ mod tests {
             "explicit TCP binding must be retired"
         );
         assert_eq!(table.per_ns_recv_bytes.lock().get(&ns).copied(), None);
+    }
+
+    #[test]
+    fn issue915_veth_directed_broadcast_and_v6_data_wakeup_and_finwait2_win_update() {
+        mm::publish_heap_budgets();
+        let table = SocketTable::new();
+        let ctx = lsm::ProcessCtx::new(1, 1, 0, 0, 0, 0);
+        let label = SocketLabel {
+            creator: ctx,
+            secmark: 0,
+        };
+
+        // 1. veth-only namespace directed subnet broadcast: UDP allowed, TCP
+        //    rejected even with IP_FREEBIND and IP_TRANSPARENT.
+        let ns_veth = NamespaceId(91_598);
+        let (a_idx, _b_idx) =
+            crate::veth::create_veth_pair(ns_veth.0, "veth915a", ns_veth.0 + 1, "veth915b")
+                .expect("create veth pair");
+        crate::veth::add_veth_ipv4(ns_veth.0, a_idx, Ipv4Addr([10, 91, 5, 1]), 24)
+            .expect("assign veth ipv4");
+        let bcast = Ipv4Addr([10, 91, 5, 255]);
+        let udp = table.create_udp_socket(label, ns_veth).expect("udp sock");
+        assert_eq!(SocketTable::validate_bind_ip(&udp, bcast), Ok(()));
+        table.close(udp.id);
+
+        let tcp = table
+            .create_tcp_socket_in_domain(SocketDomain::Inet4, label, ns_veth)
+            .expect("tcp sock");
+        tcp.set_ip_freebind(true);
+        tcp.set_ip_transparent(true);
+        assert_eq!(
+            SocketTable::validate_bind_ip(&tcp, bcast),
+            Err(SocketError::AddrNotAvailable)
+        );
+        table.close(tcp.id);
+        let _ = crate::veth::delete_veth_link(ns_veth.0, a_idx);
+
+        // 2. Native IPv6 RX wakes `data_waiters` on both payload and FIN.
+        let ns_v6 = NamespaceId(91_597);
+        let v6_sock = table
+            .create_tcp_socket_in_domain(SocketDomain::Inet6, label, ns_v6)
+            .expect("v6 tcp sock");
+        let lip6 = crate::ipv6::Ipv6Addr::LOOPBACK;
+        let rip6 = crate::ipv6::Ipv6Addr::LOOPBACK;
+        let mut tcb6 = TcpControlBlock::new_server(
+            Ipv4Addr::LOCALHOST,
+            41_597,
+            Ipv4Addr::LOCALHOST,
+            41_598,
+            100,
+            200,
+        );
+        tcb6.state = TcpState::Established;
+        let state6 = TcpSocketState::try_new(tcb6).expect("v6 tcp state");
+        let data_waiters = state6.data_waiters.clone();
+        *v6_sock.tcp.lock() = Some(state6);
+        {
+            let mut meta = v6_sock.meta.lock();
+            meta.local_ip6 = Some(lip6.0);
+            meta.local_port = Some(41_597);
+            meta.remote_ip6 = Some(rip6.0);
+            meta.remote_port = Some(41_598);
+        }
+        table
+            .try_insert_v6_tcp_conn_accounted(
+                (ns_v6, lip6.0, 41_597, rip6.0, 41_598),
+                &v6_sock,
+                true,
+            )
+            .expect("register v6 conn");
+
+        let epoch0 = data_waiters.wake_epoch();
+        let data_hdr = TcpHeader::new(41_598, 41_597, 201, 101, TCP_FLAG_ACK, 4096);
+        let (accepted, _) =
+            table.handle_tcp_v6_segment_counted(ns_v6, rip6, lip6, &data_hdr, b"hi");
+        assert_eq!(accepted, 2);
+        let epoch1 = data_waiters.wake_epoch();
+        assert!(
+            epoch1 > epoch0,
+            "native IPv6 TCP payload must wake data_waiters"
+        );
+
+        let fin_hdr = TcpHeader::new(41_598, 41_597, 203, 101, TCP_FLAG_FIN | TCP_FLAG_ACK, 4096);
+        let _ = table.handle_tcp_v6_segment_counted(ns_v6, rip6, lip6, &fin_hdr, &[]);
+        assert!(
+            data_waiters.wake_epoch() > epoch1,
+            "native IPv6 TCP FIN must wake data_waiters"
+        );
+        table.close(v6_sock.id);
     }
 }

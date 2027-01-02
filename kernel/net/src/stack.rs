@@ -6425,6 +6425,29 @@ pub fn is_local_virtual_ip(ns_id: u64, ip: Ipv4Addr) -> bool {
     is_local_non_vlan_virtual_ip(ns_id, ip) || crate::vlan::is_local_vlan_ip(ns_id, ip)
 }
 
+/// Returns `true` iff `ip` is the directed subnet broadcast address for
+/// `if_ip/prefix_len` (defined for `/1`..=`/30` with a non-unspecified host IP).
+#[inline]
+pub fn is_directed_subnet_broadcast(if_ip: Ipv4Addr, prefix_len: u8, ip: Ipv4Addr) -> bool {
+    (1..31).contains(&prefix_len) && !if_ip.is_unspecified() && {
+        let host_mask = !0u32 >> prefix_len;
+        let subnet_bcast = u32::from_be_bytes(if_ip.0) | host_mask;
+        u32::from_be_bytes(ip.0) == subnet_bcast
+    }
+}
+
+/// Returns `true` iff `ip` is the directed subnet broadcast address of any
+/// configured interface (primary NIC or virtual `veth`/`bridge`/`tuntap`/`vlan`)
+/// inside `ns_id`.
+pub fn is_local_directed_broadcast(ns_id: u64, ip: Ipv4Addr) -> bool {
+    tx_net_config(ns_id)
+        .is_ok_and(|cfg| is_directed_subnet_broadcast(cfg.our_ip, cfg.subnet_prefix_len, ip))
+        || crate::veth::is_local_veth_broadcast(ns_id, ip)
+        || crate::bridge::is_local_bridge_broadcast(ns_id, ip)
+        || crate::tuntap::is_local_tuntap_broadcast(ns_id, ip)
+        || crate::vlan::is_local_vlan_broadcast(ns_id, ip)
+}
+
 /// Returns `true` iff `ip` is assigned to a non-VLAN virtual interface (`veth`,
 /// `bridge`, or `tuntap`) inside `ns_id`. Used on untagged RX so untagged frames
 /// can never bypass 802.1Q segmentation to reach VLAN-only IPs.

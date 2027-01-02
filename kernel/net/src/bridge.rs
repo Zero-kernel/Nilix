@@ -888,6 +888,20 @@ pub fn is_local_bridge_ip(ns_id: u64, ip: Ipv4Addr) -> bool {
     found
 }
 
+/// Returns `true` iff `ip` is the directed subnet broadcast address of any
+/// bridge interface address in `ns_id`.
+pub fn is_local_bridge_broadcast(ns_id: u64, ip: Ipv4Addr) -> bool {
+    let reg = BRIDGE_REGISTRY.read();
+    let found = reg.bridges.iter().any(|(_, b)| {
+        b.net_ns_id == ns_id
+            && b.addrs
+                .as_slice()
+                .iter()
+                .any(|a| crate::stack::is_directed_subnet_broadcast(a.addr, a.prefix_len, ip))
+    });
+    found
+}
+
 /// Return the primary IPv4 address assigned to bridge `ifindex` in `ns_id`.
 pub fn bridge_primary_ip(ns_id: u64, ifindex: u32) -> Option<Ipv4Addr> {
     let reg = BRIDGE_REGISTRY.read();

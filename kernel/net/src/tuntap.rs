@@ -1102,6 +1102,20 @@ pub fn is_local_tuntap_ip(ns_id: u64, ip: Ipv4Addr) -> bool {
     found
 }
 
+/// Returns `true` iff `ip` is the directed subnet broadcast address of any
+/// TUN/TAP interface address in `ns_id`.
+pub fn is_local_tuntap_broadcast(ns_id: u64, ip: Ipv4Addr) -> bool {
+    let reg = TUNTAP_REGISTRY.read();
+    let found = reg.devices.iter().any(|(_, d)| {
+        d.net_ns_id == ns_id
+            && d.addrs
+                .as_slice()
+                .iter()
+                .any(|a| crate::stack::is_directed_subnet_broadcast(a.addr, a.prefix_len, ip))
+    });
+    found
+}
+
 /// Return the primary IPv4 address assigned to TUN/TAP `ifindex` in `ns_id`.
 pub fn tuntap_primary_ip(ns_id: u64, ifindex: u32) -> Option<Ipv4Addr> {
     let reg = TUNTAP_REGISTRY.read();
