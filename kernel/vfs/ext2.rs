@@ -298,7 +298,8 @@ use tree::{TreeCursor, TreeEdge, TreePlan};
 static NEXT_EXT2_CACHE_ID: AtomicU64 = AtomicU64::new(1);
 
 const ZERO_INTENT_MAGIC: [u8; 4] = *b"ZJ01";
-const ZERO_INTENT_VERSION: u16 = 1;
+const ZERO_INTENT_VERSION_LEGACY: u16 = 1;
+const ZERO_INTENT_VERSION: u16 = 2;
 const ZERO_INTENT_KIND_INODE_UPDATE: u8 = 1;
 const ZERO_INTENT_KIND_DIRECT_ALLOCATION: u8 = 2;
 const ZERO_INTENT_KIND_FILE_CREATE: u8 = 3;
@@ -890,6 +891,7 @@ pub fn run_ext2_mutation_scratch_self_test() {
         let mut preimage_hashes = [[0u8; 32]; JOURNAL_MAX_METADATA_BLOCKS];
         preimage_hashes[0] = Sha256::digest(&device.bytes.lock()[3 * 1024..4 * 1024]);
         let intent = JournalCommitIntent {
+            version: ZERO_INTENT_VERSION,
             kind: ZERO_INTENT_KIND_INODE_UPDATE,
             metadata_count: 1,
             inode_number: 2,
@@ -3932,6 +3934,7 @@ pub fn run_ext2_journal_transaction_self_test() {
         old.blocks_lo = 4;
         old.size_lo = (13 * BLOCK_SIZE) as u32;
         let intent = |kind: u8, file_block: u32, physical: u32| JournalCommitIntent {
+            version: ZERO_INTENT_VERSION,
             kind,
             metadata_count: 5,
             inode_number: FILE_INO,
@@ -6097,6 +6100,7 @@ struct JournalRecoveryPlan {
 
 #[derive(Clone, Copy)]
 struct JournalCommitIntent {
+    version: u16,
     kind: u8,
     metadata_count: u8,
     inode_number: u32,
@@ -10427,7 +10431,7 @@ impl Ext2Fs {
         let mut marked = current;
         marked.feature_incompat |= EXT3_FEATURE_INCOMPAT_RECOVER;
         self.write_primary_superblock(&marked, scratch)?;
-        self.flush_ordering_barrier()?;
+        self.flush_internal_barrier()?;
         *self.superblock.write() = marked;
         Ok(())
     }
@@ -11131,7 +11135,7 @@ impl Ext2Fs {
         let upgraded = current | JBD2_FEATURE_INCOMPAT_ZERO_INTENT;
         write_be_u32(block, JBD2_SUPER_FEATURE_INCOMPAT_OFFSET, upgraded)?;
         self.write_journal_block(journal, 0, block)?;
-        self.flush_ordering_barrier()?;
+        self.flush_internal_barrier()?;
         self.read_journal_block(journal, 0, scratch.block_mut())?;
         if read_be_u32(scratch.block(), JBD2_SUPER_FEATURE_INCOMPAT_OFFSET)? != upgraded
             || read_be_u32(scratch.block(), JBD2_SUPER_START_OFFSET)? != 0
@@ -14419,8 +14423,11 @@ impl Ext2Fs {
     fn decode_commit_intent(block: &[u8]) -> Result<JournalCommitIntent, FsError> {
         if block.len() < ZERO_INTENT_END
             || block[ZERO_INTENT_MAGIC_OFFSET..ZERO_INTENT_MAGIC_OFFSET + 4] != ZERO_INTENT_MAGIC
-            || read_be_u16(block, ZERO_INTENT_VERSION_OFFSET)? != ZERO_INTENT_VERSION
         {
+            return Err(FsError::Invalid);
+        }
+        let version = read_be_u16(block, ZERO_INTENT_VERSION_OFFSET)?;
+        if version != ZERO_INTENT_VERSION_LEGACY && version != ZERO_INTENT_VERSION {
             return Err(FsError::Invalid);
         }
         let kind = block[ZERO_INTENT_KIND_OFFSET];
@@ -14614,6 +14621,7 @@ impl Ext2Fs {
             )
         };
         Ok(JournalCommitIntent {
+            version,
             kind,
             metadata_count,
             inode_number,
@@ -16806,6 +16814,7 @@ impl Ext2Fs {
                 intent
             }
             JournalMetadataPlan::Extent(plan) => JournalCommitIntent {
+                version: ZERO_INTENT_VERSION,
                 kind: ZERO_INTENT_KIND_EXTENT_MUTATION,
                 metadata_count: plan.metadata_count as u8,
                 inode_number: plan.inode_number,
@@ -16824,6 +16833,7 @@ impl Ext2Fs {
                 batch_first_logical: 0,
             },
             JournalMetadataPlan::BatchBlock(plan) => JournalCommitIntent {
+                version: ZERO_INTENT_VERSION,
                 kind: ZERO_INTENT_KIND_BATCH_BLOCK_MUTATION,
                 metadata_count: plan.metadata_count as u8,
                 inode_number: plan.inode_number,
@@ -16847,6 +16857,7 @@ impl Ext2Fs {
             },
             JournalMetadataPlan::DirectAllocation(plan) | JournalMetadataPlan::DirectFree(plan) => {
                 JournalCommitIntent {
+                    version: ZERO_INTENT_VERSION,
                     kind: block_kind,
                     metadata_count: DIRECT_ALLOCATION_METADATA_BLOCKS as u8,
                     inode_number: plan.inode_number,
@@ -16880,6 +16891,7 @@ impl Ext2Fs {
                 old_inode,
                 ..
             } => JournalCommitIntent {
+                version: ZERO_INTENT_VERSION,
                 kind: inode_kind,
                 metadata_count: 1,
                 inode_number,
@@ -16898,6 +16910,7 @@ impl Ext2Fs {
                 batch_first_logical: 0,
             },
             JournalMetadataPlan::FileCreate(plan) => JournalCommitIntent {
+                version: ZERO_INTENT_VERSION,
                 kind: ZERO_INTENT_KIND_FILE_CREATE,
                 metadata_count: plan.home_count() as u8,
                 // `inode_number` carries the parent inode; recovery uses
@@ -16925,6 +16938,7 @@ impl Ext2Fs {
                 unreachable!("indirect intents return above")
             }
             JournalMetadataPlan::Rename(plan) => JournalCommitIntent {
+                version: ZERO_INTENT_VERSION,
                 kind: if plan.logical.is_some() {
                     tree::RENAME
                 } else {
@@ -16963,7 +16977,7 @@ impl Ext2Fs {
         }
         block[ZERO_INTENT_MAGIC_OFFSET..ZERO_INTENT_MAGIC_OFFSET + 4]
             .copy_from_slice(&ZERO_INTENT_MAGIC);
-        write_be_u16(block, ZERO_INTENT_VERSION_OFFSET, ZERO_INTENT_VERSION)?;
+        write_be_u16(block, ZERO_INTENT_VERSION_OFFSET, intent.version)?;
         block[ZERO_INTENT_KIND_OFFSET] = intent.kind;
         block[ZERO_INTENT_COUNT_OFFSET] = intent.metadata_count;
         write_be_u32(block, ZERO_INTENT_INODE_OFFSET, intent.inode_number)?;
@@ -29242,6 +29256,15 @@ mod ext2_fastpath_tests {
                     .err(),
                 Some(FsError::Invalid)
             );
+            // Pre-upgrade v1 journals could legitimately emit setid bits on
+            // FILE_CREATE; recovery must keep accepting v1 records across upgrades.
+            let legacy = JournalCommitIntent {
+                version: ZERO_INTENT_VERSION_LEGACY,
+                ..intent
+            };
+            assert!(fs
+                .validate_recovery_file_create(&legacy, overlay, post, true)
+                .is_ok());
         }
         // A legitimate explicitly requested setid mode uses the namespace
         // writer, never a FILE_CREATE record the recovery grammar must reject.

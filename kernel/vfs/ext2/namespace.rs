@@ -2954,6 +2954,7 @@ impl Ext2Fs {
         let mut old_name = [0u8; 255];
         old_name[..name.len()].copy_from_slice(name.as_bytes());
         let intent = JournalCommitIntent {
+            version: ZERO_INTENT_VERSION,
             kind: if use_unlink_free { UNLINK_FREE } else { UNLINK },
             metadata_count: 0,
             inode_number: parent.ino,
@@ -3266,6 +3267,7 @@ impl Ext2Fs {
             old_new_parent_ctime: new_parent_raw.as_ref().map_or(0, |np| np.ctime),
         };
         let intent = JournalCommitIntent {
+            version: ZERO_INTENT_VERSION,
             kind: RENAME_OVERWRITE,
             metadata_count: 0,
             inode_number: parent.ino,
@@ -3524,6 +3526,7 @@ impl Ext2Fs {
                 dotdot_off: 0,
             };
             let intent = JournalCommitIntent {
+                version: ZERO_INTENT_VERSION,
                 kind: RENAME_DIR,
                 metadata_count: 0,
                 inode_number: old_parent.ino,
@@ -3753,6 +3756,7 @@ impl Ext2Fs {
             dotdot_off: dotdot_slot.offset,
         };
         let intent = JournalCommitIntent {
+            version: ZERO_INTENT_VERSION,
             kind: RENAME_DIR,
             metadata_count: 0,
             inode_number: old_parent.ino,
@@ -3993,6 +3997,7 @@ impl Ext2Fs {
             old_new_parent_ctime: new_p_raw.ctime,
         };
         let intent = JournalCommitIntent {
+            version: ZERO_INTENT_VERSION,
             kind: RENAME_OVERWRITE,
             metadata_count: 0,
             inode_number: old_p.ino,
@@ -4161,6 +4166,7 @@ impl Ext2Fs {
         let mut name_bytes = [0u8; 255];
         name_bytes[..name.len()].copy_from_slice(name.as_bytes());
         let intent = JournalCommitIntent {
+            version: ZERO_INTENT_VERSION,
             kind: HARD_LINK,
             metadata_count: 0,
             inode_number: parent.ino,
@@ -4603,6 +4609,7 @@ impl Ext2Fs {
                 return Err(FsError::Invalid);
             }
             let intent = JournalCommitIntent {
+                version: ZERO_INTENT_VERSION,
                 kind: INODE_FREE,
                 metadata_count: 0,
                 inode_number: child.ino,
@@ -4986,6 +4993,7 @@ impl Ext2Fs {
                 }
             }
             let intent = JournalCommitIntent {
+                version: ZERO_INTENT_VERSION,
                 kind: ORPHAN_ALLOC,
                 metadata_count: 0,
                 inode_number: ino,
@@ -5089,6 +5097,7 @@ impl Ext2Fs {
         let mut name_bytes = [0; 255];
         name_bytes[..name.len()].copy_from_slice(name.as_bytes());
         let intent = JournalCommitIntent {
+            version: ZERO_INTENT_VERSION,
             kind: PUBLISH,
             metadata_count: 0,
             inode_number: parent.ino,

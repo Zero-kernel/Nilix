@@ -385,7 +385,9 @@ impl Ext2Fs {
         // SAFETY: inode_write_target checked the slot within this block.
         let child: Ext2InodeRaw =
             unsafe { core::ptr::read_unaligned(scratch.block()[target.start..].as_ptr().cast()) };
-        if child.mode & EXT2_S_IFMT != EXT2_S_IFREG || child.mode & 0o6000 != 0 {
+        if child.mode & EXT2_S_IFMT != EXT2_S_IFREG
+            || (intent.version >= ZERO_INTENT_VERSION && child.mode & 0o6000 != 0)
+        {
             return Err(FsError::Invalid);
         }
         let creator = self.superblock.read().creator_os;
