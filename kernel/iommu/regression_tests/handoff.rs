@@ -151,6 +151,8 @@ fn shutdown_rejects_unowned_inherited_qi_and_nonzero_active_segment() {
     let mut regs_seg1 = [0; 512];
     let mut unit_seg1 = mock_unit(&mut regs_seg1);
     unit_seg1.segment = 1;
+    // Clear mock_unit's inherited QIES bit so the baseline unit is cleanly quiesceable.
+    unsafe { VtdUnit::write_reg32(unit_seg1.reg_base, VTD_REG_GSTS, 0) };
     unsafe { VtdUnit::write_reg32(unit_seg1.reg_base, VTD_REG_GSTS, GSTS_TES) };
     assert!(!unit_seg1.shutdown());
     assert_eq!(
@@ -208,6 +210,8 @@ fn kexec_prepare_ecam_segments_requires_full_nonzero_coverage() {
     let mut regs_seg1 = [0; 512];
     let mut unit_seg1 = mock_unit(&mut regs_seg1);
     unit_seg1.segment = 1;
+    // Clear mock_unit's inherited QIES bit so the baseline unit is cleanly quiesceable.
+    unsafe { VtdUnit::write_reg32(unit_seg1.reg_base, VTD_REG_GSTS, 0) };
     struct UnitSlotGuard;
     impl Drop for UnitSlotGuard {
         fn drop(&mut self) {
@@ -230,6 +234,21 @@ fn kexec_prepare_ecam_segments_requires_full_nonzero_coverage() {
     // With full ECAM coverage for segment 1, preflight passes and arms it.
     assert!(crate::kexec_prepare_ecam_segments(|seg| seg == 1));
     assert!(unit_seg1.ecam_segment_quiesceable.load(Ordering::Acquire));
+
+    // Inherited active QI without driver-owned status storage must fail preflight.
+    unit_seg1
+        .ecam_segment_quiesceable
+        .store(false, Ordering::Release);
+    unsafe { VtdUnit::write_reg32(unit_seg1.reg_base, VTD_REG_GSTS, GSTS_QIES) };
+    assert!(!crate::kexec_prepare_ecam_segments(|_| true));
+    assert!(!unit_seg1.ecam_segment_quiesceable.load(Ordering::Acquire));
+    unsafe { VtdUnit::write_reg32(unit_seg1.reg_base, VTD_REG_GSTS, 0) };
+
+    // Failed IOMMU initialization must fail preflight even after unit publication.
+    crate::IOMMU_INIT_FAILED.store(true, Ordering::Release);
+    assert!(!crate::kexec_prepare_ecam_segments(|_| true));
+    assert!(!unit_seg1.ecam_segment_quiesceable.load(Ordering::Acquire));
+    crate::IOMMU_INIT_FAILED.store(false, Ordering::Release);
 }
 
 #[test]

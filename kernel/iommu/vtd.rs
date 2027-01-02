@@ -3277,6 +3277,15 @@ impl VtdUnit {
         self.gcmd_ambiguous.load(Ordering::Acquire)
     }
 
+    /// True if hardware reports Queued Invalidation active (`GSTS.QIES`) while
+    /// this driver does not own the QI status page (e.g., inherited QI after a
+    /// failed takeover), which would force terminal `shutdown()` to fail.
+    #[inline]
+    pub(crate) fn has_unowned_active_qi(&self) -> bool {
+        let status = unsafe { Self::read_reg32(self.reg_base, VTD_REG_GSTS) };
+        (status & GSTS_QIES) != 0 && self.qi_status_ptr.load(Ordering::Acquire).is_null()
+    }
+
     /// Whether this unit is an `INCLUDE_PCI_ALL` catch-all DRHD.
     #[inline]
     pub fn include_pci_all(&self) -> bool {

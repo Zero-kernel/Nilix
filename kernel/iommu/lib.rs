@@ -819,17 +819,13 @@ fn publish_shutdown_units(units: &[Arc<VtdUnit>]) {
 ///
 /// Two-pass: no unit is armed unless every published unit passes preflight.
 pub fn kexec_prepare_ecam_segments(mut segment_fully_mapped: impl FnMut(u16) -> bool) -> bool {
-    let complete = SHUTDOWN_UNITS_COMPLETE.load(Ordering::Acquire);
-    if !complete
-        && (IOMMU_INIT_FAILED.load(Ordering::Acquire)
-            || IOMMU_INIT_IN_PROGRESS.load(Ordering::Acquire))
-    {
+    if IOMMU_INIT_FAILED.load(Ordering::Acquire) || IOMMU_INIT_IN_PROGRESS.load(Ordering::Acquire) {
         return false;
     }
     for slot in &SHUTDOWN_UNIT_PTRS {
         // SAFETY: shutdown pointers are permanently retained for this boot.
         if let Some(unit) = unsafe { slot.load(Ordering::Acquire).as_ref() } {
-            if unit.is_gcmd_ambiguous() {
+            if unit.is_gcmd_ambiguous() || unit.has_unowned_active_qi() {
                 return false;
             }
             if unit.segment() != 0 && !segment_fully_mapped(unit.segment()) {
