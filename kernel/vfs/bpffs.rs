@@ -14,7 +14,7 @@ use core::any::Any;
 use core::borrow::Borrow;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use kernel_core::FileDescriptor;
-use mm::{arc_charge_bytes, try_reserve_heap, AdmittedMap, AdmittedString, HeapCharge, HeapClass};
+use mm::{AdmittedMap, AdmittedString, HeapCharge, HeapClass};
 use spin::RwLock;
 
 /// Ordered, heap-admitted directory entry key for `bpffs`.
@@ -61,7 +61,9 @@ impl Borrow<str> for BpfEntryName {
 
 use crate::topology::MutationContext;
 use crate::traits::{DacMeta, DirectoryParent, FileSystem, Inode, OpenStat, PreparedFileHandle};
-use crate::types::{DirEntry, FileMode, FileType, FsError, OpenFlags, SetAttr, Stat, TimeSpec};
+use crate::types::{
+    alloc_arc_vfs, DirEntry, FileMode, FileType, FsError, OpenFlags, SetAttr, Stat, TimeSpec,
+};
 
 /// Linux `BPF_FS_MAGIC` (`0xcafe_4a11`).
 pub const BPF_FS_MAGIC: u64 = 0xcafe_4a11;
@@ -79,13 +81,6 @@ fn alloc_bpffs_id() -> Result<u64, FsError> {
             cur.checked_add(1)
         })
         .map_err(|_| FsError::NoSpace)
-}
-
-fn alloc_arc_vfs<T>(build: impl FnOnce(HeapCharge) -> T) -> Result<Arc<T>, FsError> {
-    let bytes = arc_charge_bytes::<T>().map_err(|_| FsError::NoMem)?;
-    let res = try_reserve_heap(HeapClass::Vfs, bytes).map_err(|_| FsError::NoMem)?;
-    let charge = res.commit().map_err(|_| FsError::NoMem)?;
-    Arc::try_new(build(charge)).map_err(|_| FsError::NoMem)
 }
 
 #[derive(Clone)]
@@ -124,9 +119,7 @@ pub(crate) struct BpfDirInode {
     depth: u8,
     parent: Option<Weak<dyn Inode>>,
     name: AdmittedString,
-    mode: RwLock<u16>,
-    uid: RwLock<u32>,
-    gid: RwLock<u32>,
+    dac: RwLock<DacMeta>,
     unlinked: AtomicBool,
     next_ino: Arc<AtomicU64>,
     entries: RwLock<AdmittedMap<BpfEntryName, BpfEntry>>,
@@ -215,11 +208,7 @@ impl Inode for BpfDirInode {
     }
 
     fn dac_meta(&self) -> Result<DacMeta, FsError> {
-        Ok(DacMeta {
-            perm: *self.mode.read(),
-            uid: *self.uid.read(),
-            gid: *self.gid.read(),
-        })
+        Ok(*self.dac.read())
     }
 
     fn open_stat(&self) -> Result<OpenStat, FsError> {
@@ -290,15 +279,7 @@ impl Inode for BpfDirInode {
     }
 
     fn setattr(&self, attr: &SetAttr, _context: &MutationContext<'_>) -> Result<(), FsError> {
-        if let Some(m) = attr.mode {
-            *self.mode.write() = m & 0o7777;
-        }
-        if let Some(u) = attr.uid {
-            *self.uid.write() = u;
-        }
-        if let Some(g) = attr.gid {
-            *self.gid.write() = g;
-        }
+        self.dac.write().apply_setattr(attr, true);
         Ok(())
     }
 
@@ -405,9 +386,11 @@ impl BpfFs {
             depth: 0,
             parent: None,
             name: root_name,
-            mode: RwLock::new(0o755),
-            uid: RwLock::new(0),
-            gid: RwLock::new(0),
+            dac: RwLock::new(DacMeta {
+                perm: 0o755,
+                uid: 0,
+                gid: 0,
+            }),
             unlinked: AtomicBool::new(false),
             next_ino: Arc::clone(&next_ino),
             entries: RwLock::new(AdmittedMap::new(HeapClass::Vfs)),
@@ -512,9 +495,11 @@ impl FileSystem for BpfFs {
             depth: dir.depth + 1,
             parent: Some(Arc::downgrade(parent)),
             name: name_copy,
-            mode: RwLock::new(mode.perm),
-            uid: RwLock::new(context.uid),
-            gid: RwLock::new(context.gid),
+            dac: RwLock::new(DacMeta {
+                perm: mode.perm,
+                uid: context.uid,
+                gid: context.gid,
+            }),
             unlinked: AtomicBool::new(false),
             next_ino: Arc::clone(&self.next_ino),
             entries: RwLock::new(AdmittedMap::new(HeapClass::Vfs)),
@@ -605,5 +590,85 @@ impl FileSystem for BpfFs {
 
     fn sync(&self) -> Result<(), FsError> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bpffs_setattr_clears_setid_in_one_dac_update() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let fs = BpfFs::try_new().unwrap();
+        let guard = crate::topology::write();
+        let ctx = guard.setup(41, 42);
+        let dir = fs
+            .create(&fs.root_inode(), "sub", FileMode::directory(0o7750), &ctx)
+            .unwrap();
+        assert_eq!(
+            dir.dac_meta().unwrap(),
+            DacMeta {
+                perm: 0o7750,
+                uid: 41,
+                gid: 42
+            }
+        );
+        dir.setattr(
+            &SetAttr {
+                uid: Some(99),
+                gid: Some(100),
+                clear_setid: true,
+                ..SetAttr::default()
+            },
+            &ctx,
+        )
+        .unwrap();
+        // Directories must preserve S_ISUID/S_ISGID on chown (`clear_setid`).
+        let expected = DacMeta {
+            perm: 0o7750,
+            uid: 99,
+            gid: 100,
+        };
+        assert_eq!(dir.dac_meta().unwrap(), expected);
+        assert_eq!(dir.open_stat().unwrap().dac, expected);
+        dir.setattr(
+            &SetAttr {
+                mode: Some(0o16755),
+                clear_setid: true,
+                ..SetAttr::default()
+            },
+            &ctx,
+        )
+        .unwrap();
+        let st = dir.stat().unwrap();
+        assert_eq!(
+            (st.mode, st.uid, st.gid),
+            (FileMode::directory(0o6755), 99, 100)
+        );
+        // Non-directory DacMeta::apply_setattr still strips S_ISUID/S_ISGID.
+        let mut reg_dac = DacMeta {
+            perm: 0o7750,
+            uid: 41,
+            gid: 42,
+        };
+        reg_dac.apply_setattr(
+            &SetAttr {
+                uid: Some(99),
+                gid: Some(100),
+                clear_setid: true,
+                ..SetAttr::default()
+            },
+            false,
+        );
+        assert_eq!(
+            reg_dac,
+            DacMeta {
+                perm: 0o1750,
+                uid: 99,
+                gid: 100
+            }
+        );
     }
 }

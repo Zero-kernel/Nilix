@@ -217,7 +217,7 @@ fn mode_bits_from_file_mode(mode: FileMode) -> u32 {
     ftype | u32::from(mode.perm & 0o7777)
 }
 
-fn parse_fuse_attr(fs_id: u64, fallback_ino: u64, raw: &[u8]) -> Result<Stat, FsError> {
+pub(super) fn parse_fuse_attr(fs_id: u64, fallback_ino: u64, raw: &[u8]) -> Result<Stat, FsError> {
     if raw.len() < FUSE_ATTR_COMPAT_LEN {
         return Err(FsError::Io);
     }
@@ -322,6 +322,9 @@ pub struct FuseInode {
     /// Per-inode sleepable lock serializing concurrent `O_APPEND`
     /// `stat() + rlimit_clamp + write_at()` sequences across threads.
     append_lock: crate::traits::SleepableInodeLock,
+    /// Per-inode sleepable lock serializing `setattr` (`GETATTR` + `SETATTR`
+    /// setid-clearing read-modify-write) and `truncate` requests.
+    setattr_lock: crate::traits::SleepableInodeLock,
 }
 
 impl FuseFs {
@@ -370,6 +373,7 @@ impl FuseFs {
             final_forget: None,
             unlinked: AtomicBool::new(false),
             append_lock: crate::traits::SleepableInodeLock::new(),
+            setattr_lock: crate::traits::SleepableInodeLock::new(),
         })
         .map_err(|_| FsError::NoMem)?;
 
@@ -761,6 +765,7 @@ impl FuseFs {
             final_forget: Some(final_forget),
             unlinked: AtomicBool::new(false),
             append_lock: crate::traits::SleepableInodeLock::new(),
+            setattr_lock: crate::traits::SleepableInodeLock::new(),
         })
         .map_err(|_| FsError::NoMem)?;
         map.try_insert(nodeid, Arc::downgrade(&inode))
@@ -2244,6 +2249,22 @@ impl Inode for FuseOpenDirInode {
 }
 
 impl FuseInode {
+    fn decode_getattr(&self, reply: &[u8]) -> Result<Stat, FsError> {
+        if reply.len() < FUSE_ATTR_OUT_COMPAT_LEN {
+            return Err(FsError::Io);
+        }
+        let attr_slice = if reply.len() >= FUSE_ATTR_OUT_LEN {
+            &reply[16..FUSE_ATTR_OUT_LEN]
+        } else {
+            &reply[16..FUSE_ATTR_OUT_COMPAT_LEN]
+        };
+        let st = parse_fuse_attr(self.fs_id, self.nodeid, attr_slice)?;
+        if st.mode.file_type != self.file_type {
+            return Err(FsError::Io);
+        }
+        Ok(st)
+    }
+
     fn read_at_with_fh(
         &self,
         fh: u64,
@@ -2535,19 +2556,7 @@ impl Inode for FuseInode {
         }
         let req = [0u8; 16]; // fuse_getattr_in
         let reply = fs.call_daemon(FUSE_GETATTR, self.nodeid, &req)?;
-        if reply.len() < FUSE_ATTR_OUT_COMPAT_LEN {
-            return Err(FsError::Io);
-        }
-        let attr_slice = if reply.len() >= FUSE_ATTR_OUT_LEN {
-            &reply[16..FUSE_ATTR_OUT_LEN]
-        } else {
-            &reply[16..FUSE_ATTR_OUT_COMPAT_LEN]
-        };
-        let st = parse_fuse_attr(self.fs_id, self.nodeid, attr_slice)?;
-        if st.mode.file_type != self.file_type {
-            return Err(FsError::Io);
-        }
-        Ok(st)
+        self.decode_getattr(&reply)
     }
 
     fn open(
@@ -2807,6 +2816,7 @@ impl Inode for FuseInode {
         if fs.opts.readonly {
             return Err(FsError::ReadOnly);
         }
+        let _setattr_guard = self.setattr_lock.lock();
         let mut req = [0u8; 88];
         req[0..4].copy_from_slice(&FATTR_SIZE.to_le_bytes());
         req[16..24].copy_from_slice(&len.to_le_bytes());
@@ -2819,9 +2829,31 @@ impl Inode for FuseInode {
         if fs.opts.readonly {
             return Err(FsError::ReadOnly);
         }
+        let _setattr_guard = self.setattr_lock.lock();
         let mut valid = 0u32;
         let mut req = [0u8; 88];
-        if let Some(mode) = attr.mode {
+        // The channel does not negotiate FUSE_HANDLE_KILLPRIV_V2. Ask
+        // for the current mode with the same credentials as SETATTR, then
+        // send the cleared bits and new ownership in one request.
+        let mode = if attr.clear_setid && !self.is_dir() {
+            match attr.mode {
+                Some(mode) => Some(mode & !0o6000),
+                None => {
+                    let reply = fs.call_daemon_with_creds(
+                        FUSE_GETATTR,
+                        self.nodeid,
+                        context.uid,
+                        context.gid,
+                        &[0; 16],
+                    )?;
+                    let perm = self.decode_getattr(&reply)?.mode.perm;
+                    (perm & 0o6000 != 0).then_some(perm & !0o6000)
+                }
+            }
+        } else {
+            attr.mode
+        };
+        if let Some(mode) = mode {
             valid |= FATTR_MODE;
             let full_mode = mode_bits_from_file_mode(FileMode::new(self.file_type, mode));
             req[68..72].copy_from_slice(&full_mode.to_le_bytes());
@@ -3000,6 +3032,101 @@ mod tests {
         a[64..68].copy_from_slice(&1u32.to_le_bytes());
         a[80..84].copy_from_slice(&4096u32.to_le_bytes());
         a
+    }
+
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn fuse_setattr_clear_setid_sends_one_mode_and_owner_update() {
+        extern crate std;
+        use std::time::{Duration, Instant};
+
+        let _lock = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let dev = FuseDevEndpoint::open_new().unwrap();
+        let fs = FuseFs::mount(
+            dev.channel(),
+            FuseMountOptions {
+                user_id: 71,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let inode = fs.get_or_create_inode(42, FileType::Regular).unwrap();
+        let daemon = std::thread::spawn(move || {
+            let mut buf = [0u8; 8192];
+            for (expected, mode) in [
+                (FUSE_INIT, 0),
+                (FUSE_GETATTR, 0o106751),
+                (FUSE_SETATTR, 0o100751),
+                (FUSE_GETATTR, 0o100640),
+                (FUSE_SETATTR, 0),
+                (FUSE_SETATTR, 0o100600),
+                (FUSE_GETATTR, 0o046777),
+            ] {
+                let until = Instant::now() + Duration::from_secs(5);
+                let n = loop {
+                    match dev.read(&mut buf, true) {
+                        Ok(n) => break n,
+                        Err(SyscallError::EAGAIN) if Instant::now() < until => {
+                            std::thread::yield_now()
+                        }
+                        Err(err) => panic!("waiting for FUSE request: {err:?}"),
+                    }
+                };
+                let opcode = u32::from_le_bytes(buf[4..8].try_into().unwrap());
+                assert_eq!(opcode, expected);
+                let id = u64::from_le_bytes(buf[8..16].try_into().unwrap());
+                if opcode != FUSE_INIT {
+                    assert_eq!(&buf[24..28], &71u32.to_le_bytes());
+                    assert_eq!(&buf[28..32], &72u32.to_le_bytes());
+                }
+                let body = &buf[FUSE_IN_HEADER_LEN..n];
+                let reply = match opcode {
+                    FUSE_INIT => {
+                        let mut init = [0u8; 64];
+                        init[..4].copy_from_slice(&FUSE_KERNEL_VERSION.to_le_bytes());
+                        init[4..8].copy_from_slice(&FUSE_KERNEL_MINOR_VERSION.to_le_bytes());
+                        init[20..24].copy_from_slice(&4096u32.to_le_bytes());
+                        make_test_reply(id, 0, &init)
+                    }
+                    FUSE_GETATTR => {
+                        let mut out = [0u8; FUSE_ATTR_OUT_LEN];
+                        out[16..].copy_from_slice(&make_fuse_attr(42, 0, mode));
+                        make_test_reply(id, 0, &out)
+                    }
+                    FUSE_SETATTR => {
+                        let valid = FATTR_UID | FATTR_GID | if mode != 0 { FATTR_MODE } else { 0 };
+                        assert_eq!(&body[..4], &valid.to_le_bytes());
+                        assert_eq!(&body[68..72], &mode.to_le_bytes());
+                        assert_eq!(&body[76..80], &80u32.to_le_bytes());
+                        assert_eq!(&body[80..84], &81u32.to_le_bytes());
+                        make_test_reply(id, 0, &[0; FUSE_ATTR_OUT_LEN])
+                    }
+                    _ => unreachable!(),
+                };
+                dev.write(&reply).unwrap();
+            }
+        });
+        let guard = crate::topology::write();
+        let ctx = guard.setup(71, 72);
+        let change = |mode| {
+            inode.setattr(
+                &SetAttr {
+                    uid: Some(80),
+                    gid: Some(81),
+                    mode,
+                    clear_setid: true,
+                    ..SetAttr::default()
+                },
+                &ctx,
+            )
+        };
+        change(None).unwrap();
+        change(None).unwrap();
+        change(Some(0o6600)).unwrap();
+        assert_eq!(change(None), Err(FsError::Io));
+        // lint-fallible: INFALLIBLE-OK(hosted JoinHandle wait)
+        daemon.join().unwrap();
     }
 
     #[cfg(feature = "host_harness")]

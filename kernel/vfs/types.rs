@@ -9,6 +9,15 @@
 use alloc::string::String;
 use alloc::sync::Arc;
 use kernel_core::{SyscallError, VfsStat};
+use mm::{arc_charge_bytes, try_reserve_heap, HeapCharge, HeapClass};
+
+/// Admit the entire Arc allocation and keep its charge in the object.
+pub(crate) fn alloc_arc_vfs<T>(build: impl FnOnce(HeapCharge) -> T) -> Result<Arc<T>, FsError> {
+    let bytes = arc_charge_bytes::<T>().map_err(|_| FsError::NoMem)?;
+    let res = try_reserve_heap(HeapClass::Vfs, bytes).map_err(|_| FsError::NoMem)?;
+    let charge = res.commit().map_err(|_| FsError::NoMem)?;
+    Arc::try_new(build(charge)).map_err(|_| FsError::NoMem)
+}
 
 /// File type enumeration
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

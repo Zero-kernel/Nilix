@@ -66,11 +66,13 @@ use audit::{emit_lsm_denial, AuditLsmReason, AuditObject, AuditSubject};
 pub mod ima;
 pub mod policy;
 
+#[cfg(any(test, not(target_os = "none")))]
+pub use ima::set_ima_mode;
 pub use ima::{
     compute_evm_tag, hash_ima_path, hmac_sha256, ima_measure_and_appraise,
     ima_measure_and_appraise_digest, ima_measurement_log, ima_mode, ima_reference_count,
-    ima_status, register_reference_hash, set_evm_key, set_ima_mode, EvmMetadata, ImaMeasurement,
-    ImaMode, ImaPolicy, StackedLsmPolicy, IMA_POLICY, MAX_STACKED_LSMS,
+    ima_status, register_reference_hash, set_evm_key, try_raise_ima_mode, EvmMetadata,
+    ImaMeasurement, ImaMode, ImaPolicy, StackedLsmPolicy, IMA_POLICY, MAX_STACKED_LSMS,
 };
 pub use policy::{
     run_secure_baseline_self_test, DenyAllPolicy, LsmError, LsmPolicy, LsmResult, PermissivePolicy,

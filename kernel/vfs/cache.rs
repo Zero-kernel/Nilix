@@ -2448,11 +2448,12 @@ pub fn shrink_icache(target: usize) -> usize {
     evicted
 }
 
-/// Drop all cached dentries, inodes, and SquashFS block caches (Linux
+/// Drop cached dentries, inodes, and SquashFS and ISO 9660 blocks (Linux
 /// `/proc/sys/vm/drop_caches` analog).
 pub fn drop_caches() {
     invalidate_all();
     let _ = crate::squashfs::shrink_squashfs_caches(usize::MAX);
+    crate::iso9660::shrink_iso9660_caches();
 }
 
 /// Capture a point-in-time snapshot of VFS `dcache` and `icache` statistics.
@@ -3231,6 +3232,8 @@ mod tests {
 
     #[test]
     fn rcu_dcache_and_icache_meta_seqlock_probe_and_contention_fallback() {
+        // Even this local mirror checks ICACHE_EPOCH. A concurrent topology
+        // write would turn a valid hit into a correctly invalidated miss.
         let _heap_guard = crate::HEAP_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let mut shard = DcacheShard::new();

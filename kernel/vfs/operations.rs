@@ -11653,10 +11653,24 @@ impl Vfs {
                     .map_err(crate::manager::fs_error_to_syscall)?
             }
             "hugetlbfs" => {
-                let page_size = crate::hugetlbfs::parse_hugetlbfs_pagesize(non_empty_data)
+                let opts = crate::hugetlbfs::HugeTlbOptions::parse(non_empty_data)
                     .map_err(crate::manager::fs_error_to_syscall)?;
-                crate::hugetlbfs::HugeTlbFs::try_new(page_size)
-                    .map_err(crate::manager::fs_error_to_syscall)?
+                let ns = context.user_namespace();
+                let uid = match opts.uid {
+                    Some(id) => ns.map_uid_from_ns(id).ok_or(SyscallError::EINVAL)?,
+                    None => context.fsuid.ok_or(SyscallError::EOVERFLOW)?,
+                };
+                let gid = match opts.gid {
+                    Some(id) => ns.map_gid_from_ns(id).ok_or(SyscallError::EINVAL)?,
+                    None => context.fsgid.ok_or(SyscallError::EOVERFLOW)?,
+                };
+                crate::hugetlbfs::HugeTlbFs::try_new_with_root_attrs(
+                    opts.page_size,
+                    opts.mode,
+                    uid,
+                    gid,
+                )
+                .map_err(crate::manager::fs_error_to_syscall)?
             }
             "virtiofs" => {
                 let tag = source.unwrap_or("virtiofs0");
@@ -16475,7 +16489,10 @@ impl Vfs {
             return Ok(None);
         };
         resolved.mount.clear_expire_mark();
-        if resolved.mount.fs.fs_type() == "overlay" || resolved.inode.is_disk_backed() {
+        if resolved.mount.fs.fs_type() == "overlay"
+            || resolved.mount.fs.is_userspace_blocking()
+            || resolved.inode.is_disk_backed()
+        {
             return Ok(None);
         }
         if resolved.mount.is_readonly() {
@@ -16537,7 +16554,10 @@ impl Vfs {
             return Ok(None);
         };
         resolved.mount.clear_expire_mark();
-        if resolved.mount.fs.fs_type() == "overlay" || resolved.inode.is_disk_backed() {
+        if resolved.mount.fs.fs_type() == "overlay"
+            || resolved.mount.fs.is_userspace_blocking()
+            || resolved.inode.is_disk_backed()
+        {
             return Ok(None);
         }
         if resolved.mount.is_readonly() {
@@ -16605,10 +16625,15 @@ impl Vfs {
             return Ok(None);
         };
         resolved.mount.clear_expire_mark();
-        // Disk truncate can span several reclaim slices. Let the slow path
-        // pin the mount and drop the topology/view guards before starting I/O.
+        // Disk and hugetlbfs truncate may sleep or span reclaim slices. Let the
+        // slow path pin the mount and drop topology/view guards before I/O.
         if resolved.mount.fs.fs_type() == "overlay"
+            || resolved.mount.fs.is_userspace_blocking()
             || resolved.inode.as_any().is::<crate::ext2::Ext2Inode>()
+            || resolved
+                .inode
+                .as_any()
+                .is::<crate::hugetlbfs::HugeTlbFileInode>()
         {
             return Ok(None);
         }
@@ -16746,7 +16771,10 @@ impl Vfs {
             let _ = resolved.inode.stat()?;
             return Ok(Some(()));
         }
-        if resolved.mount.fs.fs_type() == "overlay" || resolved.inode.is_disk_backed() {
+        if resolved.mount.fs.fs_type() == "overlay"
+            || resolved.mount.fs.is_userspace_blocking()
+            || resolved.inode.is_disk_backed()
+        {
             return Ok(None);
         }
         if resolved.mount.is_readonly() {
@@ -38385,7 +38413,7 @@ mod tests {
         assert_eq!(vfs.stat_trusted("/original").unwrap().size, 0);
     }
 
-    fn global_namespace_fixture() {
+    pub(super) fn global_namespace_fixture() {
         mm::publish_heap_budgets();
         if !VFS
             .ensure_shared()
@@ -41971,7 +41999,7 @@ mod tests {
         let mut previous_id = None;
         for (path, option, bytes) in [
             ("/huge2m", "pagesize=2M", 1 << 21),
-            ("/huge1g", "pagesize=1G", 1 << 30),
+            ("/huge1g", "pagesize=1G,mode=1750,uid=31,gid=32", 1 << 30),
         ] {
             vfs.create_trusted(path, FileMode::directory(0o755))
                 .unwrap();
@@ -41988,6 +42016,13 @@ mod tests {
             let mount = lookup(&vfs, path, &context_at(&vfs, "/", "/", 0))
                 .unwrap()
                 .mount;
+            let root = mount.fs.root_inode().stat().unwrap();
+            let expected = if bytes == 1 << 30 {
+                (0o1750, 31, 32)
+            } else {
+                (0o1777, 0, 0)
+            };
+            assert_eq!((root.mode.perm, root.uid, root.gid), expected);
             let id = mount.fs.fs_id();
             assert_ne!(previous_id, Some(id));
             previous_id = Some(id);
@@ -51924,19 +51959,7 @@ mod tests {
         )
         .expect("mount /ddev2/pts");
 
-        let test_pid: kernel_core::ProcessId = 0x55AB_4641;
-        let prev_pid = kernel_core::current_pid();
-        struct RestorePid(Option<kernel_core::ProcessId>);
-        impl Drop for RestorePid {
-            fn drop(&mut self) {
-                kernel_core::process::set_current_pid(self.0);
-            }
-        }
-        kernel_core::process::set_current_pid(Some(test_pid));
-        let _restore_pid = RestorePid(prev_pid);
-        let _creds_guard =
-            crate::context::ActiveOpCredsGuard::register_for_test(test_pid, Some(0), Some(0))
-                .expect("register creds");
+        let _caller = super::devpts_newinstance_regression_tests::PeerCaller::new(&vfs, 0);
 
         // 1) External devfs-style ptmx sibling node under /ddev (mknod c 5:2).
         {
@@ -65271,19 +65294,7 @@ mod tests {
         // Verify exported handle reopen succeeds on pathname-attached, O_PATH
         // empty-path, O_RDONLY empty-path, same-dir-renamed, pre-moved, and
         // pathname-attached (after restoring single-link) single-file ptmx roots.
-        let test_pid: kernel_core::ProcessId = 0x55AB_4642;
-        let prev_pid = kernel_core::current_pid();
-        struct RestorePid(Option<kernel_core::ProcessId>);
-        impl Drop for RestorePid {
-            fn drop(&mut self) {
-                kernel_core::process::set_current_pid(self.0);
-            }
-        }
-        kernel_core::process::set_current_pid(Some(test_pid));
-        let _restore_pid = RestorePid(prev_pid);
-        let _creds =
-            crate::context::ActiveOpCredsGuard::register_for_test(test_pid, Some(0), Some(0))
-                .expect("register creds");
+        let _caller = super::devpts_newinstance_regression_tests::PeerCaller::new(&vfs, 0);
         for ptmx_path in [
             "/sf_path_dst/ptmx",
             "/sf_fd_dst/ptmx",

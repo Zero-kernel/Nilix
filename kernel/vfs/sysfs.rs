@@ -3247,7 +3247,9 @@ impl Inode for SysFsInode {
                     "enforce" => lsm::ImaMode::Enforce,
                     _ => return Err(FsError::Invalid),
                 };
-                lsm::set_ima_mode(mode);
+                if !lsm::try_raise_ima_mode(mode) {
+                    return Err(FsError::NotPermitted);
+                }
                 Ok(data.len())
             }
             SysFsKind::ImaAttrFile(ImaAttr::Reference) => {
@@ -4476,10 +4478,35 @@ mod tests {
         let sec_dir = fs.lookup(&kernel_dir, "security").expect("security");
         let ima_dir = fs.lookup(&sec_dir, "ima").expect("ima");
         let ima_policy = fs.lookup(&ima_dir, "policy").expect("ima policy");
-        let _ = read_to_string(&ima_policy);
-        assert_eq!(ima_policy.write_at(0, b"audit\n"), Ok(6));
-        assert_eq!(read_to_string(&ima_policy), "audit\n");
-        assert_eq!(ima_policy.write_at(0, b"disabled\n"), Ok(9));
+        assert_eq!(read_to_string(&ima_policy), "disabled\n");
+    }
+
+    #[test]
+    fn sysfs_ima_policy_rejects_downgrades() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        struct RestoreMode(lsm::ImaMode);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                lsm::set_ima_mode(self.0);
+            }
+        }
+        let _restore = RestoreMode(lsm::ima_mode());
+        let fs = SysFs::try_new().unwrap();
+        let mut policy = fs.root_inode();
+        for name in ["kernel", "security", "ima", "policy"] {
+            policy = fs.lookup(&policy, name).unwrap();
+        }
+        assert_eq!(policy.write_at(0, b"disabled\n"), Ok(9));
+        assert_eq!(policy.write_at(0, b"audit\n"), Ok(6));
+        assert_eq!(policy.write_at(0, b"audit"), Ok(5));
+        assert_eq!(policy.write_at(0, b"disabled"), Err(FsError::NotPermitted));
+        assert_eq!(read_to_string(&policy), "audit\n");
+        assert_eq!(policy.write_at(0, b"enforce\n"), Ok(8));
+        assert_eq!(policy.write_at(0, b"audit"), Err(FsError::NotPermitted));
+        assert_eq!(policy.write_at(0, b"disabled"), Err(FsError::NotPermitted));
+        assert_eq!(policy.write_at(0, b"invalid"), Err(FsError::Invalid));
+        assert_eq!(read_to_string(&policy), "enforce\n");
     }
 
     #[test]
