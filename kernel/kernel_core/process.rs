@@ -30563,6 +30563,18 @@ impl Credentials {
         self.dac_origins.inherit(level);
     }
 
+    /// Linux `set_cred_user_ns()`: entering a newly created user namespace
+    /// grants full capabilities scoped to that namespace while clearing
+    /// inheritable, ambient, and `keepcaps` (#468).
+    pub fn grant_new_user_ns_caps(&mut self) {
+        self.cap_effective = CAP_VALID_MASK;
+        self.cap_permitted = CAP_VALID_MASK;
+        self.cap_inheritable = 0;
+        self.cap_bounding = CAP_VALID_MASK;
+        self.cap_ambient = 0;
+        self.keepcaps = false;
+    }
+
     pub fn host_real_ids(&self, ns: &crate::UserNamespace) -> (Option<u32>, Option<u32>) {
         let (uid, gid, _) = self.dac_origins.unpack();
         (
@@ -30987,6 +30999,28 @@ impl SharedCredentials {
             return None;
         }
         credentials.inherit_dac_ids(source);
+        self.publish_mutation();
+        Some(())
+    }
+
+    /// Atomic `unshare(CLONE_NEWUSER)` credential transition under the PCB lock:
+    /// preserves inherited parent DAC origins and grants full capabilities in
+    /// the newly created user namespace (Linux `create_user_ns` / `set_cred_user_ns`).
+    pub(crate) fn try_enter_new_user_ns(
+        &self,
+        source: &crate::UserNamespace,
+        expected_generation: u64,
+    ) -> Option<()> {
+        self.authorization_state
+            .compare_exchange(0, Self::AUTH_WRITER, Ordering::AcqRel, Ordering::Acquire)
+            .ok()?;
+        let _writer = CredentialMutationGuard { identity: self };
+        let mut credentials = self.credentials.try_write()?;
+        if self.generation() != expected_generation {
+            return None;
+        }
+        credentials.inherit_dac_ids(source);
+        credentials.grant_new_user_ns_caps();
         self.publish_mutation();
         Some(())
     }

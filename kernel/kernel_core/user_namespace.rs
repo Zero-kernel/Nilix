@@ -857,10 +857,15 @@ impl UserNamespace {
 
     /// Return `true` iff `setgroups(2)` is permitted by this user namespace
     /// (not denied in this namespace or any ancestor, and if non-root,
-    /// `gid_map` has been written — Linux `user_namespaces(7)`).
+    /// `gid_map` has been written — Linux `user_namespaces(7)` / CVE-2014-8989).
+    ///
+    /// Checking `gid_map_is_set()` (Acquire) BEFORE `is_setgroups_denied()`
+    /// (Acquire) synchronizes-with `set_mapping`'s Release store so a
+    /// concurrent `"deny"` + `gid_map` writer can never be torn across the two
+    /// loads.
     #[inline]
     pub fn is_setgroups_allowed(&self) -> bool {
-        !self.is_setgroups_denied() && (self.is_root() || self.gid_map_is_set())
+        self.is_root() || (self.gid_map_is_set() && !self.is_setgroups_denied())
     }
 
     /// Atomically validate and latch `setgroups = "deny"` against concurrent
@@ -893,6 +898,12 @@ impl UserNamespace {
             cur = ns.parent.as_ref();
         }
         false
+    }
+
+    /// Alias for [`Self::is_setgroups_allowed`] (Linux `userns_may_setgroups`).
+    #[inline]
+    pub fn may_setgroups(&self) -> bool {
+        self.is_setgroups_allowed()
     }
 
     /// Translate a host UID into this namespace's UID.
