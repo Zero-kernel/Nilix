@@ -114,7 +114,7 @@ jobs:
           persist-credentials: false
       # Any failed, cancelled or skipped lane fails the run; per-lane verdicts
       # are in each lane's job summary and artifact.
-      - run: python3 -I scripts/ci/ci_report.py --aggregate
+      - run: python3 -I scripts/ci/ci_report.py --aggregate --workflow extended
         env:
           CI_JOB_RESULTS: ${{ toJSON(needs) }}
 

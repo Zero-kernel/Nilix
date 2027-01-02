@@ -31,6 +31,7 @@ mod ebpf {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum SyscallError {
         ENOENT = -2,
+        ENOMEM = -12,
         E2BIG = -7,
         EACCES = -13,
         EINVAL = -22,
@@ -52,6 +53,56 @@ mod ebpf {
     struct VerifierState {
         frames: Frames,
         acquired_refs: u32,
+    }
+
+    /// Lightweight clone used only by `BPF_FUNC_LOOP` to capture the scheduled
+    /// callback frame without expanding `VerifierState` across all proofs.
+    struct CallbackFrames {
+        len: usize,
+        pushed: Option<CallFrame>,
+    }
+
+    impl CallbackFrames {
+        fn len(&self) -> usize {
+            self.len
+        }
+
+        fn try_push(&mut self, frame: CallFrame) -> Result<(), ()> {
+            self.pushed = Some(frame);
+            self.len += 1;
+            Ok(())
+        }
+    }
+
+    struct CallbackState {
+        frames: CallbackFrames,
+        acquired_refs: u32,
+    }
+
+    impl VerifierState {
+        fn try_clone(&self) -> Result<CallbackState, SyscallError> {
+            Ok(CallbackState {
+                frames: CallbackFrames {
+                    len: self.frames.len(),
+                    pushed: None,
+                },
+                acquired_refs: self.acquired_refs,
+            })
+        }
+    }
+
+    enum DfsEntry {
+        Enter(CallbackState),
+    }
+
+    struct DfsStack(Option<CallFrame>);
+
+    impl DfsStack {
+        fn try_push(&mut self, entry: DfsEntry) -> Result<(), ()> {
+            let DfsEntry::Enter(cb) = entry;
+            self.0 = cb.frames.pushed;
+            Ok(())
+        }
     }
 
     struct Frames([CallFrame; 2]);
@@ -152,10 +203,13 @@ mod ebpf {
 #[cfg(kani)]
 #[allow(clippy::all)]
 mod seccomp {
-    use crate::model::arith;
+    use crate::model::agreed;
     use core::mem::size_of;
 
     include!(concat!(env!("OUT_DIR"), "/seccomp.rs"));
 
     mod proofs;
 }
+
+#[cfg(all(test, not(kani)))]
+mod tests;

@@ -216,8 +216,11 @@ class StressConfig:
             raise StressProtocolError("workers must be in the range 1..64")
         if not 100 <= knobs.heartbeat_max_ms <= 60000:
             raise StressProtocolError("heartbeat_max_ms must be in the range 100..60000")
-        if not 1 <= knobs.rounds_per_heartbeat <= 1024:
-            raise StressProtocolError("rounds_per_heartbeat must be in the range 1..1024")
+        # The v2 guest executes exactly one round before each heartbeat.
+        if knobs.rounds_per_heartbeat != 1:
+            raise StressProtocolError("rounds_per_heartbeat must be 1")
+        if self.profile_name in {"memory", "process", "block"} and knobs.workers != 1:
+            raise StressProtocolError("this profile runs a single worker")
 
         allowed_knobs = {
             "memory": {"memory_limit_delta", "memory_chunk_bytes", "reclaim_percent"},
@@ -225,17 +228,11 @@ class StressConfig:
             "smp": {"contention_iterations"},
             "process": {"churn_fanout", "churn_waves"},
             "block": {"io_block_bytes", "io_slots", "io_writes_per_round"},
+            # One mmap/munmap and one fork/reap, with buffered writes.
+            # No cgroup pressure, process waves or rotating block slots.
             "combined": {
-                "memory_limit_delta",
-                "memory_chunk_bytes",
-                "cpu_iterations",
-                "contention_iterations",
-                "churn_fanout",
-                "churn_waves",
-                "io_block_bytes",
-                "io_slots",
-                "io_writes_per_round",
-                "reclaim_percent",
+                "memory_chunk_bytes", "cpu_iterations", "contention_iterations",
+                "io_block_bytes", "io_writes_per_round",
             },
             "thread": {"contention_iterations", "churn_waves"},
         }[self.profile_name]
@@ -246,20 +243,22 @@ class StressConfig:
                     f"irrelevant knob {name} must be zero for profile {self.profile_name}"
                 )
 
-        uses_memory = self.profile_name in {"memory", "combined"}
-        if uses_memory:
-            if knobs.memory_limit_delta % PAGE_BYTES != 0:
-                raise StressProtocolError("memory_limit_delta must be page aligned")
+        if self.profile_name in {"memory", "combined"}:
             if knobs.memory_chunk_bytes % PAGE_BYTES != 0:
                 raise StressProtocolError("memory_chunk_bytes must be page aligned")
             if not 64 * 1024 <= knobs.memory_chunk_bytes <= 8 * 1024 * 1024:
                 raise StressProtocolError("memory_chunk_bytes must be between 64 KiB and 8 MiB")
+        if self.profile_name == "memory":
+            if knobs.memory_limit_delta % PAGE_BYTES != 0:
+                raise StressProtocolError("memory_limit_delta must be page aligned")
             if knobs.memory_limit_delta < 2 * knobs.memory_chunk_bytes:
                 raise StressProtocolError("memory_limit_delta must hold at least two chunks")
             if knobs.memory_limit_delta > 1024 * 1024 * 1024:
                 raise StressProtocolError("memory_limit_delta exceeds the bounded 1 GiB maximum")
-            if not 1 <= knobs.reclaim_percent <= 100:
-                raise StressProtocolError("reclaim_percent must be in the range 1..100")
+            if knobs.memory_limit_delta // knobs.memory_chunk_bytes >= 16384:
+                raise StressProtocolError("memory profile would reach the guest chunk cap before OOM")
+            if knobs.reclaim_percent != 100:
+                raise StressProtocolError("reclaim_percent must be 100 (full reclamation)")
 
         if self.profile_name in {"cpu", "combined"}:
             if not 1 <= knobs.cpu_iterations <= 10**12:
@@ -277,7 +276,7 @@ class StressConfig:
         if self.profile_name == "cpu" and knobs.workers != knobs.vcpus:
             raise StressProtocolError("CPU workers must exactly match configured vCPUs")
 
-        if self.profile_name in {"process", "combined"}:
+        if self.profile_name == "process":
             if not 1 <= knobs.churn_fanout <= 32:
                 raise StressProtocolError("churn_fanout must be in the range 1..32")
             if not 1 <= knobs.churn_waves <= 1024:
@@ -297,39 +296,19 @@ class StressConfig:
         if self.profile_name in {"block", "combined"}:
             if knobs.io_block_bytes != PAGE_BYTES:
                 raise StressProtocolError("io_block_bytes must be exactly 4096")
+            if not 1 <= knobs.io_writes_per_round <= 1_000_000:
+                raise StressProtocolError("io_writes_per_round must be in the range 1..1000000")
+        if self.profile_name == "block":
             if not 2 <= knobs.io_slots <= 12:
                 raise StressProtocolError("io_slots must be in the range 2..12")
             if knobs.io_slots * knobs.io_block_bytes > 12 * PAGE_BYTES:
                 raise StressProtocolError("I/O file exceeds the twelve-direct-block bound")
-            if not 1 <= knobs.io_writes_per_round <= 1_000_000:
-                raise StressProtocolError("io_writes_per_round must be in the range 1..1000000")
 
-        allowed_flags = {
-            "memory": FLAG_REQUIRE_OOM | FLAG_HOST_TERMINATED,
-            "cpu": FLAG_PIN_WORKERS | FLAG_HOST_TERMINATED | FLAG_REQUIRE_QMP_VCPUS,
-            "smp": FLAG_PIN_WORKERS | FLAG_HOST_TERMINATED | FLAG_REQUIRE_QMP_VCPUS,
-            "process": FLAG_HOST_TERMINATED,
-            "block": FLAG_BLOCK_CRASH_AUTO | FLAG_HOST_TERMINATED,
-            "combined": (
-                FLAG_REQUIRE_OOM
-                | FLAG_PIN_WORKERS
-                | FLAG_HOST_TERMINATED
-                | FLAG_REQUIRE_QMP_VCPUS
-            ),
-            "thread": FLAG_HOST_TERMINATED,
-        }[self.profile_name]
-        if self.flags & ~allowed_flags:
-            raise StressProtocolError(f"irrelevant flag set for profile {self.profile_name}")
-        if self.profile_name in {"memory", "combined"} and not self.flags & FLAG_REQUIRE_OOM:
-            raise StressProtocolError("memory pressure profiles must require the OOM boundary")
-        if self.profile_name in {"cpu", "smp", "combined"}:
-            required = FLAG_PIN_WORKERS | FLAG_REQUIRE_QMP_VCPUS
-            if self.flags & required != required:
-                raise StressProtocolError("CPU/SMP profiles must require pinning and QMP proof")
-        if self.profile_name == "block" and not self.flags & FLAG_BLOCK_CRASH_AUTO:
-            raise StressProtocolError("block profile must enable automatic writer/recovery selection")
-        if not self.flags & FLAG_HOST_TERMINATED:
-            raise StressProtocolError("host-terminated stress runs must set STRESS_F_HOST_TERMINATED")
+        # The guest uses one fixed set of capabilities per profile. For
+        # example only the shared-counter worker launcher pins, while CPU
+        # workers use pipes. Only memory creates a pressure cgroup.
+        if self.flags != DEFAULT_FLAGS[self.profile_name]:
+            raise StressProtocolError(f"unsupported or missing flags for {self.profile_name}")
 
     def to_bytes(self) -> bytes:
         self.validate()
@@ -433,16 +412,11 @@ DEFAULT_KNOBS: dict[str, dict[str, int]] = {
         "workers": 4,
         "heartbeat_max_ms": 30000,
         "rounds_per_heartbeat": 1,
-        "memory_limit_delta": 16 * 1024 * 1024,
         "memory_chunk_bytes": 512 * 1024,
         "cpu_iterations": 200_000,
         "contention_iterations": 5_000,
-        "churn_fanout": 4,
-        "churn_waves": 2,
         "io_block_bytes": PAGE_BYTES,
-        "io_slots": 12,
         "io_writes_per_round": 16,
-        "reclaim_percent": 100,
     },
     "thread": {
         "vcpus": 4,
@@ -456,13 +430,11 @@ DEFAULT_KNOBS: dict[str, dict[str, int]] = {
 
 DEFAULT_FLAGS = {
     "memory": FLAG_REQUIRE_OOM | FLAG_HOST_TERMINATED,
-    "cpu": FLAG_PIN_WORKERS | FLAG_HOST_TERMINATED | FLAG_REQUIRE_QMP_VCPUS,
+    "cpu": FLAG_HOST_TERMINATED | FLAG_REQUIRE_QMP_VCPUS,
     "smp": FLAG_PIN_WORKERS | FLAG_HOST_TERMINATED | FLAG_REQUIRE_QMP_VCPUS,
     "process": FLAG_HOST_TERMINATED,
     "block": FLAG_BLOCK_CRASH_AUTO | FLAG_HOST_TERMINATED,
-    "combined": (
-        FLAG_REQUIRE_OOM | FLAG_PIN_WORKERS | FLAG_HOST_TERMINATED | FLAG_REQUIRE_QMP_VCPUS
-    ),
+    "combined": FLAG_PIN_WORKERS | FLAG_HOST_TERMINATED | FLAG_REQUIRE_QMP_VCPUS,
     "thread": FLAG_HOST_TERMINATED,
 }
 
@@ -839,7 +811,7 @@ def qmp_snapshot(socket_path: str, timeout: float) -> dict[str, Any]:
             {"cpu_index": index, "thread_id": thread_id, "ticks": read_linux_thread_ticks(thread_id)}
         )
     cpus.sort(key=lambda item: item["cpu_index"])
-    return {"captured_ns": time.time_ns(), "cpus": cpus}
+    return {"captured_ns": time.monotonic_ns(), "cpus": cpus}
 
 
 def command_qmp_snapshot(args: argparse.Namespace) -> int:
@@ -849,35 +821,65 @@ def command_qmp_snapshot(args: argparse.Namespace) -> int:
     return 0
 
 
-def validate_qmp_progress(before: dict[str, Any], after: dict[str, Any], expected_vcpus: int) -> None:
-    before_cpus = before.get("cpus")
-    after_cpus = after.get("cpus")
-    if not isinstance(before_cpus, list) or not isinstance(after_cpus, list):
-        raise StressProtocolError("QMP snapshots do not contain CPU lists")
-    if len(before_cpus) != expected_vcpus or len(after_cpus) != expected_vcpus:
-        raise StressProtocolError(
-            f"QMP vCPU count mismatch: expected {expected_vcpus}, "
-            f"got {len(before_cpus)} then {len(after_cpus)}"
-        )
-    before_by_index = {int(item["cpu_index"]): item for item in before_cpus}
-    after_by_index = {int(item["cpu_index"]): item for item in after_cpus}
-    if set(before_by_index) != set(range(expected_vcpus)) or set(after_by_index) != set(
-        range(expected_vcpus)
-    ):
-        raise StressProtocolError("QMP CPU indices are incomplete or non-contiguous")
+def validate_qmp_progress(
+    before: dict[str, Any], after: dict[str, Any], expected_vcpus: int,
+    *, profile: str = "cpu", minimum_seconds: int = 0,
+) -> None:
+    """Verify each vCPU performed sustained work over the post-READY window."""
+    # Leave headroom for TCG oversubscription, blocking and idle time. SMP
+    # contention and the combined profile include serial phases. These are
+    # liveness floors per vCPU, not throughput benchmark targets.
+    percent = {"cpu": 5, "smp": 2, "combined": 1}.get(profile)
+    if percent is None or not 1 <= expected_vcpus <= 64 or minimum_seconds < 0:
+        raise StressProtocolError("invalid QMP progress parameters")
+
+    def unpack(snapshot: dict[str, Any]) -> tuple[int, dict[int, tuple[int, int]]]:
+        if not isinstance(snapshot, dict):
+            raise StressProtocolError("invalid QMP snapshot")
+        stamp, cpus = snapshot.get("captured_ns"), snapshot.get("cpus")
+        if type(stamp) is not int or not 0 < stamp <= U64_MAX:
+            raise StressProtocolError("invalid QMP capture timestamp")
+        if not isinstance(cpus, list) or len(cpus) != expected_vcpus:
+            raise StressProtocolError(f"QMP vCPU count mismatch: expected {expected_vcpus}")
+        records = {}
+        tids = set()
+        for cpu in cpus:
+            if not isinstance(cpu, dict):
+                raise StressProtocolError("invalid QMP vCPU record")
+            index, tid, ticks = (cpu.get(field) for field in ("cpu_index", "thread_id", "ticks"))
+            if (any(type(value) is not int for value in (index, tid, ticks))
+                    or not 0 <= index < expected_vcpus or index in records
+                    or tid <= 0 or tid in tids or not 0 <= ticks <= U64_MAX):
+                raise StressProtocolError("invalid or duplicate QMP vCPU identity/tick count")
+            records[index] = tid, ticks
+            tids.add(tid)
+        return stamp, records
+
+    start, first = unpack(before)
+    end, second = unpack(after)
+    elapsed_ns = end - start
+    if elapsed_ns <= 0 or elapsed_ns < minimum_seconds * 1_000_000_000:
+        raise StressProtocolError("QMP samples do not span the requested workload window")
+    hz = os.sysconf("SC_CLK_TCK")
+    if hz <= 0:
+        raise StressProtocolError("host clock tick rate unavailable")
+    denominator = 100 * 1_000_000_000
+    required = max(2, (elapsed_ns * hz * percent + denominator - 1) // denominator)
     for index in range(expected_vcpus):
-        first = before_by_index[index]
-        second = after_by_index[index]
-        if int(first["thread_id"]) != int(second["thread_id"]):
+        if first[index][0] != second[index][0]:
             raise StressProtocolError(f"vCPU {index} thread id changed during the run")
-        if int(second["ticks"]) <= int(first["ticks"]):
-            raise StressProtocolError(f"vCPU {index} made no host-scheduler progress")
+        delta = second[index][1] - first[index][1]
+        if delta < required:
+            raise StressProtocolError(
+                f"vCPU {index} made insufficient {profile} progress: {delta} ticks, need {required}"
+            )
 
 
 def command_validate_qmp(args: argparse.Namespace) -> int:
     before = json.loads(Path(args.before).read_text(encoding="utf-8"))
     after = json.loads(Path(args.after).read_text(encoding="utf-8"))
-    validate_qmp_progress(before, after, args.expected_vcpus)
+    validate_qmp_progress(before, after, args.expected_vcpus, profile=args.profile,
+                          minimum_seconds=args.minimum_seconds)
     print(f"QMP progress valid for {args.expected_vcpus} vCPUs")
     return 0
 
@@ -1053,6 +1055,18 @@ HOST_CUT_FRAGMENT_RE = re.compile(
 )
 
 
+def normalized_protocol_lines(data: bytes) -> list[str]:
+    """Decode complete records identically for the monitor and final verdict."""
+    lines = []
+    # splitlines consumes CRLF as one boundary. The live scanner hands us
+    # only LF-terminated bytes, so a split UTF-8 sequence or CR waits for LF.
+    for line in data.decode("utf-8", errors="replace").splitlines():
+        line = line.removeprefix(SHELL_PROMPT_PREFIX)
+        if line.startswith("NILIX_STRESS_V2_"):
+            lines.append(line)
+    return lines
+
+
 def protocol_lines(
     path: str | os.PathLike[str], *, live: bool = False, host_cut: bool = False
 ) -> list[str]:
@@ -1076,21 +1090,13 @@ def protocol_lines(
     if live:
         raw = raw[:tail_start]
     elif host_cut:
-        tail = raw[tail_start:].decode("utf-8", errors="replace")
+        tail = raw[tail_start:].decode("utf-8", errors="replace").removeprefix(SHELL_PROMPT_PREFIX)
         # The parser below recognizes more line boundaries than LF. Never
         # discard a complete logical line or another marker interleaved with it.
         if (HOST_CUT_FRAGMENT_RE.match(tail) and tail.splitlines() == [tail]
                 and tail.count("NILIX_STRESS_V2_") == 1):
             raw = raw[:tail_start]
-    text = raw.decode("utf-8", errors="replace")
-    lines = []
-    for line in text.splitlines():
-        line = line.rstrip("\r")
-        if line.startswith(SHELL_PROMPT_PREFIX):
-            line = line[len(SHELL_PROMPT_PREFIX):]
-        if line.startswith("NILIX_STRESS_V2_"):
-            lines.append(line)
-    return lines
+    return normalized_protocol_lines(raw)
 
 
 def parse_protocol_log(
@@ -1163,14 +1169,19 @@ def validate_profile_marker(marker: Marker, config: StressConfig) -> None:
             raise StressProtocolError("block profile did not validate every configured slot")
         if fields["read_bytes"] % PAGE_BYTES or fields["write_bytes"] % PAGE_BYTES:
             raise StressProtocolError("block byte counts are not whole records")
-        if fields["read_bytes"] < knobs.io_slots * PAGE_BYTES:
-            raise StressProtocolError("block profile read fewer than one full slot scan")
+        if fields["read_bytes"] != knobs.io_slots * PAGE_BYTES:
+            raise StressProtocolError("block recovery must read exactly one full slot scan")
     elif marker.kind == "combined":
-        total = 0
-        for name in ("memory_ops", "cpu_ops", "smp_ops", "process_ops", "io_ops"):
-            total = checked_u64(total + fields[name], "combined operation count")
-        if total == 0:
-            raise StressProtocolError("combined profile reported no subsystem operations")
+        counts = {
+            "memory_ops": 2,  # one map and unmap
+            "cpu_ops": knobs.workers * knobs.cpu_iterations,
+            "smp_ops": knobs.workers * knobs.contention_iterations,
+            "process_ops": 1,  # one fork/reap pair
+            "io_ops": knobs.io_writes_per_round,
+        }
+        for name, expected in counts.items():
+            if fields[name] != expected:
+                raise StressProtocolError(f"combined {name} must equal {expected}")
     elif marker.kind == "thread":
         # THREAD-HB C2: a round is one joined wave; each forked group runs
         # churn_waves consecutive rounds, so the wave index follows seq.
@@ -1214,6 +1225,36 @@ def validate_header(markers: Sequence[Marker], config: StressConfig, mode: str) 
         raise StressProtocolError("stress log must contain exactly one READY marker")
 
 
+def validate_round_ops(marker: Marker, config: StressConfig, delta: int) -> None:
+    """Reconcile the cumulative heartbeat with this round's verified work."""
+    fields = marker.fields
+    knobs = config.knobs
+    if marker.kind == "memory":
+        # The guest counts a map and an unmap for each held chunk. One
+        # chunk of headroom allows for the bounded page-table charge.
+        chunks = knobs.memory_limit_delta // knobs.memory_chunk_bytes
+        if delta % 2 or not chunks - 1 <= delta // 2 <= chunks:
+            raise StressProtocolError("memory operations do not match the pressure boundary")
+        return
+    if marker.kind == "combined":
+        expected = sum(fields[name] for name in
+                       ("memory_ops", "cpu_ops", "smp_ops", "process_ops", "io_ops"))
+    elif marker.kind == "cpu":
+        expected = knobs.workers * knobs.cpu_iterations
+    elif marker.kind == "smp":
+        expected = fields["counter"]
+    elif marker.kind == "process":
+        expected = fields["spawned"] + fields["reaped"] + fields["recovered_forks"]
+    elif marker.kind == "thread":
+        expected = fields["joined"] + fields["counter"]
+    elif marker.kind == "block":
+        expected = knobs.io_slots
+    else:
+        raise StressProtocolError("unknown round kind")
+    if delta != expected:
+        raise StressProtocolError(f"{marker.kind} HEARTBEAT ops delta {delta}, expected {expected}")
+
+
 def validate_normal_markers(
     markers: Sequence[Marker], config: StressConfig, minimum_heartbeats: int, recovery: bool = False,
     host_cut_round: bool = False,
@@ -1222,6 +1263,7 @@ def validate_normal_markers(
     next_sequence = 1
     previous_cycles = 0
     previous_ops = 0
+    previous_oom = 0
     pending_round: Marker | None = None
     first_round: Marker | None = None
     pass_marker: Marker | None = None
@@ -1263,6 +1305,12 @@ def validate_normal_markers(
             if recovery and (not recovery_seen or recovery_write is None):
                 raise StressProtocolError("recovery BLOCK round is missing its recovery proofs")
             validate_profile_marker(marker, config)
+            if marker.kind == "memory":
+                # The guest reuses one cgroup across all rounds, so the
+                # cumulative max-event counter must advance on every round.
+                if marker.fields["oom_events"] <= previous_oom:
+                    raise StressProtocolError("no new OOM/max event for memory round")
+                previous_oom = marker.fields["oom_events"]
             if recovery:
                 if marker.fields["generation"] != recovery_write.fields["generation"]:
                     raise StressProtocolError("recovery BLOCK generation differs from successor")
@@ -1298,6 +1346,7 @@ def validate_normal_markers(
                 raise StressProtocolError("HEARTBEAT cycles do not match configured round count")
             if marker.fields["cycles"] <= previous_cycles or marker.fields["ops"] <= previous_ops:
                 raise StressProtocolError("HEARTBEAT cycles/ops did not strictly increase")
+            validate_round_ops(pending_round, config, marker.fields["ops"] - previous_ops)
             if marker.fields["checksum"] != pending_round.fields["checksum"]:
                 raise StressProtocolError("HEARTBEAT checksum does not echo its profile round")
             if marker.fields["seq"] == 1:
@@ -1538,8 +1587,8 @@ def validate_heartbeat_freshness(
     ready_events = [(stamp, marker) for stamp, marker in events if marker.kind == "ready"]
     heartbeat_events = [(stamp, marker) for stamp, marker in events if marker.kind == "heartbeat"]
     serial_heartbeats = [marker for marker in markers if marker.kind == "heartbeat"]
-    if len(ready_events) != 1:
-        raise StressProtocolError("monitor did not observe exactly one READY marker")
+    if len(ready_events) != 1 or ready_events[0][1].line != markers[1].line:
+        raise StressProtocolError("monitor did not observe exactly one matching READY marker")
     if [marker.line for _, marker in heartbeat_events] != [marker.line for marker in serial_heartbeats]:
         raise StressProtocolError("monitor heartbeat ledger differs from the final serial log")
     if not heartbeat_events:
@@ -1547,6 +1596,8 @@ def validate_heartbeat_freshness(
     maximum_gap = (config.knobs.heartbeat_max_ms + grace_ms) * 1_000_000
     previous = ready_events[0][0]
     for stamp, marker in heartbeat_events:
+        if stamp < previous:
+            raise StressProtocolError("monitor observed HEARTBEAT before READY")
         if stamp - previous > maximum_gap:
             raise StressProtocolError(
                 f"heartbeat {marker.fields['seq']} arrived stale after {(stamp - previous) / 1e6:.0f} ms"
@@ -1573,7 +1624,9 @@ def validate_log(
     qmp_before_path: str | None = None,
     qmp_after_path: str | None = None,
     host_terminated: bool = False,
+    qmp_minimum_seconds: int = 0,
 ) -> dict[str, Any]:
+    config.validate()
     # A writer boot ends in SIGKILL, which can cut its last marker mid-line. A
     # window that the host proved it stopped by TERM can cut a round or heartbeat
     # mid-line; the freshness proof below still covers the last complete heartbeat.
@@ -1610,7 +1663,8 @@ def validate_log(
             raise StressProtocolError("profile requires two QMP vCPU snapshots")
         before = json.loads(Path(qmp_before_path).read_text(encoding="utf-8"))
         after = json.loads(Path(qmp_after_path).read_text(encoding="utf-8"))
-        validate_qmp_progress(before, after, config.knobs.vcpus)
+        validate_qmp_progress(before, after, config.knobs.vcpus, profile=config.profile_name,
+                              minimum_seconds=qmp_minimum_seconds)
     elif qmp_before_path or qmp_after_path:
         raise StressProtocolError("unexpected QMP proof supplied for a profile that does not require it")
 
@@ -1643,6 +1697,7 @@ def command_validate_log(args: argparse.Namespace) -> int:
         qemu_stderr_path=args.qemu_stderr,
         qmp_before_path=args.qmp_before,
         qmp_after_path=args.qmp_after,
+        qmp_minimum_seconds=args.qmp_minimum_seconds,
         host_terminated=args.host_terminated,
     )
     print(json.dumps(result, sort_keys=True))
@@ -1654,20 +1709,32 @@ def scan_new_protocol_lines(
 ) -> tuple[int, bytes, list[str]]:
     try:
         with serial_path.open("rb") as stream:
+            if os.fstat(stream.fileno()).st_size < offset:
+                raise StressProtocolError("serial log was truncated while monitoring")
             stream.seek(offset)
             chunk = stream.read()
             new_offset = stream.tell()
     except FileNotFoundError:
         return offset, pending, []
     data = pending + chunk
-    parts = data.split(b"\n")
-    pending = parts.pop()
-    lines: list[str] = []
-    for raw in parts:
-        line = raw.rstrip(b"\r").decode("utf-8", errors="replace")
-        if line.startswith("NILIX_STRESS_V2_"):
-            lines.append(line)
-    return new_offset, pending, lines
+    boundary = data.rfind(b"\n") + 1
+    return new_offset, data[boundary:], normalized_protocol_lines(data[:boundary])
+
+
+def command_wait_window(args: argparse.Namespace) -> int:
+    """Observe at least the requested interval after READY, even near a clock tick."""
+    deadline = time.monotonic() + args.duration
+    offset, pending = 0, b""
+    while True:
+        os.kill(args.pid, 0)
+        offset, pending, lines = scan_new_protocol_lines(args.serial, offset, pending)
+        for line in lines:
+            if parse_marker(line).kind == "fail":
+                raise StressProtocolError(f"guest failed during soak: {line}")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return 0
+        time.sleep(min(0.25, remaining))
 
 
 def command_monitor(args: argparse.Namespace) -> int:
@@ -1797,6 +1864,8 @@ def build_argument_parser() -> argparse.ArgumentParser:
     validate_qmp.add_argument("--before", required=True)
     validate_qmp.add_argument("--after", required=True)
     validate_qmp.add_argument("--expected-vcpus", type=parse_uint, required=True)
+    validate_qmp.add_argument("--profile", choices=("cpu", "smp", "combined"), default="cpu")
+    validate_qmp.add_argument("--minimum-seconds", type=parse_uint, default=0)
     validate_qmp.set_defaults(handler=command_validate_qmp)
 
     validate = subparsers.add_parser("validate-log", help="validate a complete stress-v2 log")
@@ -1813,6 +1882,7 @@ def build_argument_parser() -> argparse.ArgumentParser:
     validate.add_argument("--qemu-stderr")
     validate.add_argument("--qmp-before")
     validate.add_argument("--qmp-after")
+    validate.add_argument("--qmp-minimum-seconds", type=parse_uint, default=0)
     validate.set_defaults(handler=command_validate_log)
 
     monitor = subparsers.add_parser("monitor", help="timestamp stress-v2 serial markers")
@@ -1841,6 +1911,12 @@ def build_argument_parser() -> argparse.ArgumentParser:
     durability.add_argument("--writer-serial", required=True)
     durability.add_argument("--recovery-serial", required=True)
     durability.set_defaults(handler=command_validate_block_durability)
+
+    window = subparsers.add_parser("wait-window", help="observe a live post-READY window")
+    window.add_argument("--pid", type=int, required=True)
+    window.add_argument("--serial", type=Path, required=True)
+    window.add_argument("--duration", type=parse_uint, required=True)
+    window.set_defaults(handler=command_wait_window)
 
     now = subparsers.add_parser("now-ns", help="print the host wall-clock nanoseconds")
     now.set_defaults(handler=command_now_ns)

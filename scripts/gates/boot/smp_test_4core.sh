@@ -50,10 +50,12 @@ if [ ! -f "$ESP/kernel.elf" ]; then
     exit 2
 fi
 
-ser="$(mktemp)"
-intlog="$(mktemp)"
-qemuerr="$(mktemp)"
-timeoutlog="$(mktemp)"
+artifact_dir=$(mktemp -d "${TMPDIR:-/tmp}/nilix-smp-test-4core.XXXXXXXX") || exit 2
+[[ -n "$artifact_dir" && -d "$artifact_dir" ]] || exit 2
+ser="$artifact_dir/serial.log"
+intlog="$artifact_dir/interrupts.log"
+qemuerr="$artifact_dir/qemu.stderr"
+timeoutlog="$artifact_dir/timeout.stderr"
 keep_logs="${SMP_4CORE_TEST_KEEP_LOGS:-0}"
 ordered_completion_seen() {
     awk -v summary="$EXPECTED_READY_SUMMARY" '
@@ -69,8 +71,7 @@ cleanup() {
     if [ "$keep_logs" = 1 ]; then
         echo "SMP-4CORE-TEST ARTIFACTS: serial=$ser intlog=$intlog qemuerr=$qemuerr timeoutlog=$timeoutlog counts=$ser.counts.json gate_status=$ser.gate.status termination=$ser.run.json qemu_status=$ser.qemu.status"
     else
-        rm -rf -- "$ser.inputs"
-        rm -f "$ser" "$intlog" "$qemuerr" "$timeoutlog" "$ser.counts.json" "$ser.gate.status" "$ser.run.json" "$ser.qemu.status"
+        rm -rf -- "$artifact_dir"
     fi
 }
 trap cleanup EXIT

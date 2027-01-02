@@ -26,7 +26,9 @@ case "$ESP" in /*) ;; *) ESP="$ROOT/$ESP" ;; esac
 STRESS_DURATION="${STRESS_DURATION:-900}"
 STRESS_CPUS="${STRESS_CPUS:-4}"
 STRESS_MEM="${STRESS_MEM:-256M}"
-STRESS_CONSTRAINED_MEM="${STRESS_CONSTRAINED_MEM:-192M}"
+# The kernel image alone now needs a contiguous ~116 MiB before boot.
+# Pressure is imposed by the configured cgroup delta, verified each round.
+STRESS_CONSTRAINED_MEM="${STRESS_CONSTRAINED_MEM:-256M}"
 STRESS_DISK_IMAGE="${STRESS_DISK_IMAGE:-$ROOT/disk-ext2.img}"
 STRESS_PROFILE_LIMIT="${STRESS_PROFILE_LIMIT:-7}"
 STRESS_PROFILES="${STRESS_PROFILES:-memory,cpu,smp,thread,process,block,combined}"
@@ -49,12 +51,9 @@ STRESS_IO_SLOTS="${STRESS_IO_SLOTS:-12}"
 STRESS_IO_WRITES_PER_ROUND="${STRESS_IO_WRITES_PER_ROUND:-64}"
 STRESS_RECLAIM_PERCENT="${STRESS_RECLAIM_PERCENT:-100}"
 
-STRESS_COMBINED_MEMORY_LIMIT_DELTA="${STRESS_COMBINED_MEMORY_LIMIT_DELTA:-16777216}"
 STRESS_COMBINED_MEMORY_CHUNK_BYTES="${STRESS_COMBINED_MEMORY_CHUNK_BYTES:-524288}"
 STRESS_COMBINED_CPU_ITERATIONS="${STRESS_COMBINED_CPU_ITERATIONS:-200000}"
 STRESS_COMBINED_CONTENTION_ITERATIONS="${STRESS_COMBINED_CONTENTION_ITERATIONS:-5000}"
-STRESS_COMBINED_CHURN_FANOUT="${STRESS_COMBINED_CHURN_FANOUT:-4}"
-STRESS_COMBINED_CHURN_WAVES="${STRESS_COMBINED_CHURN_WAVES:-2}"
 STRESS_COMBINED_IO_WRITES_PER_ROUND="${STRESS_COMBINED_IO_WRITES_PER_ROUND:-16}"
 # thread: pthread waves per round and mutex acquisitions per thread.
 STRESS_THREAD_WAVES="${STRESS_THREAD_WAVES:-8}"
@@ -87,12 +86,12 @@ blocked() {
 
 require_positive() {
     local name="$1" value="$2"
-    [[ "$value" =~ ^[1-9][0-9]*$ ]] || blocked "$name must be a positive integer"
+    [[ "$value" =~ ^[1-9][0-9]{0,17}$ ]] || blocked "$name must be a positive integer"
 }
 
 require_nonnegative() {
     local name="$1" value="$2"
-    [[ "$value" =~ ^[0-9]+$ ]] || blocked "$name must be a non-negative integer"
+    [[ "$value" =~ ^(0|[1-9][0-9]{0,17})$ ]] || blocked "$name must be a non-negative integer"
 }
 
 safe_remove_temp_dir() {
@@ -211,20 +210,27 @@ for numeric in \
     STRESS_MEMORY_LIMIT_DELTA STRESS_MEMORY_CHUNK_BYTES STRESS_CPU_ITERATIONS \
     STRESS_CONTENTION_ITERATIONS STRESS_CHURN_FANOUT STRESS_CHURN_WAVES \
     STRESS_IO_SLOTS STRESS_IO_WRITES_PER_ROUND STRESS_RECLAIM_PERCENT \
-    STRESS_COMBINED_MEMORY_LIMIT_DELTA STRESS_COMBINED_MEMORY_CHUNK_BYTES \
+    STRESS_COMBINED_MEMORY_CHUNK_BYTES \
     STRESS_COMBINED_CPU_ITERATIONS STRESS_COMBINED_CONTENTION_ITERATIONS \
-    STRESS_COMBINED_CHURN_FANOUT STRESS_COMBINED_CHURN_WAVES \
     STRESS_COMBINED_IO_WRITES_PER_ROUND STRESS_THREAD_WAVES STRESS_THREAD_ITERATIONS \
     STRESS_BLOCK_CRASH_ATTEMPTS \
     STRESS_BLOCK_ACTIVE_WAIT_MS STRESS_BLOCK_ACTIVE_POLL_US; do
     require_positive "$numeric" "${!numeric}"
+done
+# These inputs cannot be implemented by the pinned stress-v2 guest. Never
+# silently substitute a different workload when a caller requests them.
+[[ "$STRESS_RECLAIM_PERCENT" == 100 ]] || blocked "STRESS_RECLAIM_PERCENT must be 100"
+[[ "${STRESS_ROUNDS_PER_HEARTBEAT-1}" == 1 ]] || blocked "STRESS_ROUNDS_PER_HEARTBEAT must be 1"
+for unsupported in STRESS_COMBINED_MEMORY_LIMIT_DELTA STRESS_COMBINED_CHURN_FANOUT \
+    STRESS_COMBINED_CHURN_WAVES STRESS_COMBINED_RECLAIM_PERCENT STRESS_COMBINED_IO_SLOTS; do
+    [[ ! -v "$unsupported" ]] || blocked "$unsupported is unsupported by the combined guest"
 done
 require_nonnegative STRESS_HEARTBEAT_GRACE_MS "$STRESS_HEARTBEAT_GRACE_MS"
 case "$TRACE_POLICY" in full|phased) ;; *) blocked "NILIX_QEMU_TRACE must be full or phased" ;; esac
 [[ "$STRESS_MEM" =~ ^[1-9][0-9]*[KMG]?$ ]] \
     || blocked "STRESS_MEM must be a QEMU memory size such as 256M"
 [[ "$STRESS_CONSTRAINED_MEM" =~ ^[1-9][0-9]*[KMG]?$ ]] \
-    || blocked "STRESS_CONSTRAINED_MEM must be a QEMU memory size such as 192M"
+    || blocked "STRESS_CONSTRAINED_MEM must be a QEMU memory size such as 256M"
 [ "$STRESS_CPUS" -le 64 ] || blocked "STRESS_CPUS must not exceed 64"
 [ "$STRESS_PROFILE_LIMIT" -le 7 ] || blocked "STRESS_PROFILE_LIMIT must not exceed 7"
 [ "$STRESS_KEEP_ARTIFACTS" = 0 ] || [ "$STRESS_KEEP_ARTIFACTS" = 1 ] \
@@ -363,15 +369,10 @@ create_config() {
                 --io-writes-per-round "$STRESS_IO_WRITES_PER_ROUND")
             ;;
         combined)
-            args+=(--memory-limit-delta "$STRESS_COMBINED_MEMORY_LIMIT_DELTA"
-                --memory-chunk-bytes "$STRESS_COMBINED_MEMORY_CHUNK_BYTES"
+            args+=(--memory-chunk-bytes "$STRESS_COMBINED_MEMORY_CHUNK_BYTES"
                 --cpu-iterations "$STRESS_COMBINED_CPU_ITERATIONS"
                 --contention-iterations "$STRESS_COMBINED_CONTENTION_ITERATIONS"
-                --churn-fanout "$STRESS_COMBINED_CHURN_FANOUT"
-                --churn-waves "$STRESS_COMBINED_CHURN_WAVES"
-                --io-block-bytes 4096 --io-slots "$STRESS_IO_SLOTS"
-                --io-writes-per-round "$STRESS_COMBINED_IO_WRITES_PER_ROUND"
-                --reclaim-percent "$STRESS_RECLAIM_PERCENT")
+                --io-block-bytes 4096 --io-writes-per-round "$STRESS_COMBINED_IO_WRITES_PER_ROUND")
             ;;
     esac
     digest="$("$PYTHON" "${args[@]}")" || return 1
@@ -497,19 +498,7 @@ wait_marker() {
 }
 
 wait_soak_window() {
-    # Split deliberately: bash expands every word of a `local` invocation before
-    # assigning any of them, so folding these onto one line makes the arithmetic
-    # read `duration` while it is still unset, which is fatal under `set -u`.
-    local duration="$1"
-    local deadline=$((SECONDS + duration))
-    while [ "$SECONDS" -lt "$deadline" ]; do
-        kill -0 "$ACTIVE_PID" 2>/dev/null || return 1
-        if grep -q '^NILIX_STRESS_V2_FAIL ' "$SERIAL_LOG" 2>/dev/null; then
-            return 1
-        fi
-        sleep 0.25
-    done
-    kill -0 "$ACTIVE_PID" 2>/dev/null
+    "$PYTHON" "$PROTOCOL" wait-window --serial "$SERIAL_LOG" --pid "$ACTIVE_PID" --duration "$1"
 }
 
 capture_qmp() {
@@ -548,7 +537,7 @@ validate_current_log() {
         fi
     fi
     if [ "$qmp_required" = 1 ]; then
-        args+=(--qmp-before "$QMP_BEFORE" --qmp-after "$QMP_AFTER")
+        args+=(--qmp-before "$QMP_BEFORE" --qmp-after "$QMP_AFTER" --qmp-minimum-seconds "$STRESS_DURATION")
     fi
     "$PYTHON" "${args[@]}"
     local status=$?

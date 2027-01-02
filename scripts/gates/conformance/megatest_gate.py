@@ -22,6 +22,7 @@ suites into its Ext3 root partition, and executes fail-closed KVM runs:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -289,7 +290,21 @@ def run_kvm_boot(
                     break
                 if done_b in tail:
                     saw_done = True
-                    time.sleep(0.3)
+                    # Drain any trailing panic/diagnostic lines emitted right after done_marker.
+                    drain_until = time.monotonic() + 0.3
+                    while True:
+                        rem = drain_until - time.monotonic()
+                        if rem <= 0:
+                            break
+                        dr, _, _ = select.select([fd], [], [], rem)
+                        if not dr:
+                            break
+                        extra = os.read(fd, 8192)
+                        if not extra:
+                            break
+                        lf.write(extra)
+                        lf.flush()
+                        buf.extend(extra)
                     break
                 if not saw_panic:
                     window = _panic_scan_window(buf, len(chunk))
@@ -310,7 +325,9 @@ def run_kvm_boot(
         disk.unlink(missing_ok=True)
 
     elapsed = round(time.monotonic() - t0, 2)
-    text = buf.decode("utf-8", errors="ignore")
+    text = buf.decode("utf-8", errors="replace")
+    # The final read may contain both the completion marker and a panic.
+    saw_panic = saw_panic or bool(PANIC_RE.search(text))
     print(
         f"[megatest] Boot finished in {elapsed}s: done={saw_done} "
         f"powercut={saw_powercut} panic={saw_panic} timeout={timed_out}",
@@ -595,16 +612,21 @@ int main(void) {
     /* 8. Namespaces isolation + setns */
     int ns_ok = 1;
     pid_t np = fork();
-    if (np == 0) {
+    if (np < 0) {
+        ns_ok = 0;
+    } else if (np == 0) {
         if (unshare(CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWNS | CLONE_NEWNET | CLONE_NEWPID) < 0) _exit(2);
         if (sethostname("nilix-ci-ns", 11) < 0) _exit(3);
         pid_t c = fork();
+        if (c < 0) _exit(6);
         if (c == 0) _exit(getpid() == 1 ? 0 : 4);
-        int st = 0; waitpid(c, &st, 0);
+        int st = 0;
+        if (waitpid(c, &st, 0) != c) _exit(7);
         _exit((WIFEXITED(st) && WEXITSTATUS(st) == 0) ? 0 : 5);
+    } else {
+        int nst = 0;
+        if (waitpid(np, &nst, 0) != np || !WIFEXITED(nst) || WEXITSTATUS(nst) != 0) ns_ok = 0;
     }
-    int nst = 0; waitpid(np, &nst, 0);
-    if (!WIFEXITED(nst) || WEXITSTATUS(nst) != 0) ns_ok = 0;
     int nsfd = open("/proc/self/ns/uts", O_RDONLY);
     if (nsfd < 0 || setns(nsfd, CLONE_NEWUTS) != 0) ns_ok = 0;
     if (nsfd >= 0) close(nsfd);
@@ -613,8 +635,10 @@ int main(void) {
     return fails ? 1 : 0;
 }
 EOF
-gcc -O2 ci_abi.c -lpthread -o ci_abi && ./ci_abi
-if [ "$?" != "0" ]; then FAILS=$((FAILS + 1)); fi
+if ! gcc -O2 ci_abi.c -lpthread -o ci_abi || ! ./ci_abi; then
+    echo "GATE_CHECK FAIL ci_abi_binary"
+    FAILS=$((FAILS + 1))
+fi
 
 echo "=== [3] P1 SquashFS + OverlayFS Read-Only MAP_SHARED (v1.5.0 Weston XKB Guard) ==="
 mkdir -p /var/tmp/ci_reg/sq_src/xkb/rules /var/tmp/ci_reg/sq_low /var/tmp/ci_reg/sq_tmp /var/tmp/ci_reg/sq_mrg
@@ -697,26 +721,30 @@ record_check stress_ng_pthread128 $?
 echo "=== [5] iperf3 TCP 1/4-stream & UDP 1/2-stream ==="
 iperf3 -s -D -B 127.0.0.1 -p 5201
 sleep 1
-iperf3 -c 127.0.0.1 -p 5201 -t 3 | tee /var/tmp/ci_reg/ip_tcp1.log
+iperf3 -c 127.0.0.1 -p 5201 -t 3 > /var/tmp/ci_reg/ip_tcp1.log 2>&1
 rc1=$?
+cat /var/tmp/ci_reg/ip_tcp1.log
 grep -qE "Gbits/sec|Mbits/sec" /var/tmp/ci_reg/ip_tcp1.log && [ "$rc1" = "0" ]
 record_check iperf3_tcp1 $?
 
 sleep 1
-iperf3 -c 127.0.0.1 -p 5201 -P 4 -t 3 | tee /var/tmp/ci_reg/ip_tcp4.log
+iperf3 -c 127.0.0.1 -p 5201 -P 4 -t 3 > /var/tmp/ci_reg/ip_tcp4.log 2>&1
 rc4=$?
+cat /var/tmp/ci_reg/ip_tcp4.log
 grep -qE "Gbits/sec|Mbits/sec" /var/tmp/ci_reg/ip_tcp4.log && [ "$rc4" = "0" ]
 record_check iperf3_tcp4 $?
 
 sleep 1
-iperf3 -c 127.0.0.1 -p 5201 -u -b 200M -t 2 | tee /var/tmp/ci_reg/ip_udp1.log
+iperf3 -c 127.0.0.1 -p 5201 -u -b 200M -t 2 > /var/tmp/ci_reg/ip_udp1.log 2>&1
 rcu1=$?
+cat /var/tmp/ci_reg/ip_udp1.log
 grep -qE "Mbits/sec|Gbits/sec" /var/tmp/ci_reg/ip_udp1.log && [ "$rcu1" = "0" ]
 record_check iperf3_udp1 $?
 
 sleep 1
-iperf3 -c 127.0.0.1 -p 5201 -u -P 2 -b 100M -t 2 | tee /var/tmp/ci_reg/ip_udp2.log
+iperf3 -c 127.0.0.1 -p 5201 -u -P 2 -b 100M -t 2 > /var/tmp/ci_reg/ip_udp2.log 2>&1
 rcu2=$?
+cat /var/tmp/ci_reg/ip_udp2.log
 grep -qE "Mbits/sec|Gbits/sec" /var/tmp/ci_reg/ip_udp2.log && [ "$rcu2" = "0" ]
 record_check iperf3_udp2 $?
 pkill iperf3 2>/dev/null || true
@@ -742,19 +770,35 @@ record_check() {
     if [ "$2" = "0" ]; then echo "GATE_CHECK PASS $1"; else echo "GATE_CHECK FAIL $1"; FAILS=$((FAILS + 1)); fi
 }
 
+run_fio() {
+    check_name=$1
+    shift
+    log="$check_name.log"
+    fio "$@" >"$log" 2>&1
+    rc=$?
+    grep -E 'READ:|WRITE:|99\.00th|err=' "$log"
+    # A summary must be present, and every reported job must be clean.
+    if [ "$rc" -eq 0 ] && awk '
+        /err=/ {
+            seen = 1
+            if (!gsub(/err=[[:space:]]*0([,:;)]|[[:space:]]|$)/, "") || /err=/) bad = 1
+        }
+        END { exit (!seen || bad) }
+    ' "$log"; then
+        record_check "$check_name" 0
+    else
+        record_check "$check_name" 1
+    fi
+}
+
 echo "=== [5.1] fio Ext3 Matrix ==="
-fio --name=seqw_1m --directory=/var/tmp/ci_d5 --filename=fio_seq.dat --rw=write --bs=1M --size=32M --ioengine=psync --group_reporting | grep -E "WRITE:|err="
-record_check fio_seqw $?
-fio --name=seqr_1m --directory=/var/tmp/ci_d5 --filename=fio_seq.dat --rw=read --bs=1M --size=32M --ioengine=psync --group_reporting | grep -E "READ:|err="
-record_check fio_seqr $?
+run_fio fio_seqw --name=seqw_1m --directory=/var/tmp/ci_d5 --filename=fio_seq.dat --rw=write --bs=1M --size=32M --ioengine=psync --group_reporting
+run_fio fio_seqr --name=seqr_1m --directory=/var/tmp/ci_d5 --filename=fio_seq.dat --rw=read --bs=1M --size=32M --ioengine=psync --group_reporting
 rm -f /var/tmp/ci_d5/fio_seq.dat
-fio --name=randrw_4k --directory=/var/tmp/ci_d5 --rw=randrw --rwmixread=70 --bs=4k --size=4M --numjobs=4 --ioengine=psync --group_reporting | grep -E "READ:|WRITE:|err="
-record_check fio_randrw4k $?
+run_fio fio_randrw4k --name=randrw_4k --directory=/var/tmp/ci_d5 --rw=randrw --rwmixread=70 --bs=4k --size=4M --numjobs=4 --ioengine=psync --group_reporting
 rm -f /var/tmp/ci_d5/randrw*
-fio --name=randw_fsync --directory=/var/tmp/ci_d5 --rw=randwrite --bs=4k --size=1M --fsync=1 --ioengine=psync --group_reporting | grep -E "WRITE:|99\.00th|err="
-record_check fio_fsync $?
-fio --name=mmap_randrw --directory=/var/tmp/ci_d5 --rw=randrw --bs=4k --size=8M --ioengine=mmap --group_reporting | grep -E "READ:|WRITE:|err="
-record_check fio_mmap $?
+run_fio fio_fsync --name=randw_fsync --directory=/var/tmp/ci_d5 --rw=randwrite --bs=4k --size=1M --fsync=1 --ioengine=psync --group_reporting
+run_fio fio_mmap --name=mmap_randrw --directory=/var/tmp/ci_d5 --rw=randrw --bs=4k --size=8M --ioengine=mmap --group_reporting
 rm -f /var/tmp/ci_d5/randw_* /var/tmp/ci_d5/mmap_*
 
 echo "=== [5.2] fsx 5000-op byte-for-byte Ext3 torture ==="
@@ -857,9 +901,17 @@ static void worker(int id) {
 int main(void) {
     mkdir("/var/tmp/ci_d5/fsst", 0755);
     pid_t pids[4];
-    for (int i = 0; i < 4; i++) { pids[i] = fork(); if (pids[i] == 0) worker(i); }
     int bad = 0;
-    for (int i = 0; i < 4; i++) { int st = 0; waitpid(pids[i], &st, 0); if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) bad++; }
+    for (int i = 0; i < 4; i++) {
+        pids[i] = fork();
+        if (pids[i] == 0) worker(i);
+        if (pids[i] < 0) bad++;
+    }
+    for (int i = 0; i < 4; i++) {
+        if (pids[i] < 0) continue;
+        int st = 0;
+        if (waitpid(pids[i], &st, 0) != pids[i] || !WIFEXITED(st) || WEXITSTATUS(st) != 0) bad++;
+    }
     return bad ? 1 : 0;
 }
 EOF
@@ -981,13 +1033,26 @@ echo "POWERCUT_NOW"
 while true; do :; done
 """
 
+BENCH_METRICS = (
+    "lat_syscall_getpid_us", "lat_pipe_oneway_us", "lat_pagefault_anon_us",
+    "lat_proc_fork_exit_us", "schbench_p50_us", "schbench_p99_us", "bw_tcp_loopback_gbps",
+)
+
 BENCH_SCRIPT = r"""#!/bin/sh
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export HOME=/root
-mkdir -p /var/tmp/ci_d6 && cd /var/tmp/ci_d6
-
-hackbench -g 4 -l 200 --pipe | grep -E "Time:"
-hackbench -g 4 -l 200 --pipe -T | grep -E "Time:"
+bench_failed() {
+    echo "GATE_CHECK FAIL bench_suite_complete ($1)"
+    echo "MEGATEST_SUITE_DONE"
+    exit 1
+}
+mkdir -p /var/tmp/ci_d6 && cd /var/tmp/ci_d6 || bench_failed setup
+run_hackbench() {
+    hackbench -g 4 -l 200 --pipe "$@" > hackbench.log 2>&1 || bench_failed hackbench
+    grep -E '^Time:[[:space:]]+[0-9]+(\.[0-9]+)?[[:space:]]*$' hackbench.log || bench_failed timing
+}
+run_hackbench
+run_hackbench -T
 
 cat <<'EOF' > bench_micro.c
 #define _GNU_SOURCE
@@ -1042,20 +1107,27 @@ int main(void) {
     printf("BENCH lat_syscall_getpid_us=%.3f\n", (double)(now_ns() - t0) / N / 1000.0);
 
     /* lat_pipe one-way */
-    int p1[2], p2[2]; pipe(p1); pipe(p2);
+    int p1[2], p2[2];
+    if (pipe(p1) != 0 || pipe(p2) != 0) return 10;
     pid_t pid = fork();
+    if (pid < 0) return 11;
     if (pid == 0) {
         char c; for (int i = 0; i < 10000; i++) { if (read(p1[0], &c, 1) != 1 || write(p2[1], &c, 1) != 1) _exit(1); }
         _exit(0);
     }
     char c = 'a'; t0 = now_ns();
-    for (int i = 0; i < 10000; i++) { (void)write(p1[1], &c, 1); (void)read(p2[0], &c, 1); }
+    for (int i = 0; i < 10000; i++) {
+        if (write(p1[1], &c, 1) != 1 || read(p2[0], &c, 1) != 1) return 12;
+    }
+    int st = 0;
+    if (waitpid(pid, &st, 0) != pid || !WIFEXITED(st) || WEXITSTATUS(st) != 0) return 13;
     printf("BENCH lat_pipe_oneway_us=%.3f\n", (double)(now_ns() - t0) / 20000.0 / 1000.0);
-    waitpid(pid, NULL, 0); close(p1[0]); close(p1[1]); close(p2[0]); close(p2[1]);
+    close(p1[0]); close(p1[1]); close(p2[0]); close(p2[1]);
 
     /* lat_pagefault_anon */
     const size_t PAGES = 4096;
     volatile char *m = mmap(NULL, PAGES * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (m == MAP_FAILED) return 14;
     t0 = now_ns();
     for (size_t i = 0; i < PAGES; i++) m[i * 4096] = (char)i;
     printf("BENCH lat_pagefault_anon_us=%.3f\n", (double)(now_ns() - t0) / PAGES / 1000.0);
@@ -1063,15 +1135,23 @@ int main(void) {
 
     /* lat_proc_fork_exit */
     t0 = now_ns();
-    for (int i = 0; i < 200; i++) { pid_t p = fork(); if (p == 0) _exit(0); if (p > 0) waitpid(p, NULL, 0); }
+    for (int i = 0; i < 200; i++) {
+        pid_t p = fork();
+        if (p < 0) return 15;
+        if (p == 0) _exit(0);
+        int fst = 0;
+        if (waitpid(p, &fst, 0) != p || !WIFEXITED(fst) || WEXITSTATUS(fst) != 0) return 16;
+    }
     printf("BENCH lat_proc_fork_exit_us=%.1f\n", (double)(now_ns() - t0) / 200.0 / 1000.0);
 
     /* schbench-style wakeup p99 (8 workers, 3s) */
     int nw = 8; w_t *ws = calloc((size_t)nw, sizeof(w_t)); pthread_t tids[8];
+    if (!ws) return 17;
     for (int i = 0; i < nw; i++) {
         pthread_mutex_init(&ws[i].mu, NULL); pthread_cond_init(&ws[i].cv, NULL);
         ws[i].cap = 100000; ws[i].lats = malloc(ws[i].cap * sizeof(uint64_t));
-        pthread_create(&tids[i], NULL, w_fn, &ws[i]);
+        if (!ws[i].lats) return 18;
+        if (pthread_create(&tids[i], NULL, w_fn, &ws[i]) != 0) return 19;
     }
     uint64_t end = now_ns() + 3000000000ULL;
     while (now_ns() < end) {
@@ -1087,7 +1167,9 @@ int main(void) {
         pthread_mutex_lock(&ws[i].mu); ws[i].stop = 1; pthread_cond_signal(&ws[i].cv); pthread_mutex_unlock(&ws[i].mu);
         pthread_join(tids[i], NULL); tot += ws[i].count;
     }
+    if (tot == 0) return 20;
     uint64_t *all = malloc(tot * sizeof(uint64_t));
+    if (!all) return 21;
     size_t pos = 0;
     for (int i = 0; i < nw; i++) { memcpy(all + pos, ws[i].lats, ws[i].count * sizeof(uint64_t)); pos += ws[i].count; }
     qsort(all, tot, sizeof(uint64_t), cmp_u64);
@@ -1096,30 +1178,60 @@ int main(void) {
 
     /* bw_tcp_loopback 64 MiB */
     const size_t TOTAL = 64 * 1024 * 1024, CHUNK = 65536;
-    char *buf = malloc(CHUNK); memset(buf, 0x55, CHUNK);
+    char *buf = malloc(CHUNK);
+    if (!buf) return 22;
+    memset(buf, 0x55, CHUNK);
     int srv = socket(AF_INET, SOCK_STREAM, 0), one = 1;
+    if (srv < 0) return 23;
     setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
     struct sockaddr_in a = {0}; a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK); a.sin_port = htons(15609);
-    bind(srv, (struct sockaddr *)&a, sizeof(a)); listen(srv, 4);
+    if (bind(srv, (struct sockaddr *)&a, sizeof(a)) != 0 || listen(srv, 4) != 0) return 24;
     pid = fork();
+    if (pid < 0) return 25;
     if (pid == 0) {
-        int acc = accept(srv, NULL, NULL); size_t got = 0;
-        while (got < TOTAL) { ssize_t r = recv(acc, buf, CHUNK, 0); if (r <= 0) break; got += (size_t)r; }
-        close(acc); _exit(0);
+        int acc = accept(srv, NULL, NULL);
+        if (acc < 0) _exit(2);
+        size_t got = 0;
+        while (got < TOTAL) {
+            size_t want = TOTAL - got;
+            if (want > CHUNK) want = CHUNK;
+            ssize_t r = recv(acc, buf, want, 0);
+            if (r <= 0) break;
+            got += (size_t)r;
+        }
+        close(acc);
+        _exit(got == TOTAL ? 0 : 3);
     }
-    int cli = socket(AF_INET, SOCK_STREAM, 0); connect(cli, (struct sockaddr *)&a, sizeof(a));
+    int cli = socket(AF_INET, SOCK_STREAM, 0);
+    if (cli < 0 || connect(cli, (struct sockaddr *)&a, sizeof(a)) != 0) return 26;
     t0 = now_ns();
     size_t sent = 0;
-    while (sent < TOTAL) { ssize_t w = send(cli, buf, CHUNK, 0); if (w <= 0) break; sent += (size_t)w; }
-    close(cli); waitpid(pid, NULL, 0); close(srv);
-    printf("BENCH bw_tcp_loopback_gbps=%.2f\n", ((double)TOTAL * 8.0 / 1e9) / ((double)(now_ns() - t0) / 1e9));
+    while (sent < TOTAL) {
+        size_t want = TOTAL - sent;
+        if (want > CHUNK) want = CHUNK;
+        ssize_t w = send(cli, buf, want, 0);
+        if (w <= 0) break;
+        sent += (size_t)w;
+    }
+    uint64_t dt_ns = now_ns() - t0;
+    close(cli);
+    int tst = 0;
+    if (waitpid(pid, &tst, 0) != pid || !WIFEXITED(tst) || WEXITSTATUS(tst) != 0) return 27;
+    close(srv);
+    if (sent != TOTAL || dt_ns == 0) return 28;
+    printf("BENCH bw_tcp_loopback_gbps=%.2f\n", ((double)TOTAL * 8.0 / 1e9) / ((double)dt_ns / 1e9));
     return 0;
 }
 EOF
-gcc -O2 bench_micro.c -lpthread -o bench_micro && ./bench_micro
+gcc -O2 bench_micro.c -lpthread -o bench_micro || bench_failed compile
+./bench_micro > bench_micro.log 2>&1 || bench_failed bench_micro
+cat bench_micro.log || bench_failed output
+for metric in @BENCH_METRICS@; do
+    [ "$(grep -Ec "^BENCH $metric=[0-9]+([.][0-9]+)?$" bench_micro.log)" = 1 ] || bench_failed "$metric"
+done
 echo "GATE_CHECK PASS bench_suite_complete"
 echo "MEGATEST_SUITE_DONE"
-"""
+""".replace("@BENCH_METRICS@", " ".join(BENCH_METRICS))
 
 
 def make_trinity_script(ops: int, max_wait_s: int) -> str:
@@ -1127,26 +1239,85 @@ def make_trinity_script(ops: int, max_wait_s: int) -> str:
     return f"""#!/bin/sh
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export HOME=/root
-mkdir -p /var/tmp/ci_d7 && chmod 1777 /var/tmp/ci_d7 && cd /var/tmp/ci_d7
+trinity_failed() {{
+    if [ -n "${{TPID:-}}" ]; then
+        kill -KILL "$TPID" 2>/dev/null || true
+        wait "$TPID" 2>/dev/null || true
+    fi
+    echo "GATE_CHECK FAIL trinity_zero_panic_zero_deadlock ($1)"
+    echo "MEGATEST_SUITE_DONE"
+    exit 1
+}}
+command -v trinity >/dev/null 2>&1 || trinity_failed missing
+mkdir -p /var/tmp/ci_d7 && chmod 1777 /var/tmp/ci_d7 && cd /var/tmp/ci_d7 || trinity_failed setup
 chmod 000 /dev/watchdog 2>/dev/null || true
 
-trinity --dangerous --dropprivs -C 4 -N {ops} -x reboot -x kexec_load -x kexec_file_load -l off -q >/var/tmp/ci_d7/trinity.log 2>&1 &
+trinity_syscalls() {{
+    [ -r trinity.log ] || return 1
+    awk '
+        BEGIN {{ max = 0 }}
+        {{
+            line = tolower($0)
+            if (match(line, /(ran|executed|completed)[[:space:]]+[0-9,]+[[:space:]]+syscalls?/)) {{
+                s = substr(line, RSTART, RLENGTH)
+                gsub(/[^0-9]/, "", s)
+                if (s + 0 > max) max = s + 0
+            }}
+            if (match(line, /syscalls[[:space:]]+(executed|completed|done):[[:space:]]*[0-9,]+/)) {{
+                s = substr(line, RSTART, RLENGTH)
+                gsub(/[^0-9]/, "", s)
+                if (s + 0 > max) max = s + 0
+            }}
+        }}
+        END {{ print max }}
+    ' trinity.log
+}}
+
+trinity --dangerous --dropprivs -C 4 -N {ops} -x reboot -x kexec_load -x kexec_file_load -l off >trinity.log 2>&1 &
 TPID=$!
+mid_syscalls=0
+mid_ok=0
+mid_step=$(( ({loops} + 1) / 2 ))
 for i in $(seq 1 {loops}); do
     sleep 10
     if ! kill -0 "$TPID" 2>/dev/null; then
         echo "TRINITY_DONE at ${{i}}0s"
         break
     fi
+    if [ "$i" -eq "$mid_step" ]; then
+        mid_syscalls=$(trinity_syscalls) || trinity_failed mid_read_error
+        mid_ok=1
+    fi
     echo "TRINITY_ALIVE t=${{i}}0s uptime=$(cat /proc/uptime 2>/dev/null)"
 done
+term=0
+killed=0
+pre_term_syscalls=0
 if kill -0 "$TPID" 2>/dev/null; then
-    kill -TERM "$TPID" 2>/dev/null || true
+    pre_term_syscalls=$(trinity_syscalls) || trinity_failed pre_term_read_error
+    kill -TERM "$TPID" 2>/dev/null && term=1
     sleep 2
-    kill -KILL "$TPID" 2>/dev/null || true
+    if kill -0 "$TPID" 2>/dev/null; then
+        kill -KILL "$TPID" 2>/dev/null && killed=1
+    fi
 fi
-wait "$TPID" 2>/dev/null || true
-tail -n 20 /var/tmp/ci_d7/trinity.log
+wait "$TPID" 2>/dev/null
+rc=$?
+tail -n 20 trinity.log
+if [ "$killed" = 1 ]; then
+    trinity_failed hung_sigkill
+fi
+case "$rc" in
+    0) ;;
+    143) [ "$term" = 1 ] || trinity_failed unexpected_TERM ;;
+    *) trinity_failed "exit=$rc" ;;
+esac
+if [ "$term" = 1 ] && {{ [ "$mid_ok" != 1 ] || [ "$pre_term_syscalls" -le "$mid_syscalls" ]; }}; then
+    trinity_failed stalled_window
+fi
+# Require a positive executed count, never the configured limit or just uptime.
+final_syscalls=$(trinity_syscalls) || trinity_failed log_read_error
+[ "$final_syscalls" -gt 0 ] || trinity_failed no_progress
 uname -a
 echo "GATE_CHECK PASS trinity_zero_panic_zero_deadlock"
 echo "MEGATEST_SUITE_DONE"
@@ -1212,23 +1383,99 @@ echo "MEGATEST_SUITE_DONE"
 
 
 def parse_gate_checks(text: str) -> tuple[list[str], list[str]]:
-    passed = re.findall(r"^GATE_CHECK PASS (\S+)", text, re.M)
-    failed = re.findall(r"^GATE_CHECK FAIL (\S+)", text, re.M)
+    passed, failed = [], []
+    for line in text.splitlines():
+        if not line.startswith("GATE_CHECK"):
+            continue
+        if match := re.fullmatch(r"GATE_CHECK PASS (\S+)", line):
+            passed.append(match[1])
+        elif match := re.match(r"GATE_CHECK FAIL (\S+)", line):
+            failed.append(match[1])
+        else:
+            failed.append("malformed_gate_check")
     return passed, failed
 
 
+EXPECTED_CHECKS = {"regression": 27, "storage": 8, "kselftest": 16}
+
+
+def suite_checks(suite: str, text: str) -> tuple[list[str], list[str]]:
+    passed, failed = parse_gate_checks(text)
+    expected = EXPECTED_CHECKS[suite]
+    if len(passed) != expected or len(set(passed)) != expected:
+        failed.append(f"expected_{expected}_distinct_checks")
+    if suite in ("regression", "storage"):
+        marker = f"{suite.upper()}_FAILS="
+        summaries = [line for line in text.splitlines() if line.startswith(marker)]
+        if summaries != [marker + "0"]:
+            failed.append(f"{suite}_failure_summary")
+    return passed, failed
+
+
+def esp_offset_bytes(img: Path) -> int:
+    table = json.loads(subprocess.check_output(["sfdisk", "-J", str(img)], text=True))["partitiontable"]
+    esp_type = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
+    esps = [p for p in table["partitions"] if p["type"].lower() == esp_type]
+    if table.get("label") != "gpt" or table.get("unit") != "sectors" or len(esps) != 1:
+        raise ValueError("base image must have exactly one GPT EFI system partition")
+    start, sector = int(esps[0]["start"]), int(table["sectorsize"])
+    if start <= 0 or sector not in (512, 4096):
+        raise ValueError("invalid GPT ESP geometry")
+    return start * sector
+
+
+KERNEL_PATHS = ("/nilix/gen/g0001/kernel.elf", "/nilix/fallback/kernel.elf", "/kernel.elf")
+
+
+def refresh_kernel_config(text: str, digest: str) -> str:
+    """Update only entries whose kernel we replace, preserving other generations."""
+    entries = re.split(r"(?m)(?=^[ \t]*entry[ \t])", text)
+    updated = 0
+    for i, entry in enumerate(entries):
+        kernels = list(re.finditer(r"(?m)^([ \t]*)kernel[ \t]+(\S+)[ \t]*(\r?\n|$)", entry))
+        if not any(m[2].replace("\\", "/") in KERNEL_PATHS for m in kernels):
+            continue
+        hashes = re.findall(r"(?m)^[ \t]*kernel_sha256\b", entry)
+        if len(kernels) != 1 or len(hashes) > 1:
+            raise ValueError("ambiguous kernel entry in nilix.cfg")
+        if hashes:
+            entries[i], count = re.subn(
+                r"(?m)^([ \t]*kernel_sha256[ \t]+)[0-9a-fA-F]{64}([ \t]*\r?)$",
+                rf"\g<1>{digest}\g<2>", entry,
+            )
+            if not count:
+                raise ValueError("invalid kernel_sha256 in nilix.cfg")
+        else:
+            # The image builder allows entries without a pinned digest.
+            kernel = kernels[0]
+            newline = kernel[3] or "\n"
+            offset = kernel.end() - len(kernel[3])
+            entries[i] = (entry[:offset] + newline + kernel[1] + "kernel_sha256 "
+                          + digest + entry[offset:])
+        updated += 1
+    if not updated:
+        raise ValueError("no matching kernel path in nilix.cfg")
+    return "".join(entries)
+
+
 def ensure_base_image(args: argparse.Namespace) -> Path:
-    if args.base_img and Path(args.base_img).is_file():
+    if args.base_img:
         img = Path(args.base_img)
-        # Refresh ESP with current kernel & bootloader in case they were rebuilt.
-        subprocess.run(
-            ["mcopy", "-o", "-i", f"{img}@@1M", str(args.kernel_elf), "::/kernel.elf"],
-            check=True,
-        )
-        subprocess.run(
-            ["mcopy", "-o", "-i", f"{img}@@1M", str(args.efi_bin), "::/EFI/BOOT/BOOTX64.EFI"],
-            check=True,
-        )
+        if not img.is_file():
+            raise FileNotFoundError(img)
+        esp = f"{img}@@{esp_offset_bytes(img)}"
+        kernel = Path(args.kernel_elf)
+        digest = hashlib.sha256(kernel.read_bytes()).hexdigest()
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "nilix.cfg"
+            mcopy = ["mcopy", "-o", "-i", esp]
+            subprocess.run([*mcopy, "::/loader/nilix.cfg", str(cfg)], check=True)
+            updated = refresh_kernel_config(cfg.read_bytes().decode("utf-8"), digest)
+            cfg.write_bytes(updated.encode("utf-8"))
+            for path in KERNEL_PATHS:
+                subprocess.run([*mcopy, str(kernel), "::" + path], check=True)
+            subprocess.run([*mcopy, str(args.efi_bin), "::/EFI/BOOT/BOOTX64.EFI"], check=True)
+            subprocess.run([*mcopy, str(cfg), "::/loader/nilix.cfg"], check=True)
         fsync_file(img)
         return img
 
@@ -1336,8 +1583,8 @@ def main() -> int:
                     base_img=base_img, work_dir=sdir, log_path=log,
                     script_path=script, smp=args.smp, mem=args.mem, timeout=240,
                 )
-                passed, failed = parse_gate_checks(res["text"])
-                ok = res["done"] and not res["panic"] and len(passed) >= 15 and len(failed) == 0
+                passed, failed = suite_checks(suite, res["text"])
+                ok = res["done"] and not res["panic"] and not failed
                 results[suite] = {
                     "ok": ok, "elapsed_s": res["elapsed_s"],
                     "passed": len(passed), "failed": failed, "panic": res["panic"],
@@ -1365,8 +1612,8 @@ def main() -> int:
                     base_img=base_img, work_dir=sdir, log_path=log,
                     script_path=script, smp=args.smp, mem=args.mem, timeout=240,
                 )
-                passed, failed = parse_gate_checks(res["text"])
-                ok = res["done"] and not res["panic"] and len(passed) >= 8 and len(failed) == 0
+                passed, failed = suite_checks(suite, res["text"])
+                ok = res["done"] and not res["panic"] and not failed
                 results[suite] = {
                     "ok": ok, "elapsed_s": res["elapsed_s"],
                     "passed": len(passed), "failed": failed, "panic": res["panic"],
@@ -1415,10 +1662,12 @@ def main() -> int:
                     base_img=base_img, work_dir=sdir, log_path=log,
                     script_path=script, smp=args.smp, mem=args.mem, timeout=180,
                 )
-                for k, v in re.findall(r"^BENCH ([a-z0-9_]+)=([0-9.]+)", res["text"], re.M):
-                    bench_metrics[k] = v
+                metrics = re.findall(r"^BENCH ([a-z0-9_]+)=([0-9]+(?:\.[0-9]+)?)\r?$", res["text"], re.M)
+                bench_metrics = dict(metrics)
                 passed, failed = parse_gate_checks(res["text"])
-                ok = res["done"] and not res["panic"] and len(bench_metrics) >= 6 and len(failed) == 0
+                if len(metrics) != len(BENCH_METRICS) or set(bench_metrics) != set(BENCH_METRICS):
+                    failed.append("incomplete_bench_metrics")
+                ok = res["done"] and not res["panic"] and passed == ["bench_suite_complete"] and not failed
                 results[suite] = {
                     "ok": ok, "elapsed_s": res["elapsed_s"],
                     "passed": len(passed), "failed": failed, "panic": res["panic"],
@@ -1434,7 +1683,8 @@ def main() -> int:
                     timeout=args.trinity_timeout + 90,
                 )
                 passed, failed = parse_gate_checks(res["text"])
-                ok = res["done"] and not res["panic"] and not res["timeout"] and len(failed) == 0
+                ok = (res["done"] and not res["panic"] and not res["timeout"]
+                      and passed == ["trinity_zero_panic_zero_deadlock"] and not failed)
                 results[suite] = {
                     "ok": ok, "elapsed_s": res["elapsed_s"],
                     "passed": len(passed), "failed": failed if failed else ([] if ok else ["trinity_run"]),
@@ -1451,8 +1701,8 @@ def main() -> int:
                     injections=[(ks_tar, "/opt/ks.tar.gz", 0o644)],
                     smp=args.smp, mem=args.mem, timeout=300,
                 )
-                passed, failed = parse_gate_checks(res["text"])
-                ok = res["done"] and not res["panic"] and len(passed) >= 14 and len(failed) == 0
+                passed, failed = suite_checks(suite, res["text"])
+                ok = res["done"] and not res["panic"] and not failed
                 results[suite] = {
                     "ok": ok, "elapsed_s": res["elapsed_s"],
                     "passed": len(passed), "failed": failed, "panic": res["panic"],

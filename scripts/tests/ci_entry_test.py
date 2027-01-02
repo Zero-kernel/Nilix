@@ -75,6 +75,21 @@ raise SystemExit(int(os.environ.get('FAIL_REPORT', '0')))
         self.assertIn('executor', events)
         self.assertEqual([name for name in events if name.startswith('kani')], [])
 
+    def test_selected_workspace_executor_runs_locked_checks_and_formatting(self):
+        from scripts.ci.select_jobs import select
+        for path in ('tools/fuzz_executor/src/main.rs', 'tools/fuzz_executor/Cargo.toml'):
+            self.assertEqual(select([path])[0], ['tools', 'qemu', 'license'])
+        invocations = self.root / 'executor.jsonl'
+        status, _ = self.run_group('tools', INVOCATIONS=str(invocations),
+                                   FAIL_GATE='fuzz-executor-check')
+        self.assertEqual(status, 1)
+        cmds = {item['name']: item['argv'][item['argv'].index('--') + 1:]
+                for item in map(json.loads, invocations.read_text().splitlines())}
+        for gate, cmd in (('check', 'check'), ('tests', 'test')):
+            self.assertEqual(cmds['fuzz-executor-' + gate],
+                             ['cargo', cmd, '--locked', '-p', 'fuzz_executor', '--all-targets'])
+        self.assertEqual(cmds['fuzz-executor-fmt'], ['cargo', 'fmt', '-p', 'fuzz_executor', '--check'])
+
     def test_crypto_reference_failure_fails_tools_but_preserves_other_checks(self):
         invocations = self.root / 'invocations.jsonl'
         status, events = self.run_group(
@@ -292,6 +307,15 @@ raise SystemExit(int(os.environ.get('FAIL_REPORT', '0')))
                     self.assertEqual(status, 2)
                     self.assertEqual(events, ['report'])
 
+    def test_focused_gate_uses_its_own_kernel_without_replacing_default(self):
+        invocations = self.root / 'invocations.jsonl'
+        status, _ = self.run_group('extended-smp', INVOCATIONS=str(invocations))
+        self.assertEqual(status, 0)
+        calls = {r['name']: r['argv'] for r in map(json.loads, invocations.read_text().splitlines())}
+        self.assertIn('NILIX_ST_K2_FINAL_OWNER_FOCUSED=1', calls['final-owner-build'])
+        self.assertEqual(calls['final-owner-16'][-1], 'kernel-target/syscall-focused/esp')
+        self.assertEqual(calls['smp-8-16'][-1], 'esp')
+
     def test_extended_smp_failure_is_reported_without_retry(self):
         for group, following in (('extended-smp', []), ('extended', ['ext3', 'stress-build', 'stress'])):
             for failure in ('1', '2'):
@@ -302,7 +326,7 @@ raise SystemExit(int(os.environ.get('FAIL_REPORT', '0')))
                                                     FAIL_STATUS=failure)
                     self.assertEqual(status, 1)
                     self.assertEqual(events, ['build', 'smp-8-16', 'final-owner-build',
-                                              'final-owner-16', 'restore-build', *following, 'report'])
+                                              'final-owner-16', *following, 'report'])
 
     def test_32_vcpu_failure_is_reported_without_retry(self):
         for group, prefix in (('smp-32', []), ('extended-smp-32', ['build'])):
@@ -339,12 +363,12 @@ raise SystemExit(int(os.environ.get('FAIL_REPORT', '0')))
     def test_extended_split_groups_keep_the_combined_gate_order(self):
         expected = {
             'extended-smp': ['build', 'smp-8-16', 'final-owner-build', 'final-owner-16',
-                             'restore-build', 'report'],
+                             'report'],
             'smp-32': ['smp-32', 'report'],
             'extended-smp-32': ['build', 'smp-32', 'report'],
             'extended-ext3': ['build', 'ext3', 'report'],
             'extended': ['build', 'smp-8-16', 'final-owner-build', 'final-owner-16',
-                         'restore-build', 'ext3', 'stress-build', 'stress', 'report'],
+                         'ext3', 'stress-build', 'stress', 'report'],
         }
         for group, gates in expected.items():
             with self.subTest(group=group):

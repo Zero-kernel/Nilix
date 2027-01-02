@@ -3616,6 +3616,25 @@ class EvidenceControls(unittest.TestCase):
         runner.validate_contract(contract, check_mutation_sources=True)
         self.assertEqual(runner.undeclared(contract), set())
 
+    def test_filter_and_helper_mutations_have_registered_witnesses(self):
+        contract = runner.load_json_strict((runner.HERE / "rules.json").read_text())
+        cases = set(runner.harnesses(contract["rules"]))
+        covers = runner.cover_required_harnesses(contract)
+        mutations = {item["caught_by"] for item in contract["mutations"]}
+        for case in ("redirect", "redirect_map", "get_prandom_u32", "get_smp_processor_id"):
+            self.assertIn("ebpf::helper_calls_are_safe::" + case, cases & covers)
+        for name in (
+            "seccomp::accepted_linux_filter_with_ret_a_stays_in_bounds",
+            "ebpf::loop_callback_is_bounded",
+            "ebpf::helper_calls_are_safe::probe_read_to_stack",
+            "ebpf::helper_calls_are_safe::map_lookup",
+            "ebpf::helper_calls_are_safe::map_delete",
+            "ebpf::helper_calls_are_safe::redirect",
+        ):
+            self.assertIn(name, mutations & cases & covers)
+        self.assertIn("seccomp::linux_fast_allow_rejects_tainted_divisors", cases & mutations)
+        self.assertIn("ebpf::wrong_arguments_are_refused::bpf_loop", cases & covers)
+
     def test_checked_in_tail_call_mutation_allows_unsatisfied_cover(self):
         contract = runner.load_json_strict((runner.HERE / "rules.json").read_text())
         tail_bug = next(

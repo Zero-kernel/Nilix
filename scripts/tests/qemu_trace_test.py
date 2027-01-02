@@ -261,15 +261,17 @@ class SupervisorTests(unittest.TestCase):
 
     def test_window_mode_keeps_the_timeout_contract(self):
         script = (f'ROOT={ROOT}; ser={self.serial}; qemuerr={self.root}/qemu.stderr; '
-                  f'timeoutlog={self.root}/timeout.log; : > "$ser"; '
+                  f'timeoutlog={self.root}/timeout.log; '
                   f'source "$ROOT/scripts/ci/qemu_run.sh"; export QEMU_GATE_MODE=window; '
                   f'QEMU_TRACE_POLICY=phased; QEMU_TRACE_INTLOG={self.intlog}; QEMU_TRACE_CPUS=4; '
                   f'run_gate_qemu 3 runtime '
+                  f"bash -c 'sleep 0.25 && exec \"$@\"' _ "
                   f'{sys.executable} {self.fake} -serial file:{self.serial} -D {self.intlog}; '
                   f'qemu_status=$?; verify_gate_termination && echo CONTRACT-OK')
         result = subprocess.run(["bash", "-c", script], env=self.environment([[0.2, MARKER]]),
                                 capture_output=True, text=True, timeout=60)
         self.assertIn("CONTRACT-OK", result.stdout, result.stdout + result.stderr)
+        self.assertFalse(Path(str(self.serial) + ".qmp-control").exists())
         trace = json.loads(Path(str(self.serial) + ".trace.json").read_text())
         self.assertEqual(trace["outcome"], "switched")
         self.assertEqual(self.commands.read_text().splitlines(), ["log cpu_reset"])

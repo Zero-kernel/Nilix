@@ -8,15 +8,16 @@ import subprocess
 import tempfile
 import unittest
 
+from scripts.ci.ci_report import EXPECTED_JOBS
 from scripts.ci.select_jobs import ALL_JOBS
 
 ROOT = Path(__file__).resolve().parents[2]
 TRUSTED_REF = '${{ github.event.pull_request.base.sha || github.sha }}'
 
 
-def workflow_job(name):
-    workflow = (ROOT / '.github/workflows/ci.yml').read_text()
-    return re.search(rf'^  {name}:\n(.*?)(?=^  \w+:\n|\Z)',
+def workflow_job(name, filename='ci'):
+    workflow = (ROOT / f'.github/workflows/{filename}.yml').read_text()
+    return re.search(rf'^  {name}:\n(.*?)(?=^  [\w-]+:\n|\Z)',
                      workflow, re.M | re.S)[1]
 
 
@@ -89,6 +90,19 @@ class TrustedControlTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse((self.root / 'output').exists())
 
+    def test_aggregate_needs_match_each_workflows_registry(self):
+        for workflow, expected in EXPECTED_JOBS.items():
+            with self.subTest(workflow=workflow):
+                name = 'aggregate-report' if workflow == 'fuzz' else 'result'
+                job = workflow_job(name, workflow)
+                needs = re.search(r'^    needs: \[([^\]]+)\]$', job, re.M)
+                self.assertIsNotNone(needs)
+                self.assertCountEqual([key.strip() for key in needs[1].split(',')], expected)
+                if workflow == 'extended':
+                    self.assertIn('--aggregate --workflow extended', job)
+                elif workflow == 'fuzz':
+                    self.assertIn('--fuzz', job)
+
     def test_pr_report_cannot_turn_a_failed_or_skipped_build_green(self):
         report = self.repo / 'scripts/ci/ci_report.py'
         report.write_text('raise SystemExit(0)\n')
@@ -104,8 +118,9 @@ class TrustedControlTests(unittest.TestCase):
         self.git('checkout', '--detach', self.base)
         for state, expected in [('failure', 1), ('cancelled', 1), ('skipped', 1), ('success', 0)]:
             with self.subTest(state=state):
-                needs = {'changes': {'result': 'success'}, 'license': {'result': 'success'},
-                         'build': {'result': state}}
+                needs = {job: {'result': 'skipped'} for job in ALL_JOBS}
+                needs.update(changes={'result': 'success'}, license={'result': 'success'},
+                             build={'result': state})
                 result = subprocess.run(['bash', '-euo', 'pipefail', '-c', command],
                                         cwd=self.repo, capture_output=True, text=True, timeout=15,
                                         env={**self.env, 'CI_JOB_RESULTS': json.dumps(needs),

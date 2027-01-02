@@ -1,7 +1,7 @@
 //! Rules for seccomp filters, which are programs supplied by untrusted code.
 //!
-//! Every rule quantifies over ALL programs of exactly the stated length, all
-//! syscall numbers, all arguments and all instruction pointers.
+//! The general rules quantify over all programs of the stated length and all
+//! syscall inputs. A separate five-instruction witness exercises divisor taint.
 use super::*;
 
 /// Instructions per symbolic program.
@@ -75,6 +75,7 @@ fn accepted_native_filter_ends_in_its_own_ret() {
 #[kani::proof]
 #[kani::unwind(5)]
 fn accepted_linux_filter_ends_in_its_own_ret() {
+    agreed::disable_memo();
     let prog: [LinuxSockFilter; INSNS] = core::array::from_fn(|_| any_linux());
     for insn in &prog {
         kani::assume(insn.code != CBPF_RET_A);
@@ -84,6 +85,30 @@ fn accepted_linux_filter_ends_in_its_own_ret() {
     kani::assume(validate_linux_cbpf(&prog).is_ok());
     let result = interpret_linux_cbpf(&prog, kani::any(), &kani::any(), kani::any());
     assert!(result == SeccompAction::Allow);
+}
+
+/// RET A can decode to Kill, so an action alone cannot distinguish a valid
+/// return from running past the program. Observe the production interpreter
+/// at every fetch. Only DIV/MOD X may stop early (on a zero divisor).
+#[kani::proof]
+#[kani::unwind(5)]
+fn accepted_linux_filter_with_ret_a_stays_in_bounds() {
+    agreed::disable_memo();
+    let prog: [LinuxSockFilter; INSNS] = core::array::from_fn(|_| any_linux());
+    kani::assume(validate_linux_cbpf(&prog).is_ok());
+    let mut last = None;
+    let mut steps = 0;
+    run_linux_cbpf(&prog, kani::any(), &kani::any(), kani::any(), |insn| {
+        steps += 1;
+        assert!(steps <= INSNS);
+        last = Some(insn.code);
+        true
+    });
+    kani::cover!(last == Some(CBPF_RET_A));
+    assert!(matches!(
+        last,
+        Some(CBPF_RET_K | CBPF_RET_A | CBPF_ALU_DIV_X | CBPF_ALU_MOD_X)
+    ));
 }
 
 static mut SYSCALL: u64 = 0;
@@ -139,20 +164,9 @@ prove_for_lengths!(native_fast_allow_agrees_with_the_filter: len4 = 4, unwind 5;
 /// pointer. Three instructions are the least that matter: load a word, change
 /// it so that zero means ALLOW, and return it.
 ///
-/// Programs that multiply or divide are left out: see `arith` in model.rs.
+/// Repeated arithmetic on the same inputs agrees across the two runs.
 fn linux_fast_allow_agrees_with_the_filter<const N: usize>() {
     let prog: [LinuxSockFilter; N] = core::array::from_fn(|_| any_linux());
-    for insn in &prog {
-        kani::assume(!matches!(
-            insn.code,
-            CBPF_ALU_MUL_K
-                | CBPF_ALU_MUL_X
-                | CBPF_ALU_DIV_K
-                | CBPF_ALU_DIV_X
-                | CBPF_ALU_MOD_K
-                | CBPF_ALU_MOD_X
-        ));
-    }
     kani::assume(validate_linux_cbpf(&prog).is_ok());
     let nr = any_fast_syscall();
     if compute_fast_allow_linux_cbpf(&prog).get(nr as usize) {
@@ -167,6 +181,36 @@ prove_for_lengths!(linux_fast_allow_agrees_with_the_filter: len3 = 3, unwind 4);
 #[kani::unwind(5)]
 fn linux_fast_allow_agrees_for_four_instructions() {
     linux_fast_allow_agrees_with_the_filter::<4>();
+}
+
+/// The placeholder IP is zero. Adding one makes its divisor nonzero,
+/// while a real IP with low word u32::MAX must kill before the final ALLOW.
+#[kani::proof]
+#[kani::unwind(6)]
+fn linux_fast_allow_rejects_tainted_divisors() {
+    let insn = |code, k| LinuxSockFilter {
+        code,
+        jt: 0,
+        jf: 0,
+        k,
+    };
+    let op = if kani::any() {
+        CBPF_ALU_DIV_X
+    } else {
+        CBPF_ALU_MOD_X
+    };
+    let prog = [
+        insn(CBPF_LD_W_ABS, 8),
+        insn(CBPF_ALU_ADD_K, 1),
+        insn(CBPF_MISC_TAX, 0),
+        insn(op, 0),
+        insn(CBPF_RET_K, SECCOMP_RET_ALLOW),
+    ];
+    assert!(validate_linux_cbpf(&prog).is_ok());
+    let nr = any_fast_syscall();
+    let result = interpret_linux_cbpf(&prog, nr, &[0; 6], u32::MAX.into());
+    assert!(result == SeccompAction::Kill);
+    assert!(!compute_fast_allow_linux_cbpf(&prog).get(nr as usize));
 }
 
 /// Rule 5: setting one fast-allow bit changes no other.

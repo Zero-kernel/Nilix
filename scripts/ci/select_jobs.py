@@ -34,6 +34,7 @@ RULES = (
                        '.github/ISSUE_TEMPLATE/*', '.github/CODEOWNERS', '.validation/*'), ()),
     ('validation tools', ('tools/kani_proofs/*', 'tools/crypto_validation/*'),
      ('quality', 'tools')),
+    ('workspace fuzz executor', ('tools/fuzz_executor/*',), ('tools', 'qemu')),
     ('fuzz tools', ('fuzz/*', 'tools/*', 'userspace/fuzzer/*',
                     'userspace/nilix-syz-fuzzer/*'), ('tools', 'qemu')),
 )

@@ -20,6 +20,18 @@ fn main() {
     let out_dir = env::var("OUT_DIR").unwrap();
     let manifest_dir = env::var("CARGO_MANIFEST_DIR").unwrap();
 
+    // Make supplies per-variant artifacts. Direct Cargo builds still use the
+    // checked-in guest for the selected feature.
+    for (key, fixture) in [
+        ("NILIX_SHELL_ELF", "shell.elf"),
+        ("NILIX_SYSCALL_TEST_ELF", "syscall_test.elf"),
+        ("NILIX_CLONE_TEST_ELF", "clone_test.elf"),
+    ] {
+        println!("cargo:rerun-if-env-changed={key}");
+        let path = env::var(key).unwrap_or_else(|_| format!("{manifest_dir}/src/{fixture}"));
+        println!("cargo:rustc-env={key}={path}");
+    }
+
     // Scan for test files
     let test_files = scan_test_files(&manifest_dir);
 

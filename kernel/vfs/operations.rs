@@ -19609,6 +19609,97 @@ impl Vfs {
 
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
+    fn open_slow_post_create_loop(
+        &self,
+        table: &NamespaceMountTable,
+        base_handle: Option<&FileHandle>,
+        name: &str,
+        loop_flags: &mut OpenFlags,
+        resolve: ResolveFlags,
+        final_link: FinalLink,
+        need_open_parent: bool,
+        allow_again_retry: bool,
+        again_retries: &mut usize,
+        context: &OperationContext,
+        resolved: &ResolvedPath,
+        entry: CreatedEntry,
+        authorize: &mut dyn FnMut(&OperationContext, &ResolvedPath, &Stat) -> Result<(), FsError>,
+        open_parent_dir: &mut Option<Arc<dyn Inode>>,
+        open_parent_leaf: &mut Option<crate::traits::PinnedLeafName>,
+        open_entry_track: &mut Option<crate::devpts::ExternalPtmxLeafTrack>,
+        authorized_stat_summary: &mut Option<OpenStatSummary>,
+    ) -> Result<Option<(CreatedEntry, Option<crate::path::MountWriterGuard>)>, FsError> {
+        const MAX_OPEN_AGAIN_RETRIES: usize = 32;
+        let mut post_retries = 0usize;
+        let mut replaced_retries = 0usize;
+        loop {
+            match Self::open_slow_post_create_revalidate(
+                table,
+                base_handle,
+                name,
+                *loop_flags,
+                resolve,
+                final_link,
+                need_open_parent,
+                context,
+                resolved,
+                authorize,
+                open_parent_dir,
+                open_parent_leaf,
+                open_entry_track,
+                authorized_stat_summary,
+            ) {
+                Ok(guard) => return Ok(Some((entry, guard))),
+                Err(PostCreateRevalidateError::TransientAgain)
+                    if allow_again_retry && post_retries < MAX_OPEN_AGAIN_RETRIES =>
+                {
+                    post_retries += 1;
+                    Self::yield_for_open_retry();
+                    continue;
+                }
+                Err(PostCreateRevalidateError::Replaced)
+                    if allow_again_retry && post_retries < MAX_OPEN_AGAIN_RETRIES =>
+                {
+                    post_retries += 1;
+                    replaced_retries += 1;
+                    Self::yield_for_open_retry();
+                    // If a concurrent rename replaced the path after
+                    // non-exclusive `O_CREAT`, restart Pass 1 with
+                    // `O_CREAT | O_EXCL` cleared so we can open the
+                    // existing replacement cleanly without ever creating
+                    // a duplicate inode after an already-committed create.
+                    if !loop_flags.is_exclusive()
+                        && replaced_retries >= 2
+                        && *again_retries < MAX_OPEN_AGAIN_RETRIES
+                    {
+                        *again_retries += 1;
+                        *loop_flags = OpenFlags::new(
+                            loop_flags.0 & !(OpenFlags::O_CREAT | OpenFlags::O_EXCL),
+                        );
+                        // Only unlinks if our exact original link is still untouched
+                        // (e.g., an intermediate symlink was retargeted); if the entry
+                        // itself was renamed/unlinked/replaced, rollback is a no-op.
+                        entry.rollback(self, context);
+                        return Ok(None);
+                    }
+                    continue;
+                }
+                Err(
+                    PostCreateRevalidateError::TransientAgain | PostCreateRevalidateError::Replaced,
+                ) => {
+                    entry.rollback(self, context);
+                    return Err(FsError::Again);
+                }
+                Err(PostCreateRevalidateError::Fatal(err)) => {
+                    entry.rollback(self, context);
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn open_at_slow_path(
         &self,
         table: &NamespaceMountTable,
@@ -19677,7 +19768,7 @@ impl Vfs {
                 prepared.try_reserve_extra_in_place()?;
                 reserved_extra = true;
             }
-            let (resolved, created, mut writer_guard) = match plan {
+            let (resolved, created, writer_guard) = match plan {
                 Resolution::Found(expected) => {
                     match Self::open_slow_revalidate_existing(
                         table,
@@ -19782,91 +19873,39 @@ impl Vfs {
             };
 
             if let Some(entry) = created {
-                let mut post_retries = 0usize;
-                let mut replaced_retries = 0usize;
-                let mut restart_outer = false;
-                loop {
-                    match Self::open_slow_post_create_revalidate(
-                        table,
-                        base_handle,
-                        name,
-                        loop_flags,
-                        resolve,
-                        final_link,
-                        need_open_parent,
-                        &context,
-                        &resolved,
-                        authorize,
-                        &mut open_parent_dir,
-                        &mut open_parent_leaf,
-                        &mut open_entry_track,
-                        &mut authorized_stat_summary,
-                    ) {
-                        Ok(guard) => {
-                            writer_guard = guard;
-                            break;
-                        }
-                        Err(PostCreateRevalidateError::TransientAgain)
-                            if allow_again_retry && post_retries < MAX_OPEN_AGAIN_RETRIES =>
-                        {
-                            post_retries += 1;
-                            Self::yield_for_open_retry();
-                            continue;
-                        }
-                        Err(PostCreateRevalidateError::Replaced)
-                            if allow_again_retry && post_retries < MAX_OPEN_AGAIN_RETRIES =>
-                        {
-                            post_retries += 1;
-                            replaced_retries += 1;
-                            Self::yield_for_open_retry();
-                            // If a concurrent rename replaced the path after
-                            // non-exclusive `O_CREAT`, restart Pass 1 with
-                            // `O_CREAT | O_EXCL` cleared so we can open the
-                            // existing replacement cleanly without ever creating
-                            // a duplicate inode after an already-committed create.
-                            if !loop_flags.is_exclusive()
-                                && replaced_retries >= 2
-                                && again_retries < MAX_OPEN_AGAIN_RETRIES
-                            {
-                                again_retries += 1;
-                                loop_flags = OpenFlags::new(
-                                    loop_flags.0 & !(OpenFlags::O_CREAT | OpenFlags::O_EXCL),
-                                );
-                                restart_outer = true;
-                                break;
-                            }
-                            continue;
-                        }
-                        Err(
-                            PostCreateRevalidateError::TransientAgain
-                            | PostCreateRevalidateError::Replaced,
-                        ) => {
-                            entry.rollback(self, &context);
-                            return Err(FsError::Again);
-                        }
-                        Err(PostCreateRevalidateError::Fatal(err)) => {
-                            entry.rollback(self, &context);
-                            return Err(err);
-                        }
-                    }
+                match self.open_slow_post_create_loop(
+                    table,
+                    base_handle,
+                    name,
+                    &mut loop_flags,
+                    resolve,
+                    final_link,
+                    need_open_parent,
+                    allow_again_retry,
+                    &mut again_retries,
+                    &context,
+                    &resolved,
+                    entry,
+                    authorize,
+                    &mut open_parent_dir,
+                    &mut open_parent_leaf,
+                    &mut open_entry_track,
+                    &mut authorized_stat_summary,
+                )? {
+                    Some((entry, guard)) => break (resolved, Some(entry), guard),
+                    None => continue,
                 }
-                if restart_outer {
-                    // Only unlinks if our exact original link is still untouched
-                    // (e.g., an intermediate symlink was retargeted); if the entry
-                    // itself was renamed/unlinked/replaced, rollback is a no-op.
-                    entry.rollback(self, &context);
-                    continue;
-                }
-                break (resolved, Some(entry), writer_guard);
             }
             break (resolved, None, writer_guard);
         };
 
         // Only an existing target can need a bound context (O_TRUNC or a
         // device alias). Keep the creator's context for rollback through open().
-        let (open_context, rollback) = match created {
-            Some(entry) => (None, Some((context, entry))),
-            None => (Some(context), None),
+        let mut context = Some(context);
+        let open_context = if created.is_none() {
+            context.take()
+        } else {
+            None
         };
         let result = self.finish_open_resolved(
             table,
@@ -19878,7 +19917,7 @@ impl Vfs {
             prepared,
             open_context,
             resolved,
-            rollback.as_ref().map(|(_, entry)| entry),
+            created.as_ref(),
             writer_guard,
             open_parent_dir,
             open_parent_leaf.as_ref(),
@@ -19887,8 +19926,8 @@ impl Vfs {
             authorized_stat_summary,
         );
         if result.is_err() {
-            if let Some((context, entry)) = rollback {
-                entry.rollback(self, &context);
+            if let (Some(context), Some(entry)) = (context.as_ref(), created) {
+                entry.rollback(self, context);
             }
         }
         result

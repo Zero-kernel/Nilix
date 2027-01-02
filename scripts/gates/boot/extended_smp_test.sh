@@ -83,6 +83,19 @@ if ! command -v "$QEMU" >/dev/null 2>&1; then
     exit 2
 fi
 
+artifact_dir=$(mktemp -d "${TMPDIR:-/tmp}/nilix-extended-smp.XXXXXXXX") || exit 2
+[[ -n "$artifact_dir" && -d "$artifact_dir" ]] || exit 2
+cleanup() {
+    if [ "${EXTENDED_SMP_KEEP_LOGS:-0}" != 1 ]; then
+        rm -rf -- "$artifact_dir"
+    fi
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 131' QUIT
+trap 'exit 143' TERM
+
 echo "=== Nilix Extended SMP Test Suite ==="
 echo "Kernel:  $ESP/kernel.elf"
 echo "Timeout: ${EXTENDED_SMP_TIMEOUT}s per test"
@@ -103,11 +116,11 @@ run_smp_test() {
     local ser intlog qemuerr timeoutlog
     # A full 32-vCPU window trace filled the runner disk (#63): keep it as zstd.
     local QEMU_TRACE_COMPRESS=zstd QEMU_TRACE_INTLOG
-    ser="$(mktemp)"
-    intlog="$(mktemp --suffix=.zst)"
+    ser="$artifact_dir/$cpu_count.serial.log"
+    intlog="$artifact_dir/$cpu_count.interrupts.log.zst"
     QEMU_TRACE_INTLOG="$intlog"
-    qemuerr="$(mktemp)"
-    timeoutlog="$(mktemp)"
+    qemuerr="$artifact_dir/$cpu_count.qemu.stderr"
+    timeoutlog="$artifact_dir/$cpu_count.timeout.stderr"
 
     # Boot with specified CPU count
     python3 "$ROOT/scripts/ci/gate_inputs.py" prepare --selftest runtime --source "$ESP" --output "$ser.inputs" \
@@ -260,9 +273,6 @@ run_smp_test() {
     printf '%s\n' "$result" > "$ser.gate.status"
     if [ "${EXTENDED_SMP_KEEP_LOGS:-0}" = 1 ]; then
         echo "EXTENDED-SMP ARTIFACTS: serial=$ser intlog=$intlog qemuerr=$qemuerr timeoutlog=$timeoutlog counts=$ser.counts.json gate_status=$ser.gate.status termination=$ser.run.json qemu_status=$ser.qemu.status"
-    else
-        rm -rf -- "$ser.inputs"
-        rm -f "$ser" "$intlog" "$intlog.partial" "$qemuerr" "$timeoutlog" "$ser.counts.json" "$ser.gate.status" "$ser.run.json" "$ser.qemu.status"
     fi
     echo "End time: $(date)"
     echo ""

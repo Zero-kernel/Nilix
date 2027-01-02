@@ -92,18 +92,19 @@ if [ ! -f "$ESP/kernel.elf" ]; then
     exit 2
 fi
 
-ser="$(mktemp)" || exit 2
-intlog="$(mktemp)" || exit 2
-qemuerr="$(mktemp)" || exit 2
-timeoutlog="$(mktemp)" || exit 2
+artifact_dir=$(mktemp -d "${TMPDIR:-/tmp}/nilix-kernel-test.XXXXXXXX") || exit 2
+[[ -n "$artifact_dir" && -d "$artifact_dir" ]] || exit 2
+ser="$artifact_dir/serial.log"
+intlog="$artifact_dir/interrupts.log"
+qemuerr="$artifact_dir/qemu.stderr"
+timeoutlog="$artifact_dir/timeout.stderr"
 QEMU_TRACE_INTLOG="$intlog"
 QEMU_TRACE_CPUS="$CPUS"
 cleanup() {
     if [ "${KERNEL_TEST_KEEP_LOGS:-0}" = 1 ]; then
         echo "KERNEL-TEST ARTIFACTS: serial=$ser intlog=$intlog qemuerr=$qemuerr timeoutlog=$timeoutlog counts=$ser.counts.json gate_status=$ser.gate.status termination=$ser.run.json qemu_status=$ser.qemu.status trace=$ser.trace.json"
     else
-        rm -rf -- "$ser.inputs"
-        rm -f "$ser" "$intlog" "$qemuerr" "$timeoutlog" "$ser.counts.json" "$ser.gate.status" "$ser.run.json" "$ser.qemu.status" "$ser.trace.json"
+        rm -rf -- "$artifact_dir"
     fi
 }
 trap cleanup EXIT
@@ -113,7 +114,15 @@ trap 'exit 131' QUIT
 trap 'exit 143' TERM
 
 disk_args=()
-disk_checks=()
+gate_checks=()
+verdict_trace_default=full
+# Only the MM workload has deliberate user-mode guard faults. Do not relax
+# the generic runtime verdict, including a standalone phased diagnostic run.
+if [[ "${KERNEL_TEST_RING3_MM:-0}" == 1 ]]; then
+    [[ "${KERNEL_TEST_COMPLETION_PROFILE:-runtime}" == ring3 ]] || exit 2
+    gate_checks+=(--allow-user-page-faults)
+    verdict_trace_default="$TRACE_DEFAULT"
+fi
 selftest=runtime
 if [[ -n "${KERNEL_TEST_DISK:-}" ]]; then
     logical_block_size="${KERNEL_TEST_BLOCK_SIZE:-512}"
@@ -135,7 +144,7 @@ if [[ -n "${KERNEL_TEST_DISK:-}" ]]; then
     # require the guest's activation evidence in addition to the disk probes.
     if [[ "${ZERO_OS_STRICT_TESTS:-0}" == 1 ]]; then
         disk_args+=(-machine q35 -device intel-iommu,intremap=on)
-        disk_checks+=(--require-iommu)
+        gate_checks+=(--require-iommu)
     fi
 fi
 
@@ -157,7 +166,7 @@ printf '%s\n' "$qemu_status" > "$ser.qemu.status"
 
 python3 "$ROOT/scripts/ci/gate_log.py" --serial "$ser" --intlog "$intlog" \
     --qemu-stderr "$qemuerr" --timeout-stderr "$timeoutlog" --qemu-status "$qemu_status" --termination-mode "${QEMU_GATE_MODE:-completion}" --termination-receipt "$ser.run.json" --json-output "$ser.counts.json" \
-    --trace-policy "$QEMU_TRACE_POLICY" --trace-default full --trace-receipt "$ser.trace.json" "${disk_checks[@]}"
+    --trace-policy "$QEMU_TRACE_POLICY" --trace-default "$verdict_trace_default" --trace-receipt "$ser.trace.json" "${gate_checks[@]}"
 rc=$?
 python3 "$ROOT/scripts/ci/gate_inputs.py" verify --output "$ser.inputs" || rc=1
 if [[ "${KERNEL_TEST_CPU_MODEL:-}" == x86-64-v3 && "$rc" -ne 2 ]] &&
