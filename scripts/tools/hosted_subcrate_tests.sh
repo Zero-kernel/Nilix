@@ -196,7 +196,7 @@ run_suite ipc-robust-futex \
     --manifest-path kernel/ipc/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features mm/host_harness \
-    --lib --locked -- robust_ futex_parity_ futex_pi_ pipe_close_ pipe_fionread_ pipe_lseek_ pipe_resize_ rwsem_
+    --lib --locked -- robust_ futex_parity_ futex_pi_ pipe_close_ pipe_fionread_ pipe_lseek_ pipe_resize_ rwsem_ endpoint_ waitq_close_
 
 run_suite crypto \
     --manifest-path kernel/crypto/Cargo.toml \
