@@ -301,6 +301,7 @@ pub(crate) struct RequestWait {
     timeout_ns: u64,
     fallback_spins: u32,
     spins_spent: u64,
+    sleep_steps_without_clock_progress: u32,
     clock: Option<MonotonicNsClock>,
     start_ns: u64,
     last_ns: u64,
@@ -330,6 +331,7 @@ impl RequestWait {
         let start_ns = clock.map_or(0, |now| now());
         Self {
             spins_spent: 0,
+            sleep_steps_without_clock_progress: 0,
             clock,
             start_ns,
             last_ns: start_ns,
@@ -347,19 +349,11 @@ impl RequestWait {
             return false;
         }
         self.spins_spent = self.spins_spent.saturating_add(1);
-        if let Some(clock) = self.clock {
+        if self.clock.is_some() {
             let check_clock = (self.spins_spent & (REQUEST_WAIT_CLOCK_CHECK_STRIDE - 1)) == 0
                 || (self.progress_at == 0 && self.spins_spent >= self.fallback_spins as u64);
-            if check_clock {
-                let now = clock();
-                if now > self.last_ns {
-                    self.progress_at = self.spins_spent;
-                    self.last_ns = now;
-                }
-                if now.saturating_sub(self.start_ns) >= self.timeout_ns {
-                    self.expired = true;
-                    return false;
-                }
+            if check_clock && !self.check_clock_now() {
+                return false;
             }
             // If the registered clock has never advanced (e.g., early boot before
             // STI without HPET), fall back to the bounded spin budget instead of
@@ -383,6 +377,22 @@ impl RequestWait {
         }
     }
 
+    /// Reserve one sleep step before parking. A stalled clock must never
+    /// stretch a poll-iteration budget into millions of millisecond sleeps.
+    #[inline]
+    pub(crate) fn spend_sleep_quantum(&mut self, quantum_ns: u64) -> bool {
+        let limit = (self.timeout_ns / quantum_ns.max(1)).max(16);
+        if self.expired
+            || u64::from(self.sleep_steps_without_clock_progress) >= limit
+            || self.sleep_steps_without_clock_progress == u32::MAX
+        {
+            self.expired = true;
+            return false;
+        }
+        self.sleep_steps_without_clock_progress += 1;
+        true
+    }
+
     /// Sample the monotonic clock immediately after a sleep quantum so
     /// sleepable wait loops enforce wall-clock deadlines without waiting for
     /// `REQUEST_WAIT_CLOCK_CHECK_STRIDE` iterations.
@@ -396,6 +406,7 @@ impl RequestWait {
             if now > self.last_ns {
                 self.progress_at = self.spins_spent;
                 self.last_ns = now;
+                self.sleep_steps_without_clock_progress = 0;
             }
             if now.saturating_sub(self.start_ns) >= self.timeout_ns {
                 self.expired = true;
@@ -417,10 +428,65 @@ impl RequestWait {
     }
 }
 
+/// Simulate a frozen clock and count actual scheduler calls. Fail on the
+/// first excess sleep instead of running a broken driver to its spin limit.
+#[cfg(test)]
+pub(crate) fn check_frozen_sleep_budget<R>(steps: u64, run: impl FnOnce() -> R) -> R {
+    std::thread_local! {
+        static REMAINING: core::cell::Cell<Option<u64>> = const { core::cell::Cell::new(None) };
+    }
+    let _clock = install_test_thread_clock(|| 123);
+    let _hooks = install_test_wait_hooks(BlockIoWaitHooks {
+        can_sleep: || REMAINING.get().is_some(),
+        wake_epoch: |_| 0,
+        wait_since: |_, _, quantum| {
+            assert_eq!(quantum, IO_SLEEP_QUANTUM_NS);
+            let left = REMAINING.get().unwrap();
+            REMAINING.set(Some(
+                left.checked_sub(1).expect("exceeded frozen-clock budget"),
+            ));
+            BlockWaitStep::TimedOut
+        },
+        wake_all: |_| {},
+    });
+    REMAINING.set(Some(steps));
+    let result = run();
+    assert_eq!(REMAINING.take(), Some(0));
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use core::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn sleep_quanta_bound_a_stalled_clock_before_and_after_progress() {
+        static NOW: AtomicU64 = AtomicU64::new(0);
+        let mut wait = RequestWait::new(Some(|| NOW.load(Ordering::Relaxed)), 100, 1_000_000);
+        for tick in [0, 1] {
+            NOW.store(tick, Ordering::Relaxed);
+            assert!(wait.check_clock_now());
+            for _ in 0..20 {
+                assert!(wait.spend());
+                assert!(wait.spend_sleep_quantum(5));
+                assert!(wait.check_clock_now());
+            }
+        }
+        assert!(wait.progress_at > 0);
+        assert!(!wait.spend_sleep_quantum(5));
+        assert!(wait.expired());
+        assert!(!wait.check_clock_now());
+
+        for clock in [None, Some((|| 42) as MonotonicNsClock)] {
+            let mut frozen = RequestWait::new(clock, 10, 1_000_000);
+            for _ in 0..16 {
+                assert!(frozen.spend_sleep_quantum(0));
+                assert!(frozen.check_clock_now());
+            }
+            assert!(!frozen.spend_sleep_quantum(0));
+        }
+    }
 
     #[test]
     fn a_clock_tick_renews_only_the_stalled_clock_backstop() {

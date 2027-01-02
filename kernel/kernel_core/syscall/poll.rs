@@ -2488,6 +2488,9 @@ mod select_fdset_tests {
 
     #[test]
     fn small_fd_set_handles_inline_and_high_fd_above_1024() {
+        // The high FD set charges BlockingIo. Keep that charge outside the
+        // global before/after snapshots in helpers::io_scratch_buffer_tests.
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         assert_eq!(check_poll_nfds(0, None), Ok(()));
         assert_eq!(check_poll_nfds(u64::MAX, None), Err(SyscallError::EINVAL));

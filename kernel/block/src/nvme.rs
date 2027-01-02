@@ -1473,7 +1473,9 @@ impl NvmeIoQueue {
                 if wait_mode == IoWaitMode::SleepIfPreemptible && can_sleep_for_io() {
                     let epoch = io_wake_epoch(self.wait_channel);
                     if resetting.load(Ordering::Acquire) && online.load(Ordering::Acquire) {
-                        let _ = wait_io_since(self.wait_channel, epoch, IO_SLEEP_QUANTUM_NS);
+                        if submit_wait.spend_sleep_quantum(IO_SLEEP_QUANTUM_NS) {
+                            let _ = wait_io_since(self.wait_channel, epoch, IO_SLEEP_QUANTUM_NS);
+                        }
                         if !submit_wait.check_clock_now() {
                             return Err((
                                 BlockError::Io,
@@ -1591,7 +1593,7 @@ impl NvmeIoQueue {
                                 && inner.slots[..depth].iter().any(|s| !s.in_use)
                         }
                     };
-                if !ready_or_stopping {
+                if !ready_or_stopping && submit_wait.spend_sleep_quantum(IO_SLEEP_QUANTUM_NS) {
                     let _ = wait_io_since(self.wait_channel, epoch, IO_SLEEP_QUANTUM_NS);
                 }
                 if !submit_wait.check_clock_now() {
@@ -1677,8 +1679,13 @@ impl NvmeIoQueue {
                 if observed_fatal {
                     break;
                 }
+                if !wait.spend_sleep_quantum(IO_SLEEP_QUANTUM_NS) {
+                    break;
+                }
                 let _ = wait_io_since(self.wait_channel, epoch, IO_SLEEP_QUANTUM_NS);
-                let _ = wait.check_clock_now();
+                if !wait.check_clock_now() {
+                    break;
+                }
             } else {
                 core::hint::spin_loop();
             }
@@ -3393,6 +3400,52 @@ mod tests {
         assert_eq!(
             err,
             Err((BlockError::Io, CommandFailure::UnexpectedCompletion, 9))
+        );
+    }
+
+    #[test]
+    fn nvme_stalled_clock_bounds_reset_submission_and_completion_sleeps() {
+        use crate::request_wait::check_frozen_sleep_budget;
+
+        let mut sq = [NvmeSubmissionEntry::default(); 2];
+        let cq = [NvmeCompletionEntry::default(); 2];
+        let (mut sq_db, mut cq_db) = (0, 0);
+        // SAFETY: both two-entry rings and the doorbells outlive this queue.
+        let queue = unsafe {
+            NvmeIoQueue::new_for_test(
+                1,
+                2,
+                sq.as_mut_ptr(),
+                cq.as_ptr(),
+                &mut sq_db,
+                &mut cq_db,
+                NVME_WAIT_CHANNEL_BASE,
+            )
+        };
+        let submit = |resetting| {
+            check_frozen_sleep_budget(REQUEST_WAIT_TIMEOUT_NS / IO_SLEEP_QUANTUM_NS, || {
+                queue.submit_and_wait(
+                    &AtomicBool::new(true),
+                    &AtomicBool::new(resetting),
+                    &AtomicU64::new(7),
+                    IoWaitMode::SleepIfPreemptible,
+                    |cid| NvmeSubmissionEntry::flush(cid, 1),
+                )
+            })
+        };
+        assert_eq!(
+            submit(true),
+            Err((BlockError::Io, CommandFailure::Completed, 7))
+        );
+        // No CQE arrives. The timed-out command still owns the sole slot, so
+        // the following request must hit the independent backpressure budget.
+        assert_eq!(
+            submit(false),
+            Err((BlockError::Io, CommandFailure::Timeout, 7))
+        );
+        assert_eq!(
+            submit(false),
+            Err((BlockError::Busy, CommandFailure::Completed, 7))
         );
     }
 

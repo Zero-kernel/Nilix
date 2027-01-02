@@ -5049,13 +5049,17 @@ pub(crate) fn has_overlapping_raw_writer_excluding(
     })
 }
 
-/// Return the write lock if `inode` is a non-`O_EXCL` raw writable handle for
-/// whole disk `disk_key` so `BLKRRPART` on the sole `O_RDWR` descriptor succeeds
-/// while serializing against concurrent writes on that handle.
-pub(crate) fn raw_writer_whole_disk_lock(inode: &dyn Inode, disk_key: usize) -> Option<&Mutex<()>> {
+/// Return `(io_lock, raw_writer_claimed)` if `inode` is a non-`O_EXCL` raw
+/// writable handle for whole disk `disk_key` so `BLKRRPART` and loop geometry
+/// transitions serialize against concurrent writes on that descriptor and
+/// exempt only an actually claimed self raw-writer slot.
+pub(crate) fn raw_writer_whole_disk_state(
+    inode: &dyn Inode,
+    disk_key: usize,
+) -> Option<(&Mutex<()>, &AtomicBool)> {
     let wr = inode.as_any().downcast_ref::<WritableBlockDevInode>()?;
     if wr.dev_key == disk_key && wr.parent_key == 0 {
-        Some(&wr.io_lock)
+        Some((&wr.io_lock, &wr.raw_writer_claimed))
     } else {
         None
     }
@@ -5091,17 +5095,26 @@ fn release_raw_writer_slot(dev_key: usize, parent_key: usize) {
 
 /// Per-open non-`O_EXCL` writable raw block handle that tracks active raw writers
 /// (and partition open holders when backed by a partition) until `Drop`.
+///
+/// Non-loop writable opens claim `RAW_BLOCK_WRITERS` eagerly at `open(2)`.
+/// Non-`O_EXCL` writable loop opens claim lazily on first `write_at` so
+/// unwritten `O_RDWR` loop control descriptors (`mount -o loop` with
+/// `LOOP_SET_FD` + `LO_FLAGS_AUTOCLEAR` + `mount()` before `close()`) continue
+/// to hand off cleanly while any raw write enforces symmetric exclusion.
 struct WritableBlockDevInode {
     inner: Arc<BlockDevInode>,
     dev_key: usize,
     parent_key: usize,
     holds_part_ref: bool,
+    raw_writer_claimed: AtomicBool,
     io_lock: Mutex<()>,
 }
 
 impl Drop for WritableBlockDevInode {
     fn drop(&mut self) {
-        release_raw_writer_slot(self.dev_key, self.parent_key);
+        if self.raw_writer_claimed.load(Ordering::Acquire) {
+            release_raw_writer_slot(self.dev_key, self.parent_key);
+        }
         if self.holds_part_ref {
             if let Some(part) = self.inner.device.as_partition_device() {
                 // `dec_open_holders()` invokes the registered loop-autoclear
@@ -5140,6 +5153,25 @@ impl Inode for WritableBlockDevInode {
     fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize, FsError> {
         let _preempt = kernel_core::scheduler_hook::PreemptDisableGuard::new();
         let _io_guard = self.io_lock.lock();
+        if !self.raw_writer_claimed.load(Ordering::Acquire) {
+            // Lock order: `io_lock -> ACTIVE_BLOCK_MOUNTS -> RAW_BLOCK_WRITERS`
+            // (matches `BLKRRPART` and loop control transitions).
+            let dev_key = self.dev_key;
+            let parent_key = self.parent_key;
+            crate::ext2::BlockMountLease::with_table_lock(|slots| {
+                let conflict = slots.iter().any(|&(ek, ep)| {
+                    ek != 0
+                        && (ek == dev_key
+                            || (parent_key != 0 && ek == parent_key)
+                            || (ep != 0 && ep == dev_key))
+                });
+                if conflict {
+                    return Err(FsError::Busy);
+                }
+                acquire_raw_writer_slot(dev_key, parent_key)
+            })?;
+            self.raw_writer_claimed.store(true, Ordering::Release);
+        }
         self.inner.write_at(offset, data)
     }
 
@@ -5183,7 +5215,7 @@ impl Drop for ExclBlockDevInode {
     fn drop(&mut self) {
         if self.whole_disk {
             let dirty = self.dirty_since_rescan.load(Ordering::Acquire);
-            let held = self.held_children.lock();
+            let held = core::mem::take(&mut *self.held_children.lock());
             for child in held.iter() {
                 if let Some(part) = child.as_partition_device() {
                     if let Some(live) = block::get_device(child.name()) {
@@ -5200,6 +5232,9 @@ impl Drop for ExclBlockDevInode {
                         }
                     }
                 }
+            }
+            if dirty {
+                crate::loopdev::on_loop_excl_dirty_close(&self.inner.device, &held);
             }
         }
     }
@@ -5414,16 +5449,33 @@ impl BlockDevInode {
         data: &[u8],
         dirty_flag: Option<&AtomicBool>,
     ) -> Result<usize, FsError> {
+        let prev_dirty = dirty_flag.map(|flag| flag.load(Ordering::Acquire));
+        if !data.is_empty() {
+            if let Some(flag) = dirty_flag {
+                // Mark dirty strictly BEFORE submitting any potentially mutating
+                // byte-range write so partial writes followed by an error never
+                // allow `ExclBlockDevInode::drop` to republish stale partitions.
+                flag.store(true, Ordering::Release);
+                crate::loopdev::note_loop_exclusive_write(&self.device);
+            }
+        }
         if let Some(res) = self.device.write_bytes_at(offset, data) {
-            if res.is_ok() {
-                if let Some(flag) = dirty_flag {
-                    flag.store(true, Ordering::Release);
-                }
+            if !data.is_empty() && dirty_flag.is_some() {
+                // Advance `binding_gen` again on write exit (including errors)
+                // before `ExclBlockDevInode::write_at` releases `io_lock` so a
+                // concurrent rescan that snapshotted mid-write rejects stale data.
+                crate::loopdev::note_loop_exclusive_write(&self.device);
             }
             return res.map_err(|error| match error {
                 block::BlockError::TooLarge => FsError::NoSpace,
                 other => block_io_error(other),
             });
+        }
+        if let (Some(flag), Some(false)) = (dirty_flag, prev_dirty) {
+            // `write_bytes_at` is unimplemented on this device; the sector RMW
+            // path below sets `dirty_flag` right before each mutating write.
+            // Safe because `ExclBlockDevInode::write_at` serializes under `io_lock`.
+            flag.store(false, Ordering::Release);
         }
         self.transfer_sectors(offset, BlockTransfer::Write(data, dirty_flag))
     }
@@ -5532,6 +5584,141 @@ impl BlockDevInode {
         }
         Ok(pos)
     }
+
+    fn open_exclusive_whole_disk(self: Arc<Self>) -> Result<Arc<dyn Inode>, FsError> {
+        let disk_name = self.device.name();
+        let _rescan_guard = crate::loopdev::lock_block_rescan();
+        let live = block::get_device(disk_name).ok_or(FsError::NoDevice)?;
+        if !Arc::ptr_eq(&live, &self.device) {
+            return Err(FsError::NoDevice);
+        }
+        if block::dm::GLOBAL_DM_REGISTRY
+            .lock()
+            .is_disk_tree_referenced(disk_name)
+        {
+            return Err(FsError::Busy);
+        }
+        let disk_key = Arc::as_ptr(&self.device) as *const () as usize;
+        if has_overlapping_raw_writer(disk_key, 0) {
+            return Err(FsError::Busy);
+        }
+        let mount_lease = crate::ext2::BlockMountLease::acquire(disk_key)?;
+
+        let all_names = block::list_devices().map_err(|_| FsError::Io)?;
+        let mut held_children: Vec<Arc<dyn BlockDevice>> = Vec::new();
+        let cancel_held = |children: &[Arc<dyn BlockDevice>]| {
+            for prev in children {
+                if let Some(p) = prev.as_partition_device() {
+                    p.cancel_retire();
+                }
+            }
+        };
+        for name in all_names {
+            if let Some(dev) = block::get_device(&name) {
+                if dev.parent_name() == Some(disk_name) {
+                    if let Some(part) = dev.as_partition_device() {
+                        if !Arc::ptr_eq(part.parent(), &self.device) {
+                            continue;
+                        }
+                        if held_children.try_reserve(1).is_err() {
+                            cancel_held(&held_children);
+                            return Err(FsError::NoMem);
+                        }
+                        if part.try_begin_retire().is_err() {
+                            cancel_held(&held_children);
+                            return Err(FsError::Busy);
+                        }
+                    } else if held_children.try_reserve(1).is_err() {
+                        cancel_held(&held_children);
+                        return Err(FsError::NoMem);
+                    }
+                    // lint-fallible: PREALLOCATED(try_reserve(1) above)
+                    held_children.push(dev);
+                }
+            }
+        }
+
+        let opened = Arc::try_new(ExclBlockDevInode {
+            inner: Arc::clone(&self),
+            _mount_lease: mount_lease,
+            disk_key,
+            whole_disk: true,
+            dirty_since_rescan: AtomicBool::new(false),
+            io_lock: Mutex::new(()),
+            held_children: Mutex::new(held_children),
+        })
+        .map_err(|_| FsError::NoMem)?;
+        Ok(opened)
+    }
+
+    fn open_lazy_writable_loop_dev(self: Arc<Self>) -> Result<Arc<dyn Inode>, FsError> {
+        let dev_key = Arc::as_ptr(&self.device) as *const () as usize;
+        let opened = Arc::try_new(WritableBlockDevInode {
+            inner: Arc::clone(&self),
+            dev_key,
+            parent_key: 0,
+            holds_part_ref: false,
+            raw_writer_claimed: AtomicBool::new(false),
+            io_lock: Mutex::new(()),
+        })
+        .map_err(|_| FsError::NoMem)?;
+        Ok(opened)
+    }
+
+    fn open_writable_block_dev(self: Arc<Self>) -> Result<Arc<dyn Inode>, FsError> {
+        let _rescan_guard = crate::loopdev::lock_block_rescan();
+        let dev_key = Arc::as_ptr(&self.device) as *const () as usize;
+        let parent_key = self
+            .device
+            .parent_name()
+            .and_then(block::get_device)
+            .map(|p| Arc::as_ptr(&p) as *const () as usize)
+            .unwrap_or(0);
+        let holds_part_ref = if let Some(part) = self.device.as_partition_device() {
+            part.inc_open_holders().map_err(|e| match e {
+                block::BlockError::Offline => FsError::NoDevice,
+                _ => FsError::Busy,
+            })?;
+            true
+        } else {
+            false
+        };
+        // Atomically check ACTIVE_BLOCK_MOUNTS and record RAW_BLOCK_WRITERS
+        // under the same table lock used by `BlockMountLease::acquire_inner`
+        // so mounts, `O_EXCL` opens, and raw writers can never race in any order.
+        let slot_res = crate::ext2::BlockMountLease::with_table_lock(|slots| {
+            let conflict = slots.iter().any(|&(ek, ep)| {
+                ek != 0
+                    && (ek == dev_key
+                        || (parent_key != 0 && ek == parent_key)
+                        || (ep != 0 && ep == dev_key))
+            });
+            if conflict {
+                return Err(FsError::Busy);
+            }
+            acquire_raw_writer_slot(dev_key, parent_key)
+        });
+        if let Err(err) = slot_res {
+            if holds_part_ref {
+                if let Some(part) = self.device.as_partition_device() {
+                    part.dec_open_holders();
+                }
+            }
+            return Err(err);
+        }
+        // On OOM, `Arc::try_new` drops `WritableBlockDevInode`, releasing both
+        // the writer slot and partition holder reference.
+        let opened = Arc::try_new(WritableBlockDevInode {
+            inner: Arc::clone(&self),
+            dev_key,
+            parent_key,
+            holds_part_ref,
+            raw_writer_claimed: AtomicBool::new(true),
+            io_lock: Mutex::new(()),
+        })
+        .map_err(|_| FsError::NoMem)?;
+        Ok(opened)
+    }
 }
 
 impl Inode for BlockDevInode {
@@ -5587,7 +5774,21 @@ impl Inode for BlockDevInode {
             (prepared, None)
         };
         if let Some(guard) = loop_guard {
-            let inode: Arc<dyn Inode> = self;
+            // Loop `O_EXCL` and writable opens acquire the same persistent
+            // whole-disk `ExclBlockDevInode` / `WritableBlockDevInode` claims as
+            // non-loop disks so concurrent DM table loads, mounts, `O_EXCL` opens,
+            // and raw writers enforce symmetric mutual exclusion for the full
+            // open lifetime. Because `FileHandle.inode` drops strictly before
+            // `FileHandle.offset` (which owns `LoopOpenGuard`), closing the
+            // descriptor releases the lease / writer slot before
+            // `LoopOpenGuard::drop` evaluates autoclear.
+            let inode: Arc<dyn Inode> = if flags.is_exclusive() {
+                self.open_exclusive_whole_disk()?
+            } else if flags.is_writable() {
+                self.open_lazy_writable_loop_dev()?
+            } else {
+                self
+            };
             return prepared.finalize_loop_dev(inode, flags, guard);
         }
         if !flags.is_path() {
@@ -5604,64 +5805,7 @@ impl Inode for BlockDevInode {
             }
             if flags.is_exclusive() {
                 if self.device.parent_name().is_none() {
-                    let disk_name = self.device.name();
-                    let live = block::get_device(disk_name).ok_or(FsError::NoDevice)?;
-                    if !Arc::ptr_eq(&live, &self.device) {
-                        return Err(FsError::NoDevice);
-                    }
-                    let _rescan_guard = crate::loopdev::lock_block_rescan();
-                    if block::dm::GLOBAL_DM_REGISTRY
-                        .lock()
-                        .is_device_referenced(disk_name)
-                    {
-                        return Err(FsError::Busy);
-                    }
-                    let disk_key = Arc::as_ptr(&self.device) as *const () as usize;
-                    if has_overlapping_raw_writer(disk_key, 0) {
-                        return Err(FsError::Busy);
-                    }
-                    let mount_lease = crate::ext2::BlockMountLease::acquire(disk_key)?;
-
-                    let all_names = block::list_devices().map_err(|_| FsError::Io)?;
-                    let mut held_children: Vec<Arc<dyn BlockDevice>> = Vec::new();
-                    for name in all_names {
-                        if let Some(dev) = block::get_device(&name) {
-                            if dev.parent_name() == Some(disk_name) {
-                                if held_children.try_reserve(1).is_err() {
-                                    for prev in &held_children {
-                                        if let Some(p) = prev.as_partition_device() {
-                                            p.cancel_retire();
-                                        }
-                                    }
-                                    return Err(FsError::NoMem);
-                                }
-                                if let Some(part) = dev.as_partition_device() {
-                                    if part.try_begin_retire().is_err() {
-                                        for prev in &held_children {
-                                            if let Some(p) = prev.as_partition_device() {
-                                                p.cancel_retire();
-                                            }
-                                        }
-                                        return Err(FsError::Busy);
-                                    }
-                                }
-                                // lint-fallible: PREALLOCATED(try_reserve(1) above)
-                                held_children.push(dev);
-                            }
-                        }
-                    }
-
-                    let opened = Arc::try_new(ExclBlockDevInode {
-                        inner: Arc::clone(&self),
-                        _mount_lease: mount_lease,
-                        disk_key,
-                        whole_disk: true,
-                        dirty_since_rescan: AtomicBool::new(false),
-                        io_lock: Mutex::new(()),
-                        held_children: Mutex::new(held_children),
-                    })
-                    .map_err(|_| FsError::NoMem)?;
-                    let inode: Arc<dyn Inode> = opened;
+                    let inode = self.open_exclusive_whole_disk()?;
                     return Ok(prepared.finalize(inode, flags, true));
                 } else {
                     let _rescan_guard = crate::loopdev::lock_block_rescan();
@@ -5706,57 +5850,7 @@ impl Inode for BlockDevInode {
                 }
             }
             if flags.is_writable() {
-                let _rescan_guard = crate::loopdev::lock_block_rescan();
-                let dev_key = Arc::as_ptr(&self.device) as *const () as usize;
-                let parent_key = self
-                    .device
-                    .parent_name()
-                    .and_then(block::get_device)
-                    .map(|p| Arc::as_ptr(&p) as *const () as usize)
-                    .unwrap_or(0);
-                let holds_part_ref = if let Some(part) = self.device.as_partition_device() {
-                    part.inc_open_holders().map_err(|e| match e {
-                        block::BlockError::Offline => FsError::NoDevice,
-                        _ => FsError::Busy,
-                    })?;
-                    true
-                } else {
-                    false
-                };
-                // Atomically check ACTIVE_BLOCK_MOUNTS and record RAW_BLOCK_WRITERS
-                // under the same table lock used by `BlockMountLease::acquire_inner`
-                // so mounts and raw writers can never race in either open order.
-                let slot_res = crate::ext2::BlockMountLease::with_table_lock(|slots| {
-                    let conflict = slots.iter().any(|&(ek, ep)| {
-                        ek != 0
-                            && (ek == dev_key
-                                || (parent_key != 0 && ek == parent_key)
-                                || (ep != 0 && ep == dev_key))
-                    });
-                    if conflict {
-                        return Err(FsError::Busy);
-                    }
-                    acquire_raw_writer_slot(dev_key, parent_key)
-                });
-                if let Err(err) = slot_res {
-                    if holds_part_ref {
-                        if let Some(part) = self.device.as_partition_device() {
-                            part.dec_open_holders();
-                        }
-                    }
-                    return Err(err);
-                }
-                // On OOM, `Arc::try_new` drops `WritableBlockDevInode`, releasing both
-                // the writer slot and partition holder reference.
-                let opened = Arc::try_new(WritableBlockDevInode {
-                    inner: Arc::clone(&self),
-                    dev_key,
-                    parent_key,
-                    holds_part_ref,
-                    io_lock: Mutex::new(()),
-                })
-                .map_err(|_| FsError::NoMem)?;
-                let inode: Arc<dyn Inode> = opened;
+                let inode = self.open_writable_block_dev()?;
                 return Ok(prepared.finalize(inode, flags, true));
             }
             if let Some(part) = self.device.as_partition_device() {

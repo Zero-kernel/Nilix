@@ -298,7 +298,7 @@ pub use signal::{
 pub use socket::{
     check_socket_timeouts, drain_socket_waiter_cleanup, register_cgroup_port_hooks,
     register_netns_device_hooks, register_socket_hooks, run_socket_waiter_deferred_free_self_test,
-    KernelSocketWaitHooks,
+    wait_queue_since_with_tick_fallback, KernelSocketWaitHooks,
 };
 pub(crate) use socket::{
     try_wake_all_socket_waiters, try_wake_one_socket_waiter, wait_queue_killable_since,

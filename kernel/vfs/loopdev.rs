@@ -576,7 +576,7 @@ impl LoopBlockDevice {
             self_arc.autoclear_pending.store(true, Ordering::Release);
             DM_DEFERRED_PENDING.store(true, Ordering::Release);
             core::sync::atomic::fence(Ordering::SeqCst);
-            match loop_is_referenced_by_dm_devs_strict(self_arc.name(), &part_devs) {
+            match loop_is_referenced_by_dm_devs_strict(self_arc.name()) {
                 Ok(true) => {
                     deferred_for_dm = true;
                     return None;
@@ -987,7 +987,7 @@ impl LoopBlockDevice {
             if BlockMountLease::slots_contain_tree(slots, dev_key) {
                 return Err(FsError::Busy);
             }
-            if loop_is_referenced_by_dm_devs(self_arc.name(), &part_devs) {
+            if loop_is_referenced_by_dm_devs(self_arc.name()) {
                 return Err(FsError::Busy);
             }
             try_retire_partition_devs(&part_devs)?;
@@ -1018,13 +1018,12 @@ impl LoopBlockDevice {
         let _rescan = RescanAutoclearGuard::lock();
         let _ctl = self_arc.ctl_lock.lock();
         let dev_key = Self::device_lease_key(self_arc);
-        let (currently_ro, backing_writable, part_devs) = {
+        let (currently_ro, backing_writable) = {
             let guard = self_arc.state.read();
             let backing = guard.as_ref().ok_or(FsError::NoDevice)?;
             (
                 (backing.flags & LO_FLAGS_READ_ONLY) != 0,
                 backing.backing_writable,
-                snapshot_partition_devices(&backing.partitions),
             )
         };
         if !readonly && !backing_writable {
@@ -1033,7 +1032,7 @@ impl LoopBlockDevice {
         BlockMountLease::with_table_lock(|slots| {
             if currently_ro != readonly
                 && (BlockMountLease::slots_contain_tree(slots, dev_key)
-                    || loop_is_referenced_by_dm_devs(self_arc.name(), &part_devs))
+                    || loop_is_referenced_by_dm_devs(self_arc.name()))
             {
                 return Err(FsError::Busy);
             }
@@ -1078,7 +1077,15 @@ impl LoopBlockDevice {
     }
 
     pub fn set_status64(self_arc: &Arc<Self>, info: &LoopInfo64) -> Result<(), FsError> {
-        Self::set_status64_in(&VFS, self_arc, info)
+        Self::set_status64_in_with_inode(&VFS, self_arc, info, None)
+    }
+
+    pub(crate) fn set_status64_with_inode(
+        self_arc: &Arc<Self>,
+        info: &LoopInfo64,
+        caller_inode: Option<&dyn crate::traits::Inode>,
+    ) -> Result<(), FsError> {
+        Self::set_status64_in_with_inode(&VFS, self_arc, info, caller_inode)
     }
 
     pub(crate) fn set_status64_in(
@@ -1086,10 +1093,21 @@ impl LoopBlockDevice {
         self_arc: &Arc<Self>,
         info: &LoopInfo64,
     ) -> Result<(), FsError> {
+        Self::set_status64_in_with_inode(vfs, self_arc, info, None)
+    }
+
+    pub(crate) fn set_status64_in_with_inode(
+        vfs: &crate::manager::Vfs,
+        self_arc: &Arc<Self>,
+        info: &LoopInfo64,
+        caller_inode: Option<&dyn crate::traits::Inode>,
+    ) -> Result<(), FsError> {
         if info.lo_encrypt_type != 0 {
             return Err(FsError::Invalid);
         }
         let dev_key = Self::device_lease_key(self_arc);
+        let raw_writer_state = caller_inode
+            .and_then(|inode| crate::devfs::raw_writer_whole_disk_state(inode, dev_key));
         let (
             backing_inode,
             snap_gen,
@@ -1172,7 +1190,12 @@ impl LoopBlockDevice {
         // `Busy` instead of scanning first (authoritative checks still run under
         // `_rescan` / `_ctl` / `_mount_guard` / `state.write()` before commit).
         if BlockMountLease::is_tree_mounted(dev_key)
-            || loop_is_referenced_by_dm_devs(self_arc.name(), &part_devs)
+            || crate::devfs::has_overlapping_raw_writer_excluding(
+                dev_key,
+                0,
+                raw_writer_state.is_some_and(|(_, claimed)| claimed.load(Ordering::Acquire)),
+            )
+            || loop_is_referenced_by_dm_devs(self_arc.name())
             || self_arc.dm_backing_leases.load(Ordering::Acquire) != 0
             || part_devs.has_any_open_holders()
         {
@@ -1207,6 +1230,7 @@ impl LoopBlockDevice {
         // snapshot under `_rescan` + `_ctl` (excluding any transient window from
         // a concurrent failed registry swap/rollback).
         let _rescan = RescanAutoclearGuard::lock();
+        let _raw_wr_io_guard = raw_writer_state.map(|(io_lock, _)| io_lock.lock());
         let _ctl = self_arc.ctl_lock.lock();
         let part_devs = {
             let guard = self_arc.state.read();
@@ -1219,7 +1243,12 @@ impl LoopBlockDevice {
             snapshot_partition_devices(&backing.partitions)
         };
         let _mount_guard = BlockMountLease::acquire_for_loop_transition(dev_key)?;
-        if loop_is_referenced_by_dm_devs(self_arc.name(), &part_devs) {
+        let exclude_self_writer =
+            raw_writer_state.is_some_and(|(_, claimed)| claimed.load(Ordering::Acquire));
+        if crate::devfs::has_overlapping_raw_writer_excluding(dev_key, 0, exclude_self_writer) {
+            return Err(FsError::Busy);
+        }
+        if loop_is_referenced_by_dm_devs(self_arc.name()) {
             return Err(FsError::Busy);
         }
         try_retire_partition_devs(&part_devs)?;
@@ -1297,14 +1326,31 @@ impl LoopBlockDevice {
     }
 
     pub fn refresh_capacity(self_arc: &Arc<Self>) -> Result<(), FsError> {
-        Self::refresh_capacity_in(&VFS, self_arc)
+        Self::refresh_capacity_in_with_inode(&VFS, self_arc, None)
+    }
+
+    pub(crate) fn refresh_capacity_with_inode(
+        self_arc: &Arc<Self>,
+        caller_inode: Option<&dyn crate::traits::Inode>,
+    ) -> Result<(), FsError> {
+        Self::refresh_capacity_in_with_inode(&VFS, self_arc, caller_inode)
     }
 
     pub(crate) fn refresh_capacity_in(
         vfs: &crate::manager::Vfs,
         self_arc: &Arc<Self>,
     ) -> Result<(), FsError> {
+        Self::refresh_capacity_in_with_inode(vfs, self_arc, None)
+    }
+
+    pub(crate) fn refresh_capacity_in_with_inode(
+        vfs: &crate::manager::Vfs,
+        self_arc: &Arc<Self>,
+        caller_inode: Option<&dyn crate::traits::Inode>,
+    ) -> Result<(), FsError> {
         let dev_key = Self::device_lease_key(self_arc);
+        let raw_writer_state = caller_inode
+            .and_then(|inode| crate::devfs::raw_writer_whole_disk_state(inode, dev_key));
         let (
             inode,
             snap_gen,
@@ -1352,7 +1398,7 @@ impl LoopBlockDevice {
         if !changed {
             let _rescan = RescanAutoclearGuard::lock();
             let _ctl = self_arc.ctl_lock.lock();
-            let part_devs = {
+            {
                 let guard = self_arc.state.read();
                 let backing = guard.as_ref().ok_or(FsError::NoDevice)?;
                 if self_arc.binding_gen.load(Ordering::Acquire) != snap_gen
@@ -1360,11 +1406,10 @@ impl LoopBlockDevice {
                 {
                     return Err(FsError::Again);
                 }
-                snapshot_partition_devices(&backing.partitions)
-            };
+            }
             return BlockMountLease::with_table_lock(|slots| {
                 if BlockMountLease::slots_contain_tree(slots, dev_key)
-                    || loop_is_referenced_by_dm_devs(self_arc.name(), &part_devs)
+                    || loop_is_referenced_by_dm_devs(self_arc.name())
                 {
                     return Err(FsError::Busy);
                 }
@@ -1383,7 +1428,12 @@ impl LoopBlockDevice {
         }
 
         if BlockMountLease::is_tree_mounted(dev_key)
-            || loop_is_referenced_by_dm_devs(self_arc.name(), &part_devs)
+            || crate::devfs::has_overlapping_raw_writer_excluding(
+                dev_key,
+                0,
+                raw_writer_state.is_some_and(|(_, claimed)| claimed.load(Ordering::Acquire)),
+            )
+            || loop_is_referenced_by_dm_devs(self_arc.name())
             || self_arc.dm_backing_leases.load(Ordering::Acquire) != 0
             || part_devs.has_any_open_holders()
         {
@@ -1411,6 +1461,7 @@ impl LoopBlockDevice {
         };
 
         let _rescan = RescanAutoclearGuard::lock();
+        let _raw_wr_io_guard = raw_writer_state.map(|(io_lock, _)| io_lock.lock());
         let _ctl = self_arc.ctl_lock.lock();
         let part_devs = {
             let guard = self_arc.state.read();
@@ -1423,7 +1474,12 @@ impl LoopBlockDevice {
             snapshot_partition_devices(&backing.partitions)
         };
         let _mount_guard = BlockMountLease::acquire_for_loop_transition(dev_key)?;
-        if loop_is_referenced_by_dm_devs(self_arc.name(), &part_devs) {
+        let exclude_self_writer =
+            raw_writer_state.is_some_and(|(_, claimed)| claimed.load(Ordering::Acquire));
+        if crate::devfs::has_overlapping_raw_writer_excluding(dev_key, 0, exclude_self_writer) {
+            return Err(FsError::Busy);
+        }
+        if loop_is_referenced_by_dm_devs(self_arc.name()) {
             return Err(FsError::Busy);
         }
         try_retire_partition_devs(&part_devs)?;
@@ -1485,7 +1541,15 @@ impl LoopBlockDevice {
     }
 
     pub fn set_block_size(self_arc: &Arc<Self>, block_size: u32) -> Result<(), FsError> {
-        Self::set_block_size_in(&VFS, self_arc, block_size)
+        Self::set_block_size_in_with_inode(&VFS, self_arc, block_size, None)
+    }
+
+    pub(crate) fn set_block_size_with_inode(
+        self_arc: &Arc<Self>,
+        block_size: u32,
+        caller_inode: Option<&dyn crate::traits::Inode>,
+    ) -> Result<(), FsError> {
+        Self::set_block_size_in_with_inode(&VFS, self_arc, block_size, caller_inode)
     }
 
     pub(crate) fn set_block_size_in(
@@ -1493,10 +1557,21 @@ impl LoopBlockDevice {
         self_arc: &Arc<Self>,
         block_size: u32,
     ) -> Result<(), FsError> {
+        Self::set_block_size_in_with_inode(vfs, self_arc, block_size, None)
+    }
+
+    pub(crate) fn set_block_size_in_with_inode(
+        vfs: &crate::manager::Vfs,
+        self_arc: &Arc<Self>,
+        block_size: u32,
+        caller_inode: Option<&dyn crate::traits::Inode>,
+    ) -> Result<(), FsError> {
         if !(512..=4096).contains(&block_size) || !block_size.is_power_of_two() {
             return Err(FsError::Invalid);
         }
         let dev_key = Self::device_lease_key(self_arc);
+        let raw_writer_state = caller_inode
+            .and_then(|inode| crate::devfs::raw_writer_whole_disk_state(inode, dev_key));
         let (
             inode_opt,
             snap_gen,
@@ -1580,7 +1655,12 @@ impl LoopBlockDevice {
         let need_rescan = has_partscan;
 
         if BlockMountLease::is_tree_mounted(dev_key)
-            || loop_is_referenced_by_dm_devs(self_arc.name(), &part_devs)
+            || crate::devfs::has_overlapping_raw_writer_excluding(
+                dev_key,
+                0,
+                raw_writer_state.is_some_and(|(_, claimed)| claimed.load(Ordering::Acquire)),
+            )
+            || loop_is_referenced_by_dm_devs(self_arc.name())
             || self_arc.dm_backing_leases.load(Ordering::Acquire) != 0
             || part_devs.has_any_open_holders()
         {
@@ -1609,6 +1689,7 @@ impl LoopBlockDevice {
         };
 
         let _rescan = RescanAutoclearGuard::lock();
+        let _raw_wr_io_guard = raw_writer_state.map(|(io_lock, _)| io_lock.lock());
         let _ctl = self_arc.ctl_lock.lock();
         let part_devs = {
             let guard = self_arc.state.read();
@@ -1623,7 +1704,12 @@ impl LoopBlockDevice {
             }
         };
         let _mount_guard = BlockMountLease::acquire_for_loop_transition(dev_key)?;
-        if loop_is_referenced_by_dm_devs(self_arc.name(), &part_devs) {
+        let exclude_self_writer =
+            raw_writer_state.is_some_and(|(_, claimed)| claimed.load(Ordering::Acquire));
+        if crate::devfs::has_overlapping_raw_writer_excluding(dev_key, 0, exclude_self_writer) {
+            return Err(FsError::Busy);
+        }
+        if loop_is_referenced_by_dm_devs(self_arc.name()) {
             return Err(FsError::Busy);
         }
         try_retire_partition_devs(&part_devs)?;
@@ -1700,14 +1786,33 @@ impl LoopBlockDevice {
     }
 
     pub fn rescan_partitions(self_arc: &Arc<Self>) -> Result<(), FsError> {
-        Self::rescan_partitions_in(&VFS, self_arc).map(|_| ())
+        Self::rescan_partitions_in_with_inode(&VFS, self_arc, None).map(|_| ())
+    }
+
+    pub(crate) fn rescan_partitions_with_inode(
+        self_arc: &Arc<Self>,
+        caller_inode: Option<&dyn crate::traits::Inode>,
+    ) -> Result<(), FsError> {
+        Self::rescan_partitions_in_with_inode(&VFS, self_arc, caller_inode).map(|_| ())
     }
 
     pub(crate) fn rescan_partitions_in(
         vfs: &crate::manager::Vfs,
         self_arc: &Arc<Self>,
     ) -> Result<usize, FsError> {
+        Self::rescan_partitions_in_with_inode(vfs, self_arc, None)
+    }
+
+    pub(crate) fn rescan_partitions_in_with_inode(
+        vfs: &crate::manager::Vfs,
+        self_arc: &Arc<Self>,
+        caller_inode: Option<&dyn crate::traits::Inode>,
+    ) -> Result<usize, FsError> {
         let dev_key = Self::device_lease_key(self_arc);
+        let excl_state =
+            caller_inode.and_then(|inode| crate::devfs::excl_whole_disk_state(inode, dev_key));
+        let raw_writer_state = caller_inode
+            .and_then(|inode| crate::devfs::raw_writer_whole_disk_state(inode, dev_key));
         let (inode, snap_gen, offset, block_size, capacity_sectors, part_devs, old_part_names) = {
             let guard = self_arc.state.read();
             let backing = guard.as_ref().ok_or(FsError::NoDevice)?;
@@ -1736,10 +1841,17 @@ impl LoopBlockDevice {
             )
         };
 
-        if BlockMountLease::is_tree_mounted(dev_key)
-            || loop_is_referenced_by_dm_devs(self_arc.name(), &part_devs)
+        if loop_is_referenced_by_dm_devs(self_arc.name())
             || self_arc.dm_backing_leases.load(Ordering::Acquire) != 0
-            || part_devs.has_any_open_holders()
+            || (excl_state.is_none()
+                && (BlockMountLease::is_tree_mounted(dev_key)
+                    || crate::devfs::has_overlapping_raw_writer_excluding(
+                        dev_key,
+                        0,
+                        raw_writer_state
+                            .is_some_and(|(_, claimed)| claimed.load(Ordering::Acquire)),
+                    )
+                    || part_devs.has_any_open_holders()))
         {
             return Err(FsError::Busy);
         }
@@ -1758,6 +1870,8 @@ impl LoopBlockDevice {
             StagedLoopPartitions::prepare(vfs, &parent_blk, &scan_view, &old_part_names)?;
 
         let _rescan = RescanAutoclearGuard::lock();
+        let _excl_io_guard = excl_state.map(|(_, _, io_lock)| io_lock.lock());
+        let _raw_wr_io_guard = raw_writer_state.map(|(io_lock, _)| io_lock.lock());
         let _ctl = self_arc.ctl_lock.lock();
         let part_devs = {
             let guard = self_arc.state.read();
@@ -1769,28 +1883,48 @@ impl LoopBlockDevice {
             }
             snapshot_partition_devices(&backing.partitions)
         };
-        let _mount_guard = BlockMountLease::acquire_for_loop_transition(dev_key)?;
-        if loop_is_referenced_by_dm_devs(self_arc.name(), &part_devs) {
+        let _mount_guard = if excl_state.is_none() {
+            let guard = BlockMountLease::acquire_for_loop_transition(dev_key)?;
+            // Now that `dev_key` is pinned in `ACTIVE_BLOCK_MOUNTS`, no new
+            // `WritableBlockDevInode` can claim a raw-writer slot; reject if
+            // any competing raw writer is already active.
+            let exclude_self_writer =
+                raw_writer_state.is_some_and(|(_, claimed)| claimed.load(Ordering::Acquire));
+            if crate::devfs::has_overlapping_raw_writer_excluding(dev_key, 0, exclude_self_writer) {
+                return Err(FsError::Busy);
+            }
+            Some(guard)
+        } else {
+            None
+        };
+        if loop_is_referenced_by_dm_devs(self_arc.name()) {
             return Err(FsError::Busy);
         }
-        try_retire_partition_devs(&part_devs)?;
+        if excl_state.is_none() {
+            try_retire_partition_devs(&part_devs)?;
+        }
+        let rollback_retired = |devs: &PartDevSnapshot| {
+            if excl_state.is_none() {
+                rollback_retired_partition_devs(devs);
+            }
+        };
         let _cfg_guard = {
             let guard = self_arc.state.write();
             if self_arc.dm_backing_leases.load(Ordering::Acquire) != 0 {
                 drop(guard);
-                rollback_retired_partition_devs(&part_devs);
+                rollback_retired(&part_devs);
                 return Err(FsError::Busy);
             }
             let Some(backing) = guard.as_ref() else {
                 drop(guard);
-                rollback_retired_partition_devs(&part_devs);
+                rollback_retired(&part_devs);
                 return Err(FsError::NoDevice);
             };
             if self_arc.binding_gen.load(Ordering::Acquire) != snap_gen
                 || !Arc::ptr_eq(&backing.inode, &inode)
             {
                 drop(guard);
-                rollback_retired_partition_devs(&part_devs);
+                rollback_retired(&part_devs);
                 return Err(FsError::Again);
             }
             self_arc.configuring.store(true, Ordering::Release);
@@ -1798,7 +1932,7 @@ impl LoopBlockDevice {
         };
 
         if let Err(err) = staged.swap_into_registries(vfs) {
-            rollback_retired_partition_devs(&part_devs);
+            rollback_retired(&part_devs);
             return Err(err);
         }
 
@@ -1812,7 +1946,14 @@ impl LoopBlockDevice {
             }
             self_arc.configuring.store(false, Ordering::Release);
         }
-        staged.publish();
+        if let Some((held, dirty_flag, _)) = excl_state {
+            // Keep staged replacement partitions closed until the caller's
+            // `O_EXCL` descriptor closes and `ExclBlockDevInode::drop` publishes them.
+            *held.lock() = staged.take_new_devs();
+            dirty_flag.store(false, Ordering::Release);
+        } else {
+            staged.publish();
+        }
         Ok(committed_count)
     }
 
@@ -2126,6 +2267,10 @@ impl StagedLoopPartitions {
         core::mem::take(&mut self.new_names)
     }
 
+    fn take_new_devs(&mut self) -> Vec<Arc<dyn BlockDevice>> {
+        core::mem::take(&mut self.new_devs)
+    }
+
     fn publish(self) {
         for (_, part_dev) in &self.staged_new {
             if let Some(part) = part_dev.as_partition_device() {
@@ -2432,6 +2577,18 @@ impl BlockDevice for LoopBlockDevice {
             if file_off.checked_add(to_write as u64).is_none() {
                 return Err(BlockError::Invalid);
             }
+            // Advance `binding_gen` before mutating the backing file AND again
+            // on every exit path (including errors) so any concurrent out-of-lock
+            // partition scan that snapshotted either before OR during the write
+            // observes a generation mismatch and rejects stale descriptors.
+            struct BumpGenOnDrop<'a>(&'a LoopBlockDevice);
+            impl Drop for BumpGenOnDrop<'_> {
+                fn drop(&mut self) {
+                    self.0.bump_binding_gen();
+                }
+            }
+            self.bump_binding_gen();
+            let _bump_on_exit = BumpGenOnDrop(self);
             // Disable voluntary `cond_resched()` across backing inode writes
             // (dropped strictly before `snap` / `_backing_handle` drops) and
             // conservatively normalize `FsError::NoMem` to `BlockError::Io`
@@ -2531,6 +2688,7 @@ pub fn remove_loop_device(number: u32) -> Result<(), FsError> {
         return Err(FsError::NotFound);
     }
 
+    let _rescan = RescanAutoclearGuard::lock();
     let mut mgr = LOOP_MANAGER.lock();
     let dev = mgr.slots[idx].as_ref().ok_or(FsError::NotFound)?.clone();
     let _ctl = dev.ctl_lock.lock();
@@ -2628,29 +2786,18 @@ fn rollback_retired_partition_devs(part_devs: &PartDevSnapshot) {
 }
 
 /// Return `true` iff any active or staged DM table references this loop device
-/// or any of its registered partitions. Must NEVER be called while holding
-/// `LoopBlockDevice::state`.
-fn loop_is_referenced_by_dm_devs(loop_name: &str, part_devs: &PartDevSnapshot) -> bool {
-    loop_is_referenced_by_dm_devs_strict(loop_name, part_devs).unwrap_or(true)
+/// or any of its partitions, even during registration changes. Must NEVER
+/// be called while holding `LoopBlockDevice::state`.
+fn loop_is_referenced_by_dm_devs(loop_name: &str) -> bool {
+    loop_is_referenced_by_dm_devs_strict(loop_name).unwrap_or(true)
 }
 
-/// Fallible variant of [`loop_is_referenced_by_dm_devs`] distinguishing
-/// `Err(BlockError::NoMem)` during stacked-DM traversal from an established DM
-/// reference.
-fn loop_is_referenced_by_dm_devs_strict(
-    loop_name: &str,
-    part_devs: &PartDevSnapshot,
-) -> Result<bool, BlockError> {
-    let reg = block::dm::GLOBAL_DM_REGISTRY.lock();
-    if reg.try_is_device_referenced(loop_name)? {
-        return Ok(true);
-    }
-    for p in part_devs.iter() {
-        if reg.try_is_device_referenced(p.name())? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+/// Autoclear can retry on allocation failure. Inspect the actual targets
+/// even when a partition is absent from a registry snapshot.
+fn loop_is_referenced_by_dm_devs_strict(loop_name: &str) -> Result<bool, BlockError> {
+    block::dm::GLOBAL_DM_REGISTRY
+        .lock()
+        .try_is_disk_tree_referenced(loop_name)
 }
 
 /// Keep the first match or traversal error across all layers of a filesystem.
@@ -3262,6 +3409,39 @@ fn write_loop_info_legacy(user_ptr: u64, info: &LoopInfo64) -> Result<(), Syscal
     write_user_bytes(user_ptr, &raw)
 }
 
+/// Advance `binding_gen` on a live loop device when an exclusive whole-disk
+/// writer initiates a potentially mutating write, ensuring any concurrent
+/// out-of-lock partition scan rejects stale staged descriptors.
+pub(crate) fn note_loop_exclusive_write(blk_dev: &Arc<dyn BlockDevice>) {
+    if let Ok(Some(loop_dev)) = resolve_live_loop_device(blk_dev) {
+        loop_dev.bump_binding_gen();
+    }
+}
+
+/// Synchronize `LoopBacking::partitions` and advance `binding_gen` when a dirty
+/// `O_EXCL` whole-disk descriptor closes without a subsequent `BLKRRPART`.
+pub(crate) fn on_loop_excl_dirty_close(
+    blk_dev: &Arc<dyn BlockDevice>,
+    detached_children: &[Arc<dyn BlockDevice>],
+) {
+    let Ok(Some(loop_dev)) = resolve_live_loop_device(blk_dev) else {
+        return;
+    };
+    let _rescan = RescanAutoclearGuard::lock();
+    let _ctl = loop_dev.ctl_lock.lock();
+    let mut guard = loop_dev.state.write();
+    if let Some(backing) = guard.as_mut() {
+        if !detached_children.is_empty() {
+            backing.partitions.retain(|name| {
+                !detached_children
+                    .iter()
+                    .any(|child| child.name() == name.as_str())
+            });
+        }
+        loop_dev.bump_binding_gen();
+    }
+}
+
 /// Resolve the live [`LoopBlockDevice`] matching `blk_dev` by identity pointer,
 /// preventing a stale fd from a removed `/dev/loopN` from hijacking a newly
 /// created device with the same name.
@@ -3385,18 +3565,17 @@ pub(crate) fn rescan_block_device_partitions_with_inode(
         let loop_dev = resolve_live_loop_device(blk_dev)
             .map_err(|_| FsError::NoDevice)?
             .ok_or(FsError::NoDevice)?;
-        return LoopBlockDevice::rescan_partitions_in(vfs, &loop_dev);
+        return LoopBlockDevice::rescan_partitions_in_with_inode(vfs, &loop_dev, caller_inode);
     }
     let disk_name = blk_dev.name();
+    let _rescan_guard = lock_block_rescan();
     let live = block::get_device(disk_name).ok_or(FsError::NoDevice)?;
     if !Arc::ptr_eq(&live, blk_dev) {
         return Err(FsError::NoDevice);
     }
-
-    let _rescan_guard = lock_block_rescan();
     if block::dm::GLOBAL_DM_REGISTRY
         .lock()
-        .is_device_referenced(disk_name)
+        .is_disk_tree_referenced(disk_name)
     {
         return Err(FsError::Busy);
     }
@@ -3404,12 +3583,12 @@ pub(crate) fn rescan_block_device_partitions_with_inode(
     let dev_key = Arc::as_ptr(blk_dev) as *const () as usize;
     let excl_state =
         caller_inode.and_then(|inode| crate::devfs::excl_whole_disk_state(inode, dev_key));
-    let raw_writer_lock =
-        caller_inode.and_then(|inode| crate::devfs::raw_writer_whole_disk_lock(inode, dev_key));
+    let raw_writer_state =
+        caller_inode.and_then(|inode| crate::devfs::raw_writer_whole_disk_state(inode, dev_key));
     // Serialize discovery through commit against concurrent `write_at` through a
     // duplicated `O_EXCL` or sole `O_RDWR` descriptor.
     let _excl_io_guard = excl_state.map(|(_, _, io_lock)| io_lock.lock());
-    let _raw_wr_io_guard = raw_writer_lock.map(|io_lock| io_lock.lock());
+    let _raw_wr_io_guard = raw_writer_state.map(|(io_lock, _)| io_lock.lock());
 
     // If the caller already holds an `O_EXCL` whole-disk descriptor for this
     // exact device, reuse its unbroken lease and child-retirement claim;
@@ -3418,7 +3597,7 @@ pub(crate) fn rescan_block_device_partitions_with_inode(
     let _transient_lease = if excl_state.is_none() {
         Some(BlockMountLease::acquire_for_rescan(
             dev_key,
-            raw_writer_lock.is_some(),
+            raw_writer_state.is_some_and(|(_, claimed)| claimed.load(Ordering::Acquire)),
         )?)
     } else {
         None
@@ -3429,6 +3608,11 @@ pub(crate) fn rescan_block_device_partitions_with_inode(
     for name in all_names {
         if let Some(dev) = block::get_device(&name) {
             if dev.parent_name() == Some(disk_name) {
+                if let Some(part) = dev.as_partition_device() {
+                    if !Arc::ptr_eq(part.parent(), blk_dev) {
+                        continue;
+                    }
+                }
                 old_parts.try_reserve(1).map_err(|_| FsError::NoMem)?;
                 // lint-fallible: PREALLOCATED(try_reserve(1) above)
                 old_parts.push((name, dev));
@@ -3660,7 +3844,11 @@ fn dispatch_block_and_loop_ioctl(
         BLKRRPART => {
             require_cap_sys_admin()?;
             if let Some(loop_dev) = resolve_live_loop_device(blk_dev)? {
-                LoopBlockDevice::rescan_partitions(&loop_dev).map_err(fs_error_to_syscall)?;
+                LoopBlockDevice::rescan_partitions_with_inode(
+                    &loop_dev,
+                    Some(dev_handle.inode().as_ref()),
+                )
+                .map_err(fs_error_to_syscall)?;
                 return Ok(0);
             }
             rescan_block_device_partitions_with_inode(
@@ -3762,7 +3950,12 @@ fn dispatch_block_and_loop_ioctl(
             let mut raw = [0u8; LOOP_INFO64_BYTES];
             read_user_bytes(arg, &mut raw)?;
             let info = LoopInfo64::from_bytes(&raw);
-            LoopBlockDevice::set_status64(&loop_dev, &info).map_err(fs_error_to_syscall)?;
+            LoopBlockDevice::set_status64_with_inode(
+                &loop_dev,
+                &info,
+                Some(dev_handle.inode().as_ref()),
+            )
+            .map_err(fs_error_to_syscall)?;
             Ok(0)
         }
         LOOP_GET_STATUS => {
@@ -3773,18 +3966,32 @@ fn dispatch_block_and_loop_ioctl(
         LOOP_SET_STATUS => {
             require_cap_sys_admin()?;
             let info = read_loop_info_legacy(arg)?;
-            LoopBlockDevice::set_status64(&loop_dev, &info).map_err(fs_error_to_syscall)?;
+            LoopBlockDevice::set_status64_with_inode(
+                &loop_dev,
+                &info,
+                Some(dev_handle.inode().as_ref()),
+            )
+            .map_err(fs_error_to_syscall)?;
             Ok(0)
         }
         LOOP_SET_CAPACITY => {
             require_cap_sys_admin()?;
-            LoopBlockDevice::refresh_capacity(&loop_dev).map_err(fs_error_to_syscall)?;
+            LoopBlockDevice::refresh_capacity_with_inode(
+                &loop_dev,
+                Some(dev_handle.inode().as_ref()),
+            )
+            .map_err(fs_error_to_syscall)?;
             Ok(0)
         }
         LOOP_SET_BLOCK_SIZE => {
             require_cap_sys_admin()?;
             let bs = u32::try_from(arg).map_err(|_| SyscallError::EINVAL)?;
-            LoopBlockDevice::set_block_size(&loop_dev, bs).map_err(fs_error_to_syscall)?;
+            LoopBlockDevice::set_block_size_with_inode(
+                &loop_dev,
+                bs,
+                Some(dev_handle.inode().as_ref()),
+            )
+            .map_err(fs_error_to_syscall)?;
             Ok(0)
         }
         LOOP_SET_DIRECT_IO => {
@@ -4294,6 +4501,123 @@ mod tests {
             let _ = block::dm::registry_clear_table(self.name);
             let _ = block::dm::registry_remove(self.name);
         }
+    }
+
+    #[test]
+    // lint-fallible-fn: INFALLIBLE-OK(hosted unit test)
+    fn partition_backed_dm_excludes_whole_disk_but_allows_sibling_mount() {
+        let _lock = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let disk: Arc<dyn BlockDevice> = Arc::new(MemDisk {
+            name: "vdtreetest",
+            data: Mutex::new(alloc::vec![0; 64 * 512]),
+            fail_reads: AtomicBool::new(false),
+            durability: DurabilityGuarantee::FlushBarrier,
+        });
+        check_partition_backed_dm_exclusion("vdtreetest", disk);
+    }
+
+    #[test]
+    // lint-fallible-fn: INFALLIBLE-OK(hosted unit test)
+    fn partition_backed_dm_excludes_loop_opens_and_rescans() {
+        let _lock = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let ram = RamFs::try_new().unwrap();
+        let img = {
+            let guard = topology::write();
+            let ctx = guard.setup(0, 0);
+            ram.create(
+                &ram.root_inode(),
+                "dm-tree.img",
+                FileMode::regular(0o600),
+                &ctx,
+            )
+            .unwrap()
+        };
+        img.truncate(64 * 512).unwrap();
+        let lo = LoopSlotGuard::install(15);
+        LoopBlockDevice::set_backing(&lo.dev, img, false, None, Some(512)).unwrap();
+        check_partition_backed_dm_exclusion("loop15", lo.dev.clone());
+    }
+
+    // lint-fallible-fn: INFALLIBLE-OK(hosted unit test)
+    fn check_partition_backed_dm_exclusion(disk_name: &'static str, disk: Arc<dyn BlockDevice>) {
+        let vfs = crate::manager::Vfs::new();
+        let devfs = vfs.install_test_devfs();
+        assert_eq!(disk.name(), disk_name);
+        block::register_device(disk.clone()).unwrap();
+        let _cleanup = BlockRegCleanup(disk_name);
+        vfs.register_block_device(disk.name(), disk.clone())
+            .unwrap();
+        // Leave the children out of the device registry so retirement checks
+        // cannot mask a missing DM dependency check on the parent.
+        let partition = |number, start_lba| -> Arc<dyn BlockDevice> {
+            Arc::new(
+                block::partition::PartitionBlockDevice::try_new(
+                    disk.clone(),
+                    block::partition::PartitionDescriptor {
+                        number,
+                        start_lba,
+                        sector_count: 16,
+                        scheme: block::partition::PartitionScheme::Mbr,
+                        mbr_type: 0x83,
+                        gpt_type_guid: [0; 16],
+                        gpt_unique_guid: [0; 16],
+                    },
+                )
+                .unwrap(),
+            )
+        };
+        let p1 = partition(1, 8);
+        let p2 = partition(2, 32);
+        let key = |d: &Arc<dyn BlockDevice>| Arc::as_ptr(d) as *const () as usize;
+        let disk_key = key(&disk);
+        let open_exclusive = || {
+            let inode = devfs.lookup(&devfs.root_inode(), disk.name()).unwrap();
+            let prepared = crate::PreparedFileHandle::try_new()
+                .unwrap()
+                .bind_filesystem(devfs.clone());
+            inode.open(crate::OpenFlags::new(crate::OpenFlags::O_EXCL), prepared)
+        };
+        let name = "dm-tree-test";
+        let (dm_guard, _) = DmRegGuard::create(name);
+        block::dm::registry_load_table(
+            name,
+            512,
+            false,
+            alloc::vec![block::dm::DmTableEntry {
+                logical_start: 0,
+                sector_count: 16,
+                kind: block::dm::DmTargetKind::Linear {
+                    target: p1.clone(),
+                    start_sector: 0
+                },
+            }],
+        )
+        .unwrap();
+        for active in [false, true] {
+            if active {
+                block::dm::registry_set_suspended(name, false).unwrap();
+            }
+            assert_eq!(
+                BlockMountLease::acquire_for_device(&disk, disk_key, 0).err(),
+                Some(FsError::Busy)
+            );
+            assert_eq!(
+                BlockMountLease::acquire_for_device(&p1, key(&p1), disk_key).err(),
+                Some(FsError::Busy)
+            );
+            drop(BlockMountLease::acquire_for_device(&p2, key(&p2), disk_key).unwrap());
+            assert_eq!(
+                rescan_block_device_partitions_in(&vfs, &disk),
+                Err(FsError::Busy)
+            );
+            assert_eq!(open_exclusive().err(), Some(FsError::Busy));
+        }
+        drop(dm_guard);
+        drop(BlockMountLease::acquire_for_device(&disk, disk_key, 0).unwrap());
+        drop(open_exclusive().unwrap());
+        vfs.unregister_block_device(disk.name()).unwrap();
     }
 
     #[test]
@@ -5192,6 +5516,305 @@ mod tests {
             p1.as_partition_device().unwrap().is_retired(),
             "loop5p1 must retire on unmount-triggered autoclear"
         );
+    }
+
+    #[test]
+    // lint-fallible-fn: INFALLIBLE-OK(hosted unit test)
+    fn loop_exclusive_open_holds_persistent_mount_lease_and_autoclears_on_close() {
+        let _lock = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let ram = RamFs::try_new().expect("ramfs");
+        let root = ram.root_inode();
+        let img = {
+            let guard = topology::write();
+            let ctx = guard.setup(0, 0);
+            let f = ram
+                .create(&root, "loop-excl-lease.img", FileMode::regular(0o600), &ctx)
+                .expect("create img");
+            assert_eq!(f.truncate(64 * 512), Ok(()));
+            f
+        };
+
+        let _blk_cleanup = BlockRegCleanup("loop6");
+        let lo_guard = LoopSlotGuard::install(6);
+        let lo = Arc::clone(&lo_guard.dev);
+        let lo_blk: Arc<dyn BlockDevice> = lo.clone();
+        block::register_device(lo_blk.clone()).expect("register loop6");
+        let vfs = crate::manager::Vfs::new();
+        let devfs = vfs.install_test_devfs();
+        vfs.register_block_device(lo_blk.name(), lo_blk.clone())
+            .unwrap();
+        let open_excl = || {
+            let inode = devfs.lookup(&devfs.root_inode(), lo_blk.name()).unwrap();
+            let prepared = crate::PreparedFileHandle::try_new()
+                .unwrap()
+                .bind_filesystem(devfs.clone());
+            inode.open(crate::OpenFlags::new(crate::OpenFlags::O_EXCL), prepared)
+        };
+
+        let mut info = LoopInfo64::default();
+        info.lo_flags = LO_FLAGS_AUTOCLEAR;
+        LoopBlockDevice::set_backing(&lo, img, false, Some(&info), Some(512)).expect("bind loop6");
+
+        let lo_key = LoopBlockDevice::device_lease_key(&lo);
+        assert!(!BlockMountLease::is_tree_mounted(lo_key));
+
+        // Exclusive open of a loop device must hold a persistent BlockMountLease
+        // across its open lifetime, blocking competing mounts, DM admission checks,
+        // and second O_EXCL opens symmetrically.
+        let excl_fd = open_excl().expect("first O_EXCL loop open");
+        assert!(
+            BlockMountLease::is_tree_mounted(lo_key),
+            "O_EXCL loop open must hold persistent BlockMountLease"
+        );
+        assert_eq!(
+            BlockMountLease::acquire_for_device(&lo_blk, lo_key, 0).err(),
+            Some(FsError::Busy)
+        );
+        assert_eq!(open_excl().err(), Some(FsError::Busy));
+
+        // Dropping the O_EXCL descriptor drops ExclBlockDevInode (releasing the
+        // mount lease) strictly BEFORE LoopOpenGuard::drop runs try_autoclear.
+        drop(excl_fd);
+        assert!(!BlockMountLease::is_tree_mounted(lo_key));
+        assert!(
+            !lo.is_bound(),
+            "closing last O_EXCL loop fd must release lease before autoclear"
+        );
+        let _ = vfs.unregister_block_device(lo_blk.name());
+    }
+
+    #[test]
+    // lint-fallible-fn: INFALLIBLE-OK(hosted unit test)
+    fn loop_exclusive_open_blkrrpart_reuses_lease_and_publishes_on_close() {
+        let _lock = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let ram = RamFs::try_new().expect("ramfs");
+        let root = ram.root_inode();
+        let img = {
+            let guard = topology::write();
+            let ctx = guard.setup(0, 0);
+            let f = ram
+                .create(
+                    &root,
+                    "loop-excl-rrpart.img",
+                    FileMode::regular(0o600),
+                    &ctx,
+                )
+                .expect("create img");
+            assert_eq!(f.truncate(200 * 512), Ok(()));
+            f
+        };
+
+        let _blk_cleanup = BlockRegCleanup("loop7");
+        let _p1_cleanup = BlockRegCleanup("loop7p1");
+        let lo_guard = LoopSlotGuard::install(7);
+        let lo = Arc::clone(&lo_guard.dev);
+        let lo_blk: Arc<dyn BlockDevice> = lo.clone();
+        block::register_device(lo_blk.clone()).expect("register loop7");
+        let vfs = crate::manager::Vfs::new();
+        let devfs = vfs.install_test_devfs();
+        vfs.register_block_device(lo_blk.name(), lo_blk.clone())
+            .unwrap();
+
+        LoopBlockDevice::set_backing(&lo, img, false, None, Some(512)).expect("bind loop7");
+
+        // Open /dev/loop7 O_EXCL, write a valid MBR, and run BLKRRPART on the
+        // SAME O_EXCL descriptor. It must reuse the caller's lease instead of
+        // self-conflicting with EBUSY, keep loop7p1 closed until close, and
+        // publish loop7p1 when the O_EXCL descriptor closes.
+        let inode = devfs.lookup(&devfs.root_inode(), lo_blk.name()).unwrap();
+        let prepared = crate::PreparedFileHandle::try_new()
+            .unwrap()
+            .bind_filesystem(devfs.clone());
+        let excl_fd = inode
+            .open(
+                crate::OpenFlags::new(crate::OpenFlags::O_RDWR | crate::OpenFlags::O_EXCL),
+                prepared,
+            )
+            .expect("O_EXCL loop open");
+
+        let mut mbr = [0u8; 512];
+        mbr[446 + 4] = 0x83;
+        mbr[446 + 8..446 + 12].copy_from_slice(&64u32.to_le_bytes());
+        mbr[446 + 12..446 + 16].copy_from_slice(&100u32.to_le_bytes());
+        mbr[510] = 0x55;
+        mbr[511] = 0xAA;
+        let gen_before_write = lo.binding_gen.load(Ordering::Acquire);
+        let excl_handle = excl_fd
+            .as_any()
+            .downcast_ref::<crate::FileHandle>()
+            .expect("FileHandle");
+        assert_eq!(excl_handle.inode().write_at(0, &mbr), Ok(512));
+        assert!(
+            lo.binding_gen.load(Ordering::Acquire) > gen_before_write,
+            "exclusive write on loop device must advance binding_gen"
+        );
+
+        let parts = rescan_block_device_partitions_with_inode(
+            &vfs,
+            &lo_blk,
+            Some(excl_handle.inode().as_ref()),
+        )
+        .expect("BLKRRPART on caller's own O_EXCL loop fd must succeed");
+        assert_eq!(parts, 1);
+
+        // Non-exclusive O_RDWR loop control opens succeed (allowing standard
+        // `mount -o loop` / `LO_FLAGS_AUTOCLEAR` handoff), but attempting a raw
+        // `write_at` while the O_EXCL lease is held must fail with Busy.
+        {
+            let inode = devfs.lookup(&devfs.root_inode(), lo_blk.name()).unwrap();
+            let prepared = crate::PreparedFileHandle::try_new()
+                .unwrap()
+                .bind_filesystem(devfs.clone());
+            let rw_fd = inode
+                .open(crate::OpenFlags::new(crate::OpenFlags::O_RDWR), prepared)
+                .expect("unwritten O_RDWR loop control open allowed");
+            let rw_handle = rw_fd
+                .as_any()
+                .downcast_ref::<crate::FileHandle>()
+                .expect("FileHandle");
+            assert_eq!(
+                rw_handle.inode().write_at(0, &[0u8; 4]),
+                Err(FsError::Busy),
+                "raw write through O_RDWR loop fd must fail Busy while O_EXCL is held"
+            );
+            drop(rw_fd);
+        }
+
+        // Staged loop7p1 must stay closed (Busy) until O_EXCL descriptor closes.
+        let p1 = block::get_device("loop7p1").expect("loop7p1 registered");
+        assert!(p1
+            .as_partition_device()
+            .unwrap()
+            .inc_open_holders()
+            .is_err());
+
+        drop(excl_fd);
+
+        // After closing O_EXCL descriptor, loop7p1 is published and usable.
+        let p1 = block::get_device("loop7p1").expect("loop7p1 remains registered");
+        assert!(p1.as_partition_device().unwrap().inc_open_holders().is_ok());
+        p1.as_partition_device().unwrap().dec_open_holders();
+
+        // Symmetrically:
+        // (a) An unwritten O_RDWR loop control fd allows `mount()` (standard
+        //     `mount -o loop` + `LO_FLAGS_AUTOCLEAR` handoff) while rejecting
+        //     raw writes with `Busy` during the mount.
+        // (b) Once a non-exclusive O_RDWR loop fd performs a raw write, its
+        //     persistent `RAW_BLOCK_WRITERS` claim blocks `O_EXCL` opens,
+        //     mounts, and competing geometry rescans until closed (while still
+        //     permitting a sole self `O_RDWR` `BLKRRPART`).
+        {
+            let inode = devfs.lookup(&devfs.root_inode(), lo_blk.name()).unwrap();
+            let prepared = crate::PreparedFileHandle::try_new()
+                .unwrap()
+                .bind_filesystem(devfs.clone());
+            let rw_fd = inode
+                .open(crate::OpenFlags::new(crate::OpenFlags::O_RDWR), prepared)
+                .expect("non-exclusive O_RDWR loop open");
+            let rw_handle = rw_fd
+                .as_any()
+                .downcast_ref::<crate::FileHandle>()
+                .expect("FileHandle");
+
+            // (a) Unwritten O_RDWR control fd does NOT block mount lease.
+            let lo_key = LoopBlockDevice::device_lease_key(&lo);
+            let mnt = BlockMountLease::acquire_for_device(&lo_blk, lo_key, 0)
+                .expect("unwritten O_RDWR loop control fd must allow mount handoff");
+            assert_eq!(
+                rw_handle.inode().write_at(0, &[0u8; 4]),
+                Err(FsError::Busy),
+                "raw write on O_RDWR loop fd must fail Busy while mounted"
+            );
+            drop(mnt);
+
+            // (b) After first raw write, RAW_BLOCK_WRITERS claim persists until close.
+            assert_eq!(rw_handle.inode().write_at(512, &[0x5A; 4]), Ok(4));
+            let inode2 = devfs.lookup(&devfs.root_inode(), lo_blk.name()).unwrap();
+            let prepared2 = crate::PreparedFileHandle::try_new()
+                .unwrap()
+                .bind_filesystem(devfs.clone());
+            assert_eq!(
+                inode2
+                    .open(
+                        crate::OpenFlags::new(crate::OpenFlags::O_RDWR | crate::OpenFlags::O_EXCL),
+                        prepared2,
+                    )
+                    .err(),
+                Some(FsError::Busy)
+            );
+            assert_eq!(
+                BlockMountLease::acquire_for_device(&lo_blk, lo_key, 0).err(),
+                Some(FsError::Busy)
+            );
+            // Competing (caller_inode = None) BLKRRPART and LOOP_SET_BLOCK_SIZE
+            // fail Busy, while sole self O_RDWR BLKRRPART succeeds.
+            assert_eq!(
+                rescan_block_device_partitions_with_inode(&vfs, &lo_blk, None),
+                Err(FsError::Busy)
+            );
+            assert_eq!(
+                LoopBlockDevice::set_block_size_in_with_inode(&vfs, &lo, 1024, None),
+                Err(FsError::Busy)
+            );
+            assert_eq!(
+                rescan_block_device_partitions_with_inode(
+                    &vfs,
+                    &lo_blk,
+                    Some(rw_handle.inode().as_ref()),
+                ),
+                Ok(1)
+            );
+            drop(rw_fd);
+        }
+
+        // Now open O_EXCL again, issue a write (including a failing/partial
+        // beyond-EOF write) WITHOUT BLKRRPART, and close. The dirty close must
+        // detach loop7p1, prune LoopBacking::partitions, and advance binding_gen.
+        let inode = devfs.lookup(&devfs.root_inode(), lo_blk.name()).unwrap();
+        let prepared = crate::PreparedFileHandle::try_new()
+            .unwrap()
+            .bind_filesystem(devfs.clone());
+        let excl_fd2 = inode
+            .open(
+                crate::OpenFlags::new(crate::OpenFlags::O_RDWR | crate::OpenFlags::O_EXCL),
+                prepared,
+            )
+            .expect("second O_EXCL loop open");
+        let gen_before_err_write = lo.binding_gen.load(Ordering::Acquire);
+        // Writing past capacity returns NoSpace after marking dirty & bumping gen.
+        let excl_handle2 = excl_fd2
+            .as_any()
+            .downcast_ref::<crate::FileHandle>()
+            .expect("FileHandle");
+        assert_eq!(
+            excl_handle2.inode().write_at(200 * 512, &[0xAB; 16]),
+            Err(FsError::NoSpace)
+        );
+        assert!(
+            lo.binding_gen.load(Ordering::Acquire) > gen_before_err_write,
+            "even a failing non-empty exclusive write must advance binding_gen"
+        );
+        drop(excl_fd2);
+
+        assert!(
+            block::get_device("loop7p1").is_none(),
+            "dirty O_EXCL close without BLKRRPART must detach stale loop7p1"
+        );
+        {
+            let guard = lo.state.read();
+            let backing = guard.as_ref().expect("loop7 still bound");
+            assert!(
+                backing.partitions.is_empty(),
+                "dirty O_EXCL close must prune LoopBacking::partitions"
+            );
+        }
+
+        let _ = vfs.unregister_block_device("loop7p1");
+        let _ = vfs.unregister_block_device(lo_blk.name());
     }
 
     #[test]
