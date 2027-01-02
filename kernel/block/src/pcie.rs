@@ -1540,15 +1540,18 @@ mod tests {
     #[test]
     fn ecam_bus_mapping_rejects_ram_before_evicting_a_cached_bus() {
         let raw = build_mcfg(&[(0xB000_0000, 1, 3, 5)]);
+        let (segs, count) = parse_mcfg_table(&raw).expect("valid MCFG");
+        assert_eq!(count, 1);
+        let seg = segs[0];
         let mut state = EcamState::new();
-        (state.segments, state.segment_count) = parse_mcfg_table(&raw).expect("valid MCFG");
         // Only the last page of bus 4 is RAM. The base and both adjacent
         // bus windows are disjoint, and start_bus is not zero.
         crate::tests::with_mmio_test_ram(&[(0xB04F_F000, 0xB050_0000)], || {
-            assert_eq!(state.find_bus_phys(1, 4), Some(0xB040_0000));
-            let next = state.find_bus_phys(1, 5).unwrap();
+            let bus4 = seg.bus_phys_base(4).unwrap();
+            assert_eq!(bus4, 0xB040_0000);
+            let next = seg.bus_phys_base(5).unwrap();
             assert!(crate::checked_mmio_aperture(next, ECAM_BYTES_PER_BUS).is_some());
-            assert_eq!(state.get_or_map_bus_virt(1, 4), None);
+            assert_eq!(state.get_or_map_bus_virt(1, 4, bus4), None);
             assert!(state.mapped_buses.iter().all(Option::is_none));
 
             // A full cache makes a too-late check observable even if the
@@ -1568,7 +1571,7 @@ mod tests {
                     pinned: false,
                 });
             }
-            assert_eq!(state.get_or_map_bus_virt(1, 4), None);
+            assert_eq!(state.get_or_map_bus_virt(1, 4, bus4), None);
             assert!(state.mapped_buses.iter().all(Option::is_some));
         });
     }
