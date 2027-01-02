@@ -5965,7 +5965,7 @@ pub(crate) mod block_geometry_tests {
         }
         let _serial = crate::HEAP_TEST_LOCK.lock();
         mm::publish_heap_budgets();
-        let file = inode(Arc::new(DirectEofDevice));
+        let file = inode(Arc::try_new(DirectEofDevice).unwrap());
         assert_eq!(file.write_at(512, &[1]), Err(FsError::NoSpace));
         assert_eq!(file.write_at(0, &[1, 2]), Ok(2));
     }

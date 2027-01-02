@@ -37686,6 +37686,7 @@ mod tests {
             fn stat(&self) -> Result<Stat, FsError> {
                 if self
                     .stat_attempts
+                    // lint-fetch-add: allow
                     .fetch_add(1, core::sync::atomic::Ordering::AcqRel)
                     < 2
                 {
@@ -37741,10 +37742,11 @@ mod tests {
                 context: &topology::MutationContext<'_>,
             ) -> Result<Arc<dyn Inode>, FsError> {
                 let inner = self.inner.create(parent, name, mode, context)?;
-                Ok(Arc::new(TransientStatInode {
+                Ok(Arc::try_new(TransientStatInode {
                     inner,
                     stat_attempts: Arc::clone(&self.stat_attempts),
-                }))
+                })
+                .map_err(|_| FsError::NoMem)?)
             }
             fn unlink(
                 &self,
@@ -37761,18 +37763,19 @@ mod tests {
                     .unlink(parent, name, expected_ino, must_dir, context)
             }
         }
-        let stat_attempts = Arc::new(core::sync::atomic::AtomicUsize::new(0));
+        let stat_attempts = Arc::try_new(core::sync::atomic::AtomicUsize::new(0)).unwrap();
         vfs.create_trusted("/stat-mnt", FileMode::directory(0o755))
             .unwrap();
         vfs.mount_in_namespace(
             &ROOT_MNT_NAMESPACE,
             "/stat-mnt",
-            Arc::new(TransientStatFs {
+            Arc::try_new(TransientStatFs {
                 inner: RamFs::try_new().unwrap(),
                 stat_attempts: Arc::clone(&stat_attempts),
                 disk_backed: false,
-                fail_unlink: Arc::new(core::sync::atomic::AtomicBool::new(false)),
-            }),
+                fail_unlink: Arc::try_new(core::sync::atomic::AtomicBool::new(false)).unwrap(),
+            })
+            .unwrap(),
         )
         .unwrap();
         let stat_retried = vfs.open_authorized(
@@ -37803,12 +37806,13 @@ mod tests {
             vfs.mount_in_namespace(
                 &ROOT_MNT_NAMESPACE,
                 "/oom-disk",
-                Arc::new(TransientStatFs {
+                Arc::try_new(TransientStatFs {
                     inner: RamFs::try_new().unwrap(),
-                    stat_attempts: Arc::new(core::sync::atomic::AtomicUsize::new(2)),
+                    stat_attempts: Arc::try_new(core::sync::atomic::AtomicUsize::new(2)).unwrap(),
                     disk_backed: true,
-                    fail_unlink: Arc::new(core::sync::atomic::AtomicBool::new(false)),
-                }),
+                    fail_unlink: Arc::try_new(core::sync::atomic::AtomicBool::new(false)).unwrap(),
+                })
+                .unwrap(),
             )
             .unwrap();
             let oom_denied = vfs.open_authorized(
@@ -37861,7 +37865,7 @@ mod tests {
             // (a) when backend `unlink` fails, the foreign mount MUST stay intact;
             // (b) when backend `unlink` succeeds, the intrusive fallback MUST
             //     detach the foreign mount cleanly with zero allocations.
-            let fail_unlink = Arc::new(core::sync::atomic::AtomicBool::new(false));
+            let fail_unlink = Arc::try_new(core::sync::atomic::AtomicBool::new(false)).unwrap();
             vfs.create_trusted("/oom-foreign", FileMode::directory(0o755))
                 .unwrap();
             vfs.create_trusted("/oom-bind-src", FileMode::regular(0o644))
@@ -37869,12 +37873,13 @@ mod tests {
             vfs.mount_in_namespace(
                 &ROOT_MNT_NAMESPACE,
                 "/oom-foreign",
-                Arc::new(TransientStatFs {
+                Arc::try_new(TransientStatFs {
                     inner: RamFs::try_new().unwrap(),
-                    stat_attempts: Arc::new(core::sync::atomic::AtomicUsize::new(2)),
+                    stat_attempts: Arc::try_new(core::sync::atomic::AtomicUsize::new(2)).unwrap(),
                     disk_backed: false,
                     fail_unlink: Arc::clone(&fail_unlink),
-                }),
+                })
+                .unwrap(),
             )
             .unwrap();
             let child_ns = MountNamespace::new_child(ROOT_MNT_NAMESPACE.clone()).unwrap();
