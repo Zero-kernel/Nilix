@@ -345,7 +345,8 @@ fn generate_trampoline() -> [u8; TRAMPOLINE_SIZE] {
     }
 
     // ============ 32-bit Protected Mode Entry (offset 0x40) ============
-    // Load data segments with selector 0x10
+    // Use flat data segments in protected mode. The final per-CPU GDT
+    // clears DS/ES/FS/GS in long mode before syscall GS setup.
     code[i] = 0x66;
     code[i + 1] = 0xB8;
     code[i + 2] = 0x10;
@@ -1305,9 +1306,8 @@ pub extern "C" fn ap_rust_entry(
     // - No TSS (required for interrupt handling)
     // This must be done before any other initialization that might trigger interrupts.
     //
-    // Each AP now gets its own TSS and GDT for proper privilege
-    // level transitions. The kernel_stack_top is used for both RSP0 (syscall/interrupt
-    // returns from Ring 3) and the double fault IST stack.
+    // Install this CPU's fallback RSP0 and dedicated IST stacks. Loading
+    // null FS/GS selectors here must precede init_syscall_percpu below.
     unsafe {
         crate::gdt::init_for_ap(cpu_idx, stack_top);
     }
@@ -1835,7 +1835,7 @@ fn enumerate_cpus() -> Vec<u32> {
     }
 
     // Fallback: BSP only
-    klog_always!("[SMP] MADT not found, single-core fallback");
+    klog_always!("[SMP] MADT missing or invalid, single-core fallback");
     vec![unsafe { apic::lapic_id() }]
 }
 
@@ -1888,16 +1888,6 @@ struct Madt {
     flags: u32,
 }
 
-/// MADT entry: Processor Local APIC
-#[repr(C, packed)]
-struct ProcessorLocalApic {
-    entry_type: u8,
-    length: u8,
-    acpi_processor_id: u8,
-    apic_id: u8,
-    flags: u32,
-}
-
 /// Parse MADT to get list of LAPIC IDs.
 unsafe fn parse_madt() -> Option<Vec<u32>> {
     // Find RSDP
@@ -1928,12 +1918,19 @@ unsafe fn parse_madt() -> Option<Vec<u32>> {
         return None;
     }
 
+    parse_madt_entries(table, cpu_local::x2apic_active())
+}
+
+/// Walk a checksum-validated MADT without accessing physical memory.
+fn parse_madt_entries(table: &[u8], x2apic: bool) -> Option<Vec<u32>> {
+    let total_len = table.len();
     if total_len < core::mem::size_of::<Madt>() {
         return None;
     }
 
     // Parse MADT entries
     let mut ids = Vec::new();
+    ids.try_reserve_exact(MAX_CPUS).ok()?;
     let mut offset = core::mem::size_of::<Madt>();
 
     while offset + 2 <= total_len {
@@ -1955,41 +1952,48 @@ unsafe fn parse_madt() -> Option<Vec<u32>> {
             return None;
         }
 
-        // Entry type 0 = Processor Local APIC
-        if entry_type == 0 {
-            if entry_len < core::mem::size_of::<ProcessorLocalApic>() {
-                // A truncated Local APIC entry is the same structural
-                // corruption as a malformed generic entry; reject the whole
-                // table rather than silently skipping a CPU record.
-                klog_always!(
-                    "[SMP] rejecting truncated MADT Local APIC entry (len={}, offset={})",
-                    entry_len,
-                    offset
-                );
-                return None;
+        // ACPI 6.5 §5.2.12.2 and §5.2.12.12. Type 0 always uses the
+        // byte-sized ID space. ID 255 is unicast only in a Type 9 record.
+        let entry = &table[offset..offset + entry_len];
+        offset += entry_len;
+        let (apic_id, flags) = match entry_type {
+            0 => {
+                let pla = entry.first_chunk::<8>()?;
+                (u32::from(pla[3]), pla[4])
             }
-            let pla = &*(table[offset..].as_ptr() as *const ProcessorLocalApic);
-            // Check if processor is enabled (bit 0)
-            if pla.flags & 1 != 0 {
-                let apic_id = pla.apic_id as u32;
-                if ids.len() >= MAX_CPUS || ids.iter().any(|id| *id == apic_id) {
-                    // A duplicate or over-capacity MADT cannot define an
-                    // identity-bearing online mask. Fall back to BSP-only
-                    // enumeration rather than starting a ghost AP or
-                    // allowing the deferred-ack wait to depend on a false
-                    // topology.
-                    klog_always!(
-                        "[SMP] rejecting invalid MADT LAPIC topology (id={}, count={})",
-                        apic_id,
-                        ids.len()
-                    );
-                    return None;
-                }
-                ids.push(apic_id);
+            9 if x2apic => {
+                let pla = entry.first_chunk::<16>()?;
+                (u32::from_le_bytes(pla[4..8].try_into().ok()?), pla[8])
             }
+            _ => continue,
+        };
+        // Only enabled processors participate in the online topology.
+        // ACPI firmware may emit disabled placeholder entries (flags & 1 == 0)
+        // carrying 0xFF (Type 0) or 0xFFFFFFFF (Type 9); skip them before
+        // validating unicast IDs so empty sockets do not reject the whole MADT.
+        if flags & 1 == 0 {
+            continue;
+        }
+        if !cpu_local::is_unicast_lapic_id(apic_id, entry_type == 9) {
+            klog_always!(
+                "[SMP] rejecting MADT broadcast ID (type={}, id={})",
+                entry_type,
+                apic_id
+            );
+            return None;
         }
 
-        offset += entry_len;
+        if ids.len() >= MAX_CPUS || ids.contains(&apic_id) {
+            // Reject the entire table. A partial topology could cause
+            // duplicate INIT/SIPI or leave a deferred acknowledgement pending.
+            klog_always!(
+                "[SMP] rejecting invalid MADT LAPIC topology (id={}, count={})",
+                apic_id,
+                ids.len()
+            );
+            return None;
+        }
+        ids.push(apic_id);
     }
 
     // The walk must consume the table exactly. A 1-byte trailing
@@ -2314,6 +2318,63 @@ fn delay_10ms() {
 
 #[cfg(test)]
 mod topology_tests {
+    #[test]
+    fn madt_broadcast_id_invalidates_the_entire_topology() {
+        let mut table = alloc::vec![0; core::mem::size_of::<super::Madt>()];
+        // Enabled Type 0 records for the BSP and the last unicast xAPIC ID.
+        table.extend_from_slice(&[0, 8, 0, 0, 1, 0, 0, 0]);
+        table.extend_from_slice(&[0, 8, 1, 0xfe, 1, 0, 0, 0]);
+        assert_eq!(super::parse_madt_entries(&table, false).unwrap(), [0, 0xfe]);
+
+        table.extend_from_slice(&[0, 8, 2, 0xff, 1, 0, 0, 0]);
+        assert_eq!(super::parse_madt_entries(&table, false), None);
+        assert_eq!(super::parse_madt_entries(&table, true), None);
+    }
+
+    #[test]
+    fn madt_x2apic_entries_preserve_wide_unicast_ids() {
+        let mut table = alloc::vec![0; core::mem::size_of::<super::Madt>()];
+        table.extend_from_slice(&[0, 8, 0, 0, 1, 0, 0, 0]);
+        for id in [0xff_u32, 0x1234_56ff] {
+            table.extend_from_slice(&[9, 16, 0, 0]);
+            table.extend_from_slice(&id.to_le_bytes());
+            table.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0]);
+        }
+        assert_eq!(super::parse_madt_entries(&table, false).unwrap(), [0]);
+        assert_eq!(
+            super::parse_madt_entries(&table, true).unwrap(),
+            [0, 0xff, 0x1234_56ff]
+        );
+        let end = table.len();
+        table[end - 12..end - 8].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(super::parse_madt_entries(&table, true), None);
+    }
+
+    #[test]
+    fn madt_disabled_broadcast_placeholders_are_skipped_without_rejecting_table() {
+        let mut table = alloc::vec![0; core::mem::size_of::<super::Madt>()];
+        // Enabled BSP (Type 0, id=0, flags=1)
+        table.extend_from_slice(&[0, 8, 0, 0, 1, 0, 0, 0]);
+        // Disabled Type 0 placeholder with id=0xFF (flags=0)
+        table.extend_from_slice(&[0, 8, 1, 0xff, 0, 0, 0, 0]);
+        // Enabled AP (Type 0, id=2, flags=1)
+        table.extend_from_slice(&[0, 8, 2, 2, 1, 0, 0, 0]);
+        // Disabled Type 9 placeholder with id=0xFFFF_FFFF (flags=0)
+        table.extend_from_slice(&[9, 16, 0, 0]);
+        table.extend_from_slice(&u32::MAX.to_le_bytes());
+        table.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0]);
+        // Enabled x2APIC AP (Type 9, id=0x100, flags=1)
+        table.extend_from_slice(&[9, 16, 0, 0]);
+        table.extend_from_slice(&0x100u32.to_le_bytes());
+        table.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0]);
+
+        assert_eq!(super::parse_madt_entries(&table, false).unwrap(), [0, 2]);
+        assert_eq!(
+            super::parse_madt_entries(&table, true).unwrap(),
+            [0, 2, 0x100]
+        );
+    }
+
     #[test]
     fn lapic_identity_validation_rejects_duplicates() {
         assert!(super::lapic_ids_are_unique(&[0, 1, 2, 3]));

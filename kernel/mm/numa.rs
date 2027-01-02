@@ -12,7 +12,7 @@
 //! Defaults cleanly to a single online node (node 0) on single-socket / QEMU
 //! machines without ACPI SRAT/SLIT tables.
 
-use core::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 use spin::RwLock;
 
 /// Maximum NUMA proximity domains tracked in bitmasks.
@@ -486,10 +486,11 @@ pub fn node_stats_snapshot(node: u16) -> NumaNodeStats {
 }
 
 static ONLINE_NODES_MASK_FAST: AtomicU64 = AtomicU64::new(1);
-// rseq also samples node IDs on IRQ return. Publish the boot SRAT mapping
-// before the node mask so readers never acquire the topology lock there.
-static NODE_BY_LAPIC: [AtomicU16; cpu_local::LAPIC_ID_REVERSE_MAP_SIZE] =
-    [const { AtomicU16::new(0) }; cpu_local::LAPIC_ID_REVERSE_MAP_SIZE];
+// SRAT is installed after CPU registration. Cache by logical CPU so arbitrary
+// x2APIC IDs never index an array on rseq IRQ return. The high word tags the
+// node with its full LAPIC ID to reject stale entries after reassignment.
+static NODE_BY_CPU: [AtomicU64; cpu_local::MAX_CPUS] =
+    [const { AtomicU64::new(0) }; cpu_local::MAX_CPUS];
 static NUMA_TOPOLOGY: RwLock<NumaTopology> = RwLock::new(NumaTopology::single_node_default());
 
 /// Fast lock-free bitmask of online NUMA nodes (bit 0 always set at minimum).
@@ -561,7 +562,12 @@ pub fn node_for_cpu(cpu: usize) -> u16 {
     let Some(apic_id) = cpu_local::lapic_id_for_cpu(cpu) else {
         return 0;
     };
-    NODE_BY_LAPIC[apic_id as usize].load(Ordering::Relaxed)
+    let cached = NODE_BY_CPU[cpu].load(Ordering::Relaxed);
+    if cached >> 32 == u64::from(apic_id) {
+        cached as u16
+    } else {
+        0
+    }
 }
 
 /// Collect physical address affinity ranges `[base, end)` for `node`.
@@ -789,8 +795,11 @@ pub fn parse_acpi_slit_into(table: &[u8], topo: &mut NumaTopology) -> Result<usi
 /// Install a parsed [`NumaTopology`] as the active system NUMA topology.
 pub fn install_numa_topology(topo: NumaTopology) {
     let mask = topo.online_nodes_mask.max(1);
-    for (apic, node) in NODE_BY_LAPIC.iter().enumerate() {
-        node.store(topo.node_for_apic(apic as u32), Ordering::Relaxed);
+    for (cpu, node) in NODE_BY_CPU.iter().enumerate() {
+        let cached = cpu_local::lapic_id_for_cpu(cpu).map_or(0, |id| {
+            (u64::from(id) << 32) | u64::from(topo.node_for_apic(id))
+        });
+        node.store(cached, Ordering::Relaxed);
     }
     *NUMA_TOPOLOGY.write() = topo;
     ONLINE_NODES_MASK_FAST.store(mask, Ordering::Release);

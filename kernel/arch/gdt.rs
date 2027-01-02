@@ -16,7 +16,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use spin::Once;
 use x86_64::{
     instructions::tables::load_tss,
-    registers::segmentation::{Segment, CS, DS, SS},
+    registers::segmentation::{Segment, CS, DS, ES, FS, GS, SS},
     structures::{
         gdt::{Descriptor, GlobalDescriptorTable, SegmentSelector},
         paging::{FrameAllocator as PagingFrameAllocator, Page, Size4KiB},
@@ -123,6 +123,10 @@ static mut AP_DEBUG_STACKS: [AlignedStack<DEBUG_STACK_SIZE>; MAX_CPUS] = {
     [INIT; MAX_CPUS]
 };
 
+/// CPU-owned fallback for tasks without a private kernel stack. Only the BSP
+/// replaces its initial static stack, once, when installing the guard page.
+static PER_CPU_BOOT_STACK_TOP: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
 /// Per-CPU active task kernel stack top (`RSP0` logical value for syscalls and
 /// Ring-3 exception frame relocation after switching to `kpti_kernel_cr3`).
 ///
@@ -220,7 +224,14 @@ unsafe fn init_per_cpu_gdt(
         panic!("CPU ID {} exceeds MAX_CPUS {}", cpu_id, MAX_CPUS);
     }
 
-    // Track this CPU's logical task kernel stack top (used after CR3 -> kernel_cr3).
+    // A later reload could overwrite the boot stack and clear the live GS base.
+    assert!(
+        !PER_CPU_INIT[cpu_id].load(Ordering::Acquire),
+        "GDT already initialized for CPU {}",
+        cpu_id
+    );
+
+    PER_CPU_BOOT_STACK_TOP[cpu_id].store(kernel_stack_top, Ordering::Release);
     PER_CPU_TASK_RSP0[cpu_id].store(kernel_stack_top, Ordering::Release);
     crate::syscall::set_percpu_kernel_rsp0(cpu_id, kernel_stack_top);
 
@@ -275,7 +286,8 @@ unsafe fn init_per_cpu_gdt(
 ///
 /// # Safety
 ///
-/// Must be called after `init_per_cpu_gdt` for this CPU.
+/// Call once after `init_per_cpu_gdt`, before `init_syscall_percpu` programs
+/// the GS base on this CPU. Loading a GS selector can clear that base.
 unsafe fn load_per_cpu_gdt(cpu_id: usize) {
     if !PER_CPU_INIT[cpu_id].load(Ordering::Acquire) {
         panic!("Per-CPU GDT not initialized for CPU {}", cpu_id);
@@ -286,10 +298,15 @@ unsafe fn load_per_cpu_gdt(cpu_id: usize) {
     // Load GDT
     gdt.load();
 
-    // Set segment registers
     CS::set_reg(selectors.kernel_code);
-    DS::set_reg(selectors.kernel_data);
     SS::set_reg(selectors.kernel_data);
+
+    // Discard firmware/trampoline DPL-0 selectors now. Otherwise the first
+    // IRETQ to Ring 3 can clear FS/GS and the newly installed user TLS bases.
+    DS::set_reg(SegmentSelector(0));
+    ES::set_reg(SegmentSelector(0));
+    FS::set_reg(SegmentSelector(0));
+    GS::set_reg(SegmentSelector(0));
 
     // Load TSS
     load_tss(selectors.tss);
@@ -299,15 +316,17 @@ unsafe fn load_per_cpu_gdt(cpu_id: usize) {
 // Public API
 // ============================================================================
 
+fn bsp_kernel_stack_top() -> u64 {
+    let start = VirtAddr::from_ptr(&raw const BSP_KERNEL_STACK);
+    (start + KERNEL_STACK_SIZE as u64).as_u64()
+}
+
 /// 初始化 GDT 和 TSS (BSP)
 ///
 /// 必须在启用中断前调用。加载 GDT、设置段寄存器、加载 TSS。
 pub fn init() {
     // BSP uses CPU ID 0
-    let kernel_stack_top = {
-        let stack_start = VirtAddr::from_ptr(unsafe { &raw const BSP_KERNEL_STACK.0 });
-        (stack_start + KERNEL_STACK_SIZE as u64).as_u64()
-    };
+    let kernel_stack_top = bsp_kernel_stack_top();
     let df_stack_top = {
         let stack_start = VirtAddr::from_ptr(unsafe { &raw const BSP_DOUBLE_FAULT_STACK.0 });
         (stack_start + DOUBLE_FAULT_STACK_SIZE as u64).as_u64()
@@ -337,7 +356,7 @@ pub fn init() {
     let selectors = selectors();
     klog_always!("GDT initialized with per-CPU TSS support (R70-3)");
     klog_always!("  Kernel CS: {:?}", selectors.kernel_code);
-    klog_always!("  Kernel DS: {:?}", selectors.kernel_data);
+    klog_always!("  Kernel SS: {:?}", selectors.kernel_data);
     klog_always!("  User CS:   {:?}", selectors.user_code);
     klog_always!("  User DS:   {:?}", selectors.user_data);
     klog_always!("  TSS:       {:?}", selectors.tss);
@@ -348,6 +367,33 @@ pub fn init() {
 /// Returns cached selectors (identical across all CPUs).
 pub fn selectors() -> &'static Selectors {
     SELECTORS_CACHE.get().expect("GDT not initialized")
+}
+
+/// Replace the BSP's static privilege stack with its permanent guarded stack.
+///
+/// # Safety
+///
+/// Call once on the BSP after GDT initialization and before interrupts or
+/// scheduling. The aligned stack must remain mapped for the CPU's lifetime.
+pub unsafe fn set_default_kernel_stack_top(stack_top: u64) {
+    assert_eq!(
+        cpu_local::current_cpu_id(),
+        0,
+        "only the BSP replaces its boot stack"
+    );
+    assert!(
+        PER_CPU_BOOT_STACK_TOP[0]
+            .compare_exchange(
+                bsp_kernel_stack_top(),
+                stack_top,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok(),
+        "BSP static privilege stack is not active"
+    );
+    // SAFETY: the caller supplies the permanent stack before task switches.
+    unsafe { set_kernel_stack(stack_top) };
 }
 
 /// 更新当前 CPU 的任务内核栈指针 (逻辑 RSP0)
@@ -646,19 +692,15 @@ pub unsafe fn set_ist_stack(index: usize, stack_top: VirtAddr) {
 
 /// 获取当前 CPU 的默认内核栈顶地址
 ///
-/// Returns the current CPU's kernel stack, not just BSP's.
-/// Each CPU has its own kernel stack set during initialization.
-/// When a process doesn't have a dedicated kernel stack, use the
-/// current CPU's default stack.
+/// Return the CPU-owned stack for tasks without a private kernel stack.
+/// Context switches only update the active stack returned by `get_kernel_stack`.
 pub fn default_kernel_stack_top() -> u64 {
     let cpu_id = cpu_local::current_cpu_id();
     if cpu_id < MAX_CPUS && PER_CPU_INIT[cpu_id].load(Ordering::Acquire) {
-        // Return this CPU's logical task kernel stack top (set during init/schedule)
-        PER_CPU_TASK_RSP0[cpu_id].load(Ordering::Acquire)
+        PER_CPU_BOOT_STACK_TOP[cpu_id].load(Ordering::Acquire)
     } else {
         // Fallback for early boot (before per-CPU init)
-        let stack_start = VirtAddr::from_ptr(unsafe { &raw const BSP_KERNEL_STACK.0 });
-        (stack_start + KERNEL_STACK_SIZE as u64).as_u64()
+        bsp_kernel_stack_top()
     }
 }
 
@@ -743,6 +785,81 @@ pub unsafe fn init_for_ap_legacy() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_switches_preserve_the_guarded_boot_stack() {
+        static mut GUARDED: AlignedStack<KERNEL_STACK_SIZE> = AlignedStack([0; KERNEL_STACK_SIZE]);
+        static mut TASK: AlignedStack<KERNEL_STACK_SIZE> = AlignedStack([0; KERNEL_STACK_SIZE]);
+        let boot = bsp_kernel_stack_top();
+        let guarded = &raw const GUARDED as u64 + KERNEL_STACK_SIZE as u64;
+        let task = &raw const TASK as u64 + KERNEL_STACK_SIZE as u64;
+
+        // SAFETY: this is the sole hosted writer of CPU 0's GDT/TSS and
+        // syscall stack state. All stacks have static storage. Do not LGDT/LTR.
+        unsafe {
+            init_per_cpu_gdt(
+                0,
+                boot,
+                &raw const BSP_DOUBLE_FAULT_STACK as u64 + DOUBLE_FAULT_STACK_SIZE as u64,
+                &raw const BSP_NMI_STACK as u64 + NMI_STACK_SIZE as u64,
+                &raw const BSP_DEBUG_STACK as u64 + DEBUG_STACK_SIZE as u64,
+            );
+            assert_eq!(default_kernel_stack_top(), boot);
+            assert_eq!(selectors().kernel_code.0, 0x08);
+            assert_eq!(selectors().kernel_data.0, 0x10);
+
+            set_default_kernel_stack_top(guarded);
+            assert_eq!(get_kernel_stack().as_u64(), guarded);
+            set_kernel_stack(task);
+            assert_eq!(get_kernel_stack().as_u64(), task);
+            assert_eq!(default_kernel_stack_top(), guarded);
+
+            // With KPTI active, changing the logical stack leaves hardware
+            // RSP0 pinned until the scheduler switches back to a kernel root.
+            crate::syscall::arch_set_kpti_cr3s(0x1000, 0x2000, task);
+            set_kernel_stack(default_kernel_stack_top());
+            assert_eq!(get_kernel_stack().as_u64(), guarded);
+            let entry = PER_CPU_TSS[0].privilege_stack_table[0];
+            assert_eq!(entry.as_u64(), kpti_user_entry_stack_top(0));
+            crate::syscall::arch_set_kpti_cr3s(0x2000, 0x2000, 0);
+            let rsp0 = PER_CPU_TSS[0].privilege_stack_table[0];
+            assert_eq!(rsp0.as_u64(), guarded);
+        }
+    }
+
+    #[test]
+    fn gdt_load_clears_data_selectors_and_keeps_kernel_ss() {
+        // Loading a GDT and replacing the host TLS selectors cannot run at CPL3.
+        let loader = include_str!("gdt.rs")
+            .split_once("unsafe fn load_per_cpu_gdt(")
+            .unwrap()
+            .1
+            .split_once("\n}")
+            .unwrap()
+            .0;
+        let writes: alloc::vec::Vec<_> = loader
+            .lines()
+            .map(str::trim)
+            .filter(|line| {
+                line.starts_with("gdt.load(")
+                    || line.contains("::set_reg(")
+                    || line.starts_with("load_tss(")
+            })
+            .collect();
+        assert_eq!(
+            writes,
+            [
+                "gdt.load();",
+                "CS::set_reg(selectors.kernel_code);",
+                "SS::set_reg(selectors.kernel_data);",
+                "DS::set_reg(SegmentSelector(0));",
+                "ES::set_reg(SegmentSelector(0));",
+                "FS::set_reg(SegmentSelector(0));",
+                "GS::set_reg(SegmentSelector(0));",
+                "load_tss(selectors.tss);",
+            ]
+        );
+    }
 
     #[test]
     fn debug_ist_index_and_guard_predicate() {
