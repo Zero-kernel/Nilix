@@ -1240,6 +1240,10 @@ def make_trinity_script(ops: int, max_wait_s: int) -> str:
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export HOME=/root
 trinity_failed() {{
+    if [ -n "${{TPID:-}}" ]; then
+        kill -KILL "$TPID" 2>/dev/null || true
+        wait "$TPID" 2>/dev/null || true
+    fi
     echo "GATE_CHECK FAIL trinity_zero_panic_zero_deadlock ($1)"
     echo "MEGATEST_SUITE_DONE"
     exit 1
@@ -1249,6 +1253,7 @@ mkdir -p /var/tmp/ci_d7 && chmod 1777 /var/tmp/ci_d7 && cd /var/tmp/ci_d7 || tri
 chmod 000 /dev/watchdog 2>/dev/null || true
 
 trinity_syscalls() {{
+    [ -r trinity.log ] || return 1
     awk '
         BEGIN {{ max = 0 }}
         {{
@@ -1265,12 +1270,13 @@ trinity_syscalls() {{
             }}
         }}
         END {{ print max }}
-    ' trinity.log 2>/dev/null || echo 0
+    ' trinity.log
 }}
 
 trinity --dangerous --dropprivs -C 4 -N {ops} -x reboot -x kexec_load -x kexec_file_load -l off >trinity.log 2>&1 &
 TPID=$!
 mid_syscalls=0
+mid_ok=0
 mid_step=$(( ({loops} + 1) / 2 ))
 for i in $(seq 1 {loops}); do
     sleep 10
@@ -1279,7 +1285,8 @@ for i in $(seq 1 {loops}); do
         break
     fi
     if [ "$i" -eq "$mid_step" ]; then
-        mid_syscalls=$(trinity_syscalls)
+        mid_syscalls=$(trinity_syscalls) || trinity_failed mid_read_error
+        mid_ok=1
     fi
     echo "TRINITY_ALIVE t=${{i}}0s uptime=$(cat /proc/uptime 2>/dev/null)"
 done
@@ -1287,7 +1294,7 @@ term=0
 killed=0
 pre_term_syscalls=0
 if kill -0 "$TPID" 2>/dev/null; then
-    pre_term_syscalls=$(trinity_syscalls)
+    pre_term_syscalls=$(trinity_syscalls) || trinity_failed pre_term_read_error
     kill -TERM "$TPID" 2>/dev/null && term=1
     sleep 2
     if kill -0 "$TPID" 2>/dev/null; then
@@ -1305,11 +1312,11 @@ case "$rc" in
     143) [ "$term" = 1 ] || trinity_failed unexpected_TERM ;;
     *) trinity_failed "exit=$rc" ;;
 esac
-if [ "$term" = 1 ] && [ "$pre_term_syscalls" -le "$mid_syscalls" ]; then
+if [ "$term" = 1 ] && {{ [ "$mid_ok" != 1 ] || [ "$pre_term_syscalls" -le "$mid_syscalls" ]; }}; then
     trinity_failed stalled_window
 fi
 # Require a positive executed count, never the configured limit or just uptime.
-final_syscalls=$(trinity_syscalls)
+final_syscalls=$(trinity_syscalls) || trinity_failed log_read_error
 [ "$final_syscalls" -gt 0 ] || trinity_failed no_progress
 uname -a
 echo "GATE_CHECK PASS trinity_zero_panic_zero_deadlock"

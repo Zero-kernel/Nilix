@@ -380,13 +380,20 @@ def _frame_usage(insns: list[Instruction], name: str) -> tuple[int, int, int, in
     rbp_readonly_ops = frozenset(
         ("cmp", "cmpq", "cmpl", "cmpw", "cmpb", "test", "testq", "testl", "testw", "testb", "push", "pushq")
     )
+    rbp_safe_src_prefixes = (
+        "mov", "add", "sub", "adc", "sbb", "and", "or", "xor", "lea", "imul", "cmov", "bt",
+    )
+    fp_set_sites = sum(
+        1 for _, op, args in insns if (op == "mov" and args == "rbp, rsp") or op == "enter"
+    )
+    max_path_len = len(insns) * (1 + fp_set_sites)
     incoming: list[dict[int | None, int]] = [{} for _ in insns]
     pending: list[tuple[int, int, int, int, int | None]] = [(0, 0, 0, 0, None)]
     peak = peak_pushes = largest_sub = 0
     while pending:
         i, depth, pushes, length, fp_depth = pending.pop()
         while i < len(insns) and depth > incoming[i].get(fp_depth, -1):
-            if length >= len(insns):
+            if length >= max_path_len:
                 raise OracleError(f"unbounded stack growth in {name} at {insns[i][0]:#x}")
             incoming[i][fp_depth] = depth
             _, op, args = insns[i]
@@ -452,12 +459,15 @@ def _frame_usage(insns: list[Instruction], name: str) -> tuple[int, int, int, in
             elif op in ("ret", "retq", "iretq", "sysretq", "ud2"):
                 break
             elif fp_depth is not None and args:
-                # Any other write to RBP invalidates the saved frame-pointer depth.
+                # Fail closed: invalidate fp_depth on any bare RBP operand unless
+                # it is strictly a read-only source operand of an allowlisted op.
                 parts = [p.strip() for p in args.split(",")]
-                if (op not in rbp_readonly_ops and parts[0] in rbp_regs) or (
-                    op.startswith("xchg") and any(p in rbp_regs for p in parts)
-                ):
-                    fp_depth = None
+                if any(p in rbp_regs for p in parts):
+                    safe_read = op in rbp_readonly_ops or (
+                        parts[0] not in rbp_regs and op.startswith(rbp_safe_src_prefixes)
+                    )
+                    if not safe_read:
+                        fp_depth = None
             depth = max(0, depth + delta)
             if depth > peak:
                 peak, peak_pushes = depth, min(pushes, depth // 8)

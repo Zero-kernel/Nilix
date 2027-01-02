@@ -202,6 +202,15 @@ class MegatestGuestTests(unittest.TestCase):
         )
         self.assertIn("stalled_window", stalled.stdout)
         self.assertNotEqual(stalled.returncode, 0)
+        # Failed midpoint awk read must fail closed rather than defaulting to 0.
+        bad_awk = self.guest(
+            script,
+            'trinity() { echo "Ran 10 syscalls."; /bin/sleep 5 & wait $!; }\n'
+            'awk() { return 2; }\n'
+            'sleep() { /bin/sleep 0.03; }',
+        )
+        self.assertIn("mid_read_error", bad_awk.stdout)
+        self.assertNotEqual(bad_awk.returncode, 0)
         # Process ignoring SIGTERM and requiring SIGKILL must fail.
         hung = self.guest(
             script,

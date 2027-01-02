@@ -541,12 +541,13 @@ ffffffff80100a07: ret
         self.assertEqual(fp_alloc[0x10, "fp_alloc"].frame_bytes, 8 + 8 + 0x4000)
         with self.assertRaisesRegex(oracle.OracleError, "unknown RSP"):
             oracle.parse_disassembly("10 <no_fp>:\n10: lea rsp, [rbp - 0x28]\n11: ret\n")
-        # Unrecognized RBP write must invalidate fp_depth.
-        with self.assertRaisesRegex(oracle.OracleError, "unknown RSP"):
-            oracle.parse_disassembly(
-                "10 <rbp_clobber>:\n10: push rbp\n11: mov rbp, rsp\n"
-                "12: sub rbp, 0x4000\n13: lea rsp, [rbp]\n14: ret\n"
-            )
+        # Unrecognized RBP write (including secondary-destination xadd) must invalidate fp_depth.
+        for clobber in ("sub rbp, 0x4000", "xadd rax, rbp"):
+            with self.assertRaisesRegex(oracle.OracleError, "unknown RSP"):
+                oracle.parse_disassembly(
+                    "10 <rbp_clobber>:\n10: push rbp\n11: mov rbp, rsp\n"
+                    f"12: {clobber}\n13: lea rsp, [rbp]\n14: ret\n"
+                )
         # CFG join at equal depth with distinct fp_depth must explore both paths.
         fp_join = oracle.parse_disassembly(
             "10 <fp_join>:\n"
