@@ -13441,7 +13441,7 @@ pub struct Process {
     /// wake. The frame VA is per-task-invariant (kernel_stack_top − frame − fpu) and
     /// the kernel stack persists across a block, so a binding captured at this (or a
     /// prior) entry still points at the live frame. Handler SCRATCH: born-clean, NOT
-    /// inherited on fork / CLONE_VM, cleared on exec (exactly like `signal_frames`).
+    /// inherited on fork / CLONE_VM, cleared on exec.
     pub saved_frame_ptr: u64,
     /// Owner PID of `saved_frame_ptr` (always this task). Re-validated against
     /// `current_pid()` by the owner-checked mutable accessor after republish, so a
@@ -13455,6 +13455,7 @@ pub struct Process {
     /// Nested signal delivery is gated exclusively by `proc.blocked` (matching
     /// Linux `kernel/signal.c` + `arch/x86/kernel/signal.c`), never by this
     /// tracker; `signal_frames.is_empty()` also gates `FastLeafSlot` caching.
+    /// Fork/clone copy it only when inheriting the caller's user stack.
     pub signal_frames: crate::signal_frame::SignalFrameTracker,
 
     /// poll/select (ppoll/pselect6 TIF_RESTORE_SIGMASK analog): when a
@@ -13466,8 +13467,7 @@ pub struct Process {
     /// `rt_sigreturn` lands on the original mask) OR by the dispatcher-tail
     /// `poll_restore_sigmask_tail` on every no-delivery path. `None` = no pending
     /// restore (the common case). Handler-scratch class: born-clean, NOT inherited on
-    /// fork/CLONE_VM (stays `None` via `Process::new`), cleared on exec — exactly like
-    /// `signal_frames`.
+    /// fork/CLONE_VM (stays `None` via `Process::new`), cleared on exec.
     pub poll_restore_blocked: Option<u64>,
 
     /// Bitmask of signals actively awaited by `rt_sigtimedwait(2)` (`0` when not waiting).
@@ -17639,6 +17639,12 @@ impl Process {
             return false;
         }
         self.cap_table.has_rights(rights)
+    }
+
+    /// A namespace ADMIN grant only covers its own user namespace subtree.
+    pub(crate) fn has_signal_admin(&self, target: &crate::user_namespace::UserNamespace) -> bool {
+        self.cap_table
+            .has_namespace_admin(|id| target.managed_by(id))
     }
 
     /// Bind an owned authorization token to this exact PCB credential identity.
@@ -23273,11 +23279,34 @@ pub fn request_exit_group_atomic(
     group_exit_token: &Arc<ThreadGroup>,
     exit_code: i32,
 ) -> usize {
+    let (marked, post) = post_sibling_exits(caller_pid, group_exit_token, exit_code, false);
+    let _ = finish_process_exit_request(post);
+    marked
+}
+
+/// The selected task already owns the fatal signal (and any core dump).
+/// Close admission before scanning so a concurrent clone either joins in
+/// time to be posted or observes a closed group. Merge the returned wake
+/// with the selected task's wake after all table and PCB guards are gone.
+pub(crate) fn request_group_fatal_exit(
+    target_pid: ProcessId,
+    group: &Arc<ThreadGroup>,
+    exit_code: i32,
+) -> FatalExitPost {
+    group.exiting.store(true, Ordering::Release);
+    post_sibling_exits(target_pid, group, exit_code, true).1
+}
+
+fn post_sibling_exits(
+    caller_pid: ProcessId,
+    group_exit_token: &Arc<ThreadGroup>,
+    exit_code: i32,
+    group_fatal: bool,
+) -> (usize, FatalExitPost) {
     let table = PROCESS_TABLE.lock();
-    // `members` changes only under this lock and counts the
-    // caller, so a lone member has no sibling to mark and skips the scan.
-    if group_exit_token.members() <= 1 {
-        return 0;
+    // The original target may already have been reaped on another CPU.
+    if group_exit_token.members() <= 1 && !group_fatal {
+        return (0, FatalExitPost::None);
     }
     let mut marked = 0usize;
     let mut post = FatalExitPost::None;
@@ -23292,6 +23321,9 @@ pub fn request_exit_group_atomic(
         {
             let request = request_process_exit_locked(&mut proc, exit_code, now_tick);
             if request != FatalExitPost::None {
+                // Do not fabricate a sibling term_sig: only the signalled
+                // task has the interrupted context for a possible core.
+                proc.group_fatal |= group_fatal;
                 marked += 1;
                 post = post.merge(request);
             }
@@ -23300,8 +23332,7 @@ pub fn request_exit_group_atomic(
     });
     // Never send an IPI while PROCESS_TABLE or a sibling PCB is held.
     drop(table);
-    let _ = finish_process_exit_request(post);
-    marked
+    (marked, post)
 }
 
 /// Kernel-held, pre-populated, write-sealed read-only script memfd waiting to be
@@ -36971,6 +37002,15 @@ fn prepare_thread_fatal_signal(p: &mut Process, sig: u8) {
 ///
 /// This function never returns (`-> !`).
 pub fn terminate_group_self_and_halt(pid: ProcessId, exit_code: i32) -> ! {
+    terminate_fatal_group(pid, exit_code, None, None)
+}
+
+fn terminate_fatal_group(
+    pid: ProcessId,
+    exit_code: i32,
+    explicit_sig: Option<u8>,
+    regs: Option<&crate::coredump::CoreRegs>,
+) -> ! {
     // Enable interrupts BEFORE acquiring blocking PROCESS_TABLE/Process locks
     // so exception callers arriving with IF=0 never AB-BA deadlock against SMP
     // TLB shootdown IPIs (matching `terminate_self_and_halt`).
@@ -36978,17 +37018,16 @@ pub fn terminate_group_self_and_halt(pid: ProcessId, exit_code: i32) -> ! {
     let has_term_sig = if let Some(process) = get_process(pid) {
         let mut p = process.lock();
         // Publish `p.term_sig` via CAS into `ThreadGroup::group_term_outcome`
-        // only when the caller already established signal death (never infer a
-        // signal from numeric `exit_code`, because ptrace fault-stop returns
-        // can carry a plain `exit_group(137..=192)` status).
-        prepare_group_fatal_termination(&mut p, None)
+        // only on established or explicit signal death. Never infer a signal
+        // from a numeric exit code returned by a ptrace fault-stop.
+        prepare_group_fatal_termination(&mut p, explicit_sig)
     } else {
         false
     };
     // Write ELF core dump strictly when signal death was established (`term_sig != 0`)
     // with interrupts enabled and all L5 locks released before teardown destroys VMAs.
     if has_term_sig {
-        let _ = crate::coredump::maybe_write_coredump(pid, exit_code);
+        let _ = crate::coredump::maybe_write_coredump_with_regs(pid, exit_code, regs);
     }
     terminate_self_and_halt(pid, exit_code)
 }
@@ -36998,14 +37037,7 @@ pub fn terminate_group_self_and_halt(pid: ProcessId, exit_code: i32) -> ! {
 /// seccomp `KillProcess`, exec fatal failure, and real fatal signals in
 /// `userfaultfd` whose callers have not already populated `Process::term_sig`).
 pub fn terminate_group_with_signal_and_halt(pid: ProcessId, sig: u8) -> ! {
-    x86_64::instructions::interrupts::enable();
-    if let Some(process) = get_process(pid) {
-        let mut p = process.lock();
-        let _ = prepare_group_fatal_termination(&mut p, Some(sig));
-    }
-    let exit_code = 128 + i32::from(sig);
-    let _ = crate::coredump::maybe_write_coredump(pid, exit_code);
-    terminate_self_and_halt(pid, exit_code)
+    terminate_fatal_group(pid, 128 + i32::from(sig), Some(sig), None)
 }
 
 /// Terminate the current task for a consumed pending exit request
@@ -37023,20 +37055,37 @@ pub fn terminate_pending_exit_and_halt(pid: ProcessId, exit_code: i32) -> ! {
     terminate_self_and_halt(pid, exit_code)
 }
 
-/// Terminate the current Ring-3 task for a hardware exception whose signal
-/// delivery did not produce a redirected frame or resolved `Fatal(code)`.
-///
-/// Enables interrupts first (exception handlers arrive with `IF=0`), then
-/// honors any pending process exit (e.g. a sibling's ordinary `exit_group(code)`,
-/// pending core-dumping fatal signal, or deferred namespace/OOM kill that
-/// cancelled signal-frame delivery) before falling back to group-fatal
-/// termination with explicit `sig`.
-pub fn terminate_user_exception_and_halt(pid: ProcessId, sig: u8) -> ! {
+/// Distinguish a resolved fatal disposition from an undeliverable trap and
+/// from an already consumed exit request (which can be an ordinary exit).
+pub enum ExceptionExit {
+    Fatal(i32),
+    Signal(u8),
+    Pending(i32),
+}
+
+/// Borrow the interrupted task's hardware snapshot only for its own fatal
+/// return path. No allocation, per-CPU state across migration, or stale
+/// snapshot survives task teardown or PID reuse.
+pub fn terminate_user_exception_and_halt(
+    pid: ProcessId,
+    reason: ExceptionExit,
+    regs: &crate::coredump::CoreRegs,
+) -> ! {
     x86_64::instructions::interrupts::enable();
-    if let Some(exit_code) = take_pending_process_exit(pid) {
-        terminate_pending_exit_and_halt(pid, exit_code);
-    }
-    terminate_group_with_signal_and_halt(pid, sig)
+    let regs = (current_pid() == Some(pid)).then_some(regs);
+    let code = match reason {
+        ExceptionExit::Fatal(code) => terminate_fatal_group(pid, code, None, regs),
+        ExceptionExit::Pending(code) => code,
+        ExceptionExit::Signal(sig) => {
+            // A pending exit may have cancelled delivery of the trap.
+            let Some(code) = take_pending_process_exit(pid) else {
+                terminate_fatal_group(pid, 128 + i32::from(sig), Some(sig), regs)
+            };
+            code
+        }
+    };
+    let _ = crate::coredump::maybe_write_coredump_with_regs(pid, code, regs);
+    terminate_self_and_halt(pid, code)
 }
 
 /// Fold per-thread signal/core accounting flags and leader exit wait status
@@ -37877,8 +37926,11 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         // other live member, as exit_group does. Process context, no lock held;
         // a lone member skips the table scan inside request_exit_group_atomic.
         if let Some(group) = fatal_group {
-            group.exiting.store(true, Ordering::Release);
-            let _ = request_exit_group_atomic(pid, &group, exit_code);
+            // A remote fatal post or exit_group already owns its scan.
+            // Do not rescan the group as each marked sibling tears down.
+            if !group.exiting.swap(true, Ordering::AcqRel) {
+                let _ = request_exit_group_atomic(pid, &group, exit_code);
+            }
         }
 
         // Walk and release userspace robust futexes AND PI-futex ownership while
@@ -44752,6 +44804,78 @@ pub fn reserve_test_pids<const N: usize>() -> [ProcessId; N] {
             .expect("push reserved test PROCESS_TABLE slot");
         table.len() - 1
     })
+}
+
+/// Real, uniquely numbered PCBs for tests that exercise table lookups.
+/// Serialize changes to the simulated CPU and restore it even on a panic.
+#[cfg(all(test, feature = "host_harness"))]
+pub(crate) struct HostedTasks<const N: usize> {
+    pub pids: [ProcessId; N],
+    pub tasks: [ProcessArc; N],
+    previous: Option<ProcessId>,
+    cr3: Option<(u64, u64)>,
+    _cpu: spin::MutexGuard<'static, ()>,
+}
+
+#[cfg(all(test, feature = "host_harness"))]
+impl<const N: usize> HostedTasks<N> {
+    pub fn new() -> Self {
+        let cpu = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let pids = reserve_test_pids();
+        let tasks = pids.map(|pid| {
+            let task = Process::try_new_pcb(
+                pid,
+                1,
+                ProcessNameSnapshot::from_parts("hosted-task", ""),
+                120,
+            )
+            .expect("test PCB");
+            task.lock().state = ProcessState::Ready;
+            replace_test_pcb_slot(pid, Some(Arc::clone(&task)));
+            task
+        });
+        Self {
+            pids,
+            tasks,
+            previous: current_pid(),
+            cr3: None,
+            _cpu: cpu,
+        }
+    }
+
+    pub fn enable_usercopy(&mut self) {
+        self.cr3 = Some((
+            swap_boot_cr3_phys_for_test(0x1000_0000),
+            mm::tlb_shootdown::tracked_cr3_for_cpu(cpu_local::current_cpu_id()),
+        ));
+        mm::tlb_shootdown::track_cr3_switch(0x2000_0000);
+    }
+
+    pub fn join_thread(&self, leader: usize, thread: usize) {
+        let _table = PROCESS_TABLE.lock();
+        let group = Arc::clone(&self.tasks[leader].lock().thread_group);
+        let mut member = self.tasks[thread].lock();
+        member.thread_group = group;
+        member.tgid = self.pids[leader];
+        member.is_thread = true;
+        member.thread_group.join_member_locked(member.pid);
+    }
+}
+
+#[cfg(all(test, feature = "host_harness"))]
+impl<const N: usize> Drop for HostedTasks<N> {
+    fn drop(&mut self) {
+        if let Some((boot, active)) = self.cr3 {
+            mm::tlb_shootdown::track_cr3_switch(active);
+            swap_boot_cr3_phys_for_test(boot);
+        }
+        set_current_pid(self.previous);
+        for pid in self.pids {
+            unregister_emergency_alloc_pid(pid);
+            replace_test_pcb_slot(pid, None);
+        }
+    }
 }
 
 #[cfg(test)]

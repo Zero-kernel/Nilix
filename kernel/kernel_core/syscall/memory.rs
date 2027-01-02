@@ -19524,6 +19524,41 @@ fn madvise_and_mprotect_support_committed_brk_and_stack_while_guarding_reserved_
         );
     }
 
+    // Static .data / .bss are not mmap VMAs. Accept dump advice across
+    // adjacent loads, but reject holes without modifying any part of the range.
+    let data = 0x400000;
+    mm_arc.lock().elf_segments = Some(Arc::new(alloc::vec![
+        (data, data + 2 * PAGE_SIZE),
+        (data + 2 * PAGE_SIZE, data + 4 * PAGE_SIZE),
+    ]));
+    let advise = |end, advice| {
+        madvise_slow(
+            Arc::clone(&process),
+            pid,
+            data + PAGE_SIZE,
+            end,
+            advice,
+            || panic!("unexpected yield"),
+        )
+    };
+    assert_eq!(
+        advise(data + 5 * PAGE_SIZE, MADV_DONTDUMP),
+        Err(SyscallError::ENOMEM)
+    );
+    assert_eq!(mm_arc.lock().query_madv_flags(data + PAGE_SIZE), 0);
+    assert_eq!(advise(data + 3 * PAGE_SIZE, MADV_DONTDUMP), Ok(0));
+    for page in 0..4 {
+        assert_eq!(
+            mm_arc.lock().query_madv_flags(data + page * PAGE_SIZE)
+                & crate::process::VMA_MADV_DONTDUMP
+                != 0,
+            (1..3).contains(&page)
+        );
+    }
+    assert_eq!(advise(data + 3 * PAGE_SIZE, MADV_DODUMP), Ok(0));
+    assert_eq!(mm_arc.lock().query_madv_flags(data + 2 * PAGE_SIZE), 0);
+    mm_arc.lock().elf_segments = None;
+
     // Verify MADV_DONTDUMP updates `madv_flags` for brk heap and stack, while
     // MADV_DONTFORK / MADV_WIPEONFORK fail closed with EINVAL on direct ranges
     // (fork does not split eager brk/stack segments into lazy-anon VMAs).
@@ -19906,7 +19941,16 @@ fn madvise_slow(
             && mm_brk_committed_range(&mm).is_some_and(|(lo, hi)| addr >= lo && end <= hi);
         let covers_stack = !has_mmap_overlap
             && mm_stack_committed_range(&mm).is_some_and(|(lo, hi)| addr >= lo && end <= hi);
-        if covers_brk || covers_stack {
+        // ELF spans have their own backing and do not appear in mmap_regions.
+        // Dump advice changes only the interval mask, never materializing BSS
+        // or extending other direct-range operations (e.g. DONTNEED) to ELF.
+        let elf_dump_advice = !has_mmap_overlap
+            && matches!(advice, MADV_DONTDUMP | MADV_DODUMP)
+            && mm
+                .elf_segments
+                .as_deref()
+                .is_some_and(|spans| elf_segments_cover(spans, addr, end));
+        if covers_brk || covers_stack || elf_dump_advice {
             let direct_busy =
                 (covers_brk && mm.brk_in_progress) || (covers_stack && mm.stack_grow_in_progress);
             if direct_busy {

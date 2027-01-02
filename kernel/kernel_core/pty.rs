@@ -161,6 +161,29 @@ pub struct PtyEndpointRef {
     pub index: u32,
     pub generation: u64,
     pub is_master: bool,
+    opened_hangup_epoch: u64,
+    /// Unique within a pair. Independent slave opens share a wait key.
+    pub(crate) open_id: u64,
+}
+
+impl PtyEndpointRef {
+    pub(crate) fn wait_key(self) -> WaitKey {
+        if self.is_master {
+            WaitKey::PtyMaster(self.generation)
+        } else {
+            WaitKey::PtySlave(self.generation)
+        }
+    }
+
+    pub fn poll_status(self) -> PollStatus {
+        match get_pty_by_generation(self.generation) {
+            Some(pair) => pair.poll_status(self),
+            None => PollStatus {
+                hup: true,
+                ..Default::default()
+            },
+        }
+    }
 }
 
 /// Default `devpts` instance ID for legacy/direct `pty::allocate_pty` callers
@@ -861,7 +884,9 @@ impl NttyDiscipline {
 
 struct PtyState {
     locked: bool,
-    hungup: bool,
+    /// Only slave descriptions opened in this epoch can access the queues.
+    hangup_epoch: u64,
+    last_slave_id: u64,
     master_open_count: usize,
     slave_open_count: usize,
     slave_ever_opened: bool,
@@ -977,10 +1002,34 @@ impl PtyPair {
         self.wake_slave_tx();
     }
 
-    /// Non-consuming readiness snapshot for `poll`/`select`/`epoll`.
-    pub fn poll_status(&self, is_master: bool) -> PollStatus {
+    /// Validate at the point of use, including after sleeps and usercopy.
+    /// Holding the guard keeps vhangup from revoking this open mid-mutation.
+    fn lock_endpoint(
+        &self,
+        ep: PtyEndpointRef,
+    ) -> Result<spin::MutexGuard<'_, PtyState>, SyscallError> {
         let st = self.inner.lock();
-        if is_master {
+        if ep.generation != self.generation
+            || (!ep.is_master && ep.opened_hangup_epoch != st.hangup_epoch)
+        {
+            return Err(SyscallError::EIO);
+        }
+        Ok(st)
+    }
+
+    pub(crate) fn check_endpoint(&self, ep: PtyEndpointRef) -> Result<(), SyscallError> {
+        self.lock_endpoint(ep).map(drop)
+    }
+
+    /// Non-consuming readiness snapshot for `poll`/`select`/`epoll`.
+    fn poll_status(&self, ep: PtyEndpointRef) -> PollStatus {
+        let Ok(st) = self.lock_endpoint(ep) else {
+            return PollStatus {
+                hup: true,
+                ..Default::default()
+            };
+        };
+        if ep.is_master {
             let slave_hup = st.slave_ever_opened && st.slave_open_count == 0;
             PollStatus {
                 readable: !st.discipline.output_stopped && !st.discipline.master_rx.is_empty(),
@@ -990,7 +1039,7 @@ impl PtyPair {
                 rdhup: false,
             }
         } else {
-            let master_hup = st.master_open_count == 0 || st.hungup;
+            let master_hup = st.master_open_count == 0;
             PollStatus {
                 readable: (!st.discipline.master_output_stopped
                     && st.discipline.slave_has_readable())
@@ -1024,10 +1073,15 @@ impl PtyPair {
     }
 
     /// Update `struct termios` for `TCSETS`/`TCSETSW`/`TCSETSF` (36 bytes).
-    pub fn set_termios_bytes(&self, raw: &[u8; TERMIOS_SIZE], flush_input: bool) {
+    pub fn set_termios_bytes(
+        &self,
+        ep: PtyEndpointRef,
+        raw: &[u8; TERMIOS_SIZE],
+        flush_input: bool,
+    ) -> Result<(), SyscallError> {
         let mut parsed = ConsoleTermios::from_bytes(raw);
         {
-            let mut st = self.inner.lock();
+            let mut st = self.lock_endpoint(ep)?;
             parsed.c_ispeed = st.discipline.termios.c_ispeed;
             parsed.c_ospeed = st.discipline.termios.c_ospeed;
             st.discipline.set_termios(parsed, flush_input);
@@ -1035,24 +1089,31 @@ impl PtyPair {
         self.wake_slave_rx();
         self.wake_slave_tx();
         self.wake_master_tx();
+        Ok(())
     }
 
     /// Update `struct termios2` for `TCSETS2`/`TCSETSW2`/`TCSETSF2` (44 bytes).
-    pub fn set_termios2_bytes(&self, raw: &[u8; TERMIOS2_SIZE], flush_input: bool) {
+    pub fn set_termios2_bytes(
+        &self,
+        ep: PtyEndpointRef,
+        raw: &[u8; TERMIOS2_SIZE],
+        flush_input: bool,
+    ) -> Result<(), SyscallError> {
         let parsed = ConsoleTermios::from_termios2_bytes(raw);
         {
-            let mut st = self.inner.lock();
+            let mut st = self.lock_endpoint(ep)?;
             st.discipline.set_termios(parsed, flush_input);
         }
         self.wake_slave_rx();
         self.wake_slave_tx();
         self.wake_master_tx();
+        Ok(())
     }
 
     /// Flush input and/or output queues (`TCFLSH`).
-    pub fn flush_queues(&self, selector: u64) -> Result<(), SyscallError> {
+    pub fn flush_queues(&self, ep: PtyEndpointRef, selector: u64) -> Result<(), SyscallError> {
         {
-            let mut st = self.inner.lock();
+            let mut st = self.lock_endpoint(ep)?;
             match selector {
                 TCIFLUSH => st.discipline.flush_input(),
                 TCOFLUSH => st.discipline.flush_output(),
@@ -1074,9 +1135,9 @@ impl PtyPair {
 
     /// Update `struct winsize` (`TIOCSWINSZ`). Delivers `SIGWINCH` to the
     /// foreground process group outside the lock if any window dimension changed.
-    pub fn set_winsize(&self, next: WinSize) {
+    pub fn set_winsize(&self, ep: PtyEndpointRef, next: WinSize) -> Result<(), SyscallError> {
         let notify_job = {
-            let mut st = self.inner.lock();
+            let mut st = self.lock_endpoint(ep)?;
             let changed = st.winsize != next;
             st.winsize = next;
             if changed {
@@ -1088,12 +1149,15 @@ impl PtyPair {
         if notify_job.pgid != 0 {
             crate::tty::deliver_signal_to_job(notify_job, Signal::SIGWINCH);
         }
+        Ok(())
     }
 
     /// Readable byte count for `FIONREAD`.
-    pub fn readable_bytes(&self, is_master: bool) -> usize {
-        let st = self.inner.lock();
-        if is_master {
+    pub fn readable_bytes(&self, ep: PtyEndpointRef) -> usize {
+        let Ok(st) = self.lock_endpoint(ep) else {
+            return 0;
+        };
+        if ep.is_master {
             if st.discipline.output_stopped {
                 0
             } else {
@@ -1111,9 +1175,11 @@ impl PtyPair {
     /// Matches `drain_output`: bytes already visible in the peer's receive queue
     /// report 0 (Linux `pty_chars_in_buffer() == 0`), while output held back by
     /// `TCXONC(TCOOFF)` reports the queued byte count until `TCOON` resumes it.
-    pub fn output_queue_bytes(&self, is_master: bool) -> usize {
-        let st = self.inner.lock();
-        if is_master {
+    pub fn output_queue_bytes(&self, ep: PtyEndpointRef) -> usize {
+        let Ok(st) = self.lock_endpoint(ep) else {
+            return 0;
+        };
+        if ep.is_master {
             if st.discipline.master_output_stopped {
                 st.discipline.slave_rx.len()
             } else {
@@ -1144,22 +1210,22 @@ impl PtyPair {
     /// For `TCIOFF`/`TCION`, when the corresponding `VSTOP`/`VSTART` control
     /// character is non-zero, transmit it to the peer endpoint's receive queue
     /// and wake peer readers (POSIX `tcflow(3)` / Linux `n_tty` `send_xchar`).
-    pub fn flow_control(&self, action: u64, is_master: bool) -> Result<(), SyscallError> {
+    pub fn flow_control(&self, ep: PtyEndpointRef, action: u64) -> Result<(), SyscallError> {
         let mut wake_master = false;
         let mut wake_master_tx = false;
         let mut wake_slave = false;
         {
-            let mut st = self.inner.lock();
+            let mut st = self.lock_endpoint(ep)?;
             match action {
                 TCOOFF => {
-                    if is_master {
+                    if ep.is_master {
                         st.discipline.master_output_stopped = true;
                     } else {
                         st.discipline.output_stopped = true;
                     }
                 }
                 TCOON => {
-                    if is_master {
+                    if ep.is_master {
                         st.discipline.master_output_stopped = false;
                         wake_master_tx = true;
                         wake_slave = true;
@@ -1173,7 +1239,7 @@ impl PtyPair {
                     let stop_input = action == TCIOFF;
                     let ch = st.discipline.termios.c_cc[if stop_input { VSTOP } else { VSTART }];
                     if ch != 0 {
-                        if is_master {
+                        if ep.is_master {
                             let is_canon = (st.discipline.termios.c_lflag & ICANON) != 0;
                             let can_enqueue = !st.discipline.slave_rx.is_full()
                                 && (!is_canon || !st.discipline.canon_chunks.is_full());
@@ -1219,9 +1285,9 @@ impl PtyPair {
     /// Bytes already visible to the peer do not block `tcdrain()` (avoiding
     /// deadlocks with raw `VMIN > 1` peer reads); only output held back by
     /// `TCXONC(TCOOFF)` waits until resumed via `TCOON` or peer hangup.
-    pub fn drain_output(&self, is_master: bool) -> Result<(), SyscallError> {
+    pub fn drain_output(&self, ep: PtyEndpointRef) -> Result<(), SyscallError> {
         loop {
-            let (wait_epoch, seq, done) = if is_master {
+            let (wait_epoch, seq, done) = if ep.is_master {
                 let wait_epoch = self.master_tx_wait.wake_epoch();
                 let seq = self.master_tx_seq.load(Ordering::SeqCst);
                 let st = self.inner.lock();
@@ -1232,11 +1298,10 @@ impl PtyPair {
             } else {
                 let wait_epoch = self.slave_tx_wait.wake_epoch();
                 let seq = self.slave_tx_seq.load(Ordering::SeqCst);
-                let st = self.inner.lock();
+                let st = self.lock_endpoint(ep)?;
                 let done = !st.discipline.output_stopped
                     || st.discipline.master_rx.is_empty()
-                    || st.master_open_count == 0
-                    || st.hungup;
+                    || st.master_open_count == 0;
                 (wait_epoch, seq, done)
             };
             if done {
@@ -1247,7 +1312,7 @@ impl PtyPair {
                     return Err(SyscallError::EINTR);
                 }
             }
-            let cur_seq = if is_master {
+            let cur_seq = if ep.is_master {
                 self.master_tx_seq.load(Ordering::SeqCst)
             } else {
                 self.slave_tx_seq.load(Ordering::SeqCst)
@@ -1256,7 +1321,7 @@ impl PtyPair {
                 continue;
             }
             crate::reschedule_if_needed();
-            let cur_seq = if is_master {
+            let cur_seq = if ep.is_master {
                 self.master_tx_seq.load(Ordering::SeqCst)
             } else {
                 self.slave_tx_seq.load(Ordering::SeqCst)
@@ -1264,7 +1329,7 @@ impl PtyPair {
             if cur_seq != seq {
                 continue;
             }
-            let wait_q = if is_master {
+            let wait_q = if ep.is_master {
                 &self.master_tx_wait
             } else {
                 &self.slave_tx_wait
@@ -1304,13 +1369,14 @@ impl PtyPair {
     /// can clear `old_sid`'s `ThreadGroup::ctty` outside the PTY lock.
     pub(crate) fn attach_session(
         &self,
+        ep: PtyEndpointRef,
         job: JobGroup,
         steal: bool,
         is_privileged: bool,
     ) -> Result<Option<ProcessId>, SyscallError> {
         let sid = job.sid;
-        let mut st = self.inner.lock();
-        if st.master_open_count == 0 || st.hungup {
+        let mut st = self.lock_endpoint(ep)?;
+        if st.master_open_count == 0 {
             return Err(SyscallError::EIO);
         }
         match st.session_sid {
@@ -1336,10 +1402,12 @@ impl PtyPair {
 
     /// Auto-attach on first slave open without `O_NOCTTY` when the caller is a
     /// session leader with no controlling terminal and the PTY has no session.
-    fn try_auto_attach_session(&self, job: JobGroup) -> bool {
+    fn try_auto_attach_session(&self, ep: PtyEndpointRef, job: JobGroup) -> bool {
         let sid = job.sid;
-        let mut st = self.inner.lock();
-        if st.master_open_count == 0 || st.hungup {
+        let Ok(mut st) = self.lock_endpoint(ep) else {
+            return false;
+        };
+        if st.master_open_count == 0 {
             return false;
         }
         if st.session_sid.is_none() {
@@ -1356,8 +1424,8 @@ impl PtyPair {
 
     /// Detach controlling session (`TIOCNOTTY` or session leader exit).
     /// Returns former `fg_pgid` if the caller owned this PTY session.
-    pub(crate) fn detach_session(&self, owner: JobGroup) -> Option<JobGroup> {
-        let mut st = self.inner.lock();
+    pub(crate) fn detach_session(&self, ep: PtyEndpointRef, owner: JobGroup) -> Option<JobGroup> {
+        let mut st = self.lock_endpoint(ep).ok()?;
         if st.foreground.same_session(owner) {
             let old_fg = st.foreground;
             st.session_sid = None;
@@ -1385,10 +1453,11 @@ impl PtyPair {
     /// Update foreground process group (`TIOCSPGRP`) for `expected_sid`.
     pub(crate) fn set_fg_pgid(
         &self,
+        ep: PtyEndpointRef,
         caller: JobGroup,
         target: JobGroup,
     ) -> Result<(), SyscallError> {
-        let mut st = self.inner.lock();
+        let mut st = self.lock_endpoint(ep)?;
         if !st.foreground.same_session(caller) {
             return Err(SyscallError::ENOTTY);
         }
@@ -1397,27 +1466,6 @@ impl PtyPair {
         }
         st.foreground = target;
         Ok(())
-    }
-
-    /// Transactional `read(2)` on PTY master or slave.
-    ///
-    /// Copies bytes to user via `commit` strictly outside `self.inner` lock and
-    /// restores the exact bytes/canonical chunk if `commit` fails (e.g. `EFAULT`).
-    pub fn read_with_commit(
-        &self,
-        is_master: bool,
-        buf: &mut [u8],
-        nonblock: bool,
-        commit: &mut dyn FnMut(&[u8]) -> Result<(), SyscallError>,
-    ) -> Result<usize, SyscallError> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        if is_master {
-            self.read_master_with_commit(buf, nonblock, commit)
-        } else {
-            self.read_slave_with_commit(buf, nonblock, commit)
-        }
     }
 
     fn read_master_with_commit(
@@ -1436,7 +1484,7 @@ impl PtyPair {
                     && !st.discipline.master_rx.is_empty()
                 {
                     let n = st.discipline.master_rx.pop_into(buf, buf.len());
-                    Ok(Some(n))
+                    Ok(Some((n, st.hangup_epoch)))
                 } else if slave_closed {
                     // Linux: reading PTY master after all slave FDs closed returns EIO.
                     Err(SyscallError::EIO)
@@ -1447,10 +1495,14 @@ impl PtyPair {
 
             match outcome {
                 Err(err) => return Err(err),
-                Ok(Some(n)) => {
+                Ok(Some((n, epoch))) => {
                     if let Err(err) = commit(&buf[..n]) {
                         {
+                            // A concurrent vhangup flushed both directions.
                             let mut st = self.inner.lock();
+                            if st.hangup_epoch != epoch {
+                                return Err(err);
+                            }
                             let _ = st.discipline.master_rx.push_front_slice(&buf[..n]);
                         }
                         self.wake_master_rx();
@@ -1489,6 +1541,7 @@ impl PtyPair {
 
     fn read_slave_with_commit(
         &self,
+        ep: PtyEndpointRef,
         buf: &mut [u8],
         nonblock: bool,
         commit: &mut dyn FnMut(&[u8]) -> Result<(), SyscallError>,
@@ -1497,15 +1550,20 @@ impl PtyPair {
         let mut last_raw_avail: usize = 0;
 
         loop {
+            if self.check_endpoint(ep).is_err() {
+                return Ok(0);
+            }
             self.check_slave_job_control(true)?;
             let wait_epoch = self.slave_rx_wait.wake_epoch();
             let seq = self.slave_rx_seq.load(Ordering::SeqCst);
             let step = {
-                let mut st = self.inner.lock();
+                let Ok(mut st) = self.lock_endpoint(ep) else {
+                    return Ok(0);
+                };
                 let is_canon = st.discipline.is_canon();
                 let vmin = st.discipline.termios.c_cc[VMIN] as usize;
                 let vtime = st.discipline.termios.c_cc[VTIME] as u64;
-                let master_closed = st.master_open_count == 0 || st.hungup;
+                let master_closed = st.master_open_count == 0;
                 let stopped = st.discipline.master_output_stopped && !master_closed;
 
                 if stopped {
@@ -1568,8 +1626,9 @@ impl PtyPair {
                 Ok(Some((n, consumed_chunk))) => {
                     if n > 0 {
                         if let Err(err) = commit(&buf[..n]) {
-                            {
-                                let mut st = self.inner.lock();
+                            // vhangup may have flushed this claim during usercopy.
+                            // Never restore old data into a new session's queue.
+                            if let Ok(mut st) = self.lock_endpoint(ep) {
                                 st.discipline.rollback_slave_read(&buf[..n]);
                             }
                             self.wake_slave_rx();
@@ -1649,23 +1708,6 @@ impl PtyPair {
                     }
                 }
             }
-        }
-    }
-
-    /// `write(2)` to PTY master or slave.
-    pub fn write(
-        &self,
-        is_master: bool,
-        data: &[u8],
-        nonblock: bool,
-    ) -> Result<usize, SyscallError> {
-        if data.is_empty() {
-            return Ok(0);
-        }
-        if is_master {
-            self.write_master(data, nonblock)
-        } else {
-            self.write_slave(data, nonblock)
         }
     }
 
@@ -1754,16 +1796,25 @@ impl PtyPair {
         }
     }
 
-    fn write_slave(&self, data: &[u8], nonblock: bool) -> Result<usize, SyscallError> {
+    fn write_slave(
+        &self,
+        ep: PtyEndpointRef,
+        data: &[u8],
+        nonblock: bool,
+    ) -> Result<usize, SyscallError> {
         loop {
-            if self.has_tostop() {
+            let tostop = (self.lock_endpoint(ep)?.discipline.termios.c_lflag & TOSTOP) != 0;
+            if data.is_empty() {
+                return Ok(0);
+            }
+            if tostop {
                 self.check_slave_write_job_control()?;
             }
             let wait_epoch = self.slave_tx_wait.wake_epoch();
             let seq = self.slave_tx_seq.load(Ordering::SeqCst);
             let (consumed, master_closed) = {
-                let mut st = self.inner.lock();
-                if st.master_open_count == 0 || st.hungup {
+                let mut st = self.lock_endpoint(ep)?;
+                if st.master_open_count == 0 {
                     (0, true)
                 } else {
                     (st.discipline.process_slave_output(data), false)
@@ -1810,6 +1861,8 @@ impl PtyPair {
 pub struct PtyEndpoint {
     pair: Arc<PtyPair>,
     is_master: bool,
+    opened_hangup_epoch: u64,
+    open_id: u64,
 }
 
 impl PtyEndpoint {
@@ -1839,6 +1892,8 @@ impl PtyEndpoint {
             index: self.pair.index,
             generation: self.pair.generation,
             is_master: self.is_master,
+            opened_hangup_epoch: self.opened_hangup_epoch,
+            open_id: self.open_id,
         }
     }
 
@@ -1848,12 +1903,25 @@ impl PtyEndpoint {
         nonblock: bool,
         commit: &mut dyn FnMut(&[u8]) -> Result<(), SyscallError>,
     ) -> Result<usize, SyscallError> {
-        self.pair
-            .read_with_commit(self.is_master, buf, nonblock, commit)
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.is_master {
+            self.pair.read_master_with_commit(buf, nonblock, commit)
+        } else {
+            self.pair
+                .read_slave_with_commit(self.endpoint_ref(), buf, nonblock, commit)
+        }
     }
 
     pub fn write(&self, data: &[u8], nonblock: bool) -> Result<usize, SyscallError> {
-        self.pair.write(self.is_master, data, nonblock)
+        if !self.is_master {
+            self.pair.write_slave(self.endpoint_ref(), data, nonblock)
+        } else if data.is_empty() {
+            Ok(0)
+        } else {
+            self.pair.write_master(data, nonblock)
+        }
     }
 }
 
@@ -1911,7 +1979,9 @@ impl Drop for PtyEndpoint {
             (both_closed, detached_sid, hup_job, released_quota)
         };
 
-        // Wake peer readers/writers and poll/epoll waiters strictly outside locks.
+        // Another open on the same side may still be active. Only retire
+        // this description's watches, after releasing the pair lock.
+        crate::epoll::detach_watches_for_pty(self.endpoint_ref());
         self.pair.wake_all_endpoints();
 
         if reclaim_slot {
@@ -1936,8 +2006,6 @@ impl Drop for PtyEndpoint {
             };
             drop(removed);
             drop(released_quota);
-            crate::epoll::detach_watches_for_wait_key(WaitKey::PtyMaster(gen));
-            crate::epoll::detach_watches_for_wait_key(WaitKey::PtySlave(gen));
         } else {
             drop(released_quota);
         }
@@ -2066,7 +2134,8 @@ fn allocate_pty_with_options_and_policy(
 
     let state = PtyState {
         locked: true,
-        hungup: false,
+        hangup_epoch: 0,
+        last_slave_id: 0,
         master_open_count: 1,
         slave_open_count: 0,
         slave_ever_opened: false,
@@ -2131,6 +2200,8 @@ fn allocate_pty_with_options_and_policy(
     Ok(PtyEndpoint {
         pair,
         is_master: true,
+        opened_hangup_epoch: 0,
+        open_id: 0,
     })
 }
 
@@ -2166,22 +2237,40 @@ pub fn open_slave_in_instance(
             .ok_or(SyscallError::EIO)?
     };
 
-    {
+    open_slave_on_pair(pair, None)
+}
+
+fn open_slave_on_pair(
+    pair: Arc<PtyPair>,
+    caller_sid: Option<ProcessId>,
+) -> Result<PtyEndpoint, SyscallError> {
+    let (opened_hangup_epoch, open_id) = {
         let mut st = pair.inner.lock();
-        if st.master_open_count == 0 || st.locked || st.hungup {
+        if caller_sid.is_some() && st.session_sid != caller_sid {
+            return Err(SyscallError::ENXIO);
+        }
+        if st.master_open_count == 0 || st.locked {
             return Err(SyscallError::EIO);
         }
+        let open_id = st
+            .last_slave_id
+            .checked_add(1)
+            .ok_or(SyscallError::EMFILE)?;
         st.slave_open_count = st
             .slave_open_count
             .checked_add(1)
             .ok_or(SyscallError::EMFILE)?;
+        st.last_slave_id = open_id;
         st.slave_ever_opened = true;
-    }
+        (st.hangup_epoch, open_id)
+    };
 
     pair.wake_master_tx();
     Ok(PtyEndpoint {
         pair,
         is_master: false,
+        opened_hangup_epoch,
+        open_id,
     })
 }
 
@@ -2197,25 +2286,7 @@ pub fn open_slave_by_generation(
     caller_sid: ProcessId,
 ) -> Result<PtyEndpoint, SyscallError> {
     let pair = get_pty_by_generation(generation).ok_or(SyscallError::ENXIO)?;
-    {
-        let mut st = pair.inner.lock();
-        if st.session_sid != Some(caller_sid) {
-            return Err(SyscallError::ENXIO);
-        }
-        if st.master_open_count == 0 || st.hungup {
-            return Err(SyscallError::EIO);
-        }
-        st.slave_open_count = st
-            .slave_open_count
-            .checked_add(1)
-            .ok_or(SyscallError::EMFILE)?;
-        st.slave_ever_opened = true;
-    }
-    pair.wake_master_tx();
-    Ok(PtyEndpoint {
-        pair,
-        is_master: false,
-    })
+    open_slave_on_pair(pair, Some(caller_sid))
 }
 
 /// Look up a live `PtyPair` by its unique generation ID.
@@ -2426,20 +2497,6 @@ pub fn list_active_ptys(out: &mut [u32]) -> usize {
     count
 }
 
-/// Non-consuming `poll`/`epoll` readiness probe keyed by `(pty_gen, is_master)`.
-pub fn poll_status_by_generation(pty_gen: u64, is_master: bool) -> PollStatus {
-    match get_pty_by_generation(pty_gen) {
-        Some(pair) => pair.poll_status(is_master),
-        None => PollStatus {
-            readable: true,
-            writable: false,
-            hup: true,
-            err: false,
-            rdhup: false,
-        },
-    }
-}
-
 /// Auto-attach a newly published PTY slave FD as the caller's controlling terminal
 /// when opened without `O_NOCTTY` by a session leader with no existing ctty.
 /// Uses atomic CAS on `ThreadGroup::ctty` to prevent multi-thread double-attachment.
@@ -2468,7 +2525,7 @@ pub(crate) fn maybe_auto_attach_ctty_by_ref(ep: PtyEndpointRef) {
     if tgid != sid || has_ctty {
         return;
     }
-    if pair.try_auto_attach_session(job) {
+    if pair.try_auto_attach_session(ep, job) {
         if let Err(existing) = proc_arc
             .lock()
             .thread_group
@@ -2476,7 +2533,7 @@ pub(crate) fn maybe_auto_attach_ctty_by_ref(ep: PtyEndpointRef) {
         {
             // Only detach if a sibling thread bound a DIFFERENT controlling terminal.
             if existing != ep.generation {
-                let _ = pair.detach_session(job);
+                let _ = pair.detach_session(ep, job);
             }
         }
     }
@@ -2538,7 +2595,7 @@ pub(crate) fn release_session_ctty(owner: JobGroup) {
 }
 
 /// Simulate a hangup (`vhangup(2)`) on any PTY controlling terminal owned by `sid`.
-/// Marks the PTY slave hungup (subsequent slave reads return EOF, slave writes return
+/// Revokes existing slave descriptions (their reads return EOF, writes return
 /// `EIO`, and `poll`/`epoll` report `POLLHUP`), flushes queues, wakes waiters,
 /// detaches the controlling session, and sends `SIGHUP` + `SIGCONT` to the former
 /// foreground process group strictly outside PTY locks.
@@ -2570,12 +2627,18 @@ pub(crate) fn vhangup_session_ctty(owner: JobGroup) -> bool {
                     let mut st = pair.inner.lock();
                     if st.foreground.same_session(owner) {
                         let fg = st.foreground;
-                        st.hungup = true;
+                        st.hangup_epoch = st.hangup_epoch.wrapping_add(1);
                         st.session_sid = None;
                         st.foreground = JobGroup::default();
                         set_pty_session_attach_epoch(pair.slot, 0);
                         st.discipline.flush_input();
                         st.discipline.flush_output();
+                        // Clear the revoked slave generation's software flow-control
+                        // stops so a reopened slave does not inherit stale `TCOOFF`/
+                        // `TCIOFF`. Preserve `master_output_stopped` while the
+                        // master FD stays open.
+                        st.discipline.output_stopped = false;
+                        st.discipline.input_stopped = false;
                         let _ = ACTIVE_PTY_SESSIONS.fetch_update(
                             Ordering::AcqRel,
                             Ordering::Acquire,
@@ -2900,7 +2963,8 @@ mod tests {
         raw_t.c_iflag &= !ICRNL;
         raw_t.c_cc[VMIN] = 1;
         raw_t.c_cc[VTIME] = 0;
-        pair.set_termios_bytes(&raw_t.to_bytes(), false);
+        pair.set_termios_bytes(slave.endpoint_ref(), &raw_t.to_bytes(), false)
+            .unwrap();
 
         // Master writes bytes without newline -> immediately readable by slave, zero echo.
         assert_eq!(master.write(b"xyz", true).unwrap(), 3);
@@ -2930,7 +2994,7 @@ mod tests {
         // Case 1: Master before slave ever opened has no HUP.
         let master = allocate_pty(0, 0).expect("allocate pty");
         let pair = get_pty_by_generation(master.generation()).unwrap();
-        let st_initial = pair.poll_status(true);
+        let st_initial = master.endpoint_ref().poll_status();
         assert!(!st_initial.hup);
         assert_eq!(
             read_to_vec(&master, 16, true).err(),
@@ -2943,7 +3007,7 @@ mod tests {
         assert_eq!(slave.write(b"bye", true).unwrap(), 3);
         drop(slave);
 
-        let st_after_slave_close = pair.poll_status(true);
+        let st_after_slave_close = master.endpoint_ref().poll_status();
         assert!(st_after_slave_close.hup);
         assert!(st_after_slave_close.readable);
         assert_eq!(read_to_vec(&master, 16, true).unwrap(), b"bye");
@@ -2962,7 +3026,7 @@ mod tests {
         assert_eq!(master2.write(b"last\n", true).unwrap(), 5);
         drop(master2);
 
-        let st_slave = pair2.poll_status(false);
+        let st_slave = slave2.endpoint_ref().poll_status();
         assert!(st_slave.hup);
         assert!(st_slave.readable);
         assert_eq!(read_to_vec(&slave2, 16, true).unwrap(), b"last\n");
@@ -3033,7 +3097,12 @@ mod tests {
         let slave = open_slave(master.index(), gen).expect("open slave");
 
         assert_eq!(
-            pair.attach_session(JobGroup::new_session(100), false, false),
+            pair.attach_session(
+                slave.endpoint_ref(),
+                JobGroup::new_session(100),
+                false,
+                false
+            ),
             Ok(None)
         );
         assert_eq!(
@@ -3045,7 +3114,7 @@ mod tests {
 
         // Steal from session 100 to session 200 -> session 100 immediately denied.
         assert_eq!(
-            pair.attach_session(JobGroup::new_session(200), true, true),
+            pair.attach_session(slave.endpoint_ref(), JobGroup::new_session(200), true, true),
             Ok(Some(100))
         );
         assert_eq!(
@@ -3058,7 +3127,12 @@ mod tests {
         assert!(before_drop >= 1);
         drop(master);
         assert_eq!(
-            pair.attach_session(JobGroup::new_session(300), false, false),
+            pair.attach_session(
+                slave.endpoint_ref(),
+                JobGroup::new_session(300),
+                false,
+                false
+            ),
             Err(SyscallError::EIO)
         );
         drop(slave);
@@ -3084,10 +3158,13 @@ mod tests {
         pair.set_locked(false);
         let slave = open_slave(master.index(), gen).expect("open slave");
         let owner = JobGroup::new_session(4242);
-        assert_eq!(pair.attach_session(owner, false, false), Ok(None));
+        assert_eq!(
+            pair.attach_session(slave.endpoint_ref(), owner, false, false),
+            Ok(None)
+        );
 
         // Before vhangup, slave is writable and not hungup.
-        let st_before = pair.poll_status(false);
+        let st_before = slave.endpoint_ref().poll_status();
         assert!(st_before.writable);
         assert!(!st_before.hup);
 
@@ -3095,8 +3172,8 @@ mod tests {
         assert!(vhangup_session_ctty(owner));
         assert_eq!(pair.session_sid(), None);
 
-        // Slave now reports POLLHUP, read returns EOF (0), write returns EIO, and re-open fails EIO.
-        let st_after = pair.poll_status(false);
+        // Only this open is revoked. Its read returns EOF and write returns EIO.
+        let st_after = slave.endpoint_ref().poll_status();
         assert!(st_after.hup);
         assert!(!st_after.writable);
 
@@ -3111,14 +3188,139 @@ mod tests {
         );
         assert!(!committed);
         assert_eq!(slave.write(b"hi", true), Err(SyscallError::EIO));
-        assert_eq!(
-            open_slave(master.index(), gen).err(),
-            Some(SyscallError::EIO)
-        );
-
+        let fresh = open_slave(master.index(), gen).expect("reopen after vhangup");
+        assert!(fresh.endpoint_ref().poll_status().writable);
+        assert_eq!(fresh.write(b"hi", true), Ok(2));
+        drop(fresh);
         drop(slave);
         drop(master);
         drop(pair);
+    }
+
+    #[test]
+    fn issue_908_vhangup_isolates_reopens_ioctls_and_epoll() {
+        use crate::epoll::{self, EpollTarget, ReadyEpollEvent, EPOLLHUP, EPOLLIN};
+        let _serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        let _cpu = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let master = allocate_pty(0, 0).unwrap();
+        let pair = &master.pair;
+        pair.set_locked(false);
+        let gen = master.generation();
+        let old = open_slave(master.index(), gen).unwrap();
+        let stale = old.endpoint_ref();
+        let owner = JobGroup::new_session(90_801);
+        pair.attach_session(stale, owner, false, false).unwrap();
+        let ep = epoll::create_epoll_instance().unwrap();
+        let add = |endpoint: PtyEndpointRef, data| {
+            epoll::epoll_ctl_add(
+                &ep,
+                4,
+                endpoint.wait_key(),
+                908,
+                EpollTarget::Pty(endpoint),
+                EPOLLIN,
+                data,
+            )
+            .unwrap();
+        };
+        add(stale, 1);
+
+        // vhangup during a failed usercopy must suppress the old rollback.
+        master.write(b"old\n", true).unwrap();
+        assert_eq!(
+            old.read_with_commit(&mut [0; 16], true, &mut |_| {
+                assert!(vhangup_session_ctty(owner));
+                Err(SyscallError::EFAULT)
+            }),
+            Err(SyscallError::EFAULT)
+        );
+        let fresh = open_slave(master.index(), gen).unwrap();
+        let live = fresh.endpoint_ref();
+        let new_owner = JobGroup::new_session(90_802);
+        assert_eq!(
+            pair.attach_session(stale, new_owner, false, false),
+            Err(SyscallError::EIO)
+        );
+        pair.attach_session(live, new_owner, false, false).unwrap();
+        let tty = open_slave_by_generation(gen, new_owner.sid).unwrap();
+        assert_eq!(read_to_vec(&tty, 16, true), Err(SyscallError::EAGAIN));
+        // Same numeric fd and same wait key, different open description.
+        add(live, 2);
+        let mut out = [ReadyEpollEvent::default(); 2];
+        assert_eq!(ep.collect_ready_events(2, &mut out), Ok(1));
+        assert_eq!((out[0].data, out[0].events), (1, EPOLLHUP));
+
+        master.write(b"new\n", true).unwrap();
+        assert_eq!(read_to_vec(&old, 16, true).unwrap(), b"");
+        assert_eq!(old.write(b"x", true), Err(SyscallError::EIO));
+        assert_eq!(
+            pair.set_termios_bytes(stale, &[0; TERMIOS_SIZE], true),
+            Err(SyscallError::EIO)
+        );
+        assert_eq!(
+            pair.set_termios2_bytes(stale, &[0; TERMIOS2_SIZE], true),
+            Err(SyscallError::EIO)
+        );
+        assert_eq!(pair.flush_queues(stale, TCIOFLUSH), Err(SyscallError::EIO));
+        assert_eq!(
+            pair.set_winsize(stale, WinSize::DEFAULT),
+            Err(SyscallError::EIO)
+        );
+        assert_eq!(pair.flow_control(stale, TCOOFF), Err(SyscallError::EIO));
+        assert_eq!(pair.drain_output(stale), Err(SyscallError::EIO));
+        assert!(!stale.poll_status().readable);
+        assert!(live.poll_status().readable);
+        drop(old);
+        assert_eq!(ep.collect_ready_events(2, &mut out), Ok(1));
+        assert_eq!((out[0].data, out[0].events), (2, EPOLLIN));
+        assert_eq!(read_to_vec(&fresh, 16, true).unwrap(), b"new\n");
+        // Failed master copyout must not restore the old session's echo.
+        fresh.write(b"reply", true).unwrap();
+        assert_eq!(
+            master.read_with_commit(&mut [0; 16], true, &mut |_| {
+                assert!(vhangup_session_ctty(new_owner));
+                Err(SyscallError::EFAULT)
+            }),
+            Err(SyscallError::EFAULT)
+        );
+        assert_eq!(read_to_vec(&master, 16, true), Err(SyscallError::EAGAIN));
+        assert!(live.poll_status().hup);
+        assert!(tty.endpoint_ref().poll_status().hup);
+
+        // `TCOOFF` / `TCIOFF` from a revoked slave must NOT block a reopened
+        // slave's output to master after `vhangup`, while master's own
+        // `master_output_stopped` stays intact across slave vhangup.
+        let flow_slave = open_slave(master.index(), gen).unwrap();
+        let flow_owner = JobGroup::new_session(90_803);
+        pair.attach_session(flow_slave.endpoint_ref(), flow_owner, false, false)
+            .unwrap();
+        pair.flow_control(flow_slave.endpoint_ref(), TCOOFF)
+            .unwrap();
+        pair.flow_control(flow_slave.endpoint_ref(), TCIOFF)
+            .unwrap();
+        pair.flow_control(master.endpoint_ref(), TCOOFF).unwrap();
+        assert_eq!(pair.flow_state(), (true, true));
+        assert!(vhangup_session_ctty(flow_owner));
+        assert_eq!(
+            pair.flow_state(),
+            (false, false),
+            "vhangup must clear revoked slave output_stopped and input_stopped"
+        );
+        let reopened = open_slave(master.index(), gen).unwrap();
+        reopened.write(b"resumed", true).unwrap();
+        assert!(
+            master.endpoint_ref().poll_status().readable,
+            "master must see reopened slave output without stale TCOOFF"
+        );
+        assert_eq!(read_to_vec(&master, 16, true).unwrap(), b"resumed");
+        // Master's own TCOOFF still gates slave reads until master sends TCOON.
+        master.write(b"held\n", true).unwrap();
+        assert!(!reopened.endpoint_ref().poll_status().readable);
+        pair.flow_control(master.endpoint_ref(), TCOON).unwrap();
+        assert!(reopened.endpoint_ref().poll_status().readable);
+        assert_eq!(read_to_vec(&reopened, 16, true).unwrap(), b"held\n");
+        epoll::close_epoll_instance(ep.id);
     }
 
     #[test]
@@ -3130,22 +3332,22 @@ mod tests {
         let slave = open_slave(master.index(), gen).expect("open slave");
 
         // Initially output queue is empty and TCSBRK drains immediately.
-        assert_eq!(pair.output_queue_bytes(false), 0);
-        assert_eq!(pair.drain_output(false), Ok(()));
+        assert_eq!(pair.output_queue_bytes(slave.endpoint_ref()), 0);
+        assert_eq!(pair.drain_output(slave.endpoint_ref()), Ok(()));
 
         // Slave write delivers directly to the master receive queue when flow
         // is enabled, so TIOCOUTQ is 0 and tcdrain() completes immediately.
         assert_eq!(slave.write(b"abc", true), Ok(3));
-        assert_eq!(pair.output_queue_bytes(false), 0);
-        assert_eq!(pair.drain_output(false), Ok(()));
-        assert_eq!(pair.readable_bytes(true), 3);
+        assert_eq!(pair.output_queue_bytes(slave.endpoint_ref()), 0);
+        assert_eq!(pair.drain_output(slave.endpoint_ref()), Ok(()));
+        assert_eq!(pair.readable_bytes(master.endpoint_ref()), 3);
 
         // TCXONC(TCOOFF) pauses master reads & POLLIN; held bytes appear in TIOCOUTQ.
-        assert_eq!(pair.flow_control(TCOOFF, false), Ok(()));
+        assert_eq!(pair.flow_control(slave.endpoint_ref(), TCOOFF), Ok(()));
         assert_eq!(pair.flow_state(), (true, false));
-        assert_eq!(pair.output_queue_bytes(false), 3);
-        assert_eq!(pair.readable_bytes(true), 0);
-        assert!(!pair.poll_status(true).readable);
+        assert_eq!(pair.output_queue_bytes(slave.endpoint_ref()), 3);
+        assert_eq!(pair.readable_bytes(master.endpoint_ref()), 0);
+        assert!(!master.endpoint_ref().poll_status().readable);
         let mut buf = [0u8; 8];
         assert_eq!(
             master.read_with_commit(&mut buf, true, &mut |_| Ok(())),
@@ -3153,11 +3355,11 @@ mod tests {
         );
 
         // TCXONC(TCOON) resumes output: TIOCOUTQ drops back to 0 and master reads cleanly.
-        assert_eq!(pair.flow_control(TCOON, false), Ok(()));
+        assert_eq!(pair.flow_control(slave.endpoint_ref(), TCOON), Ok(()));
         assert_eq!(pair.flow_state(), (false, false));
-        assert_eq!(pair.output_queue_bytes(false), 0);
-        assert_eq!(pair.readable_bytes(true), 3);
-        assert!(pair.poll_status(true).readable);
+        assert_eq!(pair.output_queue_bytes(slave.endpoint_ref()), 0);
+        assert_eq!(pair.readable_bytes(master.endpoint_ref()), 3);
+        assert!(master.endpoint_ref().poll_status().readable);
         let mut out = [0u8; 8];
         let n = master
             .read_with_commit(&mut buf, true, &mut |slice| {
@@ -3166,13 +3368,13 @@ mod tests {
             })
             .expect("master read");
         assert_eq!(&out[..n], b"abc");
-        assert_eq!(pair.output_queue_bytes(false), 0);
-        assert_eq!(pair.drain_output(false), Ok(()));
+        assert_eq!(pair.output_queue_bytes(slave.endpoint_ref()), 0);
+        assert_eq!(pair.drain_output(slave.endpoint_ref()), Ok(()));
 
         // TCIOFF/TCION toggle input_stopped AND transmit VSTOP/VSTART to the peer.
-        assert_eq!(pair.flow_control(TCIOFF, false), Ok(()));
+        assert_eq!(pair.flow_control(slave.endpoint_ref(), TCIOFF), Ok(()));
         assert_eq!(pair.flow_state(), (false, true));
-        assert!(pair.poll_status(true).readable);
+        assert!(master.endpoint_ref().poll_status().readable);
         let mut xbuf = [0u8; 4];
         let mut xout = [0u8; 4];
         let xn = master
@@ -3183,7 +3385,7 @@ mod tests {
             .expect("master reads VSTOP");
         assert_eq!(&xout[..xn], &[0x13]);
 
-        assert_eq!(pair.flow_control(TCION, false), Ok(()));
+        assert_eq!(pair.flow_control(slave.endpoint_ref(), TCION), Ok(()));
         assert_eq!(pair.flow_state(), (false, false));
         let xn = master
             .read_with_commit(&mut xbuf, true, &mut |slice| {
@@ -3193,7 +3395,10 @@ mod tests {
             .expect("master reads VSTART");
         assert_eq!(&xout[..xn], &[0x11]);
 
-        assert_eq!(pair.flow_control(99, false), Err(SyscallError::EINVAL));
+        assert_eq!(
+            pair.flow_control(slave.endpoint_ref(), 99),
+            Err(SyscallError::EINVAL)
+        );
 
         drop(slave);
         drop(master);
@@ -3230,7 +3435,10 @@ mod tests {
         let foreground = fg_proc.lock().thread_group.job();
         let background = foreground.new_group(bg_pid);
         bg_proc.lock().thread_group.set_job(background);
-        assert_eq!(pair.attach_session(foreground, false, false), Ok(None));
+        assert_eq!(
+            pair.attach_session(slave.endpoint_ref(), foreground, false, false),
+            Ok(None)
+        );
         assert!(fg_proc.lock().thread_group.try_claim_ctty_pty(gen).is_ok());
         assert!(bg_proc.lock().thread_group.try_claim_ctty_pty(gen).is_ok());
 
@@ -3273,7 +3481,10 @@ mod tests {
         assert_eq!(pair.check_slave_job_control(false), Err(SyscallError::EIO));
 
         // Moving bg_pid into foreground allows both read and write immediately.
-        assert_eq!(pair.set_fg_pgid(foreground, background), Ok(()));
+        assert_eq!(
+            pair.set_fg_pgid(slave.endpoint_ref(), foreground, background),
+            Ok(())
+        );
         assert_eq!(pair.check_slave_job_control(true), Ok(()));
         assert_eq!(pair.check_slave_job_control(false), Ok(()));
 
@@ -3296,10 +3507,14 @@ mod tests {
             crate::signal::send_tty_signal_deferred(bg_pid, Signal::SIGWINCH, old_id, background),
             Err(crate::signal::SignalError::NoSuchProcess)
         ));
-        pair.set_winsize(WinSize {
-            ws_row: 25,
-            ..WinSize::DEFAULT
-        });
+        pair.set_winsize(
+            slave.endpoint_ref(),
+            WinSize {
+                ws_row: 25,
+                ..WinSize::DEFAULT
+            },
+        )
+        .unwrap();
         assert_eq!(bg_proc.lock().pending_bits() & Signal::SIGWINCH.bit(), 0);
 
         // Replace the PCB at the very same numeric slot. A process pin
@@ -3327,16 +3542,22 @@ mod tests {
         let foreign = JobGroup::new_session(sid).new_group(bg_pid);
         replacement.lock().thread_group.set_job(foreign);
         assert_eq!(
-            pair.set_fg_pgid(foreground, foreign),
+            pair.set_fg_pgid(slave.endpoint_ref(), foreground, foreign),
             Err(SyscallError::EPERM)
         );
         assert_eq!(crate::process::job_in_session(bg_pid, foreground), None);
         assert_eq!(pair.write_master(&[3], true), Ok(1));
-        pair.set_winsize(WinSize {
-            ws_row: 26,
-            ..WinSize::DEFAULT
-        });
-        let former = pair.detach_session(foreground).unwrap();
+        pair.set_winsize(
+            slave.endpoint_ref(),
+            WinSize {
+                ws_row: 26,
+                ..WinSize::DEFAULT
+            },
+        )
+        .unwrap();
+        let former = pair
+            .detach_session(slave.endpoint_ref(), foreground)
+            .unwrap();
         crate::tty::deliver_signal_to_job(former, Signal::SIGHUP);
         assert_eq!(replacement.lock().pending_bits() & watched, 0);
 

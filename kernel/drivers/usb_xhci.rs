@@ -11,8 +11,11 @@
 
 use alloc::format;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::ptr;
+use core::sync::atomic::{fence, AtomicUsize, Ordering};
 use spin::Mutex;
+
+pub mod init;
 
 /// PCI class/subclass/prog-if for xHCI USB 3.x host controllers.
 pub const PCI_CLASS_XHCI: u32 = 0x0C0330;
@@ -76,6 +79,44 @@ impl XhciTrb {
     pub const fn slot_id(self) -> u8 {
         ((self.control >> 24) & 0xFF) as u8
     }
+
+    /// The cycle bit transfers ownership. Never copy the whole TRB to a live ring.
+    #[inline]
+    unsafe fn write_dma(self, slot: *mut Self) {
+        // SAFETY: the producer owns this aligned slot until the final store.
+        unsafe {
+            ptr::write_volatile(ptr::addr_of_mut!((*slot).param), self.param);
+            ptr::write_volatile(ptr::addr_of_mut!((*slot).status), self.status);
+            fence(Ordering::Release);
+            ptr::write_volatile(ptr::addr_of_mut!((*slot).control), self.control);
+        }
+    }
+
+    #[inline]
+    unsafe fn read_event(slot: *const Self, cycle: bool) -> Option<Self> {
+        // SAFETY: the controller owns the payload until it publishes our cycle.
+        unsafe {
+            let control = ptr::read_volatile(ptr::addr_of!((*slot).control));
+            if ((control & 1) != 0) != cycle {
+                return None;
+            }
+            fence(Ordering::Acquire);
+            Some(Self {
+                param: ptr::read_volatile(ptr::addr_of!((*slot).param)),
+                status: ptr::read_volatile(ptr::addr_of!((*slot).status)),
+                control,
+            })
+        }
+    }
+
+    /// A short IN packet can precede the status stage. Only terminal errors
+    /// (including a stall on Setup/Data) can finish the wait at another TRB.
+    pub fn completes_ep0(self, slot_id: u8, status_trb_phys: u64) -> bool {
+        self.trb_type() == TRB_TYPE_TRANSFER_EVENT
+            && self.slot_id() == slot_id
+            && (self.control >> 16) & 0x1f == 1
+            && ((self.param & !0xf) == status_trb_phys || !matches!(self.completion_code(), 1 | 13))
+    }
 }
 
 /// Producer ring for xHCI Command / Transfer rings with automatic Link TRB toggle.
@@ -105,19 +146,6 @@ impl XhciRing {
             in_flight: 0,
             cycle: true,
         })
-    }
-
-    /// Publish a TRB to a ring slot using volatile field writes with a `Release`
-    /// fence before committing `control` (which carries the hardware cycle bit).
-    #[inline]
-    fn write_trb_ordered(slot: &mut XhciTrb, trb: XhciTrb) {
-        // SAFETY: `slot` is an exclusive mutable reference into `self.entries`.
-        unsafe {
-            core::ptr::write_volatile(&mut slot.param, trb.param);
-            core::ptr::write_volatile(&mut slot.status, trb.status);
-            core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
-            core::ptr::write_volatile(&mut slot.control, trb.control);
-        }
     }
 
     /// Number of usable non-Link TRB slots in this ring.
@@ -156,40 +184,81 @@ impl XhciRing {
         if self.in_flight >= usable {
             return None;
         }
-        let res = self.enqueue_inner(param, status, trb_type, flags);
-        self.in_flight += 1;
-        Some(res)
+        Some(self.enqueue(param, status, trb_type, flags))
     }
 
-    /// Enqueue one TRB onto the ring, emitting a Link TRB with Toggle Cycle (`TC=1`)
-    /// when wrapping back to index 0. Returns `(index, trb_phys_addr)`.
+    /// Enqueue onto the software ring and return (index, TRB physical address).
     pub fn enqueue(&mut self, param: u64, status: u32, trb_type: u8, flags: u32) -> (usize, u64) {
-        let usable = self.usable_capacity();
-        if self.in_flight < usable {
-            self.in_flight += 1;
-        } else if usable > 0 {
-            self.dequeue = (self.dequeue + 1) % usable;
-        }
-        self.enqueue_inner(param, status, trb_type, flags)
+        let base = self.entries.as_mut_ptr();
+        // SAFETY: the private Vec is initialized and never resized.
+        unsafe { self.enqueue_dma(base, param, status, trb_type, flags) }
     }
 
-    fn enqueue_inner(&mut self, param: u64, status: u32, trb_type: u8, flags: u32) -> (usize, u64) {
-        let link_idx = self.entries.len() - 1;
+    /// Commit directly to a live command or transfer ring, cycling its Link
+    /// TRB only when the producer actually reaches the end of the segment.
+    ///
+    /// # Safety
+    /// Use one aligned, initially zeroed ring of the configured capacity for
+    /// this producer's lifetime. The next slot must be free for reuse.
+    pub unsafe fn enqueue_dma(
+        &mut self,
+        base: *mut XhciTrb,
+        param: u64,
+        status: u32,
+        trb_type: u8,
+        flags: u32,
+    ) -> (usize, u64) {
+        let link_idx = self.usable_capacity();
+        if self.in_flight < link_idx {
+            self.in_flight += 1;
+        } else {
+            self.dequeue = (self.dequeue + 1) % link_idx;
+        }
         let idx = self.enqueue;
         let trb = XhciTrb::new(param, status, trb_type, self.cycle, flags);
-        Self::write_trb_ordered(&mut self.entries[idx], trb);
-        let trb_phys = self.ring_phys.wrapping_add((idx as u64) * 16);
-
+        // SAFETY: idx is a producer-owned non-Link slot.
+        unsafe { trb.write_dma(base.add(idx)) };
         self.enqueue += 1;
         if self.enqueue == link_idx {
-            // Write Link TRB pointing back to `ring_phys` with Toggle Cycle bit (bit 1).
             const LINK_TC: u32 = 1 << 1;
             let link = XhciTrb::new(self.ring_phys, 0, TRB_TYPE_LINK, self.cycle, LINK_TC);
-            Self::write_trb_ordered(&mut self.entries[link_idx], link);
+            // SAFETY: the final slot is reserved for this producer's Link TRB.
+            unsafe { link.write_dma(base.add(link_idx)) };
             self.enqueue = 0;
             self.cycle = !self.cycle;
         }
-        (idx, trb_phys)
+        (idx, self.ring_phys.wrapping_add((idx as u64) * 16))
+    }
+
+    /// Queue an EP0 request with an optional IN data stage. Only the status
+    /// TRB requests completion. Return its address for event matching.
+    ///
+    /// # Safety
+    /// The ring must satisfy the requirements of `enqueue_dma` for the whole
+    /// request. Keep any data buffer pinned until completion or slot disable.
+    pub unsafe fn enqueue_control(
+        &mut self,
+        base: *mut XhciTrb,
+        setup: u64,
+        data_in: Option<(u64, u16)>,
+    ) -> u64 {
+        const IDT: u32 = 1 << 6;
+        const TRT_IN: u32 = 3 << 16;
+        const DIR_IN: u32 = 1 << 16;
+        const IOC: u32 = 1 << 5;
+        let trt = if data_in.is_some() { TRT_IN } else { 0 };
+        // SAFETY: all stages belong to this producer and fit in the EP0 ring.
+        unsafe {
+            self.enqueue_dma(base, setup, 8, TRB_TYPE_SETUP_STAGE, IDT | trt);
+            let status_dir = if let Some((phys, len)) = data_in {
+                self.enqueue_dma(base, phys, u32::from(len), TRB_TYPE_DATA_STAGE, DIR_IN);
+                0
+            } else {
+                DIR_IN
+            };
+            self.enqueue_dma(base, 0, 0, TRB_TYPE_STATUS_STAGE, status_dir | IOC)
+                .1
+        }
     }
 
     pub fn current_cycle(&self) -> bool {
@@ -206,6 +275,88 @@ impl XhciRing {
 
     pub fn entries(&self) -> &[XhciTrb] {
         &self.entries
+    }
+}
+
+pub const EVENT_RING_SIZE: usize = 64;
+
+/// Interrupter 0 register writes in controller acknowledgement order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EventRingWrite {
+    UsbSts(u32),
+    Iman(u32),
+    Erdp(u64),
+}
+
+#[derive(Clone, Copy)]
+pub struct XhciEventRing {
+    phys: u64,
+    dequeue: usize,
+    cycle: bool,
+}
+
+impl XhciEventRing {
+    pub fn new(phys: u64) -> Self {
+        Self {
+            phys,
+            dequeue: 0,
+            cycle: true,
+        }
+    }
+
+    /// Consume at most one lap per IRQ. Acknowledge the old interrupt before
+    /// consuming, so an event racing the final EHB clear can raise a new one.
+    ///
+    /// # Safety
+    /// `base` must map the single EVENT_RING_SIZE-entry segment at `phys`.
+    /// The caller serializes consumption and supplies ordered MMIO writes.
+    pub unsafe fn drain(
+        &mut self,
+        base: *const XhciTrb,
+        irq: bool,
+        mut write: impl FnMut(EventRingWrite),
+        mut consume: impl FnMut(&[XhciTrb]),
+    ) {
+        // Avoid three MMIO writes on every empty synchronous poll. A real
+        // (including deferred) IRQ always re-arms, even if polling won the race.
+        if !irq {
+            // SAFETY: dequeue is always in this segment. Only peek at ownership.
+            let control =
+                unsafe { ptr::read_volatile(ptr::addr_of!((*base.add(self.dequeue)).control)) };
+            if ((control & 1) != 0) != self.cycle {
+                return;
+            }
+        }
+        write(EventRingWrite::UsbSts(0x08)); // EINT (W1C)
+        write(EventRingWrite::Iman(0x03)); // IP (W1C), keep IE
+        let mut batch = [XhciTrb::default(); EVENT_RING_SIZE / 2];
+        for pass in 0..2 {
+            let mut count = 0;
+            for slot in &mut batch {
+                // SAFETY: the event remains ours until ERDP advances.
+                let Some(ev) = (unsafe { XhciTrb::read_event(base.add(self.dequeue), self.cycle) })
+                else {
+                    break;
+                };
+                *slot = ev;
+                count += 1;
+                self.dequeue += 1;
+                if self.dequeue == EVENT_RING_SIZE {
+                    self.dequeue = 0;
+                    self.cycle = !self.cycle;
+                }
+            }
+            if count != 0 {
+                consume(&batch[..count]);
+            }
+            let erdp = self.phys + self.dequeue as u64 * 16;
+            if count < batch.len() || pass == 1 {
+                write(EventRingWrite::Erdp(erdp | 0x08)); // EHB (W1C) last
+                break;
+            }
+            // Report progress even if a full lap would leave ERDP unchanged.
+            write(EventRingWrite::Erdp(erdp));
+        }
     }
 }
 
@@ -279,6 +430,37 @@ pub fn parse_usb_device_descriptor(raw: &[u8]) -> Option<UsbDeviceDescriptor> {
         product_id: u16::from_le_bytes([raw[10], raw[11]]),
         num_configurations: raw[17],
     })
+}
+
+/// Fetch through a single shared EP0 DMA buffer. Only a completed status
+/// stage permits the next read or reuse of that buffer. On failure the
+/// caller must disable the slot before reclaiming the ring and buffer.
+pub fn fetch_hid_descriptors(
+    config: &mut [u8; 256],
+    mut fetch: impl FnMut(u8, u16) -> Option<u8>,
+    mut read: impl FnMut(&mut [u8]),
+) -> Option<(UsbDeviceDescriptor, &[u8])> {
+    if fetch(1, 18) != Some(1) {
+        return None;
+    }
+    let mut device = [0; 18];
+    read(&mut device);
+    let device = parse_usb_device_descriptor(&device)?;
+    if fetch(2, 9) != Some(1) {
+        return None;
+    }
+    read(&mut config[..9]);
+    if config[0] < 9 || config[1] != 2 {
+        return None;
+    }
+    let len = u16::from_le_bytes([config[2], config[3]]).clamp(9, 256);
+    if len > 9 {
+        if fetch(2, len) != Some(1) {
+            return None;
+        }
+        read(&mut config[..usize::from(len)]);
+    }
+    Some((device, &config[..usize::from(len)]))
 }
 
 // ============================================================================
@@ -446,6 +628,11 @@ pub fn init_xhci_subsystem() -> usize {
         );
     }
     list.len()
+}
+
+/// Select the boot controller without allocating a copy of the controller list.
+pub fn first_xhci_controller() -> Option<XhciControllerInfo> {
+    XHCI_CONTROLLERS.lock().first().copied()
 }
 
 /// Snapshot discovered xHCI host controllers.
@@ -831,6 +1018,219 @@ pub fn dispatch_hid_tablet_report_for(endpoint_key: u16, report: &[u8]) -> Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xhci_dma_publish_and_consume_obey_cycle_and_only_link_on_wrap() {
+        let mut ring = XhciRing::new(4, 0x8000).unwrap();
+        let mut dma = [XhciTrb::default(); 4];
+        let sentinel = XhciTrb::new(0xdead, 99, TRB_TYPE_LINK, false, 0);
+        dma[3] = sentinel;
+        // SAFETY: both simulated owners use the same four aligned slots in turn.
+        unsafe {
+            for lap in 0..2 {
+                let cycle = lap == 0;
+                let old_tail = dma[3];
+                for idx in 0..3 {
+                    let param = 0x1234_5678_0000_0000 | (lap * 3 + idx) as u64;
+                    let expected = XhciTrb::new(param, 123, TRB_TYPE_NORMAL, cycle, 0x24);
+                    let slot = dma.as_mut_ptr().add(idx);
+                    assert_eq!(XhciTrb::read_event(slot, cycle), None);
+                    assert_eq!(
+                        ring.enqueue_dma(dma.as_mut_ptr(), param, 123, TRB_TYPE_NORMAL, 0x24),
+                        (idx, 0x8000 + idx as u64 * 16)
+                    );
+                    assert_eq!(XhciTrb::read_event(slot, cycle), Some(expected));
+                    if idx < 2 {
+                        assert_eq!(dma[3], old_tail);
+                    }
+                }
+                assert_eq!(dma[3], XhciTrb::new(0x8000, 0, TRB_TYPE_LINK, cycle, 2));
+            }
+        }
+        assert!(ring.entries().iter().all(|e| *e == XhciTrb::default()));
+    }
+
+    #[test]
+    fn xhci_event_ack_precedes_batches_and_ehb_is_last_even_with_new_dma() {
+        use core::cell::Cell;
+        use EventRingWrite::*;
+        let mut ring = XhciEventRing::new(0x4000);
+        let mut dma = [XhciTrb::default(); EVENT_RING_SIZE];
+        let event = |i| XhciTrb::new(i, 1 << 24, TRB_TYPE_TRANSFER_EVENT, true, 0);
+        for (i, slot) in dma.iter_mut().take(33).enumerate() {
+            *slot = event(i as u64);
+        }
+        let base = dma.as_mut_ptr();
+        let consumed = Cell::new(0);
+        let mut writes = Vec::new();
+        // SAFETY: the simulated device only publishes to an unconsumed slot.
+        unsafe {
+            ring.drain(
+                base,
+                true,
+                |write| writes.push((write, consumed.get())),
+                |batch| {
+                    for ev in batch {
+                        assert_eq!(*ev, event(consumed.get()));
+                        consumed.set(consumed.get() + 1);
+                    }
+                    if consumed.get() == 32 {
+                        event(33).write_dma(base.add(33));
+                    }
+                },
+            );
+        }
+        assert_eq!(
+            writes,
+            [
+                (UsbSts(8), 0),
+                (Iman(3), 0),
+                (Erdp(0x4200), 32),
+                (Erdp(0x4228), 34)
+            ]
+        );
+        writes.clear();
+        // SAFETY: same segment. An empty poll does nothing, a late IRQ must re-arm.
+        unsafe {
+            for irq in [false, true] {
+                ring.drain(
+                    base,
+                    irq,
+                    |write| writes.push((write, consumed.get())),
+                    |_| panic!(),
+                );
+            }
+        }
+        assert_eq!(writes, [(UsbSts(8), 34), (Iman(3), 34), (Erdp(0x4228), 34)]);
+    }
+
+    #[test]
+    fn xhci_event_ring_full_lap_reports_progress_and_toggles_cycle() {
+        use EventRingWrite::*;
+        let mut ring = XhciEventRing::new(0x4000);
+        let mut dma = [XhciTrb::default(); EVENT_RING_SIZE];
+        for cycle in [true, false] {
+            dma.fill(XhciTrb::new(
+                12,
+                34,
+                TRB_TYPE_CMD_COMPLETION_EVENT,
+                cycle,
+                0,
+            ));
+            let mut writes = Vec::new();
+            let mut consumed = 0;
+            // SAFETY: the simulated device finished publishing a full segment.
+            unsafe {
+                ring.drain(
+                    dma.as_ptr(),
+                    false,
+                    |w| writes.push(w),
+                    |events| consumed += events.len(),
+                );
+            }
+            assert_eq!(consumed, EVENT_RING_SIZE);
+            assert_eq!(writes, [UsbSts(8), Iman(3), Erdp(0x4200), Erdp(0x4008)]);
+            assert_eq!(ring.cycle, !cycle);
+        }
+    }
+
+    #[test]
+    fn xhci_ep0_waits_for_status_after_short_data_but_accepts_stall() {
+        let mut ring = XhciRing::new(8, 0x8000).unwrap();
+        let mut dma = [XhciTrb::default(); 8];
+        // SAFETY: enough slots for both simulated requests, no concurrent DMA.
+        let status = unsafe { ring.enqueue_control(dma.as_mut_ptr(), 0x680, Some((0x8800, 18))) };
+        assert_eq!(status, 0x8020);
+        assert_eq!(
+            dma[0],
+            XhciTrb::new(0x680, 8, TRB_TYPE_SETUP_STAGE, true, 0x30040)
+        );
+        assert_eq!(
+            dma[1],
+            XhciTrb::new(0x8800, 18, TRB_TYPE_DATA_STAGE, true, 0x10000)
+        );
+        assert_eq!(
+            dma[2],
+            XhciTrb::new(0, 0, TRB_TYPE_STATUS_STAGE, true, 0x20)
+        );
+        let event = |ptr, cc: u32, slot: u32, ep: u32| {
+            XhciTrb::new(
+                ptr,
+                cc << 24,
+                TRB_TYPE_TRANSFER_EVENT,
+                true,
+                slot << 24 | ep << 16,
+            )
+        };
+        assert!(!event(0x8010, 13, 3, 1).completes_ep0(3, status));
+        assert!(!event(0x8010, 1, 3, 1).completes_ep0(3, status));
+        assert!(!event(status, 1, 4, 1).completes_ep0(3, status));
+        assert!(!event(status, 6, 3, 2).completes_ep0(3, status));
+        assert!(event(0x8010, 6, 3, 1).completes_ep0(3, status));
+        assert!(event(status | 0xf, 1, 3, 1).completes_ep0(3, status));
+
+        // SAFETY: the first request has completed.
+        let next = unsafe { ring.enqueue_control(dma.as_mut_ptr(), 9, None) };
+        assert_eq!(next, 0x8040);
+        assert_eq!(dma[3], XhciTrb::new(9, 8, TRB_TYPE_SETUP_STAGE, true, 0x40));
+        assert_eq!(
+            dma[4],
+            XhciTrb::new(0, 0, TRB_TYPE_STATUS_STAGE, true, 0x10020)
+        );
+        assert!(!event(status, 1, 3, 1).completes_ep0(3, next));
+    }
+
+    #[test]
+    fn xhci_ep0_timeout_or_stall_never_reads_or_reuses_descriptor_dma() {
+        for failure in [None, Some(6), Some(13)] {
+            let mut requests = Vec::new();
+            assert!(fetch_hid_descriptors(
+                &mut [0; 256],
+                |kind, len| {
+                    requests.push((kind, len));
+                    failure
+                },
+                |_| panic!("descriptor DMA still belongs to the device")
+            )
+            .is_none());
+            assert_eq!(requests, [(1, 18)]);
+        }
+    }
+
+    #[test]
+    fn xhci_ep0_reads_each_descriptor_only_after_its_status_stage() {
+        let requests = [(1, 18), (2, 9), (2, 25)];
+        for stop in 1..=requests.len() {
+            let mut sent = 0;
+            let mut reads = 0;
+            let mut config = [0; 256];
+            let result = fetch_hid_descriptors(
+                &mut config,
+                |kind, len| {
+                    assert_eq!((kind, len), requests[sent]);
+                    sent += 1;
+                    (sent <= stop).then_some(1)
+                },
+                |dst| {
+                    let (kind, len) = requests[reads];
+                    assert_eq!(dst.len(), usize::from(len));
+                    reads += 1;
+                    if kind == 1 {
+                        dst[..2].copy_from_slice(&[18, 1]);
+                    } else {
+                        dst[..4].copy_from_slice(&[9, 2, 25, 0]);
+                    }
+                },
+            );
+            assert_eq!(reads, stop);
+            assert_eq!(sent, (stop + 1).min(requests.len()));
+            if stop == requests.len() {
+                assert_eq!(result.unwrap().1.len(), 25);
+            } else {
+                assert!(result.is_none());
+            }
+        }
+    }
 
     #[test]
     fn xhci_ring_wrap_descriptors_hid_and_msc_bot() {

@@ -42,6 +42,10 @@ pub fn runtime_default_pipe_capacity() -> usize {
 /// 最大管道缓冲区大小（1MB），防止无界内核内存分配
 pub const MAX_PIPE_CAPACITY: usize = 1024 * 1024;
 
+// The reservation and the ring occupancy must be sampled atomically.
+const READ_INFLIGHT: usize = 1 << (usize::BITS - 1);
+const _: () = assert!(MAX_PIPE_CAPACITY < READ_INFLIGHT);
+
 /// POSIX PIPE_BUF atomicity threshold
 ///
 /// POSIX requires writes ≤PIPE_BUF to be atomic across concurrent writers.
@@ -508,10 +512,9 @@ pub struct Pipe {
     /// PCB -> `inner` edge would close a cycle with any PROCESS_TABLE -> PCB
     /// scan (the reason the end counts live outside it).
     inner: Mutex<PipeInner>,
-    /// Lock-free atomic mirror of `inner.len` (updated under `inner` lock with
-    /// `Release` on every read/write commit). Enables zero-lock `poll_status_*`
-    /// probing for `epoll_wait` and bounded SMP pre-park adaptive polling.
-    readable_len: AtomicUsize,
+    /// Mirror of `inner.len` with READ_INFLIGHT set during exclusive copyout.
+    /// Writers and FIONREAD still count reserved bytes as buffered.
+    buffer_state: AtomicUsize,
     /// Logical pipe capacity reported by `F_GETPIPE_SZ` (64 KiB on `scale >= 2`,
     /// 16 KiB on 1x, or resized value after `F_SETPIPE_SZ`).
     capacity: AtomicUsize,
@@ -967,7 +970,7 @@ fn try_push_recycled_pipe_arc(mut pipe: PipeArc) {
         .store(runtime_default_pipe_capacity(), Ordering::Relaxed);
     p.backing_capacity.store(backing_cap, Ordering::Relaxed);
     p.grow_oom_capped.store(false, Ordering::Relaxed);
-    p.readable_len.store(0, Ordering::Relaxed);
+    p.buffer_state.store(0, Ordering::Relaxed);
     p.read_status.store(0, Ordering::Relaxed);
     p.write_status.store(0, Ordering::Relaxed);
     p.readers.store(1, Ordering::Relaxed);
@@ -1103,7 +1106,7 @@ impl Pipe {
         Pipe {
             id,
             inner: Mutex::new(storage.inner),
-            readable_len: AtomicUsize::new(0),
+            buffer_state: AtomicUsize::new(0),
             capacity: AtomicUsize::new(logical_capacity),
             backing_capacity: AtomicUsize::new(backing_capacity),
             grow_oom_capped: core::sync::atomic::AtomicBool::new(false),
@@ -1352,7 +1355,7 @@ impl Pipe {
 
     /// Bounded SMP pre-park adaptive poll for pipe readers: when a peer writer
     /// is actively producing on another vCPU (e.g., 2-vCPU pipe ping-pong),
-    /// polling `readable_len` / `writers` for up to ~48k TSC cycles avoids a
+    /// polling `buffer_state` / `writers` for up to ~48k TSC cycles avoids a
     /// full `enter_blocked` -> `hlt` -> APIC IPI roundtrip while yielding
     /// immediately on same-CPU co-location, adaptive miss backoff, `need_resched`,
     /// signals, data arrival, or EOF.
@@ -1378,10 +1381,7 @@ impl Pipe {
         const PIPE_SPIN_MAX_ITERS: usize = 4_096;
         let spin_start = kernel_core::time::read_tsc();
         for iter in 0..PIPE_SPIN_MAX_ITERS {
-            if self.readable_len.load(Ordering::Acquire) > 0
-                || self.writers.load(Ordering::Acquire) == 0
-                || self.read_wait.is_closed()
-            {
+            if self.can_read_now() || self.read_wait.is_closed() {
                 self.read_spin_skip.store(0, Ordering::Relaxed);
                 return true;
             }
@@ -1438,7 +1438,7 @@ impl Pipe {
         const PIPE_SPIN_MAX_ITERS: usize = 2_048;
         let spin_start = kernel_core::time::read_tsc();
         for iter in 0..PIPE_SPIN_MAX_ITERS {
-            let used = self.readable_len.load(Ordering::Acquire);
+            let used = self.buffered_len();
             if self
                 .backing_capacity
                 .load(Ordering::Acquire)
@@ -1526,7 +1526,7 @@ impl OwnedPipe<'_> {
                 let mut inner = self.inner.lock();
                 if inner.len > 0 && !inner.read_inflight {
                     let count = inner.read(dst);
-                    self.readable_len.store(inner.len, Ordering::Release);
+                    self.publish_buffer_state(&inner);
                     if count > 0 {
                         self.bump_write_wake_epoch();
                     }
@@ -1575,7 +1575,7 @@ impl OwnedPipe<'_> {
                 let mut inner = self.inner.lock();
                 if inner.len > 0 && !inner.read_inflight {
                     let count = inner.read(dst);
-                    self.readable_len.store(inner.len, Ordering::Release);
+                    self.publish_buffer_state(&inner);
                     if count > 0 {
                         self.bump_write_wake_epoch();
                     }
@@ -1930,7 +1930,10 @@ impl OwnedPipe<'_> {
             let mut inner = self.inner.lock();
             if inner.len > 0 && !inner.read_inflight {
                 match inner.begin_read_transaction_uninit(dst) {
-                    Some(c) => c,
+                    Some(c) => {
+                        self.publish_buffer_state(&inner);
+                        c
+                    }
                     None => return Err(PipeReadTransactionError::Pipe(PipeError::WouldBlock)),
                 }
             } else if inner.len == 0 && self.writers.load(Ordering::Acquire) == 0 {
@@ -1946,7 +1949,7 @@ impl OwnedPipe<'_> {
         match committed {
             Ok(()) => {
                 inner.finish_read_transaction(count, true);
-                self.readable_len.store(inner.len, Ordering::Release);
+                self.publish_buffer_state(&inner);
                 self.bump_write_wake_epoch();
                 let data_left = inner.len > 0 && !inner.read_inflight;
                 let eof_now = inner.len == 0
@@ -1954,9 +1957,7 @@ impl OwnedPipe<'_> {
                     && self.writers.load(Ordering::Acquire) == 0;
                 let has_read_waiters = (data_left || eof_now) && self.read_wait.has_waiters();
                 drop(inner);
-                if kernel_core::wait_key::has_active_waiters() {
-                    self.notify_wait_key();
-                }
+                self.notify_wait_key();
                 let mut woke = self.wake_one_write_waiter();
                 if has_read_waiters {
                     if eof_now {
@@ -1974,6 +1975,7 @@ impl OwnedPipe<'_> {
             }
             Err(error) => {
                 inner.finish_read_transaction(count, false);
+                self.publish_buffer_state(&inner);
                 let can_grow = self.can_grow_backing_locked(&inner);
                 if can_grow {
                     self.bump_write_wake_epoch();
@@ -2024,13 +2026,14 @@ impl OwnedPipe<'_> {
                     let Some(count) = inner.begin_read_transaction(dst) else {
                         continue;
                     };
+                    self.publish_buffer_state(&inner);
                     drop(inner);
                     let committed = commit(&dst[..count]);
                     let mut inner = self.inner.lock();
                     match committed {
                         Ok(()) => {
                             inner.finish_read_transaction(count, true);
-                            self.readable_len.store(inner.len, Ordering::Release);
+                            self.publish_buffer_state(&inner);
                             self.record_reader_cpu();
                             self.bump_write_wake_epoch();
                             let data_left = inner.len > 0 && !inner.read_inflight;
@@ -2057,6 +2060,7 @@ impl OwnedPipe<'_> {
                         }
                         Err(error) => {
                             inner.finish_read_transaction(count, false);
+                            self.publish_buffer_state(&inner);
                             let can_grow = self.can_grow_backing_locked(&inner);
                             if can_grow {
                                 self.bump_write_wake_epoch();
@@ -2109,13 +2113,14 @@ impl OwnedPipe<'_> {
                     let Some(count) = inner.begin_read_transaction(dst) else {
                         continue;
                     };
+                    self.publish_buffer_state(&inner);
                     drop(inner);
                     let committed = commit(&dst[..count]);
                     let mut inner = self.inner.lock();
                     match committed {
                         Ok(()) => {
                             inner.finish_read_transaction(count, true);
-                            self.readable_len.store(inner.len, Ordering::Release);
+                            self.publish_buffer_state(&inner);
                             self.record_reader_cpu();
                             self.bump_write_wake_epoch();
                             let data_left = inner.len > 0 && !inner.read_inflight;
@@ -2142,6 +2147,7 @@ impl OwnedPipe<'_> {
                         }
                         Err(error) => {
                             inner.finish_read_transaction(count, false);
+                            self.publish_buffer_state(&inner);
                             let can_grow = self.can_grow_backing_locked(&inner);
                             if can_grow {
                                 self.bump_write_wake_epoch();
@@ -2198,17 +2204,46 @@ impl OwnedPipe<'_> {
 }
 
 impl Pipe {
-    /// Snapshot of currently buffered unread bytes in the pipe ring buffer.
+    /// Publish under `inner` before dropping it for copyout, on commit or
+    /// rollback, and on every write (including appends during copyout).
+    #[inline]
+    fn publish_buffer_state(&self, inner: &PipeInner) {
+        let flag = if inner.read_inflight {
+            READ_INFLIGHT
+        } else {
+            0
+        };
+        self.buffer_state.store(inner.len | flag, Ordering::Release);
+    }
+
+    #[inline]
+    fn buffered_len(&self) -> usize {
+        self.buffer_state.load(Ordering::Acquire) & !READ_INFLIGHT
+    }
+
+    /// Bytes another nonblocking reader can claim right now.
     #[inline]
     pub fn available_read_bytes(&self) -> usize {
-        self.readable_len.load(Ordering::Acquire)
+        let state = self.buffer_state.load(Ordering::Acquire);
+        if state & READ_INFLIGHT == 0 {
+            state
+        } else {
+            0
+        }
+    }
+
+    /// An outstanding reservation is neither readable data nor EOF.
+    #[inline]
+    fn can_read_now(&self) -> bool {
+        let state = self.buffer_state.load(Ordering::Acquire);
+        state & READ_INFLIGHT == 0 && (state != 0 || self.writers.load(Ordering::Acquire) == 0)
     }
 
     /// Snapshot of currently available free bytes in the pipe ring buffer.
     #[inline]
     pub fn available_write_space(&self) -> usize {
         self.effective_poll_write_capacity()
-            .saturating_sub(self.readable_len.load(Ordering::Acquire))
+            .saturating_sub(self.buffered_len())
     }
 }
 
@@ -2247,6 +2282,7 @@ impl OwnedPipe<'_> {
                 let mut inner = self.inner.lock();
                 if inner.len > 0 && !inner.read_inflight {
                     if let Some(count) = inner.begin_read_transaction(dst) {
+                        self.publish_buffer_state(&inner);
                         drop(inner);
                         let outcome = consume(&dst[..count]);
                         let mut inner = self.inner.lock();
@@ -2254,7 +2290,7 @@ impl OwnedPipe<'_> {
                             Ok(consumed) => {
                                 let actual = consumed.min(count);
                                 inner.finish_read_transaction(actual, actual > 0);
-                                self.readable_len.store(inner.len, Ordering::Release);
+                                self.publish_buffer_state(&inner);
                                 if actual > 0 {
                                     self.clear_grow_oom_cap();
                                 }
@@ -2294,6 +2330,7 @@ impl OwnedPipe<'_> {
                             }
                             Err(error) => {
                                 inner.finish_read_transaction(0, false);
+                                self.publish_buffer_state(&inner);
                                 let can_grow = self.can_grow_backing_locked(&inner);
                                 if can_grow {
                                     self.bump_write_wake_epoch();
@@ -2328,6 +2365,7 @@ impl OwnedPipe<'_> {
                     let Some(count) = inner.begin_read_transaction(dst) else {
                         continue;
                     };
+                    self.publish_buffer_state(&inner);
                     drop(inner);
                     drop(capacity);
                     let outcome = consume(&dst[..count]);
@@ -2336,7 +2374,7 @@ impl OwnedPipe<'_> {
                         Ok(consumed) => {
                             let actual = consumed.min(count);
                             inner.finish_read_transaction(actual, actual > 0);
-                            self.readable_len.store(inner.len, Ordering::Release);
+                            self.publish_buffer_state(&inner);
                             if actual > 0 {
                                 self.clear_grow_oom_cap();
                             }
@@ -2376,6 +2414,7 @@ impl OwnedPipe<'_> {
                         }
                         Err(error) => {
                             inner.finish_read_transaction(0, false);
+                            self.publish_buffer_state(&inner);
                             let can_grow = self.can_grow_backing_locked(&inner);
                             if can_grow {
                                 self.bump_write_wake_epoch();
@@ -2462,7 +2501,7 @@ impl OwnedPipe<'_> {
                 }
                 if inner.space() > 0 {
                     let written = inner.write(src);
-                    self.readable_len.store(inner.len, Ordering::Release);
+                    self.publish_buffer_state(&inner);
                     self.record_writer_cpu();
                     let space_left = self.has_write_space_or_can_grow_locked(&inner);
                     drop(inner);
@@ -2517,7 +2556,7 @@ impl OwnedPipe<'_> {
                 }
                 if inner.space() > 0 {
                     let written = inner.write(src);
-                    self.readable_len.store(inner.len, Ordering::Release);
+                    self.publish_buffer_state(&inner);
                     self.record_writer_cpu();
                     let space_left = self.has_write_space_or_can_grow_locked(&inner);
                     drop(inner);
@@ -2637,7 +2676,7 @@ impl OwnedPipe<'_> {
                 }
                 if inner.space() > 0 {
                     total_written += inner.write(&src[total_written..]);
-                    self.readable_len.store(inner.len, Ordering::Release);
+                    self.publish_buffer_state(&inner);
                     self.record_writer_cpu();
                     let space_left = self.has_write_space_or_can_grow_locked(&inner);
                     let logical_cap = self.capacity.load(Ordering::Acquire);
@@ -2723,7 +2762,7 @@ impl OwnedPipe<'_> {
                 }
                 if inner.space() > 0 {
                     total_written += inner.write(&src[total_written..]);
-                    self.readable_len.store(inner.len, Ordering::Release);
+                    self.publish_buffer_state(&inner);
                     self.record_writer_cpu();
                     let space_left = self.has_write_space_or_can_grow_locked(&inner);
                     self.read_wait.wake_one();
@@ -2835,7 +2874,7 @@ impl OwnedPipe<'_> {
                 }
                 if inner.space() >= src.len() {
                     let count = inner.write(src);
-                    self.readable_len.store(inner.len, Ordering::Release);
+                    self.publish_buffer_state(&inner);
                     self.record_writer_cpu();
                     debug_assert_eq!(count, src.len());
                     let space_left = self.has_write_space_or_can_grow_locked(&inner);
@@ -2908,7 +2947,7 @@ impl OwnedPipe<'_> {
                 }
                 if inner.space() >= src.len() {
                     let count = inner.write(src);
-                    self.readable_len.store(inner.len, Ordering::Release);
+                    self.publish_buffer_state(&inner);
                     self.record_writer_cpu();
                     debug_assert_eq!(count, src.len());
                     let space_left = self.has_write_space_or_can_grow_locked(&inner);
@@ -3091,7 +3130,11 @@ impl Pipe {
     pub fn status(&self) -> PipeStatus {
         let inner = self.inner.lock();
         PipeStatus {
-            available: inner.available(),
+            available: if inner.read_inflight {
+                0
+            } else {
+                inner.available()
+            },
             space: inner.space(),
             readers: self.readers.load(Ordering::Acquire),
             writers: self.writers.load(Ordering::Acquire),
@@ -3123,13 +3166,11 @@ const fn should_wake_on_end_close(remaining_ends: usize) -> bool {
 
 /// poll/select: lock-free, non-consuming readiness probe for a pipe.
 ///
-/// Reads `readable_len` (Release-updated under `inner` on every read/write
-/// commit) and `readers`/`writers` atomics directly — zero lock acquisition,
-/// zero state mutation, and zero wakeups.
+/// Acquire the buffer snapshot and end counts without taking `inner`.
 impl kernel_core::poll::PollProbeOps for Pipe {
     #[inline]
     fn poll_status_read(&self) -> kernel_core::poll::PollStatus {
-        let available = self.readable_len.load(Ordering::Acquire);
+        let available = self.available_read_bytes();
         let writers = self.writers.load(Ordering::Acquire);
         kernel_core::poll::PollStatus {
             readable: available > 0,
@@ -3142,7 +3183,7 @@ impl kernel_core::poll::PollProbeOps for Pipe {
 
     #[inline]
     fn poll_status_write(&self) -> kernel_core::poll::PollStatus {
-        let used = self.readable_len.load(Ordering::Acquire);
+        let used = self.buffered_len();
         let readers = self.readers.load(Ordering::Acquire);
         kernel_core::poll::PollStatus {
             writable: used < self.effective_poll_write_capacity(),
@@ -3722,7 +3763,7 @@ impl FileOps for PipeHandle {
     }
 
     fn fionread_bytes_lockfree(&self) -> Option<usize> {
-        Some(self.pipe.available_read_bytes())
+        Some(self.pipe.buffered_len())
     }
 
     fn pipe_size(&self) -> Result<usize, SyscallError> {
@@ -3814,7 +3855,7 @@ impl FileOps for PipeHandle {
             return None;
         }
         let written = inner.write(data);
-        self.pipe.readable_len.store(inner.len, Ordering::Release);
+        self.pipe.publish_buffer_state(&inner);
         drop(inner);
         Some(Ok((written, self.pipe.id() as u64)))
     }
@@ -3874,7 +3915,7 @@ impl FileOps for PipeHandle {
         if n > 0 {
             inner.ever_written = true;
         }
-        self.pipe.readable_len.store(inner.len, Ordering::Release);
+        self.pipe.publish_buffer_state(&inner);
         drop(inner);
         Some(Ok((n, self.pipe.id() as u64)))
     }
@@ -3960,7 +4001,7 @@ impl FileOps for PipeHandle {
         const POLLRDNORM: u16 = 0x0040;
         const POLLWRNORM: u16 = 0x0100;
         if self.end_type == PipeEndType::Read {
-            let available = self.pipe.readable_len.load(Ordering::Acquire);
+            let available = self.pipe.available_read_bytes();
             let writers = self.pipe.writers.load(Ordering::Acquire);
             let mut revents = 0u16;
             if available > 0 {
@@ -3971,7 +4012,7 @@ impl FileOps for PipeHandle {
             }
             Some(revents)
         } else {
-            let used = self.pipe.readable_len.load(Ordering::Acquire);
+            let used = self.pipe.buffered_len();
             let readers = self.pipe.readers.load(Ordering::Acquire);
             let mut revents = 0u16;
             if readers == 0 {
@@ -4051,10 +4092,7 @@ impl FileOps for PipeHandle {
     }
 
     fn try_pipe_read_arm(&self) -> Option<kernel_core::poll::OwnedDirectRw> {
-        if self.end_type == PipeEndType::Read
-            && (self.pipe.readable_len.load(Ordering::Acquire) > 0
-                || self.pipe.writers.load(Ordering::Acquire) == 0)
-        {
+        if self.end_type == PipeEndType::Read && self.pipe.can_read_now() {
             self.direct_rw_arm()
         } else {
             None
@@ -4512,6 +4550,108 @@ mod tests {
         assert_eq!(Arc::strong_count(&owner_b), 1);
         assert_eq!(PIPE_STORAGE_POOL_TOTAL.load(Ordering::Acquire), 0);
         assert_eq!(mm::heap_class_snapshot(HeapClass::Pipe), before);
+    }
+
+    #[test]
+    fn pipe_fionread_keeps_occupancy_while_pollin_tracks_exclusive_read() {
+        use kernel_core::poll::PollProbeOps;
+        use kernel_core::wait_key::{current_epoch, PollWaitGuard, WaitKey};
+
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        publish_heap_admission();
+        let flags = PipeFlags {
+            nonblock: true,
+            cloexec: false,
+        };
+        let (reader, writer) = create_pipe_with_capacity(PIPE_BUF, flags).unwrap();
+        let other = reader.clone();
+        let pipe = OwnedPipe(&reader.pipe);
+        pipe.read_wait.enable_virtual_waiters_for_test();
+        let key = WaitKey::Pipe(reader.pipe_id());
+        let _watch = PollWaitGuard::try_acquire(&[key]).unwrap();
+        let check_reserved = || {
+            assert_eq!(pipe.available_read_bytes(), 0);
+            assert!(!pipe.poll_status_read().readable);
+            assert_eq!(other.try_poll_ready_fast(0x41), Some(0)); // POLLIN | POLLRDNORM
+            assert!(other.try_pipe_read_arm().is_none());
+            assert_eq!(other.read(&mut [0]), Err(PipeError::WouldBlock));
+        };
+        assert_eq!(writer.write(&[0x55; PIPE_BUF]), Ok(PIPE_BUF));
+        let epoch = current_epoch(key);
+        let committed = reader.read_with_commit(&mut [0; 64], |_| {
+            check_reserved();
+            assert_eq!(reader.fionread_bytes_lockfree(), Some(PIPE_BUF));
+            assert_eq!(pipe.available_write_space(), 0);
+            assert!(!pipe.poll_status_write().writable);
+            pipe.read_wait.push_virtual_waiter_for_test(601);
+            Ok::<_, ()>(())
+        });
+        assert_eq!(committed.ok(), Some(64));
+        assert_ne!(current_epoch(key), epoch);
+        assert_eq!(pipe.read_wait.take_virtual_woken_pids_for_test(), [601]);
+        assert_eq!(pipe.available_read_bytes(), PIPE_BUF - 64);
+        assert!(pipe.poll_status_read().readable);
+        assert_eq!(other.try_poll_ready_fast(0x41), Some(0x41));
+
+        // An append during the unlocked callback must keep POLLIN hidden.
+        // A copy fault must restore readiness without consuming the prefix.
+        let mut epoch = 0;
+        let aborted = pipe.read_nonblock_uninit_with_commit(
+            &mut [core::mem::MaybeUninit::uninit(); 8],
+            |_| {
+                check_reserved();
+                assert_eq!(writer.write(b"tail"), Ok(4));
+                check_reserved();
+                epoch = current_epoch(key);
+                pipe.read_wait.push_virtual_waiter_for_test(602);
+                Err(())
+            },
+        );
+        assert!(matches!(aborted, Err(PipeReadTransactionError::Commit(()))));
+        assert_ne!(current_epoch(key), epoch);
+        assert_eq!(pipe.read_wait.take_virtual_woken_pids_for_test(), [602]);
+        assert_eq!(pipe.available_read_bytes(), PIPE_BUF - 60);
+        assert_eq!(pipe.available_write_space(), 60);
+        assert_eq!(other.read(&mut [0]), Ok(1));
+    }
+
+    #[test]
+    fn pipe_close_inflight_partial_commit_restores_data_or_wakes_all_at_eof() {
+        use kernel_core::poll::PollProbeOps;
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        publish_heap_admission();
+        let flags = PipeFlags {
+            nonblock: true,
+            cloexec: false,
+        };
+        let (reader, writer) = create_pipe_with_capacity(PIPE_BUF, flags).unwrap();
+        let pipe = OwnedPipe(&reader.pipe);
+        pipe.read_wait.enable_virtual_waiters_for_test();
+        assert_eq!(writer.write(b"abc"), Ok(3));
+        drop(writer);
+        for (consume, expected) in [(0, 3), (1, 2), (2, 0)] {
+            let result = pipe.read_with_partial_commit(&mut [0; 3], flags, |_| {
+                assert!(!pipe.poll_status_read().readable && pipe.poll_status_read().hup);
+                assert_eq!(reader.read(&mut [0]), Err(PipeError::WouldBlock));
+                assert!(!pipe.can_read_now());
+                for pid in [603, 604] {
+                    pipe.read_wait.push_virtual_waiter_for_test(pid);
+                }
+                Ok::<_, ()>(consume)
+            });
+            assert_eq!(result.ok(), Some(consume));
+            assert!(pipe.can_read_now());
+            assert_eq!(pipe.available_read_bytes(), expected);
+            assert_eq!(pipe.poll_status_read().readable, expected > 0);
+            let woken = pipe.read_wait.take_virtual_woken_pids_for_test();
+            if expected > 0 {
+                assert_eq!(woken, [603]);
+            } else {
+                assert_eq!(woken, [603, 604]);
+            }
+            pipe.read_wait.clear_virtual_waiters_for_test();
+        }
+        assert_eq!(reader.read(&mut [0]), Ok(0));
     }
 
     #[test]

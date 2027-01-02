@@ -672,8 +672,8 @@ impl LoopBlockDevice {
         }
     }
 
-    /// Attach a regular file inode (and optional pinned `FileHandle`) as the backing
-    /// store for this loop device.
+    /// Test fixtures can bind a detached inode without a filesystem mount.
+    #[cfg(test)]
     pub fn set_backing(
         self_arc: &Arc<Self>,
         backing_inode: Arc<dyn crate::traits::Inode>,
@@ -732,11 +732,19 @@ impl LoopBlockDevice {
         {
             return Err(FsError::Invalid);
         }
+        // The mount used for the dependency check must own this exact handle.
+        // Only detached test fixtures may omit it.
+        #[cfg(not(test))]
+        if backing_handle.is_none() {
+            return Err(FsError::Invalid);
+        }
         if let Some(ref handle) = backing_handle {
-            if let Some(mount) = handle.pinned_mount() {
-                if mount.fs.is_userspace_blocking() || mount.fs.is_loop_backed() {
-                    return Err(FsError::Invalid);
-                }
+            let mount = handle.pinned_mount().ok_or(FsError::Invalid)?;
+            if !Arc::ptr_eq(handle.inode(), &backing_inode)
+                || mount.fs.is_userspace_blocking()
+                || mount.fs.is_loop_backed()
+            {
+                return Err(FsError::Invalid);
             }
         }
 
@@ -869,24 +877,14 @@ impl LoopBlockDevice {
         // Serializing loop binding with `DM_TABLE_LOAD` under `BLOCK_RESCAN_LOCK`
         // closes the concurrent DM->loop->FS->DM cycle-creation race.
         let _rescan = RescanAutoclearGuard::lock();
-        if let Some(ref handle) = backing.backing_handle {
-            if let Some(mount) = handle.pinned_mount() {
-                let mut check_res: Result<(), FsError> = Ok(());
-                let self_name = self_arc.name();
-                mount.fs.visit_backing_block_devices(&mut |blk| {
-                    if check_res.is_ok() {
-                        match block_device_depends_on_name(blk, self_name) {
-                            Ok(true) => check_res = Err(FsError::Invalid),
-                            Ok(false) => {}
-                            Err(err) => check_res = Err(err),
-                        }
-                    }
-                });
-                if let Err(err) = check_res {
-                    drop(_rescan);
-                    drop(backing);
-                    return Err(err);
-                }
+        if let Some(handle) = &backing.backing_handle {
+            let mount = handle.pinned_mount().ok_or(FsError::Invalid)?;
+            if mount_depends_on_device(mount, |blk| {
+                block_dependency_matches(blk, |cur, _| {
+                    cur.dev_major() == LOOP_DEV_MAJOR || cur.name() == self_arc.name()
+                })
+            })? {
+                return Err(FsError::Invalid);
             }
         }
         let _ctl = self_arc.ctl_lock.lock();
@@ -2655,148 +2653,131 @@ fn loop_is_referenced_by_dm_devs_strict(
     Ok(false)
 }
 
-/// Return `Ok(true)` iff `dev` transitively reaches a block device named
-/// `target_name` across DM tables, partition parents, and loop-device backing
-/// filesystems. Returns `Err(FsError::NoMem)` if graph traversal cannot allocate
-/// complete dependency snapshots.
-fn block_device_depends_on_name(
-    dev: &Arc<dyn BlockDevice>,
-    target_name: &str,
+/// Keep the first match or traversal error across all layers of a filesystem.
+fn mount_depends_on_device(
+    mount: &crate::path::Mount,
+    mut check: impl FnMut(&Arc<dyn BlockDevice>) -> Result<bool, FsError>,
 ) -> Result<bool, FsError> {
-    let mut visited: Vec<usize> = Vec::new();
-    let mut work: Vec<Arc<dyn BlockDevice>> = Vec::new();
-    work.try_reserve(8).map_err(|_| FsError::NoMem)?;
-    work.push(Arc::clone(dev));
+    let mut result = Ok(false);
+    mount.fs.visit_backing_block_devices(&mut |blk| {
+        if matches!(result, Ok(false)) {
+            result = check(blk);
+        }
+    });
+    result
+}
 
-    while let Some(cur) = work.pop() {
-        if cur.name() == target_name {
+fn partition_parent(dev: &dyn BlockDevice) -> Option<Arc<dyn BlockDevice>> {
+    // Partitions pin their real parent even after registry removal or reuse.
+    dev.as_partition_device()
+        .map(|p| Arc::clone(p.parent()))
+        .or_else(|| {
+            let name = dev.parent_name()?;
+            block::get_device(name)
+                .or_else(|| get_loop_device_by_name(name).map(|lo| lo as Arc<dyn BlockDevice>))
+        })
+}
+
+/// Walk both active and staged DM tables, partition parents, and pinned loop
+/// mounts. A shared subtree must be revisited if reached through a loop.
+fn block_dependency_matches(
+    dev: &Arc<dyn BlockDevice>,
+    mut matches: impl FnMut(&Arc<dyn BlockDevice>, bool) -> bool,
+) -> Result<bool, FsError> {
+    let mut visited = Vec::new();
+    let mut work = Vec::new();
+    work.try_reserve(8).map_err(|_| FsError::NoMem)?;
+    work.push((Arc::clone(dev), false));
+
+    while let Some((cur, via_loop)) = work.pop() {
+        if matches(&cur, via_loop) {
             return Ok(true);
         }
-        let ptr = Arc::as_ptr(&cur) as *const () as usize;
-        if visited.contains(&ptr) {
+        let key = (Arc::as_ptr(&cur) as *const () as usize, via_loop);
+        if visited.contains(&key) {
             continue;
         }
         visited.try_reserve(1).map_err(|_| FsError::NoMem)?;
-        visited.push(ptr);
+        visited.push(key);
 
         if let Some(dm) = cur.as_dm_device() {
             let children = dm
                 .snapshot_all_backing_devices()
                 .map_err(|_| FsError::NoMem)?;
-            for child in children {
-                work.try_reserve(1).map_err(|_| FsError::NoMem)?;
-                work.push(child);
-            }
-        } else if cur.dev_major() == block::BLOCK_EXT_MAJOR {
-            if let Some(parent) = cur.parent_name().and_then(block::get_device) {
-                work.try_reserve(1).map_err(|_| FsError::NoMem)?;
-                work.push(parent);
-            }
+            work.try_reserve(children.len())
+                .map_err(|_| FsError::NoMem)?;
+            // lint-fallible: PREALLOCATED(all DM children reserved above)
+            work.extend(children.into_iter().map(|child| (child, via_loop)));
         } else if cur.dev_major() == LOOP_DEV_MAJOR {
             if let Some(loop_dev) = get_loop_device_by_name(cur.name()) {
-                let backing_mount = {
-                    let guard = loop_dev.state.read();
-                    guard.as_ref().map(|b| {
-                        b.backing_handle
-                            .as_ref()
-                            .and_then(|h| h.pinned_mount().cloned())
-                    })
-                };
+                let backing_mount = loop_dev.state.read().as_ref().map(|b| {
+                    b.backing_handle
+                        .as_ref()
+                        .and_then(|h| h.pinned_mount().cloned())
+                });
                 match backing_mount {
                     Some(Some(mount)) => {
-                        let mut oom = false;
-                        mount.fs.visit_backing_block_devices(&mut |blk| {
-                            if work.try_reserve(1).is_err() {
-                                oom = true;
-                            } else {
-                                work.push(Arc::clone(blk));
-                            }
-                        });
-                        if oom {
-                            return Err(FsError::NoMem);
-                        }
+                        mount_depends_on_device(&mount, |blk| {
+                            work.try_reserve(1).map_err(|_| FsError::NoMem)?;
+                            work.push((Arc::clone(blk), true));
+                            Ok(false)
+                        })?;
                     }
-                    Some(None) => {
-                        // Bound loop device with unknown backing mount: fail closed.
-                        return Ok(true);
-                    }
+                    // Bound with no inspectable mount: fail closed.
+                    Some(None) => return Ok(true),
                     None => {}
                 }
             }
+        } else if let Some(parent) = partition_parent(cur.as_ref()) {
+            work.try_reserve(1).map_err(|_| FsError::NoMem)?;
+            work.push((parent, via_loop));
         }
     }
     Ok(false)
 }
 
-/// Return `Ok(true)` iff binding `target` under `dest_dm` would create a direct
-/// or indirect cycle through DM mappings, partitions, or loop-device backing
-/// filesystems (preventing same-task reload flush self-deadlocks).
-/// Returns `Err(FsError::NoMem)` if traversal cannot complete.
+fn block_device_depends_on_name(
+    dev: &Arc<dyn BlockDevice>,
+    target_name: &str,
+) -> Result<bool, FsError> {
+    block_dependency_matches(dev, |cur, _| cur.name() == target_name)
+}
+
+/// Called under BLOCK_RESCAN_LOCK. Refuse cycles and any path with two loops,
+/// including when the upper loop was bound before this DM table was loaded.
 pub(crate) fn target_depends_on_dm_via_loop(
     target: &Arc<dyn BlockDevice>,
     dest_dm: &Arc<block::dm::DmDevice>,
 ) -> Result<bool, FsError> {
-    let dest_ptr = Arc::as_ptr(dest_dm) as *const () as usize;
-    let dest_name = dest_dm.name();
-    let mut visited: Vec<usize> = Vec::new();
-    let mut work: Vec<Arc<dyn BlockDevice>> = Vec::new();
-    work.try_reserve(8).map_err(|_| FsError::NoMem)?;
-    work.push(Arc::clone(target));
-
-    while let Some(cur) = work.pop() {
-        let ptr = Arc::as_ptr(&cur) as *const () as usize;
-        if ptr == dest_ptr || cur.name() == dest_name {
-            return Ok(true);
-        }
-        if visited.contains(&ptr) {
-            continue;
-        }
-        visited.try_reserve(1).map_err(|_| FsError::NoMem)?;
-        visited.push(ptr);
-
-        if let Some(dm) = cur.as_dm_device() {
-            let children = dm
-                .snapshot_all_backing_devices()
-                .map_err(|_| FsError::NoMem)?;
-            for child in children {
-                work.try_reserve(1).map_err(|_| FsError::NoMem)?;
-                work.push(child);
-            }
-        } else if cur.dev_major() == block::BLOCK_EXT_MAJOR {
-            if let Some(parent) = cur.parent_name().and_then(block::get_device) {
-                work.try_reserve(1).map_err(|_| FsError::NoMem)?;
-                work.push(parent);
-            }
-        } else if cur.dev_major() == LOOP_DEV_MAJOR {
-            if let Some(loop_dev) = get_loop_device_by_name(cur.name()) {
-                let backing_mount = {
-                    let guard = loop_dev.state.read();
-                    guard.as_ref().map(|b| {
-                        b.backing_handle
-                            .as_ref()
-                            .and_then(|h| h.pinned_mount().cloned())
-                    })
-                };
-                match backing_mount {
-                    Some(Some(mount)) => {
-                        let mut oom = false;
-                        mount.fs.visit_backing_block_devices(&mut |blk| {
-                            if work.try_reserve(1).is_err() {
-                                oom = true;
-                            } else {
-                                work.push(Arc::clone(blk));
-                            }
-                        });
-                        if oom {
-                            return Err(FsError::NoMem);
-                        }
-                    }
-                    Some(None) => {
-                        // Bound loop device with unknown backing mount: fail closed
-                        // to prevent hidden loop->FS->DM recursion.
-                        return Ok(true);
-                    }
-                    None => {}
+    let dest_ptr = Arc::as_ptr(dest_dm) as *const ();
+    let mut reaches_loop = false;
+    if block_dependency_matches(target, |cur, via_loop| {
+        let is_loop = cur.dev_major() == LOOP_DEV_MAJOR;
+        reaches_loop |= is_loop;
+        Arc::as_ptr(cur) as *const () == dest_ptr
+            || cur.name() == dest_dm.name()
+            || (via_loop && is_loop)
+    })? {
+        return Ok(true);
+    }
+    if reaches_loop {
+        // A previously safe loop -> FS -> DM dependency must not gain a
+        // second loop below that DM. Release manager/state locks before
+        // visiting a mount or walking any other device.
+        for index in 0..MAX_LOOP_DEVICES {
+            let Some(lo) = LOOP_MANAGER.lock().slots[index].clone() else {
+                continue;
+            };
+            let mount = lo
+                .state
+                .read()
+                .as_ref()
+                .and_then(|b| b.backing_handle.as_ref()?.pinned_mount().cloned());
+            if let Some(mount) = mount {
+                if mount_depends_on_device(&mount, |blk| {
+                    block_device_depends_on_name(blk, dest_dm.name())
+                })? {
+                    return Ok(true);
                 }
             }
         }
@@ -4902,6 +4883,128 @@ mod tests {
             }],
         );
         assert_eq!(dm_res.err(), Some(BlockError::Invalid));
+    }
+
+    #[test]
+    // lint-fallible-fn: INFALLIBLE-OK(hosted unit test)
+    fn loop_rejects_stacking_through_dm_and_unregistered_partition_parent() {
+        use crate::types::OpenFlags;
+        use block::dm::{DmDevice, DmTableEntry, DmTargetKind};
+        use block::partition::{PartitionBlockDevice, PartitionDescriptor, PartitionScheme};
+        use kernel_core::ROOT_MNT_NAMESPACE;
+
+        let _lock = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let vfs = crate::manager::Vfs::new();
+        vfs.mount_in_namespace(&ROOT_MNT_NAMESPACE, "/", RamFs::try_new().unwrap())
+            .unwrap();
+        let bind = |lo: &Arc<LoopBlockDevice>, path: &str| {
+            let fd = vfs
+                .open_trusted(path, OpenFlags::new(OpenFlags::O_RDWR), 0)
+                .unwrap();
+            let handle = fd.as_any().downcast_ref::<FileHandle>().unwrap().clone();
+            LoopBlockDevice::set_backing_with_handle_in(
+                &vfs,
+                lo,
+                handle.inode().clone(),
+                Some(handle),
+                true,
+                false,
+                None,
+                Some(512),
+            )
+        };
+        let linear = |name: &str, target: Arc<dyn BlockDevice>| {
+            DmDevice::try_new(
+                name,
+                512,
+                false,
+                alloc::vec![DmTableEntry {
+                    logical_start: 0,
+                    sector_count: 128,
+                    kind: DmTargetKind::Linear {
+                        target,
+                        start_sector: 0
+                    },
+                }],
+            )
+            .unwrap()
+        };
+        let mount_image = |path: &str, dev: Arc<dyn BlockDevice>| {
+            vfs.create_trusted(path, FileMode::directory(0o755))
+                .unwrap();
+            let fs = Fat32Fs::mount(dev).unwrap();
+            assert!(!fs.is_loop_backed());
+            vfs.mount_in_namespace(&ROOT_MNT_NAMESPACE, path, fs)
+                .unwrap();
+        };
+        let create_image = |path: &str| {
+            let file = vfs.create_trusted(path, FileMode::regular(0o600)).unwrap();
+            let data = format_fat32_buffer(128, 1);
+            assert_eq!(file.write_at(0, &data), Ok(data.len()));
+        };
+        let a = LoopSlotGuard::install(60);
+        let b = LoopSlotGuard::install(61);
+        create_image("/a.img");
+        bind(&a.dev, "/a.img").unwrap();
+        let lower: Arc<dyn BlockDevice> = a.dev.clone();
+        assert!(block::get_device(lower.name()).is_none());
+        let partition: Arc<dyn BlockDevice> = Arc::try_new(
+            PartitionBlockDevice::try_new(
+                lower.clone(),
+                PartitionDescriptor {
+                    number: 1,
+                    start_lba: 0,
+                    sector_count: 128,
+                    scheme: PartitionScheme::Mbr,
+                    mbr_type: 0x83,
+                    gpt_type_guid: [0; 16],
+                    gpt_unique_guid: [0; 16],
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            block_device_depends_on_name(&partition, lower.name()),
+            Ok(true)
+        );
+        let mapped = linear("dm-loop-part", partition.clone());
+        mount_image("/nested", mapped);
+        let inner = vfs
+            .create_trusted("/nested/b.img", FileMode::regular(0o600))
+            .unwrap();
+        assert_eq!(inner.write_at(0, &[0; 512]), Ok(512));
+        assert_eq!(bind(&b.dev, "/nested/b.img"), Err(FsError::Invalid));
+        assert!(!b.dev.is_bound());
+        // The whole-device mapping points at the same image as partition 1.
+        mount_image("/direct", linear("dm-loop-whole", lower.clone()));
+        assert_eq!(bind(&b.dev, "/direct/b.img"), Err(FsError::Invalid));
+        assert!(!b.dev.is_bound());
+
+        // Reverse order: load a loop target after a loop has bound a file
+        // on the destination DM. An unrelated single-loop table remains legal.
+        let disk = Arc::try_new(MemDisk {
+            name: "loop-depth-disk",
+            data: Mutex::new(format_fat32_buffer(128, 1)),
+            fail_reads: AtomicBool::new(false),
+            durability: DurabilityGuarantee::FlushBarrier,
+        })
+        .unwrap();
+        let dest = linear("dm-lower", disk.clone());
+        let unrelated = linear("dm-independent", disk);
+        mount_image("/plain", dest.clone());
+        let file = vfs
+            .create_trusted("/plain/b.img", FileMode::regular(0o600))
+            .unwrap();
+        assert_eq!(file.write_at(0, &[0; 512]), Ok(512));
+        assert_eq!(target_depends_on_dm_via_loop(&partition, &dest), Ok(false));
+        bind(&b.dev, "/plain/b.img").unwrap();
+        assert_eq!(target_depends_on_dm_via_loop(&partition, &dest), Ok(true));
+        assert_eq!(target_depends_on_dm_via_loop(&lower, &dest), Ok(true));
+        assert_eq!(target_depends_on_dm_via_loop(&lower, &unrelated), Ok(false));
+        let upper: Arc<dyn BlockDevice> = b.dev.clone();
+        assert_eq!(target_depends_on_dm_via_loop(&upper, &dest), Ok(true));
     }
 
     #[test]

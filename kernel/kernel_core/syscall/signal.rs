@@ -42,7 +42,7 @@ fn terminate_bad_signal_frame(pid: ProcessId) -> ! {
 /// # Permission Model (Z-9 fix: POSIX-compliant UID/EUID checks)
 ///
 /// POSIX permission rules for kill():
-/// - Root (euid == 0) 可以发信号给任何进程
+/// - CAP_KILL and namespace ADMIN grants are scoped to the target user namespace.
 /// - 进程可以向自己发送任意信号
 /// - sender.uid == target.uid
 /// - sender.euid == target.uid
@@ -351,6 +351,7 @@ pub(super) fn try_dispatch_kill_self_handler_fast(
             frame.rsi = layout.siginfo_va;
             frame.rdx = layout.uc_va;
             frame.r11 = crate::signal_frame::sanitize_user_rflags(ctx.rflags);
+            reset_syscall_handler_fpu_locked(proc, entry_fp);
         }
         proc.ptrace_irq_rip_rflags.clear();
         cpu_local::current_cpu().set_syscall_iretq_pending(false);
@@ -1103,82 +1104,18 @@ pub(super) fn kill_global_target(
 
     let self_global_pid = current_pid().ok_or(SyscallError::ESRCH)?;
 
-    // 【安全修复 Z-9】POSIX 权限检查（防御深度）
-    // send_signal 也会进行相同检查，这里提前拒绝以提供更清晰的错误
-
-    // PID 1 保护：只有 init 自己能向自己发信号
-    // Note: This checks the target's global PID, so namespace PID 1 is protected
-    // within that namespace, but global PID 1 is specially protected.
-    // fast-fail a same-PID-namespace attempt to signal a
-    // namespace init.  The authoritative, pinned-Arc check remains in
-    // `send_signal`; this probe only avoids doing the DAC/LSM work for the
-    // common container-local SIGKILL case.
-    //
-    // (review D1): init is a process, so both checks name the target's
-    // thread group. Checked per task, any non-leader thread of an init could
-    // be signalled (and a fatal default ends the whole group).
-    let self_tgid = get_process(self_global_pid)
-        .ok_or(SyscallError::ESRCH)?
-        .lock()
-        .tgid;
     let target_arc = get_process(target_global_pid).ok_or(SyscallError::ESRCH)?;
-    let (target_tgid, target_is_kthread) = {
+    let target_is_kthread = {
         let t = target_arc.lock();
         if let Some(exp_group) = expected_group {
             if !Arc::ptr_eq(&t.thread_group, exp_group) {
                 return Err(SyscallError::ESRCH);
             }
         }
-        (t.tgid, t.is_kthread)
+        t.is_kthread
     };
-    let has_dac_permission = crate::signal::user_signal_dac_allowed(&target_arc)?;
-    let mut namespace_init_supervisor = false;
-    if self_tgid != target_tgid {
-        let target = get_process(target_global_pid).ok_or(SyscallError::ESRCH)?;
-        let (target_init_ns, target_user_ns) = {
-            let target_proc = target.lock();
-            (
-                target_proc
-                    .pid_ns_chain
-                    .iter()
-                    .rev()
-                    .find(|membership| membership.pid == 1 || membership.ns.is_init(target_tgid))
-                    .map(|membership| membership.ns.clone()),
-                target_proc.user_ns.clone(),
-            )
-        };
-        if let Some(init_ns) = target_init_ns {
-            let sender = get_process(self_global_pid).ok_or(SyscallError::ESRCH)?;
-            let (same_namespace, ancestor_namespace, sender_user_ns) = {
-                let sender_proc = sender.lock();
-                let (same, ancestor) = crate::signal::pid_namespace_signal_relationship(
-                    &sender_proc.pid_ns_chain,
-                    &init_ns,
-                );
-                (same, ancestor, sender_proc.user_ns.clone())
-            };
-            namespace_init_supervisor = crate::signal::namespace_init_authorized(
-                false,
-                same_namespace,
-                ancestor_namespace,
-                crate::signal::user_namespace_is_strict_ancestor(&sender_user_ns, &target_user_ns),
-                crate::process::current_has_cap_rights(cap::CapRights::ADMIN),
-                crate::current_is_host_root(),
-                has_dac_permission,
-            );
-            if !namespace_init_supervisor {
-                return Err(SyscallError::EPERM);
-            }
-        }
-    }
-
-    if target_tgid == 1 && self_tgid != 1 {
-        return Err(SyscallError::EPERM);
-    }
-
-    if self_global_pid != target_global_pid && !namespace_init_supervisor && !has_dac_permission {
-        return Err(SyscallError::EPERM);
-    }
+    crate::signal::authorize_user_signal(&target_arc, false)?;
+    drop(target_arc);
 
     // Linux rt_sigqueueinfo(2) / rt_tgsigqueueinfo(2) anti-spoofing rule (N-11):
     // compare actual sending thread TID against target TID, not TGID.
@@ -3839,6 +3776,7 @@ fn finish_signal_handler(
                 frame.rsi = layout.siginfo_va; // arg1 = &siginfo
                 frame.rdx = layout.uc_va; // arg2 = &ucontext
                 frame.r11 = crate::signal_frame::sanitize_user_rflags(ctx.rflags);
+                reset_syscall_handler_fpu_locked(&mut proc, saved_frame_ptr);
             }
             proc.ptrace_irq_rip_rflags.clear();
             cpu_local::current_cpu().set_syscall_iretq_pending(false);
@@ -4088,6 +4026,43 @@ pub(super) fn resolve_sigframe_stack_irq(
         }
     }
     vma
+}
+
+/// Commit a clean x87/SSE/AVX environment only after saving the interrupted
+/// image in the user frame and revalidating delivery. This is shared by the
+/// syscall, hard IRQ and synchronous exception paths. The PCB guard is
+/// already held, so no second lock or interrupt-enabled retry is needed.
+fn reset_handler_fpu_locked(proc: &mut crate::process::Process) {
+    proc.context.fx.data = crate::fpu::default_fpu_state();
+    proc.fpu_used = true;
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        use x86_64::registers::control::{Cr0, Cr0Flags};
+        let cr0 = Cr0::read();
+        // SAFETY: the current task owns this aligned, initialized image.
+        // Never overwrite a different lazy owner's live hardware state.
+        unsafe {
+            if cpu_local::current_cpu().get_fpu_owner() == proc.pid {
+                if cr0.contains(Cr0Flags::TASK_SWITCHED) {
+                    Cr0::write(cr0 & !Cr0Flags::TASK_SWITCHED);
+                }
+                crate::fpu::restore_fpu_state(proc.context.fx.data.as_ptr());
+            } else if !cr0.contains(Cr0Flags::TASK_SWITCHED) {
+                // The first user FPU instruction will load our clean PCB via #NM.
+                Cr0::write(cr0 | Cr0Flags::TASK_SWITCHED);
+            }
+        }
+    });
+}
+
+/// # Safety
+/// `frame_ptr` must name the current task's validated syscall frame and
+/// adjoining writable XSAVE area. Its previous contents may be uninitialized.
+unsafe fn reset_syscall_handler_fpu_locked(proc: &mut crate::process::Process, frame_ptr: u64) {
+    reset_handler_fpu_locked(proc);
+    let fx = (frame_ptr as usize + helpers::SYSCALL_FRAME_BYTES)
+        as *mut [u8; crate::fpu::FPU_STATE_SIZE];
+    fx.write(proc.context.fx.data);
 }
 
 /// SLICE 3b + N3.5: FPU/XSAVE state helpers for IRQ signal delivery.
@@ -4606,6 +4581,7 @@ fn try_deliver_signal_on_irq_return_inner(
         &proc,
         true,
     );
+    reset_handler_fpu_locked(&mut proc);
     let promote_frame = (!proc.signal_frames.has_heap_state()).then_some(frame_rec);
     let (sig_depth_before, sig_depth_after) = proc.signal_frames.push(interrupted_rsp, frame_rec);
     crate::probes::on_signal_frame_push(proc.pid, sig_depth_before, sig_depth_after);
@@ -5126,6 +5102,7 @@ fn deliver_exception_signal_on_return_inner(
                 let unused_frame_state = staged_frame_state
                     .take()
                     .and_then(|s| proc.signal_frames.install_heap_state(s));
+                reset_handler_fpu_locked(&mut proc);
                 let (sig_depth_before, sig_depth_after) =
                     proc.signal_frames.push(interrupted_rsp, frame_rec);
                 crate::probes::on_signal_frame_push(proc.pid, sig_depth_before, sig_depth_after);
@@ -6021,6 +5998,116 @@ mod signal_tests {
         // Unblocked signal inside handler interrupts sleep immediately.
         proc.blocked = 0;
         assert_eq!(proc.active_sleep_deadline(100), None);
+    }
+
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn fork_in_handler_rt_sigreturn_restores_interrupted_fpu_and_exec_clears_frames() {
+        use crate::process::{self, HostedTasks};
+        use crate::signal_frame::SignalFrameTracker;
+
+        let mut tasks = HostedTasks::new();
+        tasks.enable_usercopy();
+        let [parent, child] = &tasks.tasks;
+        let [pid, child_pid] = tasks.pids;
+        process::set_current_pid(Some(pid));
+        // Exercise the real signal-tail commit and sigreturn usercopies with
+        // a host-backed alternate stack and the syscall stub's exact layout.
+        #[repr(C, align(64))]
+        struct Entry {
+            regs: SyscallFrame,
+            fx: [u8; crate::fpu::FPU_STATE_SIZE],
+        }
+        let mut stack = [0u8; 8192];
+        let altstack = SigAltStack {
+            sp: stack.as_mut_ptr() as u64,
+            size: stack.len() as u64,
+            flags: 0,
+        };
+        let mut interrupted = crate::fpu::default_fpu_state();
+        interrupted[..2].copy_from_slice(&0x077fu16.to_le_bytes());
+        interrupted[2..4].copy_from_slice(&0x2801u16.to_le_bytes());
+        interrupted[4] = 0x20;
+        interrupted[24..28].copy_from_slice(&0x3f81u32.to_le_bytes());
+        interrupted[32] = 0x42;
+        interrupted[160] = 0x99;
+        // SAFETY: the syscall frame contains only integer registers.
+        let mut entry = Entry {
+            regs: unsafe { core::mem::zeroed() },
+            fx: interrupted,
+        };
+        entry.regs.rsp = 0x7000_0000;
+        entry.regs.rcx = 0x401000;
+        entry.regs.r11 = 0x202;
+        let ptr = core::ptr::addr_of_mut!(entry) as u64;
+        {
+            let mut p = parent.lock();
+            p.saved_frame_ptr = ptr;
+            p.saved_frame_owner = pid as u64;
+            p.sigaltstack = altstack;
+            p.context.fx.data = interrupted;
+        }
+        let step = SignalTailStep::Handler {
+            sig: Signal::SIGUSR1,
+            siginfo: SigInfo::default_for(Signal::SIGUSR1),
+            altstack,
+            handler: 0x402000,
+            restorer: 0x403000,
+            sa_mask: 0,
+            sa_flags: SA_ONSTACK,
+            old_blocked: 0,
+            uc_sigmask: 0,
+            delivered_action: crate::signal::SigAction::default_action(),
+            from_ptrace_inject: false,
+            consume_pending: false,
+            syscall_overlay: None,
+            rseq_info: None,
+            saved_frame_ptr: ptr,
+            needs_frame_state: true,
+        };
+        assert!(finish_signal_tail_step(
+            pid,
+            &mut 77,
+            &mut None,
+            Arc::clone(parent),
+            step
+        ));
+        assert_eq!(entry.regs.rcx, 0x402000);
+        assert_eq!(&entry.fx[..5], &[0x7f, 0x03, 0, 0, 0]);
+        assert_eq!(&entry.fx[24..28], &0x1f80u32.to_le_bytes());
+        assert!(entry.fx[32..].iter().all(|&byte| byte == 0));
+        assert_eq!(parent.lock().context.fx.data, entry.fx);
+
+        let fresh = SignalFrameTracker::try_clone(parent, 0x6000_0000).unwrap();
+        assert!(fresh.is_empty() && !fresh.has_heap_state());
+        let inherited = SignalFrameTracker::try_clone(parent, 0).unwrap();
+        assert_eq!(inherited.depth(), 1);
+        assert!(inherited
+            .active_stack_bounds_for_rsp(entry.regs.rsp)
+            .is_some());
+        // The trampoline pops pretcode. The child has its own kernel frame.
+        let mut child_entry = Entry {
+            regs: entry.regs,
+            fx: entry.fx,
+        };
+        child_entry.regs.rsp += 8;
+        {
+            let mut p = child.lock();
+            p.saved_frame_ptr = core::ptr::addr_of_mut!(child_entry) as u64;
+            p.saved_frame_owner = child_pid as u64;
+            p.signal_frames = inherited;
+        }
+        process::set_current_pid(Some(child_pid));
+        assert_eq!(sys_rt_sigreturn(Some(child), &mut false, &mut 0), Ok(77));
+        assert_eq!(child_entry.regs.rcx, 0x401000);
+        assert_eq!(child_entry.regs.rsp, 0x7000_0000);
+        assert_eq!(child_entry.fx, interrupted);
+        assert!(child.lock().signal_frames.is_empty());
+        assert_eq!(parent.lock().signal_frames.depth(), 1);
+        // execve detaches the old image's tracker and refunds it after unlock.
+        let old = parent.lock().signal_frames.take_heap_state_and_clear();
+        assert!(old.is_some());
+        assert!(parent.lock().signal_frames.is_empty());
     }
 
     #[test]

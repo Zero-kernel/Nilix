@@ -478,6 +478,7 @@ impl SeccompNotifListener {
             return;
         }
         let _removed_arc = { SECCOMP_NOTIF_REGISTRY.write().remove(&self.id) };
+        crate::epoll::detach_watches_for_wait_key(WaitKey::SeccompNotif(self.id));
         loop {
             let mut batch_fds: [Option<FileDescriptor>; 16] = Default::default();
             let mut batch_fds_len = 0usize;
@@ -1769,6 +1770,15 @@ mod tests {
             SECCOMP_RET_LOG,
             SECCOMP_RET_ALLOW,
         );
+    }
+
+    #[test]
+    fn issue_908_listener_watch_ends_at_final_close() {
+        let _serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let (id, listener) = create_listener(false).unwrap();
+        crate::epoll::assert_dynamic_watch_lifetime(listener, WaitKey::SeccompNotif(id));
+        assert!(!is_listener_live(id));
     }
 
     #[test]

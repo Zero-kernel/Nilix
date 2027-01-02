@@ -638,6 +638,13 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
         )
     };
 
+    // Only this thread changes its active frames, and it cannot return to
+    // userspace during fork. Prepare their independent storage before taking
+    // the parent/child locks or committing any parent COW changes.
+    let child_signal_frames =
+        crate::signal_frame::SignalFrameTracker::try_clone(&parent_process, clone_config.stack_top)
+            .ok_or(ForkError::MemoryAllocationFailed)?;
+
     // Single-snapshot credential preparation + hierarchical RLIMIT_NPROC
     // admission strictly BEFORE PID allocation. Holds the short-lived
     // nonblocking credential read guard across `new_user_ns_cred_gen`,
@@ -951,6 +958,7 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
         parent_root,
         child_credentials,
         inherited_rlimit_nproc,
+        child_signal_frames,
         &mut clone_config,
         mm_fork_reservation,
     ) {
@@ -3018,6 +3026,7 @@ fn fork_prepare_child_state(
     parent_root: usize,
     child_credentials: crate::process::Credentials,
     inherited_rlimit_nproc: crate::process::RLimit,
+    child_signal_frames: crate::signal_frame::SignalFrameTracker,
     clone_config: &mut ForkCloneConfig,
 ) -> Result<(PreparedForkState, Option<crate::fs_context::FsContextState>), ForkError> {
     // Snapshot shared-anonymous ranges while the parent MmState is
@@ -3038,6 +3047,9 @@ fn fork_prepare_child_state(
     // holds the table while it locks this parent: a child's group-exit report
     // (`notify_parent_of_group_exit`) while the parent forks the next child.
     let mut child = child_process.lock();
+    // Install before any fallible operation so rollback releases the
+    // tracker's heap charge with the unpublished child, outside PCB locks.
+    child.signal_frames = child_signal_frames;
 
     // For a Ring-3 fork, capture the parent's LIVE FPU/SIMD/XSAVE state
     // saved on the active syscall kernel stack (`arch/syscall.rs` xsave64/fxsave64)
@@ -4142,6 +4154,7 @@ fn fork_inner(
     parent_root: usize,
     child_credentials: crate::process::Credentials,
     inherited_rlimit_nproc: crate::process::RLimit,
+    child_signal_frames: crate::signal_frame::SignalFrameTracker,
     clone_config: &mut ForkCloneConfig,
     _mm_fork_reservation: ForkMmReservation,
 ) -> Result<
@@ -4186,6 +4199,7 @@ fn fork_inner(
         parent_root,
         child_credentials,
         inherited_rlimit_nproc,
+        child_signal_frames,
         clone_config,
     )?;
 
@@ -13688,6 +13702,7 @@ mod tests {
                 0x1000,
                 make_unpriv_creds(),
                 rlimit_nproc,
+                crate::signal_frame::SignalFrameTracker::new(),
                 &mut cfg,
             );
             parent.mm.lock().fork_in_progress = false;
@@ -13721,6 +13736,7 @@ mod tests {
                 0x1000,
                 make_unpriv_creds(),
                 rlimit_nproc,
+                crate::signal_frame::SignalFrameTracker::new(),
                 &mut cfg,
             );
             parent.mm.lock().fork_in_progress = false;

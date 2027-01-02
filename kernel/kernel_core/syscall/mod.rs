@@ -68,6 +68,8 @@ pub(super) fn runtime_max_arg_count() -> usize {
 }
 
 mod abi;
+#[cfg(test)]
+pub(crate) use abi::{MqFile, MqOpenDesc};
 mod aio_legacy_compat;
 mod cgroups;
 pub(crate) use compat_keyring_numa::{cleanup_process_keyrings, retire_user_ns_keyrings};

@@ -14,6 +14,9 @@ suite = "trixie"
 components = ["main"]
 verified_snapshot = "2026-12-01T00:00:00Z"
 index_path = "dists/trixie/main/binary-amd64/Packages.xz"
+index_key = "debian-trixie.gpg"
+index_key_sha256 = "5aeb1dcc2946ad3c1886e1bc0cd3f8b0bba5af481be1aedf58251d3771f42f71"
+index_signer = "04B54C3CDCA79751B16BC6B5225629DF75B188BD"
 
 [policy]
 exclude_packages = [

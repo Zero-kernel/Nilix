@@ -148,6 +148,7 @@ const ELF64_PT_INTERP: u32 = 3;
 const ELF64_PT_PHDR: u32 = 6;
 const ELF64_PF_X: u32 = 1;
 const ELF64_PF_W: u32 = 2;
+const ELF64_PF_R: u32 = 4;
 
 /// Z-10 / N2.1: O(segments) mapped-range record used for rollback on ELF load
 /// failure. Each entry covers `[page_base, page_base + page_count * PAGE_SIZE)`.
@@ -264,6 +265,14 @@ pub struct DemandElfSegment {
 }
 
 impl DemandElfSegment {
+    /// The effective PT_LOAD permissions for pages without a live or swap PTE.
+    /// mprotect materializes demand pages before changing their permissions.
+    pub(crate) fn load_flags(&self) -> u32 {
+        u32::from(self.prot_read) * ELF64_PF_R
+            | u32::from(self.prot_write) * ELF64_PF_W
+            | u32::from(self.prot_exec) * ELF64_PF_X
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         page_base: usize,
