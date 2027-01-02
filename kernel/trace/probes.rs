@@ -18,6 +18,7 @@ use crate::{TraceCategory, TraceId, TraceRecord};
 
 /// Maximum concurrently registered kprobes/kretprobes.
 pub const MAX_KPROBES: usize = 64;
+const MAX_PROBE_NAME_LEN: usize = 32;
 /// Maximum concurrently registered uprobes/uretprobes.
 pub const MAX_UPROBES: usize = 64;
 
@@ -50,6 +51,8 @@ pub enum ProbeError {
     NotFound,
     /// Probe table is full.
     TableFull,
+    /// A live breakpoint could not be removed. Its registration is still active.
+    UnpatchFailed,
 }
 
 /// Registered kernel probe (`kprobe` / `kretprobe`).
@@ -104,7 +107,7 @@ static KERNEL_SYMBOLS: Mutex<Vec<KernelSymbolEntry>> = Mutex::new(Vec::new());
 /// Optional `int3` text-patching callbacks registered by `kernel_core::probes` at boot.
 pub type KprobeInstallHook =
     fn(name: &str, symbol: &str, offset: u64, kind: ProbeKind) -> Result<(), ProbeError>;
-pub type KprobeRemoveHook = fn(name: &str);
+pub type KprobeRemoveHook = fn(name: &str) -> Result<(), ProbeError>;
 pub type UprobeInstallHook =
     fn(name: &str, binary_path: &str, offset: u64, kind: ProbeKind) -> Result<(), ProbeError>;
 pub type UprobeRemoveHook = fn(name: &str);
@@ -208,7 +211,7 @@ pub fn resolve_kprobe_target_addr(symbol: &str, offset: u64) -> Option<u64> {
 #[inline]
 fn is_valid_probe_name(name: &str) -> bool {
     !name.is_empty()
-        && name.len() <= 32
+        && name.len() <= MAX_PROBE_NAME_LEN
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'/')
@@ -307,23 +310,30 @@ pub fn unregister_kprobe(name: &str) -> Result<(), ProbeError> {
     if crate::ensure_metrics_read_allowed().is_err() {
         return Err(ProbeError::InvalidSpec);
     }
-    kprobe_op(|| unregister_kprobe_serialized(name))
+    kprobe_op(|| {
+        let pos = KPROBE_TABLE
+            .lock()
+            .iter()
+            .position(|p| p.name == name)
+            .ok_or(ProbeError::NotFound)?;
+        remove_kprobe_at(pos)
+    })
 }
 
-fn unregister_kprobe_serialized(name: &str) -> Result<(), ProbeError> {
-    {
-        let table = KPROBE_TABLE.lock();
-        if !table.iter().any(|p| p.name == name) {
-            return Err(ProbeError::NotFound);
-        }
-    }
+/// The caller holds the administrative guard, so indices stay stable while
+/// the live unpatch drains handlers without holding the dispatch table lock.
+fn remove_kprobe_at(pos: usize) -> Result<(), ProbeError> {
     if let Some(&(_, remove, _)) = KPROBE_PATCH_HOOKS.get() {
-        remove(name);
+        let mut buf = [0; MAX_PROBE_NAME_LEN];
+        let len = {
+            let table = KPROBE_TABLE.lock();
+            let name = table[pos].name.as_bytes();
+            buf[..name.len()].copy_from_slice(name);
+            name.len()
+        };
+        remove(core::str::from_utf8(&buf[..len]).map_err(|_| ProbeError::InvalidSpec)?)?;
     }
     let mut table = KPROBE_TABLE.lock();
-    let Some(pos) = table.iter().position(|p| p.name == name) else {
-        return Err(ProbeError::NotFound);
-    };
     table.remove(pos);
     ACTIVE_KPROBES.store(
         table.iter().filter(|p| p.enabled).count(),
@@ -334,28 +344,20 @@ fn unregister_kprobe_serialized(name: &str) -> Result<(), ProbeError> {
 
 /// Clear all registered kprobes (e.g., `O_TRUNC` on `kprobe_events`).
 ///
-/// Removes live `INT3` patches BEFORE clearing the table.
-pub fn clear_kprobes() {
+/// Attempt every unpatch, retaining failed entries for retry and reporting the first error.
+pub fn clear_kprobes() -> Result<(), ProbeError> {
     if crate::ensure_metrics_read_allowed().is_err() {
-        return;
+        return Err(ProbeError::InvalidSpec);
     }
-    let _ = kprobe_op(clear_kprobes_serialized);
-}
-
-fn clear_kprobes_serialized() -> Result<(), ProbeError> {
-    let names: Vec<String> = {
-        let table = KPROBE_TABLE.lock();
-        table.iter().map(|p| p.name.clone()).collect()
-    };
-    if let Some(&(_, remove, _)) = KPROBE_PATCH_HOOKS.get() {
-        for name in &names {
-            remove(name);
+    kprobe_op(|| {
+        let len = KPROBE_TABLE.lock().len();
+        let mut result = Ok(());
+        // Removing in reverse keeps every remaining index valid, even on partial failure.
+        for pos in (0..len).rev() {
+            result = result.and(remove_kprobe_at(pos));
         }
-    }
-    let mut table = KPROBE_TABLE.lock();
-    table.clear();
-    ACTIVE_KPROBES.store(0, Ordering::Release);
-    Ok(())
+        result
+    })
 }
 
 /// Parse and apply a Linux `kprobe_events` control line:
@@ -741,7 +743,7 @@ mod tests {
     fn probe_table_contention_increments_tracepoints_dropped() {
         let _serial = TRACE_RING_TEST_LOCK.lock();
         let _ = crate::install_read_guard(|| true);
-        clear_kprobes();
+        clear_kprobes().unwrap();
         clear_uprobes();
 
         register_kprobe("kp_drop", "do_sys_open", 0, ProbeKind::Entry).expect("register kprobe");
@@ -775,7 +777,7 @@ mod tests {
             "contended UPROBE_TABLE try_lock must increment TracepointsDropped"
         );
 
-        clear_kprobes();
+        clear_kprobes().unwrap();
         clear_uprobes();
     }
 
@@ -783,7 +785,7 @@ mod tests {
     fn probe_records_carry_nonzero_monotonic_timestamps_and_pid() {
         let _serial = TRACE_RING_TEST_LOCK.lock();
         let _ = crate::install_read_guard(|| true);
-        clear_kprobes();
+        clear_kprobes().unwrap();
         clear_uprobes();
         clear_trace_ring();
         set_tracing_on(true);
@@ -816,7 +818,7 @@ mod tests {
         assert!(up.timestamp_ns >= kp.timestamp_ns);
 
         set_tracing_on(false);
-        clear_kprobes();
+        clear_kprobes().unwrap();
         clear_uprobes();
     }
 
