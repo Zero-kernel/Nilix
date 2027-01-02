@@ -3731,7 +3731,7 @@ impl VirtioBlkDevice {
             return Err(BlockError::Offline);
         }
         if self.features & blk_features::VIRTIO_BLK_F_FLUSH == 0 {
-            return Ok(()); // No flush support, assume write-through
+            return Err(BlockError::NotSupported);
         }
         self.core.flush_with(
             wait_mode,
@@ -3986,9 +3986,8 @@ impl BlockDevice for VirtioBlkDevice {
     }
 
     fn durability(&self) -> crate::DurabilityGuarantee {
-        // flush() below returns Ok without the feature. The spec lets a
-        // driver deduce write-through then, but legacy devices make that unsafe
-        // to promise, so only a negotiated barrier counts.
+        // Legacy devices cannot reliably promise write-through without a
+        // negotiated flush barrier.
         if self.features & blk_features::VIRTIO_BLK_F_FLUSH != 0 {
             crate::DurabilityGuarantee::FlushBarrier
         } else {
@@ -4725,6 +4724,13 @@ mod tests {
     fn build_host_virtio_core(
         queue_size: u16,
     ) -> (Arc<VirtioBlkCore<FakeDmaBuf>>, HostVirtQueueBacking) {
+        let (core, backing) = host_virtio_core(queue_size);
+        (Arc::new(core), backing)
+    }
+
+    fn host_virtio_core<B: PoolDmaBuf>(
+        queue_size: u16,
+    ) -> (VirtioBlkCore<B>, HostVirtQueueBacking) {
         let mut desc_mem = vec![
             VringDesc {
                 addr: 0,
@@ -4776,7 +4782,7 @@ mod tests {
                 completion: None,
             });
         }
-        let core = Arc::new(VirtioBlkCore::new(queue, slots, VIRTIO_BLK_WAIT_CHANNEL, 0));
+        let core = VirtioBlkCore::new(queue, slots, VIRTIO_BLK_WAIT_CHANNEL, 0);
         core.queue.set_interrupts_enabled(false);
         (
             core,
@@ -4786,6 +4792,42 @@ mod tests {
                 _used_mem: used_mem,
             },
         )
+    }
+
+    #[test]
+    fn flush_without_negotiated_feature_is_unsupported_in_both_wait_modes() {
+        mm::publish_heap_budgets();
+        let mut registers = [0u32; 1024];
+        registers[0] = ::virtio::VIRTIO_MAGIC;
+        registers[1] = VIRTIO_VERSION_MODERN;
+        // SAFETY: the aligned register page and queue backing outlive the
+        // device. Neither flush path should submit a request or allocate DMA.
+        let mmio = unsafe { MmioTransport::probe(registers.as_mut_ptr() as u64, 0) }.unwrap();
+        let (core, _backing) = host_virtio_core(16);
+        let dev = VirtioBlkDevice {
+            name: String::new(),
+            transport: VirtioTransport::Mmio(mmio),
+            pci_id: None,
+            iommu_attached: false,
+            dma_domain: 0,
+            msi: Mutex::new(None),
+            virtqueue_dma: Mutex::new(None),
+            geometry: BlockGeometry::from_logical(512, 128).unwrap(),
+            physical_block_size: 512,
+            read_only: false,
+            features: VIRTIO_F_VERSION_1,
+            core,
+            _heap_charge: try_reserve_heap(HeapClass::Device, 0)
+                .unwrap()
+                .commit()
+                .unwrap(),
+        };
+        assert_eq!(dev.durability(), crate::DurabilityGuarantee::Unsupported);
+        assert_eq!(dev.flush(), Err(BlockError::NotSupported));
+        assert_eq!(dev.flush_sleepable(), Err(BlockError::NotSupported));
+        assert_eq!(dev.core.next_req_gen.load(Ordering::Relaxed), 1);
+        dev.core.device_failed.store(true, Ordering::Release);
+        assert_eq!(dev.flush(), Err(BlockError::Offline));
     }
 
     #[test]

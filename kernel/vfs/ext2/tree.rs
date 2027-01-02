@@ -364,6 +364,7 @@ impl Ext2Fs {
             || parent.flags & (EXT2_IMMUTABLE_FL | EXT2_INDEX_FL | EXT2_UNSUPPORTED_WRITE_LAYOUT_FL)
                 != 0
             || intent.new_ino == intent.parent_ino
+            || !self.superblock.read().can_create_inode(intent.new_ino)
         {
             return Err(FsError::Invalid);
         }
@@ -384,7 +385,9 @@ impl Ext2Fs {
         // SAFETY: inode_write_target checked the slot within this block.
         let child: Ext2InodeRaw =
             unsafe { core::ptr::read_unaligned(scratch.block()[target.start..].as_ptr().cast()) };
-        if child.mode & EXT2_S_IFMT != EXT2_S_IFREG {
+        if child.mode & EXT2_S_IFMT != EXT2_S_IFREG
+            || (intent.version >= ZERO_INTENT_VERSION && child.mode & 0o6000 != 0)
+        {
             return Err(FsError::Invalid);
         }
         let creator = self.superblock.read().creator_os;
@@ -759,7 +762,7 @@ impl Ext2Fs {
                 }
                 return Err(error);
             }
-            if let Err(error) = self.flush_device() {
+            if let Err(error) = self.flush_internal_barrier() {
                 self.io_faulted.store(true, Ordering::Release);
                 return Err(if Self::is_clean_presubmit_error(error) {
                     FsError::Io
@@ -878,7 +881,7 @@ impl Ext2Fs {
             }
             return Err(error);
         }
-        if let Err(error) = self.flush_device() {
+        if let Err(error) = self.flush_internal_barrier() {
             self.io_faulted.store(true, Ordering::Release);
             return Err(if Self::is_clean_presubmit_error(error) {
                 FsError::Io
