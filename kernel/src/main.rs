@@ -317,6 +317,8 @@ struct BootCmdlineOptions {
     selftest: bool,
     // A disposable whole device selected separately from runtime selftests.
     selftest_disk: Option<&'static str>,
+    /// Explicit physical register page for a platform VirtIO-MMIO disk.
+    virtio_blk_mmio: Option<u64>,
     init_path: Option<alloc::string::String>,
     init_args: alloc::vec::Vec<alloc::string::String>,
     root_dev: Option<alloc::string::String>,
@@ -331,6 +333,7 @@ fn parse_boot_cmdline_options(boot_info: Option<&BootInfo>) -> BootCmdlineOption
     let mut opts = BootCmdlineOptions {
         selftest: false,
         selftest_disk: None,
+        virtio_blk_mmio: None,
         init_path: None,
         init_args: alloc::vec::Vec::new(),
         root_dev: None,
@@ -367,6 +370,10 @@ fn parse_boot_cmdline_options(boot_info: Option<&BootInfo>) -> BootCmdlineOption
                 _ => None,
             };
             scratch_seen = true;
+        } else if let Some(val) = tok.strip_prefix("virtio_blk_mmio=") {
+            opts.virtio_blk_mmio = val
+                .strip_prefix("0x")
+                .and_then(|hex| u64::from_str_radix(hex, 16).ok());
         } else if let Some(val) = tok.strip_prefix("init=") {
             if !val.is_empty() {
                 opts.init_path = Some(alloc::string::String::from(val));
@@ -2065,7 +2072,10 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
             }
         }
     };
-    if let Some(probed) = block::probe_devices(iommu_required) {
+    // SAFETY: only an explicit virtio_blk_mmio=0x... boot option designates
+    // a device page. The block layer checks RAM exclusion and isolation policy.
+    let mmio_disk = unsafe { block::probe_virtio_mmio(iommu_required, boot_opts.virtio_blk_mmio) };
+    if let Some(probed) = mmio_disk.or_else(|| block::probe_devices(iommu_required)) {
         publish_block_device(probed, &mut mnt_mounted);
     }
     if let Some(probed) = block::probe_nvme_devices(iommu_required) {

@@ -25,10 +25,10 @@ use crate::{
 use mm::dma::DmaBuffer;
 use mm::PHYSICAL_MEMORY_OFFSET;
 use virtio::{
-    MmioTransport, VirtQueue, VirtioPciAddrs, VirtioPciTransport, VirtioTransport,
-    VIRTIO_DEVICE_NET, VIRTIO_F_VERSION_1, VIRTIO_STATUS_ACKNOWLEDGE, VIRTIO_STATUS_DRIVER,
-    VIRTIO_STATUS_DRIVER_OK, VIRTIO_STATUS_FEATURES_OK, VIRTIO_VERSION_MODERN, VRING_DESC_F_NEXT,
-    VRING_DESC_F_WRITE,
+    MmioTransport, VirtQueue, VirtioPciAddrs, VirtioPciTransport, VirtioTransport, VringDesc,
+    VIRTIO_DEVICE_NET, VIRTIO_F_ACCESS_PLATFORM, VIRTIO_F_VERSION_1, VIRTIO_STATUS_ACKNOWLEDGE,
+    VIRTIO_STATUS_DRIVER, VIRTIO_STATUS_DRIVER_OK, VIRTIO_STATUS_FEATURES_OK,
+    VIRTIO_VERSION_MODERN, VRING_DESC_F_NEXT, VRING_DESC_F_WRITE,
 };
 
 // ============================================================================
@@ -103,10 +103,7 @@ const _: () = assert!(core::mem::size_of::<VirtioNetHdr>() == VIRTIO_NET_HDR_SIZ
 /// without `MRG_RXBUF` because single-page 4 KiB RX buffers cannot hold 64 KiB
 /// device-coalesced GRO frames (VirtIO 1.2 §5.1.6.3).
 pub fn negotiate_virtio_net_features(device_features: u64) -> (u64, DeviceCaps) {
-    let mut driver_features = 0u64;
-    if device_features & VIRTIO_F_VERSION_1 != 0 {
-        driver_features |= VIRTIO_F_VERSION_1;
-    }
+    let mut driver_features = device_features & (VIRTIO_F_VERSION_1 | VIRTIO_F_ACCESS_PLATFORM);
     if device_features & VIRTIO_NET_F_MAC != 0 {
         driver_features |= VIRTIO_NET_F_MAC;
     }
@@ -1106,18 +1103,26 @@ impl NetDevice for VirtioNetDevice {
             core::ptr::write_unaligned(hdr_virt, tx_hdr);
 
             // Setup header descriptor (device reads)
-            let desc0 = self.tx_queue.desc_mut(header_idx);
-            desc0.addr = buf.buffer_phys_addr().as_u64();
-            desc0.len = VIRTIO_NET_HDR_SIZE as u32;
-            desc0.flags = VRING_DESC_F_NEXT;
-            desc0.next = data_idx;
+            self.tx_queue.write_desc(
+                header_idx,
+                VringDesc {
+                    addr: buf.buffer_phys_addr().as_u64(),
+                    len: VIRTIO_NET_HDR_SIZE as u32,
+                    flags: VRING_DESC_F_NEXT,
+                    next: data_idx,
+                },
+            );
 
             // Setup data descriptor (device reads)
-            let desc1 = self.tx_queue.desc_mut(data_idx);
-            desc1.addr = buf.phys_addr().as_u64();
-            desc1.len = buf.len() as u32;
-            desc1.flags = 0;
-            desc1.next = 0;
+            self.tx_queue.write_desc(
+                data_idx,
+                VringDesc {
+                    addr: buf.phys_addr().as_u64(),
+                    len: buf.len() as u32,
+                    flags: 0,
+                    next: 0,
+                },
+            );
 
             // Track inflight buffer BEFORE notifying device (avoid race with completion)
             // Track driver-owned chain link
@@ -1387,18 +1392,26 @@ impl NetDevice for VirtioNetDevice {
 
             unsafe {
                 // Setup header descriptor (device writes header here)
-                let desc0 = self.rx_queue.desc_mut(header_idx);
-                desc0.addr = buf.buffer_phys_addr().as_u64();
-                desc0.len = VIRTIO_NET_HDR_SIZE as u32;
-                desc0.flags = VRING_DESC_F_WRITE | VRING_DESC_F_NEXT;
-                desc0.next = data_idx;
+                self.rx_queue.write_desc(
+                    header_idx,
+                    VringDesc {
+                        addr: buf.buffer_phys_addr().as_u64(),
+                        len: VIRTIO_NET_HDR_SIZE as u32,
+                        flags: VRING_DESC_F_WRITE | VRING_DESC_F_NEXT,
+                        next: data_idx,
+                    },
+                );
 
                 // Setup data descriptor (device writes payload here)
-                let desc1 = self.rx_queue.desc_mut(data_idx);
-                desc1.addr = buf.phys_addr().as_u64();
-                desc1.len = buf.payload_capacity() as u32;
-                desc1.flags = VRING_DESC_F_WRITE;
-                desc1.next = 0;
+                self.rx_queue.write_desc(
+                    data_idx,
+                    VringDesc {
+                        addr: buf.phys_addr().as_u64(),
+                        len: buf.payload_capacity() as u32,
+                        flags: VRING_DESC_F_WRITE,
+                        next: 0,
+                    },
+                );
 
                 // Add to available ring
                 self.rx_queue.push_avail(header_idx);
@@ -1563,6 +1576,16 @@ mod completion_tests {
         links[0] = Some(1);
         assert_eq!(take_completed_chain(0, &mut links, &mut buffers), None);
         assert_eq!(links[0], Some(1));
+    }
+
+    #[test]
+    fn virtio_net_negotiates_access_platform_only_when_offered() {
+        let base = VIRTIO_F_VERSION_1 | VIRTIO_NET_F_MAC;
+        let unknown = 1u64 << 60;
+        for offered in [base, base | (1u64 << 33)] {
+            let (negotiated, _) = negotiate_virtio_net_features(offered | unknown);
+            assert_eq!(negotiated, offered);
+        }
     }
 
     #[test]

@@ -217,6 +217,24 @@ impl MsiAllocation {
         msi_irq_count(self.vector)
     }
 
+    /// Stop MSI-X delivery during reset without recycling the vector or
+    /// interrupt-remapping entry before the controller has quiesced.
+    pub(crate) fn disable_msix_source(&self) {
+        if self.active && self.mode == MsiMode::MsiX {
+            with_config_space(self.bdf, |cfg| self.disable_msix_with_cfg(&cfg));
+        }
+    }
+
+    fn disable_msix_with_cfg(&self, cfg: &ConfigSpace<'_>) {
+        let offset = self.cap_offset as u16 + 2;
+        let ctrl = cfg.read16(offset);
+        let disabled = (ctrl | MSIX_CTRL_FUNC_MASK) & !MSIX_CTRL_ENABLE;
+        if ctrl != disabled {
+            cfg.write16(offset, disabled);
+            let _ = cfg.read16(offset);
+        }
+    }
+
     /// Disable the hardware MSI / MSI-X source, verify disable via config
     /// readback, release any VT-d IRTE, and free the allocated IDT vector.
     pub fn disable(mut self) {
@@ -237,11 +255,8 @@ impl MsiAllocation {
                     let _ = cfg.read16(ctrl_off);
                 }
                 MsiMode::MsiX => {
-                    let ctrl_off = self.cap_offset as u16 + 2;
-                    let ctrl = cfg.read16(ctrl_off);
                     // Disable MSI-X in PCI config space FIRST (safe even if BAR0 was already unmapped).
-                    cfg.write16(ctrl_off, (ctrl | MSIX_CTRL_FUNC_MASK) & !MSIX_CTRL_ENABLE);
-                    let _ = cfg.read16(ctrl_off);
+                    self.disable_msix_with_cfg(&cfg);
                     // Only touch MSI-X table MMIO if we still own a dedicated mapping
                     // AND the device's PCI Memory Space Enable (MSE) bit is still set.
                     if self.msix_table_mapping.is_some()

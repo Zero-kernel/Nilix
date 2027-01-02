@@ -324,6 +324,21 @@ unsafe impl Send for InterruptRemappingTable {}
 unsafe impl Sync for InterruptRemappingTable {}
 
 impl InterruptRemappingTable {
+    /// Ownership-only fixture. No hardware pages are allocated on the host.
+    #[cfg(test)]
+    pub(crate) fn empty_for_test() -> Self {
+        Self {
+            phys: 0,
+            virt: ptr::null_mut(),
+            entries: 0,
+            order: 0,
+            pages: 0,
+            allocation_bitmap: Mutex::new(AdmittedVec::new(HeapClass::Device)),
+            allocated_count: AtomicU64::new(0),
+            _arc_heap_charge: None,
+        }
+    }
+
     /// Allocate and initialize an interrupt remapping table.
     ///
     /// # Arguments

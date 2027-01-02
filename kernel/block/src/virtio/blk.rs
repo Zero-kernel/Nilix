@@ -13,7 +13,7 @@
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::ptr::{read_volatile, write_volatile};
+use core::ptr::{addr_of, addr_of_mut, read_volatile, write_volatile};
 use core::sync::atomic::{
     compiler_fence, AtomicBool, AtomicU16, AtomicU64, AtomicU8, AtomicUsize, Ordering,
 };
@@ -26,9 +26,9 @@ use mm::{arc_charge_bytes, try_reserve_heap, vec_charge_bytes, HeapCharge, HeapC
 use super::{
     blk_features, blk_status, blk_types, mb, rmb, wmb, MmioTransport, VirtioBlkReqHeader,
     VirtioPciAddrs, VirtioPciTransport, VirtioTransport, VringAvail, VringDesc, VringUsed,
-    VringUsedElem, VIRTIO_DEVICE_BLK, VIRTIO_F_VERSION_1, VIRTIO_STATUS_ACKNOWLEDGE,
-    VIRTIO_STATUS_DRIVER, VIRTIO_STATUS_DRIVER_OK, VIRTIO_STATUS_FAILED, VIRTIO_STATUS_FEATURES_OK,
-    VIRTIO_VERSION_MODERN, VRING_DESC_F_NEXT, VRING_DESC_F_WRITE,
+    VringUsedElem, VIRTIO_DEVICE_BLK, VIRTIO_F_ACCESS_PLATFORM, VIRTIO_F_VERSION_1,
+    VIRTIO_STATUS_ACKNOWLEDGE, VIRTIO_STATUS_DRIVER, VIRTIO_STATUS_DRIVER_OK, VIRTIO_STATUS_FAILED,
+    VIRTIO_STATUS_FEATURES_OK, VIRTIO_VERSION_MODERN, VRING_DESC_F_NEXT, VRING_DESC_F_WRITE,
 };
 use crate::pcie::{MsiAllocation, MsiMode, PciBdf, PreprobedMsixBar};
 use crate::request_wait::{
@@ -54,6 +54,7 @@ const DEFAULT_QUEUE_SIZE: u16 = 128;
 const MAX_PENDING: usize = 64;
 
 const SUPPORTED_FEATURES: u64 = VIRTIO_F_VERSION_1
+    | VIRTIO_F_ACCESS_PLATFORM
     | blk_features::VIRTIO_BLK_F_RO
     | blk_features::VIRTIO_BLK_F_FLUSH
     | blk_features::VIRTIO_BLK_F_BLK_SIZE
@@ -201,12 +202,12 @@ pub struct VirtQueue {
     alloc_bitmap: Mutex<Vec<bool>>,
     /// Last seen used index.
     last_used_idx: AtomicU16,
-    /// Physical address of descriptor table.
-    desc_phys: u64,
-    /// Physical address of available ring.
-    avail_phys: u64,
-    /// Physical address of used ring.
-    used_phys: u64,
+    /// Device address of descriptor table.
+    desc_iova: u64,
+    /// Device address of available ring.
+    avail_iova: u64,
+    /// Device address of used ring.
+    used_iova: u64,
     /// Malformed device-controlled ring state quarantines the queue until a
     /// full reset/reinitialization; this prevents forward-jump resync from
     /// orphaning in-flight descriptor chains.
@@ -243,17 +244,20 @@ impl VirtQueue {
         free.checked_add(bitmap).ok_or(BlockError::NoMem)
     }
 
-    /// Create a new virtqueue at the given physical address.
+    /// Build the queue from the CPU and device views of the same DMA buffer.
     ///
     /// # Safety
-    /// The caller must ensure the memory region is valid and DMA-able.
-    /// DMA memory is accessed via the kernel's high-half mapping (PHYSICAL_MEMORY_OFFSET).
+    /// The caller owns an idle, aligned allocation of at least calc_size(queue_size)
+    /// bytes at cpu_base, mapped at base_iova for the lifetime of this queue.
     unsafe fn try_new(
-        base_phys: u64,
+        cpu_base: *mut u8,
+        base_iova: u64,
         queue_size: u16,
-        _virt_offset: u64,
         notify_off: u16,
     ) -> Result<Self, BlockError> {
+        if queue_size == 0 {
+            return Err(BlockError::Invalid);
+        }
         let desc_size = core::mem::size_of::<VringDesc>() * queue_size as usize;
         // Include +2 for used_event per VirtIO spec
         let avail_size = 4 + 2 * queue_size as usize + 2;
@@ -262,15 +266,20 @@ impl VirtQueue {
         let desc_pages = (desc_size + 4095) / 4096;
         let avail_pages = (avail_size + 4095) / 4096;
 
-        let desc_phys = base_phys;
-        let avail_phys = desc_phys + (desc_pages * 4096) as u64;
-        let used_phys = avail_phys + (avail_pages * 4096) as u64;
+        let avail_offset = desc_pages * 4096;
+        let used_offset = avail_offset + avail_pages * 4096;
+        let desc_iova = base_iova;
+        let avail_iova = base_iova
+            .checked_add(avail_offset as u64)
+            .ok_or(BlockError::Invalid)?;
+        let used_iova = base_iova
+            .checked_add(used_offset as u64)
+            .ok_or(BlockError::Invalid)?;
 
-        // Convert to virtual addresses using kernel's high-half mapping
-        // DMA memory from buddy allocator uses PHYSICAL_MEMORY_OFFSET, not the MMIO virt_offset
-        let desc = (desc_phys + mm::PHYSICAL_MEMORY_OFFSET) as *mut VringDesc;
-        let avail = (avail_phys + mm::PHYSICAL_MEMORY_OFFSET) as *mut VringAvail;
-        let used = (used_phys + mm::PHYSICAL_MEMORY_OFFSET) as *mut VringUsed;
+        // CPU pointers come from the allocation even when VT-d translates the IOVA.
+        let desc = cpu_base.cast::<VringDesc>();
+        let avail = cpu_base.add(avail_offset).cast::<VringAvail>();
+        let used = cpu_base.add(used_offset).cast::<VringUsed>();
 
         // Construct every heap-backed queue index before device
         // publication. Length/capacity are then fixed for the queue lifetime.
@@ -309,9 +318,9 @@ impl VirtQueue {
             free_list: Mutex::new(free_list),
             alloc_bitmap: Mutex::new(alloc_bitmap),
             last_used_idx: AtomicU16::new(0),
-            desc_phys,
-            avail_phys,
-            used_phys,
+            desc_iova,
+            avail_iova,
+            used_iova,
             fatal: AtomicBool::new(false),
         })
     }
@@ -379,6 +388,78 @@ impl VirtQueue {
         self.free_list.lock().len()
     }
 
+    #[inline]
+    unsafe fn load_avail_flags(&self) -> u16 {
+        #[cfg(test)]
+        {
+            core::sync::atomic::AtomicU16::from_ptr(addr_of_mut!((*self.avail).flags))
+                .load(Ordering::Acquire)
+        }
+        #[cfg(not(test))]
+        {
+            read_volatile(addr_of!((*self.avail).flags))
+        }
+    }
+
+    #[inline]
+    unsafe fn store_avail_flags(&self, flags: u16) {
+        #[cfg(test)]
+        {
+            core::sync::atomic::AtomicU16::from_ptr(addr_of_mut!((*self.avail).flags))
+                .store(flags, Ordering::Release);
+        }
+        #[cfg(not(test))]
+        {
+            write_volatile(addr_of_mut!((*self.avail).flags), flags);
+        }
+    }
+
+    #[inline]
+    unsafe fn load_avail_idx(&self) -> u16 {
+        #[cfg(test)]
+        {
+            core::sync::atomic::AtomicU16::from_ptr(addr_of_mut!((*self.avail).idx))
+                .load(Ordering::Acquire)
+        }
+        #[cfg(not(test))]
+        {
+            read_volatile(addr_of!((*self.avail).idx))
+        }
+    }
+
+    #[inline]
+    unsafe fn store_avail_idx(&self, idx: u16) {
+        #[cfg(test)]
+        {
+            core::sync::atomic::AtomicU16::from_ptr(addr_of_mut!((*self.avail).idx))
+                .store(idx, Ordering::Release);
+        }
+        #[cfg(not(test))]
+        {
+            write_volatile(addr_of_mut!((*self.avail).idx), idx);
+        }
+    }
+
+    #[inline]
+    unsafe fn load_used_idx(&self) -> u16 {
+        #[cfg(test)]
+        {
+            core::sync::atomic::AtomicU16::from_ptr(addr_of_mut!((*self.used).idx))
+                .load(Ordering::Acquire)
+        }
+        #[cfg(not(test))]
+        {
+            read_volatile(addr_of!((*self.used).idx))
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    unsafe fn store_used_idx(&self, idx: u16) {
+        core::sync::atomic::AtomicU16::from_ptr(addr_of_mut!((*self.used).idx))
+            .store(idx, Ordering::Release);
+    }
+
     /// Update `avail.flags` (`VRING_AVAIL_F_NO_INTERRUPT`) to suppress device
     /// interrupts while no task is sleeping and arm them before parking.
     fn set_interrupts_enabled(&self, enabled: bool) {
@@ -391,7 +472,7 @@ impl VirtQueue {
             VRING_AVAIL_F_NO_INTERRUPT
         };
         unsafe {
-            write_volatile(&mut (*self.avail).flags, flags);
+            self.store_avail_flags(flags);
         }
         mb();
     }
@@ -402,19 +483,18 @@ impl VirtQueue {
         if self.fatal.load(Ordering::Acquire) || self.size == 0 || head >= self.size {
             return;
         }
-        let avail = &mut *self.avail;
-        let idx = read_volatile(&avail.idx);
+        let idx = self.load_avail_idx();
         let ring_idx = (idx % self.size) as usize;
 
-        // Write to ring
-        let ring_ptr = avail.ring.as_mut_ptr();
+        // The variable-length ring begins after the two u16 header fields.
+        let ring_ptr = self.avail.cast::<u8>().add(4).cast::<u16>();
         write_volatile(ring_ptr.add(ring_idx), head);
 
         // Memory barrier before updating idx
         wmb();
 
         // Update index
-        write_volatile(&mut avail.idx, idx.wrapping_add(1));
+        self.store_avail_idx(idx.wrapping_add(1));
     }
 
     /// Pop a used entry.
@@ -431,8 +511,7 @@ impl VirtQueue {
         }
 
         unsafe {
-            let used = &*self.used;
-            let used_idx = read_volatile(&used.idx);
+            let used_idx = self.load_used_idx();
             let last = self.last_used_idx.load(Ordering::Relaxed);
 
             if used_idx == last {
@@ -466,7 +545,7 @@ impl VirtQueue {
             rmb();
 
             let ring_idx = (last % self.size) as usize;
-            let ring_ptr = used.ring.as_ptr();
+            let ring_ptr = self.used.cast::<u8>().add(4).cast::<VringUsedElem>();
             let elem = read_volatile(ring_ptr.add(ring_idx));
 
             // Validate that the returned descriptor ID is within bounds
@@ -491,13 +570,30 @@ impl VirtQueue {
         }
     }
 
-    /// Get descriptor at index.
-    #[allow(clippy::mut_from_ref)] // virtio ring descriptor: &self->&mut via raw pointer is the deliberate unsafe contract
-    unsafe fn desc(&self, idx: u16) -> &mut VringDesc {
+    #[inline]
+    fn desc_ptr(&self, idx: u16) -> *mut VringDesc {
         if idx >= self.size || self.fatal.load(Ordering::Acquire) {
             panic!("virtio-blk descriptor index outside a live queue");
         }
-        &mut *self.desc.add(idx as usize)
+        // SAFETY: the descriptor table covers exactly size entries.
+        unsafe { self.desc.add(idx as usize) }
+    }
+
+    /// Fill a descriptor without borrowing device-shared memory.
+    ///
+    /// # Safety
+    /// The caller must own this descriptor until the chain is published.
+    unsafe fn write_desc(&self, idx: u16, desc: VringDesc) {
+        write_volatile(self.desc_ptr(idx), desc);
+    }
+
+    #[cfg(test)]
+    /// Read a descriptor by value without borrowing device-shared memory.
+    ///
+    /// # Safety
+    /// The caller must ensure that no concurrent writer owns the descriptor.
+    unsafe fn read_desc(&self, idx: u16) -> VringDesc {
+        read_volatile(self.desc_ptr(idx))
     }
 
     #[inline]
@@ -995,6 +1091,11 @@ pub struct VirtioBlkDevice {
     /// Whether this PCI device was attached to the IOMMU during discovery so
     /// unacknowledged reset / stuck-BME containment can retire its context entry.
     iommu_attached: bool,
+    /// The probe owns cleanup until queue publication. Once armed, the first
+    /// terminal path under core.lock transfers or retires all DMA ownership.
+    teardown_armed: AtomicBool,
+    #[cfg(test)]
+    test_io: Option<Arc<teardown_tests::DeviceIo>>,
     /// Per-device isolated IOMMU DMA domain ID (`0` in Legacy / MMIO mode).
     dma_domain: DomainId,
     /// Optional PCI MSI-X allocation (declared BEFORE `virtqueue_dma` and `core`
@@ -1202,6 +1303,12 @@ impl<B: PoolDmaBuf> VirtioBlkCore<B> {
         let mut completed_live = 0usize;
         let mut to_recycle: [Option<(B, VirtioBufKind)>; 8] = [const { None }; 8];
         let mut recycle_len = 0usize;
+
+        // A concurrent waiter can reach its final drain after terminal teardown.
+        // Never consult the device-owned used ring once shutdown has begun.
+        if self.device_failed.load(Ordering::Acquire) {
+            return (0, 0, to_recycle);
+        }
 
         while reaped < MAX_BATCH {
             let Some(used) = self.queue.pop_used() else {
@@ -1512,7 +1619,12 @@ impl<B: PoolDmaBuf> VirtioBlkCore<B> {
     /// Quarantine the DMA pool and every in-flight/abandoned request permanently
     /// when a device refuses to acknowledge reset. Waiting concurrent threads
     /// are woken with `Err(BlockError::Offline)` without touching quarantined DMA.
-    fn quarantine_on_unacked_reset_locked(&self, _lock_proof: &spin::MutexGuard<'_, ()>) {
+    fn quarantine_on_unacked_reset_locked(
+        &self,
+        _lock_proof: &spin::MutexGuard<'_, ()>,
+        ring_dma: Option<B>,
+    ) {
+        core::mem::forget(ring_dma);
         self.device_failed.store(true, Ordering::Release);
         self.dma_quarantined.store(true, Ordering::Release);
         self.dma_pool.lock().quarantine();
@@ -1718,24 +1830,40 @@ impl<B: PoolDmaBuf> VirtioBlkCore<B> {
                                     if let Some(desc1) = self.queue.alloc_desc() {
                                         if let Some(desc2) = self.queue.alloc_desc() {
                                             unsafe {
-                                                let d0 = self.queue.desc(desc0);
-                                                d0.addr = header_phys;
-                                                d0.len = header_size as u32;
-                                                d0.flags = VRING_DESC_F_NEXT;
-                                                d0.next = desc1;
+                                                self.queue.write_desc(
+                                                    desc0,
+                                                    VringDesc {
+                                                        addr: header_phys,
+                                                        len: header_size as u32,
+                                                        flags: VRING_DESC_F_NEXT,
+                                                        next: desc1,
+                                                    },
+                                                );
 
-                                                let d1 = self.queue.desc(desc1);
-                                                d1.addr = data_phys;
-                                                d1.len = buf_len as u32;
-                                                d1.flags = VRING_DESC_F_NEXT
-                                                    | if is_write { 0 } else { VRING_DESC_F_WRITE };
-                                                d1.next = desc2;
+                                                self.queue.write_desc(
+                                                    desc1,
+                                                    VringDesc {
+                                                        addr: data_phys,
+                                                        len: buf_len as u32,
+                                                        flags: VRING_DESC_F_NEXT
+                                                            | if is_write {
+                                                                0
+                                                            } else {
+                                                                VRING_DESC_F_WRITE
+                                                            },
+                                                        next: desc2,
+                                                    },
+                                                );
 
-                                                let d2 = self.queue.desc(desc2);
-                                                d2.addr = status_phys;
-                                                d2.len = 1;
-                                                d2.flags = VRING_DESC_F_WRITE;
-                                                d2.next = 0;
+                                                self.queue.write_desc(
+                                                    desc2,
+                                                    VringDesc {
+                                                        addr: status_phys,
+                                                        len: 1,
+                                                        flags: VRING_DESC_F_WRITE,
+                                                        next: 0,
+                                                    },
+                                                );
                                             }
 
                                             let req_gen = self.alloc_req_gen();
@@ -2225,23 +2353,35 @@ impl<B: PoolDmaBuf> VirtioBlkCore<B> {
                                         let buf_len = reqs[i].1.len();
                                         unsafe {
                                             let [desc0, desc1, desc2] = descs[i];
-                                            let d0 = self.queue.desc(desc0);
-                                            d0.addr = hdr_dma.iova();
-                                            d0.len = header_size as u32;
-                                            d0.flags = VRING_DESC_F_NEXT;
-                                            d0.next = desc1;
+                                            self.queue.write_desc(
+                                                desc0,
+                                                VringDesc {
+                                                    addr: hdr_dma.iova(),
+                                                    len: header_size as u32,
+                                                    flags: VRING_DESC_F_NEXT,
+                                                    next: desc1,
+                                                },
+                                            );
 
-                                            let d1 = self.queue.desc(desc1);
-                                            d1.addr = data_dma.iova();
-                                            d1.len = buf_len as u32;
-                                            d1.flags = VRING_DESC_F_NEXT;
-                                            d1.next = desc2;
+                                            self.queue.write_desc(
+                                                desc1,
+                                                VringDesc {
+                                                    addr: data_dma.iova(),
+                                                    len: buf_len as u32,
+                                                    flags: VRING_DESC_F_NEXT,
+                                                    next: desc2,
+                                                },
+                                            );
 
-                                            let d2 = self.queue.desc(desc2);
-                                            d2.addr = hdr_dma.iova() + header_size as u64;
-                                            d2.len = 1;
-                                            d2.flags = VRING_DESC_F_WRITE;
-                                            d2.next = 0;
+                                            self.queue.write_desc(
+                                                desc2,
+                                                VringDesc {
+                                                    addr: hdr_dma.iova() + header_size as u64,
+                                                    len: 1,
+                                                    flags: VRING_DESC_F_WRITE,
+                                                    next: 0,
+                                                },
+                                            );
                                         }
                                         let gen = self.alloc_req_gen();
                                         req_gens[i] = gen;
@@ -2579,17 +2719,25 @@ impl<B: PoolDmaBuf> VirtioBlkCore<B> {
                                 if let Some(desc0) = self.queue.alloc_desc() {
                                     if let Some(desc1) = self.queue.alloc_desc() {
                                         unsafe {
-                                            let d0 = self.queue.desc(desc0);
-                                            d0.addr = header_phys;
-                                            d0.len = header_size as u32;
-                                            d0.flags = VRING_DESC_F_NEXT;
-                                            d0.next = desc1;
+                                            self.queue.write_desc(
+                                                desc0,
+                                                VringDesc {
+                                                    addr: header_phys,
+                                                    len: header_size as u32,
+                                                    flags: VRING_DESC_F_NEXT,
+                                                    next: desc1,
+                                                },
+                                            );
 
-                                            let d1 = self.queue.desc(desc1);
-                                            d1.addr = status_phys;
-                                            d1.len = 1;
-                                            d1.flags = VRING_DESC_F_WRITE;
-                                            d1.next = 0;
+                                            self.queue.write_desc(
+                                                desc1,
+                                                VringDesc {
+                                                    addr: status_phys,
+                                                    len: 1,
+                                                    flags: VRING_DESC_F_WRITE,
+                                                    next: 0,
+                                                },
+                                            );
                                         }
 
                                         let req_gen = self.alloc_req_gen();
@@ -2816,7 +2964,8 @@ impl VirtioBlkDevice {
     /// * `name` - Device name (e.g., "vda")
     ///
     /// # Safety
-    /// Caller must ensure the MMIO address is valid and mapped.
+    /// The caller must keep the dedicated, uncached device page mapped
+    /// through teardown. Platform discovery must exclude usable RAM first.
     pub unsafe fn probe_mmio(
         mmio_phys: u64,
         virt_offset: u64,
@@ -2825,8 +2974,7 @@ impl VirtioBlkDevice {
         let virt = mmio_phys
             .checked_add(virt_offset)
             .ok_or(BlockError::NotFound)?;
-        // The fixed platform addresses are only hints. A missing direct-map
-        // page must not turn optional device discovery into a kernel #PF.
+        // Verify that the active page table maps the expected device page.
         // Keep the header read under PT_LOCK, but release it before DMA/page
         // allocation in probe_with_transport to avoid recursive lock acquisition.
         let transport =
@@ -2839,15 +2987,8 @@ impl VirtioBlkDevice {
                     return Err(BlockError::NotFound);
                 }
             };
-        Self::probe_with_transport(
-            VirtioTransport::Mmio(transport),
-            None,
-            false,
-            0,
-            virt_offset,
-            name,
-            None,
-        )
+        Self::probe_with_transport(VirtioTransport::Mmio(transport), None, false, 0, name, None)?
+            .activate_queue()
     }
 
     /// Probe for a virtio-blk device using virtio-pci modern transport.
@@ -2860,7 +3001,8 @@ impl VirtioBlkDevice {
     /// * `name` - Device name (e.g., "vda")
     ///
     /// # Safety
-    /// Caller must ensure the MMIO windows are mapped (identity mapped low memory).
+    /// The caller transfers ownership of PCI decoding and any device attachment.
+    /// The capability windows must remain mapped through teardown.
     pub unsafe fn probe_pci(
         pci_id: PciDeviceId,
         iommu_attached: bool,
@@ -2884,7 +3026,8 @@ impl VirtioBlkDevice {
     /// optional pre-probed MSI-X BAR for interrupt-driven sleepable waits.
     ///
     /// # Safety
-    /// Caller must ensure the MMIO windows are mapped.
+    /// The caller transfers ownership of PCI decoding and any device attachment.
+    /// The capability windows must remain mapped through teardown.
     pub unsafe fn probe_pci_with_msix(
         pci_id: PciDeviceId,
         iommu_attached: bool,
@@ -2894,17 +3037,36 @@ impl VirtioBlkDevice {
         name: &str,
         preprobed_msix: Option<PreprobedMsixBar>,
     ) -> Result<Arc<Self>, BlockError> {
-        let transport = VirtioPciTransport::from_addrs(pci_addrs, virt_offset)
-            .ok_or(BlockError::NotSupported)?;
-        Self::probe_with_transport(
-            VirtioTransport::Pci(transport),
-            Some(pci_id),
-            iommu_attached,
-            dma_domain,
-            virt_offset,
-            name,
-            preprobed_msix,
-        )
+        // Own PCI rollback until a fully allocated device can take over.
+        // Once queue addresses are exposed, only teardown_locked may detach.
+        let prepared = VirtioPciTransport::from_addrs(pci_addrs, virt_offset)
+            .ok_or(BlockError::NotSupported)
+            .and_then(|transport| {
+                Self::probe_with_transport(
+                    VirtioTransport::Pci(transport),
+                    Some(pci_id),
+                    iommu_attached,
+                    dma_domain,
+                    name,
+                    preprobed_msix,
+                )
+            });
+        match prepared {
+            Ok(device) => device.activate_queue(),
+            Err(error) => {
+                let phase = "virtio-blk PCI preparation";
+                if let Some((outcome, detached)) = contain_pci_reset(
+                    Some(pci_id),
+                    iommu_attached,
+                    phase,
+                    crate::pci::disable_memory_and_bus_master,
+                    crate::pci::detach_or_verify_iommu_isolated,
+                ) {
+                    crate::pci::panic_if_uncontained_bme(pci_id, outcome, detached, phase);
+                }
+                Err(error)
+            }
+        }
     }
 
     /// Common probe logic for any transport.
@@ -2913,7 +3075,6 @@ impl VirtioBlkDevice {
         pci_id: Option<PciDeviceId>,
         iommu_attached: bool,
         dma_domain: DomainId,
-        virt_offset: u64,
         name: &str,
         preprobed_msix: Option<PreprobedMsixBar>,
     ) -> Result<Arc<Self>, BlockError> {
@@ -2929,33 +3090,46 @@ impl VirtioBlkDevice {
             return Err(BlockError::NotSupported);
         }
 
-        Self::init_device(
+        // Require acknowledgement before constructing a new queue. An MMIO
+        // device may still own firmware DMA and has no PCI containment path.
+        let acked = transport.reset_and_await_ack(1_000_000);
+        mb();
+        if !acked {
+            if pci_id.is_none() {
+                panic!("SECURITY: virtio-blk MMIO transport did not acknowledge initial reset");
+            }
+            return Err(BlockError::Offline);
+        }
+
+        let prepared = Self::prepare_device(
             transport,
             pci_id,
             iommu_attached,
             dma_domain,
-            virt_offset,
             name,
             preprobed_msix,
-        )
+        );
+        if prepared.is_err() {
+            // The initial reset completed and no DMA addresses were published.
+            // One bounded reset covers every negotiation and allocation error.
+            let acked = transport.reset_and_await_ack(1_000_000);
+            mb();
+            if !acked {
+                return Err(BlockError::Offline);
+            }
+        }
+        prepared
     }
 
-    /// Initialize the device.
-    unsafe fn init_device(
+    /// Finish every fallible allocation before exposing any DMA address.
+    unsafe fn prepare_device(
         transport: VirtioTransport,
         pci_id: Option<PciDeviceId>,
         iommu_attached: bool,
         dma_domain: DomainId,
-        virt_offset: u64,
         name: &str,
         preprobed_msix: Option<PreprobedMsixBar>,
     ) -> Result<Arc<Self>, BlockError> {
-        // BME is already enabled when PCI probing reaches this
-        // function.  Do not negotiate against a device that merely accepted a
-        // one-shot status=0 write: require the reset acknowledgement before any
-        // queue ownership is constructed or published.
-        Self::reset_initial_probe_transport(transport, pci_id, iommu_attached, "initialization")?;
-
         // Acknowledge device
         transport.set_status(VIRTIO_STATUS_ACKNOWLEDGE);
 
@@ -2968,12 +3142,6 @@ impl VirtioBlkDevice {
 
         // Modern virtio devices (1.0+) MUST offer VIRTIO_F_VERSION_1.
         if device_features & VIRTIO_F_VERSION_1 == 0 {
-            Self::reset_probe_transport(
-                transport,
-                pci_id,
-                iommu_attached,
-                "missing VIRTIO_F_VERSION_1",
-            )?;
             return Err(BlockError::NotSupported);
         }
         let driver_features = device_features & SUPPORTED_FEATURES;
@@ -2988,11 +3156,10 @@ impl VirtioBlkDevice {
         // Verify FEATURES_OK
         let status = transport.status();
         if status & VIRTIO_STATUS_FEATURES_OK == 0 {
-            Self::reset_probe_transport(transport, pci_id, iommu_attached, "FEATURES_OK refusal")?;
             return Err(BlockError::NotSupported);
         }
 
-        let (geometry, physical_block_size) = match read_geometry(
+        let (geometry, physical_block_size) = read_geometry(
             driver_features,
             || transport.config_generation(),
             |offset| transport.read_config_u32(offset),
@@ -3002,26 +3169,15 @@ impl VirtioBlkDevice {
                     .read_config_bytes(offset, &mut byte)
                     .then_some(byte[0])
             },
-        ) {
-            Ok(sizes) => sizes,
-            Err(error) => {
-                Self::reset_probe_transport(
-                    transport,
-                    pci_id,
-                    iommu_attached,
-                    "invalid block geometry",
-                )?;
-                return Err(error);
-            }
-        };
+        )?;
         let read_only = driver_features & blk_features::VIRTIO_BLK_F_RO != 0;
 
-        // Setup queue 0
+        // Setup queue 0: an ordinary read/write request requires 3 descriptors
+        // (header + data + status).
         let queue_size_max = transport.queue_max(0);
         let queue_size = queue_size_max.min(DEFAULT_QUEUE_SIZE);
 
-        if queue_size == 0 {
-            Self::reset_probe_transport(transport, pci_id, iommu_attached, "invalid queue size")?;
+        if queue_size < 3 {
             return Err(BlockError::NotSupported);
         }
 
@@ -3057,30 +3213,11 @@ impl VirtioBlkDevice {
                         .ok_or(mm::HeapAdmissionError::ArithmeticOverflow)
                 })
             });
-        let estimated_heap_bytes = match estimated_heap_bytes {
-            Ok(bytes) => bytes,
-            Err(_) => {
-                Self::reset_probe_transport(
-                    transport,
-                    pci_id,
-                    iommu_attached,
-                    "heap estimate failure",
-                )?;
-                return Err(BlockError::NoMem);
-            }
-        };
-        let mut heap_reservation = match try_reserve_heap(HeapClass::Device, estimated_heap_bytes) {
-            Ok(reservation) => reservation,
-            Err(_) => {
-                Self::reset_probe_transport(
-                    transport,
-                    pci_id,
-                    iommu_attached,
-                    "heap admission failure",
-                )?;
-                return Err(BlockError::NoMem);
-            }
-        };
+        let mut heap_reservation = try_reserve_heap(
+            HeapClass::Device,
+            estimated_heap_bytes.map_err(|_| BlockError::NoMem)?,
+        )
+        .map_err(|_| BlockError::NoMem)?;
 
         // Finish every fallible ordinary-heap allocation before the
         // queue is published to the device.  Both containers retain fixed
@@ -3088,24 +3225,12 @@ impl VirtioBlkDevice {
         // descriptor return never need to grow them under pressure.
         let mut owned_name = String::new();
         if owned_name.try_reserve_exact(name.len()).is_err() {
-            Self::reset_probe_transport(
-                transport,
-                pci_id,
-                iommu_attached,
-                "name allocation failure",
-            )?;
             return Err(BlockError::NoMem);
         }
         owned_name.push_str(name);
 
         let mut req_buffers = Vec::new();
         if req_buffers.try_reserve_exact(MAX_PENDING).is_err() {
-            Self::reset_probe_transport(
-                transport,
-                pci_id,
-                iommu_attached,
-                "request allocation failure",
-            )?;
             return Err(BlockError::NoMem);
         }
         for _ in 0..MAX_PENDING {
@@ -3119,42 +3244,17 @@ impl VirtioBlkDevice {
             });
         }
 
-        // Allocate queue memory (simplified: use high physical memory)
-        // In a real implementation, this would use a proper DMA allocator
         let queue_mem_size = VirtQueue::calc_size(queue_size);
-        // Keep DmaBuffer ownership instead of extracting phys + forget.
         let virtqueue_dma =
-            match Self::alloc_dma_memory(dma_domain, queue_mem_size, DmaDirection::Bidirectional) {
-                Ok(dma) => dma,
-                Err(error) => {
-                    Self::reset_probe_transport(
-                        transport,
-                        pci_id,
-                        iommu_attached,
-                        "queue DMA allocation failure",
-                    )?;
-                    return Err(error);
-                }
-            };
-        // Program DMA/IOMMU bus address (IOVA) for virtqueue rings.
-        let queue_phys = virtqueue_dma.iova();
-
-        // Get notify offset for PCI transport
-        let notify_off = transport.queue_notify_off(0);
-
-        // Create virtqueue
-        let queue = match VirtQueue::try_new(queue_phys, queue_size, virt_offset, notify_off) {
-            Ok(queue) => queue,
-            Err(error) => {
-                Self::reset_probe_transport(
-                    transport,
-                    pci_id,
-                    iommu_attached,
-                    "virtqueue construction failure",
-                )?;
-                return Err(error);
-            }
-        };
+            Self::alloc_dma_memory(dma_domain, queue_mem_size, DmaDirection::Bidirectional)?;
+        // SAFETY: both addresses describe the same private, page-aligned
+        // buffer. The device retains that allocation until reset or quarantine.
+        let queue = VirtQueue::try_new(
+            virtqueue_dma.virt_ptr(),
+            virtqueue_dma.iova(),
+            queue_size,
+            transport.queue_notify_off(0),
+        )?;
 
         let actual_heap_bytes = arc_charge_bytes::<Self>()
             .and_then(|total| {
@@ -3179,54 +3279,25 @@ impl VirtioBlkDevice {
                     .heap_charge_bytes()
                     .and_then(|queue_bytes| total.checked_add(queue_bytes).ok_or(BlockError::NoMem))
             });
-        let actual_heap_bytes = match actual_heap_bytes {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                Self::reset_probe_transport(
-                    transport,
-                    pci_id,
-                    iommu_attached,
-                    "heap reconciliation failure",
-                )?;
-                return Err(error);
-            }
-        };
-        if heap_reservation.resize(actual_heap_bytes).is_err() {
-            Self::reset_probe_transport(
-                transport,
-                pci_id,
-                iommu_attached,
-                "heap reservation resize failure",
-            )?;
-            return Err(BlockError::NoMem);
-        }
-        let heap_charge = match heap_reservation.commit() {
-            Ok(charge) => charge,
-            Err(_) => {
-                Self::reset_probe_transport(
-                    transport,
-                    pci_id,
-                    iommu_attached,
-                    "heap reservation commit failure",
-                )?;
-                return Err(BlockError::NoMem);
-            }
-        };
+        heap_reservation
+            .resize(actual_heap_bytes?)
+            .map_err(|_| BlockError::NoMem)?;
+        let heap_charge = heap_reservation.commit().map_err(|_| BlockError::NoMem)?;
 
-        // Allocate the published owner before exposing any DMA address or
-        // setting DRIVER_OK. VirtioTransport is a copyable MMIO capability, so
-        // retain a reset handle for the allocation-failure path after the value
-        // itself has moved into `Self`.
-        let reset_transport = transport;
+        // Arc allocation may drop its argument on failure. The staged owner
+        // stays disarmed until the probe has transferred cleanup responsibility.
         let core = VirtioBlkCore::new(queue, req_buffers, VIRTIO_BLK_WAIT_CHANNEL, dma_domain);
         // Suppress virtqueue interrupts until a sleepable waiter parks.
         core.queue.set_interrupts_enabled(false);
-        let device = match Arc::try_new(Self {
+        let device = Arc::try_new(Self {
             name: owned_name,
             transport,
             pci_id,
             iommu_attached,
             dma_domain,
+            teardown_armed: AtomicBool::new(false),
+            #[cfg(test)]
+            test_io: None,
             msi: Mutex::new(None),
             virtqueue_dma: Mutex::new(Some(virtqueue_dma)),
             geometry,
@@ -3235,18 +3306,8 @@ impl VirtioBlkDevice {
             features: driver_features,
             core,
             _heap_charge: heap_charge,
-        }) {
-            Ok(device) => device,
-            Err(_) => {
-                Self::reset_probe_transport(
-                    reset_transport,
-                    pci_id,
-                    iommu_attached,
-                    "device owner allocation failure",
-                )?;
-                return Err(BlockError::NoMem);
-            }
-        };
+        })
+        .map_err(|_| BlockError::NoMem)?;
 
         // Arm optional PCI MSI-X vector 0 for interrupt-driven sleepable waits
         // BEFORE publishing queue readiness and DRIVER_OK (VirtIO 1.2 §4.1.4.3).
@@ -3269,132 +3330,30 @@ impl VirtioBlkDevice {
             }
         }
 
-        // Only now publish queue addresses and readiness to the device.
-        device.transport.setup_queue(
-            0,
-            queue_size,
-            device.core.queue.desc_phys,
-            device.core.queue.avail_phys,
-            device.core.queue.used_phys,
-        );
-        device.transport.queue_ready(0, true);
-
-        // DRIVER_OK is the final publication step. Read it back so a transport
-        // or device that refuses the transition cannot escape as a usable block
-        // device. If reset is not acknowledged, quarantine the Arc (and thus
-        // its DMA/IOMMU mapping) rather than returning those pages to the buddy.
-        let status = device.transport.status();
-        device
-            .transport
-            .set_status(status | VIRTIO_STATUS_DRIVER_OK);
-        mb();
-        let final_status = device.transport.status();
-        if final_status & VIRTIO_STATUS_DRIVER_OK == 0 || final_status & VIRTIO_STATUS_FAILED != 0 {
-            device.core.device_failed.store(true, Ordering::Release);
-            const INIT_RESET_ACK_SPINS: u32 = 1_000_000;
-            let reset_acked = device.transport.reset_and_await_ack(INIT_RESET_ACK_SPINS);
-            mb();
-            if !reset_acked {
-                if let Some(msi) = device.msi.lock().take() {
-                    msi.quarantine();
-                }
-                let pci_id = device.pci_id;
-                let teardown = contain_unacked_pci_reset(
-                    pci_id,
-                    device.iommu_attached,
-                    "initialization DRIVER_OK failure",
-                    crate::pci::disable_bus_master,
-                    crate::pci::detach_or_verify_iommu_isolated,
-                );
-                core::mem::forget(device);
-                if let (Some(id), Some((outcome, iommu_detached))) = (pci_id, teardown) {
-                    crate::pci::panic_if_uncontained_bme(
-                        id,
-                        outcome,
-                        iommu_detached,
-                        "initialization DRIVER_OK failure",
-                    );
-                }
-                return Err(BlockError::Offline);
-            }
-            return Err(BlockError::Io);
-        }
-
         Ok(device)
     }
 
-    /// Quiesce a probe that has not returned a published device owner.
-    ///
-    /// A failed reset on PCI is contained by clearing MSE/BME, detaching the
-    /// IOMMU context entry when attached, and returning `Offline` without
-    /// panicking the kernel. All call sites execute before `setup_queue`, so
-    /// no DMA rings have been exposed to the device yet.
-    /// Initial probe reset before any reset has succeeded on this transport.
-    /// For MMIO transports (which have neither PCI BME control nor IOMMU
-    /// attachment here), an unacknowledged initial reset fails closed via panic
-    /// because firmware or a prior driver may still have an active DMA queue.
-    unsafe fn reset_initial_probe_transport(
-        transport: VirtioTransport,
-        pci_id: Option<PciDeviceId>,
-        iommu_attached: bool,
-        phase: &'static str,
-    ) -> Result<(), BlockError> {
-        unsafe { Self::reset_probe_transport_inner(transport, pci_id, iommu_attached, phase, true) }
-    }
-
-    /// Bounded probe/cleanup reset after the initial reset has already been
-    /// acknowledged and before `setup_queue` exposes any DMA rings to hardware.
-    /// An unacknowledged MMIO cleanup reset has no outstanding queue ownership
-    /// and therefore marks the device offline without halting the kernel.
-    unsafe fn reset_probe_transport(
-        transport: VirtioTransport,
-        pci_id: Option<PciDeviceId>,
-        iommu_attached: bool,
-        phase: &'static str,
-    ) -> Result<(), BlockError> {
-        unsafe {
-            Self::reset_probe_transport_inner(transport, pci_id, iommu_attached, phase, false)
-        }
-    }
-
-    unsafe fn reset_probe_transport_inner(
-        transport: VirtioTransport,
-        pci_id: Option<PciDeviceId>,
-        iommu_attached: bool,
-        phase: &'static str,
-        panic_on_mmio_unacked: bool,
-    ) -> Result<(), BlockError> {
-        const PROBE_RESET_ACK_SPINS: u32 = 1_000_000;
-
-        if unsafe { transport.reset_and_await_ack(PROBE_RESET_ACK_SPINS) } {
-            mb();
-            return Ok(());
-        }
-
-        let teardown = contain_unacked_pci_reset(
-            pci_id,
-            iommu_attached,
-            phase,
-            crate::pci::disable_bus_master,
-            crate::pci::detach_or_verify_iommu_isolated,
+    /// Hand queue ownership to hardware only after arming terminal teardown.
+    unsafe fn activate_queue(self: Arc<Self>) -> Result<Arc<Self>, BlockError> {
+        self.teardown_armed.store(true, Ordering::Release);
+        self.transport.setup_queue(
+            0,
+            self.core.queue.size,
+            self.core.queue.desc_iova,
+            self.core.queue.avail_iova,
+            self.core.queue.used_iova,
         );
+        self.transport.queue_ready(0, true);
+        self.transport
+            .set_status(self.transport.status() | VIRTIO_STATUS_DRIVER_OK);
         mb();
-        match (pci_id, teardown) {
-            (Some(id), Some((outcome, iommu_detached))) => {
-                crate::pci::panic_if_uncontained_bme(id, outcome, iommu_detached, phase);
-            }
-            (None, _) if panic_on_mmio_unacked => {
-                // MMIO transports have neither PCI BME control nor IOMMU
-                // attachment here; an already-active device that refuses initial
-                // reset can retain a prior queue configuration and continue DMA.
-                panic!(
-                    "SECURITY: virtio-blk MMIO transport did not acknowledge reset during {}",
-                    phase
-                );
-            }
-            _ => {}
+        let status = self.status_readback();
+        if status & VIRTIO_STATUS_DRIVER_OK == 0 || status & VIRTIO_STATUS_FAILED != 0 {
+            let lock = self.core.lock.lock();
+            self.teardown_locked(&lock, TeardownReason::ProbeFailed)?;
+            return Err(BlockError::Io);
         }
-        Err(BlockError::Offline)
+        Ok(self)
     }
 
     /// Allocate DMA-able memory using the unified DMA allocator with IOMMU mapping.
@@ -3430,7 +3389,10 @@ impl VirtioBlkDevice {
     ///
     /// Caller must hold `self.core.lock` (enforced by the guard parameter).
     fn reset_device(&self, lock_proof: &spin::MutexGuard<'_, ()>) -> Result<(), BlockError> {
-        // Block new I/O immediately.
+        // A waiter racing a terminal teardown must not access disabled MMIO.
+        if !self.teardown_armed.load(Ordering::Acquire) {
+            return Err(BlockError::Offline);
+        }
         self.core.device_failed.store(true, Ordering::Release);
 
         klog!(
@@ -3445,48 +3407,8 @@ impl VirtioBlkDevice {
         // write races a slow device. Poll status==0 with a bounded spin; if
         // quiescence cannot be proven, leave buffers abandoned (leaked) rather
         // than reusable, and keep device_failed sticky.
-        const RESET_ACK_SPINS: u32 = 1_000_000;
-        let reset_acked = unsafe { self.transport.reset_and_await_ack(RESET_ACK_SPINS) };
-        mb();
-        if !reset_acked {
-            // A failed or surprise-removed device that ignores the VirtIO reset
-            // must be contained without panicking the whole kernel: keep
-            // `device_failed` sticky, attempt PCI MSE/BME clear, retire its
-            // IOMMU context entry if attached, quarantine all in-flight DMA
-            // buffers permanently, and return `BlockError::Offline`.
-            let outcome = contain_unacked_pci_reset(
-                self.pci_id,
-                self.iommu_attached,
-                "runtime reset timeout",
-                crate::pci::disable_bus_master,
-                crate::pci::detach_or_verify_iommu_isolated,
-            );
-            klog!(
-                Error,
-                "[virtio-blk] reset not acknowledged for {} (pci_teardown={:?}) — quarantining virtqueue + in-flight DMA and marking offline",
-                self.name,
-                outcome
-            );
-            if let Some(msi) = self.msi.lock().take() {
-                msi.quarantine();
-            }
-            self.core.has_msix.store(false, Ordering::Release);
-            // Permanently quarantine the virtqueue ring DMA buffer, cached
-            // DMA pool buffers, and all in-flight/reaped request buffers so
-            // dropping the final Arc never returns DMA-reachable pages to the buddy.
-            if let Some(ring_dma) = self.virtqueue_dma.lock().take() {
-                core::mem::forget(ring_dma);
-            }
-            self.core.quarantine_on_unacked_reset_locked(lock_proof);
-            if let (Some(id), Some((bme_outcome, iommu_detached))) = (self.pci_id, outcome) {
-                crate::pci::panic_if_uncontained_bme(
-                    id,
-                    bme_outcome,
-                    iommu_detached,
-                    "runtime reset timeout",
-                );
-            }
-            return Err(BlockError::Offline);
+        if !self.reset_and_await_ack() {
+            return self.teardown_locked(lock_proof, TeardownReason::ResetTimedOut);
         }
 
         // Reclaim all in-use request buffers and clear the persistent DMA pool.
@@ -3535,6 +3457,26 @@ impl VirtioBlkDevice {
                 });
         }
 
+        if let Err(error) = self.restore_after_reset() {
+            // Even DRIVER_OK rejection may follow a live queue publication.
+            // A failed cleanup reset supersedes the negotiation error.
+            self.teardown_locked(lock_proof, TeardownReason::RestoreFailed)?;
+            return Err(error);
+        }
+
+        // Recovery is hardware-acknowledged; only this point may reopen I/O.
+        self.core.device_failed.store(false, Ordering::Release);
+        klog!(
+            Warn,
+            "[virtio-blk] R106-3: device {} reset successful, recovered {} abandoned requests",
+            self.name,
+            recovered_leaked
+        );
+        Ok(())
+    }
+
+    /// Every failure here returns through the same terminal teardown.
+    fn restore_after_reset(&self) -> Result<(), BlockError> {
         // Re-initialize the device: ACKNOWLEDGE → DRIVER → features → FEATURES_OK → queue → DRIVER_OK.
         let driver_features = self.features;
         unsafe {
@@ -3567,7 +3509,7 @@ impl VirtioBlkDevice {
             self.transport
                 .set_status(status | VIRTIO_STATUS_FEATURES_OK);
 
-            let status = self.transport.status();
+            let status = self.status_readback();
             if status & VIRTIO_STATUS_FEATURES_OK == 0 {
                 self.transport.set_status(status | VIRTIO_STATUS_FAILED);
                 klog!(
@@ -3627,9 +3569,9 @@ impl VirtioBlkDevice {
             self.transport.setup_queue(
                 0,
                 self.core.queue.size,
-                self.core.queue.desc_phys,
-                self.core.queue.avail_phys,
-                self.core.queue.used_phys,
+                self.core.queue.desc_iova,
+                self.core.queue.avail_iova,
+                self.core.queue.used_iova,
             );
             self.transport.queue_ready(0, true);
 
@@ -3641,7 +3583,7 @@ impl VirtioBlkDevice {
         // device accepted the recovered queue. Keep failure sticky unless a
         // readback proves DRIVER_OK and proves FAILED clear.
         mb();
-        let recovered_status = unsafe { self.transport.status() };
+        let recovered_status = self.status_readback();
         if recovered_status & VIRTIO_STATUS_DRIVER_OK == 0
             || recovered_status & VIRTIO_STATUS_FAILED != 0
         {
@@ -3660,14 +3602,6 @@ impl VirtioBlkDevice {
             return Err(BlockError::Io);
         }
 
-        // Recovery is hardware-acknowledged; only this point may reopen I/O.
-        self.core.device_failed.store(false, Ordering::Release);
-        klog!(
-            Warn,
-            "[virtio-blk] R106-3: device {} reset successful, recovered {} abandoned requests",
-            self.name,
-            recovered_leaked
-        );
         Ok(())
     }
 
@@ -4004,7 +3938,7 @@ impl BlockDevice for VirtioBlkDevice {
     }
 
     fn supports_coalesced_write(&self) -> bool {
-        true
+        self.core.queue.size >= 6
     }
 
     fn flush(&self) -> Result<(), BlockError> {
@@ -4022,67 +3956,136 @@ impl BlockDevice for VirtioBlkDevice {
     }
 
     fn rollback_unpublished(&self) -> Result<(), BlockError> {
-        // A probe result is not a completed kernel publication.
-        // If block-registry or devfs admission fails after DRIVER_OK, serialize
-        // against I/O, make failure sticky, and prove DMA quiescence before the
-        // RAII probe guard releases queue/IOMMU ownership.
         let lock = self.core.lock.lock();
-        self.core.device_failed.store(true, Ordering::Release);
-
-        const PUBLICATION_RESET_ACK_SPINS: u32 = 1_000_000;
-        let reset_acked = unsafe {
-            self.transport
-                .reset_and_await_ack(PUBLICATION_RESET_ACK_SPINS)
-        };
-        mb();
-        if reset_acked {
-            self.core.has_msix.store(false, Ordering::Release);
-            drop(self.msi.lock().take());
-            return Ok(());
-        }
-
-        // BME clear stops new transactions but cannot prove that
-        // posted DMA writes have drained. Reset acknowledgement is the only
-        // ownership-release proof, so every unacknowledged reset returns an
-        // error and makes the probe guard quarantine the final Arc. We still
-        // disable BME, detach any IOMMU entry, and quarantine the ring DMA as
-        // defense in depth.
-        self.core.has_msix.store(false, Ordering::Release);
-        if let Some(msi) = self.msi.lock().take() {
-            msi.quarantine();
-        }
-        if let Some(ring_dma) = self.virtqueue_dma.lock().take() {
-            core::mem::forget(ring_dma);
-        }
-        self.core.quarantine_on_unacked_reset_locked(&lock);
-        let teardown = contain_unacked_pci_reset(
-            self.pci_id,
-            self.iommu_attached,
-            "unpublished rollback",
-            crate::pci::disable_bus_master,
-            crate::pci::detach_or_verify_iommu_isolated,
-        );
-        if let (Some(id), Some((outcome, iommu_detached))) = (self.pci_id, teardown) {
-            crate::pci::panic_if_uncontained_bme(
-                id,
-                outcome,
-                iommu_detached,
-                "unpublished rollback",
-            );
-        }
-
-        Err(BlockError::Offline)
+        self.teardown_locked(&lock, TeardownReason::Rollback)
     }
 }
 
-/// Fail-closed containment for an unacknowledged VirtIO reset.
-///
-/// Never panics: attempts to clear PCI MSE/BME, classifies `Cleared` /
-/// `DeviceGone` / `StillEnabled`, retires the IOMMU context entry when
-/// attached so DMA is cut off even if BME sticks on readback, and logs the
-/// actual outcome (including any IOMMU detach failure) for operators. Callers
-/// must keep `device_failed` sticky and quarantine any in-flight/ring DMA buffers.
-fn contain_unacked_pci_reset<FDisable, FDetach>(
+impl Drop for VirtioBlkDevice {
+    fn drop(&mut self) {
+        let lock = self.core.lock.lock();
+        // An unacknowledged reset quarantines all DMA owners before returning.
+        let _ = self.teardown_locked(&lock, TeardownReason::LastOwner);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TeardownReason {
+    ProbeFailed,
+    Rollback,
+    LastOwner,
+    ResetTimedOut,
+    RestoreFailed,
+}
+
+impl VirtioBlkDevice {
+    /// A reset write alone cannot prove that posted DMA has drained.
+    fn reset_and_await_ack(&self) -> bool {
+        // SAFETY: the caller holds core.lock and still owns live MMIO.
+        let acked = unsafe { self.transport.reset_and_await_ack(1_000_000) };
+        mb();
+        #[cfg(test)]
+        if let Some(io) = &self.test_io {
+            return acked && io.reset_acked();
+        }
+        acked
+    }
+
+    /// Read a requested status transition during activation or recovery.
+    fn status_readback(&self) -> u32 {
+        // SAFETY: activation owns the private probe or recovery holds core.lock.
+        let status = unsafe { self.transport.status() };
+        #[cfg(test)]
+        if let Some(io) = &self.test_io {
+            return status & !io.refuse_status;
+        }
+        status
+    }
+
+    fn teardown_locked(
+        &self,
+        lock: &spin::MutexGuard<'_, ()>,
+        reason: TeardownReason,
+    ) -> Result<(), BlockError> {
+        // Rollback can release the MMIO mapping while other Arcs still exist.
+        // Never reset or detach a second time, even on the last Arc's Drop.
+        if !self.teardown_armed.swap(false, Ordering::AcqRel) {
+            return if self.core.dma_quarantined.load(Ordering::Acquire) {
+                Err(BlockError::Offline)
+            } else {
+                Ok(())
+            };
+        }
+        self.core.device_failed.store(true, Ordering::Release);
+        self.core.has_msix.store(false, Ordering::Release);
+        let msi = self.msi.lock().take();
+        if let Some(msi) = &msi {
+            msi.disable_msix_source();
+        }
+        let reset_acked = if reason == TeardownReason::ResetTimedOut {
+            // Do not submit another command after an ambiguous runtime reset.
+            false
+        } else {
+            // SAFETY: the publication guard or published device still owns MMIO.
+            unsafe { self.transport.queue_ready(0, false) };
+            self.reset_and_await_ack()
+        };
+        if reset_acked {
+            drop(msi);
+        } else {
+            if let Some(msi) = msi {
+                msi.quarantine();
+            }
+            // Neither PCI command readback nor IOMMU detach drains posted DMA.
+            let ring_dma = self.virtqueue_dma.lock().take();
+            self.core.quarantine_on_unacked_reset_locked(lock, ring_dma);
+        }
+
+        let phase = match reason {
+            TeardownReason::ProbeFailed => "initialization DRIVER_OK failure",
+            TeardownReason::Rollback => "unpublished rollback",
+            TeardownReason::LastOwner => "device drop",
+            TeardownReason::ResetTimedOut => "runtime reset timeout",
+            TeardownReason::RestoreFailed => "post-reset initialization failure",
+        };
+        let containment = contain_pci_reset(
+            self.pci_id,
+            self.iommu_attached,
+            phase,
+            |id| {
+                #[cfg(test)]
+                if let Some(io) = &self.test_io {
+                    return io.disable_pci(id, self.core.dma_quarantined.load(Ordering::Acquire));
+                }
+                crate::pci::disable_memory_and_bus_master(id)
+            },
+            |id| {
+                #[cfg(test)]
+                if let Some(io) = &self.test_io {
+                    return io.detach(id);
+                }
+                crate::pci::detach_or_verify_iommu_isolated(id)
+            },
+        );
+        if let (Some(id), Some((outcome, detached))) = (self.pci_id, containment) {
+            crate::pci::panic_if_uncontained_bme(id, outcome, detached, phase);
+        }
+        if !reset_acked {
+            klog!(
+                Error,
+                "[virtio-blk] {} reset unacknowledged during {}; DMA quarantined",
+                self.name,
+                phase
+            );
+            return Err(BlockError::Offline);
+        }
+        Ok(())
+    }
+}
+
+/// Disable PCI memory decoding and DMA, then retire the device's IOMMU context.
+/// The caller must separately quarantine DMA owners on any unacknowledged reset.
+fn contain_pci_reset<FDisable, FDetach>(
     pci_id: Option<PciDeviceId>,
     iommu_attached: bool,
     phase: &'static str,
@@ -4093,14 +4096,7 @@ where
     FDisable: FnOnce(PciDeviceId) -> crate::pci::BusMasterDisableOutcome,
     FDetach: FnOnce(PciDeviceId) -> bool,
 {
-    let Some(pci_id) = pci_id else {
-        klog!(
-            Error,
-            "[virtio-blk] MMIO transport did not acknowledge reset during {}; marking device offline",
-            phase
-        );
-        return None;
-    };
+    let pci_id = pci_id?;
 
     let outcome = disable_bme(pci_id);
     let iommu_detached = if iommu_attached {
@@ -4108,7 +4104,7 @@ where
         if !ok {
             klog!(
                 Error,
-                "[virtio-blk] IOMMU detach failed for PCI {:02x}:{:02x}.{} during {}; retaining DMA quarantine",
+                "[virtio-blk] IOMMU detach failed for PCI {:02x}:{:02x}.{} during {}",
                 pci_id.bus,
                 pci_id.device,
                 pci_id.function,
@@ -4124,7 +4120,7 @@ where
         crate::pci::BusMasterDisableOutcome::DeviceGone => {
             klog!(
                 Warn,
-                "[virtio-blk] PCI {:02x}:{:02x}.{} vanished (0xFFFF) during {} (iommu_detached={}); quarantining DMA and taking offline",
+                "[virtio-blk] PCI {:02x}:{:02x}.{} vanished (0xFFFF) during {} (iommu_detached={}); taking offline",
                 pci_id.bus,
                 pci_id.device,
                 pci_id.function,
@@ -4135,7 +4131,7 @@ where
         crate::pci::BusMasterDisableOutcome::StillEnabled => {
             klog!(
                 Error,
-                "[virtio-blk] PCI {:02x}:{:02x}.{} kept MSE/BME set during {} (iommu_detached={}); quarantining DMA and taking offline",
+                "[virtio-blk] PCI {:02x}:{:02x}.{} kept MSE/BME set during {} (iommu_detached={}); taking offline",
                 pci_id.bus,
                 pci_id.device,
                 pci_id.function,
@@ -4165,6 +4161,10 @@ fn quarantine_in_flight_buffers<M, C>(buffers: &mut [RequestSlot<M, C>]) {
         // quarantined.
     }
 }
+
+#[cfg(test)]
+#[path = "teardown_tests.rs"]
+mod teardown_tests;
 
 #[cfg(test)]
 mod tests {
@@ -4401,39 +4401,21 @@ mod tests {
         used_idx: u16,
         first_id: u32,
     ) -> (VirtQueue, Vec<u64>) {
-        use crate::virtio::{VringUsed, VringUsedElem};
-
-        // VringUsed is a 4-byte header followed by size 8-byte elements;
-        // backing it with u64 keeps the test allocation 8-byte aligned, the
-        // same alignment the DMA-backed ring has in the kernel.
-        let used_bytes = 4 + 8 * size as usize + 2;
-        let mut used_mem = vec![0u64; used_bytes.div_ceil(8)];
-        let used = used_mem.as_mut_ptr() as *mut VringUsed;
+        let (queue, used_mem) = build_host_queue(size);
+        let used = queue.used;
         // SAFETY: used_mem covers the header plus size ring elements and
         // outlives the returned queue at every call site.
         unsafe {
-            (*used).idx = used_idx;
-            (*used).ring.as_mut_ptr().write(VringUsedElem {
-                id: first_id,
-                len: 512,
-            });
+            write_volatile(addr_of_mut!((*used).idx), used_idx);
+            write_volatile(
+                used.cast::<u8>().add(4).cast::<VringUsedElem>(),
+                VringUsedElem {
+                    id: first_id,
+                    len: 512,
+                },
+            );
         }
 
-        let queue = VirtQueue {
-            size,
-            notify_off: 0,
-            desc: core::ptr::null_mut(),
-            avail: core::ptr::null_mut(),
-            used,
-            free_head: AtomicU16::new(0),
-            free_list: Mutex::new(Vec::new()),
-            alloc_bitmap: Mutex::new(Vec::new()),
-            last_used_idx: AtomicU16::new(0),
-            desc_phys: 0,
-            avail_phys: 0,
-            used_phys: 0,
-            fatal: AtomicBool::new(false),
-        };
         (queue, used_mem)
     }
 
@@ -4498,12 +4480,12 @@ mod tests {
         // has room for two entries (size = 8).
         unsafe {
             let used = used_mem.as_mut_ptr() as *mut VringUsed;
-            (*used).idx = (*used).idx.wrapping_add(1);
-            (*used)
-                .ring
-                .as_mut_ptr()
-                .add(1)
-                .write(VringUsedElem { id: 7, len: 512 });
+            let idx = read_volatile(addr_of!((*used).idx));
+            write_volatile(addr_of_mut!((*used).idx), idx.wrapping_add(1));
+            write_volatile(
+                used.cast::<u8>().add(4).cast::<VringUsedElem>().add(1),
+                VringUsedElem { id: 7, len: 512 },
+            );
         }
 
         // Reproduce the production iteration shape: the drain ends without
@@ -4549,7 +4531,7 @@ mod tests {
             pending: Some(DropTrackedDma(&drops_gone)),
             completion: None,
         }];
-        let outcome_gone = contain_unacked_pci_reset(
+        let outcome_gone = contain_pci_reset(
             Some(pci_id),
             true,
             "test-device-gone",
@@ -4600,7 +4582,7 @@ mod tests {
             pending: Some(DropTrackedDma(&drops_stuck)),
             completion: None,
         }];
-        let outcome_stuck = contain_unacked_pci_reset(
+        let outcome_stuck = contain_pci_reset(
             Some(pci_id),
             true,
             "test-bme-stuck",
@@ -4625,7 +4607,7 @@ mod tests {
         );
 
         // Case (c): MMIO transport unacked reset does not panic either.
-        let outcome_mmio = contain_unacked_pci_reset(
+        let outcome_mmio = contain_pci_reset(
             None,
             false,
             "test-mmio-unacked",
@@ -4720,65 +4702,29 @@ mod tests {
         }
     }
 
-    struct HostVirtQueueBacking {
-        _desc_mem: alloc::boxed::Box<[VringDesc]>,
-        _avail_mem: alloc::boxed::Box<[u16]>,
-        _used_mem: alloc::boxed::Box<[u64]>,
-    }
+    pub(super) type HostVirtQueueBacking = Vec<u64>;
 
-    unsafe impl Send for HostVirtQueueBacking {}
-    unsafe impl Sync for HostVirtQueueBacking {}
+    fn build_host_queue(size: u16) -> (VirtQueue, HostVirtQueueBacking) {
+        let mut storage = vec![0u64; VirtQueue::calc_size(size) / 8];
+        // SAFETY: the u64 backing covers the complete ring and remains live
+        // with the queue. Use a distinct device address to catch IOVA dereferences.
+        let queue = unsafe {
+            VirtQueue::try_new(storage.as_mut_ptr().cast(), 0x8000_0000, size, 0).unwrap()
+        };
+        (queue, storage)
+    }
 
     fn build_host_virtio_core(
         queue_size: u16,
     ) -> (Arc<VirtioBlkCore<FakeDmaBuf>>, HostVirtQueueBacking) {
-        let (core, backing) = host_virtio_core(queue_size);
+        let (core, backing) = build_host_core(queue_size);
         (Arc::new(core), backing)
     }
 
-    fn host_virtio_core<B: PoolDmaBuf>(
+    pub(super) fn build_host_core<B: PoolDmaBuf>(
         queue_size: u16,
     ) -> (VirtioBlkCore<B>, HostVirtQueueBacking) {
-        let mut desc_mem = vec![
-            VringDesc {
-                addr: 0,
-                len: 0,
-                flags: 0,
-                next: 0,
-            };
-            queue_size as usize
-        ]
-        .into_boxed_slice();
-        let avail_u16s = (4 + 2 * queue_size as usize + 2).div_ceil(2);
-        let mut avail_mem = vec![0u16; avail_u16s].into_boxed_slice();
-        let used_u64s = (4 + 8 * queue_size as usize + 2).div_ceil(8);
-        let mut used_mem = vec![0u64; used_u64s].into_boxed_slice();
-
-        let desc_ptr = desc_mem.as_mut_ptr();
-        let avail_ptr = avail_mem.as_mut_ptr() as *mut VringAvail;
-        let used_ptr = used_mem.as_mut_ptr() as *mut VringUsed;
-
-        let mut free_list = Vec::with_capacity(queue_size as usize);
-        for i in (0..queue_size).rev() {
-            free_list.push(i);
-        }
-        let alloc_bitmap = vec![false; queue_size as usize];
-
-        let queue = VirtQueue {
-            size: queue_size,
-            notify_off: 0,
-            desc: desc_ptr,
-            avail: avail_ptr,
-            used: used_ptr,
-            free_head: AtomicU16::new(0),
-            free_list: Mutex::new(free_list),
-            alloc_bitmap: Mutex::new(alloc_bitmap),
-            last_used_idx: AtomicU16::new(0),
-            desc_phys: desc_ptr as u64,
-            avail_phys: avail_ptr as u64,
-            used_phys: used_ptr as u64,
-            fatal: AtomicBool::new(false),
-        };
+        let (queue, backing) = build_host_queue(queue_size);
         let mut slots = Vec::with_capacity(MAX_PENDING);
         for _ in 0..MAX_PENDING {
             slots.push(RequestSlot {
@@ -4792,14 +4738,51 @@ mod tests {
         }
         let core = VirtioBlkCore::new(queue, slots, VIRTIO_BLK_WAIT_CHANNEL, 0);
         core.queue.set_interrupts_enabled(false);
-        (
-            core,
-            HostVirtQueueBacking {
-                _desc_mem: desc_mem,
-                _avail_mem: avail_mem,
-                _used_mem: used_mem,
-            },
-        )
+        (core, backing)
+    }
+
+    #[test]
+    fn volatile_block_ring_wraps_without_overwriting_event_fields() {
+        let (core, _backing) = build_host_virtio_core(8);
+        let queue = &core.queue;
+        assert_eq!(
+            (queue.desc_iova, queue.avail_iova, queue.used_iova),
+            (0x8000_0000, 0x8000_1000, 0x8000_2000)
+        );
+        let head = queue.alloc_desc().unwrap();
+        // SAFETY: the fixture owns both sides of this idle, aligned split ring.
+        unsafe {
+            let avail = queue.avail.cast::<u8>().add(4).cast::<u16>();
+            let used = queue.used.cast::<u8>().add(4).cast::<VringUsedElem>();
+            write_volatile(addr_of_mut!((*queue.avail).idx), u16::MAX);
+            write_volatile(avail.add(7), u16::MAX);
+            write_volatile(avail.add(8), 123);
+            queue.write_desc(
+                head,
+                VringDesc {
+                    addr: 0x1234,
+                    len: 16,
+                    flags: 0,
+                    next: 0,
+                },
+            );
+            queue.push_avail(head);
+            assert_eq!(read_volatile(avail.add(7)), head);
+            assert_eq!(read_volatile(avail.add(8)), 123);
+            assert_eq!(read_volatile(addr_of!((*queue.avail).idx)), 0);
+            assert_eq!(queue.read_desc(head).addr, 0x1234);
+            queue.last_used_idx.store(u16::MAX, Ordering::Relaxed);
+            write_volatile(
+                used.add(7),
+                VringUsedElem {
+                    id: u32::from(head),
+                    len: 16,
+                },
+            );
+            write_volatile(addr_of_mut!((*queue.used).idx), 0);
+            assert_eq!(queue.pop_used().unwrap().len, 16);
+            assert!(queue.pop_used().is_none());
+        }
     }
 
     #[test]
@@ -4811,12 +4794,14 @@ mod tests {
         // SAFETY: the aligned register page and queue backing outlive the
         // device. Neither flush path should submit a request or allocate DMA.
         let mmio = unsafe { MmioTransport::probe(registers.as_mut_ptr() as u64, 0) }.unwrap();
-        let (core, _backing) = host_virtio_core(16);
+        let (core, _backing) = build_host_core(16);
         let dev = VirtioBlkDevice {
             name: String::new(),
             transport: VirtioTransport::Mmio(mmio),
             pci_id: None,
             iommu_attached: false,
+            teardown_armed: AtomicBool::new(false),
+            test_io: None,
             dma_domain: 0,
             msi: Mutex::new(None),
             virtqueue_dma: Mutex::new(None),
@@ -4973,7 +4958,8 @@ mod tests {
         assert_eq!(drops.load(Ordering::SeqCst), 1);
         {
             let lock = core.lock.lock();
-            core.quarantine_on_unacked_reset_locked(&lock);
+            let ring = FakeDmaBuf::new(12288, true, 0, Arc::clone(&scrubs), Arc::clone(&drops));
+            core.quarantine_on_unacked_reset_locked(&lock, Some(ring));
         }
         assert_eq!(
             drops.load(Ordering::SeqCst),
@@ -5010,11 +4996,20 @@ mod tests {
             // before publishing ANY completion. This fails if `self.lock` is held
             // across the wait.
             loop {
-                let avail_idx = unsafe { read_volatile(&(*core_dev.queue.avail).idx) };
+                let avail_idx = unsafe { core_dev.queue.load_avail_idx() };
                 if avail_idx >= 3 {
                     for (i, head) in heads.iter_mut().enumerate() {
-                        *head =
-                            unsafe { read_volatile((*core_dev.queue.avail).ring.as_ptr().add(i)) };
+                        *head = unsafe {
+                            read_volatile(
+                                core_dev
+                                    .queue
+                                    .avail
+                                    .cast::<u8>()
+                                    .add(4)
+                                    .cast::<u16>()
+                                    .add(i),
+                            )
+                        };
                     }
                     break;
                 }
@@ -5030,9 +5025,9 @@ mod tests {
             // fill unique sector payloads, and complete in REVERSE (out-of-order) sequence!
             for (pos, &head) in heads.iter().rev().enumerate() {
                 unsafe {
-                    let d0 = *core_dev.queue.desc(head);
-                    let d1 = *core_dev.queue.desc(d0.next);
-                    let d2 = *core_dev.queue.desc(d1.next);
+                    let d0 = core_dev.queue.read_desc(head);
+                    let d1 = core_dev.queue.read_desc(d0.next);
+                    let d2 = core_dev.queue.read_desc(d1.next);
                     let hdr = read_volatile(d0.addr as *const VirtioBlkReqHeader);
                     assert_eq!(hdr.req_type, blk_types::VIRTIO_BLK_T_IN);
                     let data_ptr = d1.addr as *mut u8;
@@ -5046,7 +5041,7 @@ mod tests {
                     write_volatile(d2.addr as *mut u8, 0u8);
 
                     let used = core_dev.queue.used;
-                    let slot = (*used).ring.as_mut_ptr().add(pos);
+                    let slot = used.cast::<u8>().add(4).cast::<VringUsedElem>().add(pos);
                     write_volatile(
                         slot,
                         VringUsedElem {
@@ -5055,21 +5050,24 @@ mod tests {
                         },
                     );
                     mb();
-                    write_volatile(&mut (*used).idx, (pos + 1) as u16);
+                    core_dev.queue.store_used_idx((pos + 1) as u16);
                 }
             }
 
             // Wave 2: 3 more concurrent reads to prove 100% persistent IOMMU pool reuse.
             let mut heads2 = [0u16; 3];
             loop {
-                let avail_idx = unsafe { read_volatile(&(*core_dev.queue.avail).idx) };
+                let avail_idx = unsafe { core_dev.queue.load_avail_idx() };
                 if avail_idx >= 6 {
                     for (i, head) in heads2.iter_mut().enumerate() {
                         *head = unsafe {
                             read_volatile(
-                                (*core_dev.queue.avail)
-                                    .ring
-                                    .as_ptr()
+                                core_dev
+                                    .queue
+                                    .avail
+                                    .cast::<u8>()
+                                    .add(4)
+                                    .cast::<u16>()
                                     .add((3 + i) % core_dev.queue.size as usize),
                             )
                         };
@@ -5085,9 +5083,9 @@ mod tests {
 
             for (pos, &head) in heads2.iter().rev().enumerate() {
                 unsafe {
-                    let d0 = *core_dev.queue.desc(head);
-                    let d1 = *core_dev.queue.desc(d0.next);
-                    let d2 = *core_dev.queue.desc(d1.next);
+                    let d0 = core_dev.queue.read_desc(head);
+                    let d1 = core_dev.queue.read_desc(d0.next);
+                    let d2 = core_dev.queue.read_desc(d1.next);
                     let hdr = read_volatile(d0.addr as *const VirtioBlkReqHeader);
                     let data_ptr = d1.addr as *mut u8;
                     // Recycled pool buffers were scrubbed to 0x00 on return.
@@ -5099,14 +5097,14 @@ mod tests {
                     let used = core_dev.queue.used;
                     let idx = (3 + pos) % core_dev.queue.size as usize;
                     write_volatile(
-                        (*used).ring.as_mut_ptr().add(idx),
+                        used.cast::<u8>().add(4).cast::<VringUsedElem>().add(idx),
                         VringUsedElem {
                             id: u32::from(head),
                             len: d1.len + 1,
                         },
                     );
                     mb();
-                    write_volatile(&mut (*used).idx, (4 + pos) as u16);
+                    core_dev.queue.store_used_idx((4 + pos) as u16);
                 }
             }
         });
@@ -5279,31 +5277,36 @@ mod tests {
         let core_poll = Arc::clone(&core);
         let poll_dev = thread::spawn(move || {
             let deadline = Instant::now() + Duration::from_secs(3);
-            while unsafe { read_volatile(&(*core_poll.queue.avail).idx) } < 1 {
+            while unsafe { core_poll.queue.load_avail_idx() } < 1 {
                 assert!(Instant::now() < deadline);
                 thread::yield_now();
             }
             thread::sleep(Duration::from_millis(2));
-            let flags = unsafe { read_volatile(&(*core_poll.queue.avail).flags) };
+            let flags = unsafe { core_poll.queue.load_avail_flags() };
             assert_ne!(
                 flags & VRING_AVAIL_F_NO_INTERRUPT,
                 0,
                 "PollOnly must keep VRING_AVAIL_F_NO_INTERRUPT set"
             );
             unsafe {
-                let head = read_volatile((*core_poll.queue.avail).ring.as_ptr());
-                let d0 = *core_poll.queue.desc(head);
-                let d1 = *core_poll.queue.desc(d0.next);
+                let head = read_volatile(core_poll.queue.avail.cast::<u8>().add(4).cast::<u16>());
+                let d0 = core_poll.queue.read_desc(head);
+                let d1 = core_poll.queue.read_desc(d0.next);
                 write_volatile(d1.addr as *mut u8, 0u8);
                 write_volatile(
-                    (*core_poll.queue.used).ring.as_mut_ptr(),
+                    core_poll
+                        .queue
+                        .used
+                        .cast::<u8>()
+                        .add(4)
+                        .cast::<VringUsedElem>(),
                     VringUsedElem {
                         id: u32::from(head),
                         len: 1,
                     },
                 );
                 mb();
-                write_volatile(&mut (*core_poll.queue.used).idx, 1);
+                core_poll.queue.store_used_idx(1);
             }
         });
 
@@ -5347,26 +5350,43 @@ mod tests {
                 );
                 thread::yield_now();
             }
-            let flags = unsafe { read_volatile(&(*core_sleep.queue.avail).flags) };
+            let flags = unsafe { core_sleep.queue.load_avail_flags() };
             assert_eq!(
                 flags & VRING_AVAIL_F_NO_INTERRUPT,
                 0,
                 "SleepIfPreemptible must unmask MSI-X interrupts while parked"
             );
+            // Synchronize-with the submitter's Release store of `avail.idx`
+            // before reading the published descriptor chain.
+            assert!(unsafe { core_sleep.queue.load_avail_idx() } >= 2);
             unsafe {
-                let head = read_volatile((*core_sleep.queue.avail).ring.as_ptr().add(1));
-                let d0 = *core_sleep.queue.desc(head);
-                let d1 = *core_sleep.queue.desc(d0.next);
+                let head = read_volatile(
+                    core_sleep
+                        .queue
+                        .avail
+                        .cast::<u8>()
+                        .add(4)
+                        .cast::<u16>()
+                        .add(1),
+                );
+                let d0 = core_sleep.queue.read_desc(head);
+                let d1 = core_sleep.queue.read_desc(d0.next);
                 write_volatile(d1.addr as *mut u8, 0u8);
                 write_volatile(
-                    (*core_sleep.queue.used).ring.as_mut_ptr().add(1),
+                    core_sleep
+                        .queue
+                        .used
+                        .cast::<u8>()
+                        .add(4)
+                        .cast::<VringUsedElem>()
+                        .add(1),
                     VringUsedElem {
                         id: u32::from(head),
                         len: 1,
                     },
                 );
                 mb();
-                write_volatile(&mut (*core_sleep.queue.used).idx, 2);
+                core_sleep.queue.store_used_idx(2);
             }
             // Simulate MSI-X IRQ + SoftirqVec::Block wake.
             mock_wake_all(VIRTIO_BLK_WAIT_CHANNEL);
@@ -5395,7 +5415,7 @@ mod tests {
         .expect("SleepIfPreemptible flush must succeed");
         sleep_dev.join().unwrap();
         assert!(MOCK_WAIT_CALLS.load(Ordering::SeqCst) >= 1);
-        let flags_after = unsafe { read_volatile(&(*core.queue.avail).flags) };
+        let flags_after = unsafe { core.queue.load_avail_flags() };
         assert_ne!(
             flags_after & VRING_AVAIL_F_NO_INTERRUPT,
             0,
@@ -5441,7 +5461,7 @@ mod tests {
         let dev_thread = thread::spawn(move || {
             let deadline = Instant::now() + Duration::from_secs(5);
             // Wait until all 5 slots are saturated (`avail.idx == 5`).
-            while unsafe { read_volatile(&(*core_dev.queue.avail).idx) } < 5 {
+            while unsafe { core_dev.queue.load_avail_idx() } < 5 {
                 assert!(
                     Instant::now() < deadline,
                     "timed out saturating 5 virtio-blk request chains"
@@ -5449,7 +5469,7 @@ mod tests {
                 thread::yield_now();
             }
             thread::sleep(Duration::from_millis(2));
-            assert_eq!(unsafe { read_volatile(&(*core_dev.queue.avail).idx) }, 5);
+            assert_eq!(unsafe { core_dev.queue.load_avail_idx() }, 5);
             assert!(
                 core_dev.queue.available_descs() < 3,
                 "5 x 3-desc chains must leave < 3 descriptors available"
@@ -5458,23 +5478,26 @@ mod tests {
             // Complete ONLY chain 0 so the 6th request exits backpressure.
             let complete_avail = |avail_pos: usize, used_pos: usize| unsafe {
                 let head = read_volatile(
-                    (*core_dev.queue.avail)
-                        .ring
-                        .as_ptr()
+                    core_dev
+                        .queue
+                        .avail
+                        .cast::<u8>()
+                        .add(4)
+                        .cast::<u16>()
                         .add(avail_pos % core_dev.queue.size as usize),
                 );
-                let d0 = *core_dev.queue.desc(head);
-                let d1 = *core_dev.queue.desc(d0.next);
-                let d2 = *core_dev.queue.desc(d1.next);
+                let d0 = core_dev.queue.read_desc(head);
+                let d1 = core_dev.queue.read_desc(d0.next);
+                let d2 = core_dev.queue.read_desc(d1.next);
                 let hdr = read_volatile(d0.addr as *const VirtioBlkReqHeader);
                 let fill = (hdr.sector as u8).wrapping_add(0x20);
                 core::ptr::write_bytes(d1.addr as *mut u8, fill, d1.len as usize);
                 write_volatile(d2.addr as *mut u8, 0u8);
                 let used = core_dev.queue.used;
                 write_volatile(
-                    (*used)
-                        .ring
-                        .as_mut_ptr()
+                    used.cast::<u8>()
+                        .add(4)
+                        .cast::<VringUsedElem>()
                         .add(used_pos % core_dev.queue.size as usize),
                     VringUsedElem {
                         id: u32::from(head),
@@ -5482,12 +5505,12 @@ mod tests {
                     },
                 );
                 mb();
-                write_volatile(&mut (*used).idx, (used_pos + 1) as u16);
+                core_dev.queue.store_used_idx((used_pos + 1) as u16);
             };
             complete_avail(0, 0);
 
             // 6th request must now claim the freed chain and post `avail.idx == 6`.
-            while unsafe { read_volatile(&(*core_dev.queue.avail).idx) } < 6 {
+            while unsafe { core_dev.queue.load_avail_idx() } < 6 {
                 assert!(
                     Instant::now() < deadline,
                     "6th request did not submit after slot freed"
@@ -5718,28 +5741,29 @@ mod tests {
                     // target Read completion LAST at index 4 (5th entry > batch size 4).
                     for i in 0..4usize {
                         write_volatile(
-                            (*used).ring.as_mut_ptr().add(i),
+                            used.cast::<u8>().add(4).cast::<VringUsedElem>().add(i),
                             VringUsedElem {
                                 id: u32::from(LATE_SYNTH_HEADS[i].load(Ordering::SeqCst)),
                                 len: 1,
                             },
                         );
                     }
-                    let target_head = read_volatile((*core_ref.queue.avail).ring.as_ptr());
-                    let d0 = *core_ref.queue.desc(target_head);
-                    let d1 = *core_ref.queue.desc(d0.next);
-                    let d2 = *core_ref.queue.desc(d1.next);
+                    let target_head =
+                        read_volatile(core_ref.queue.avail.cast::<u8>().add(4).cast::<u16>());
+                    let d0 = core_ref.queue.read_desc(target_head);
+                    let d1 = core_ref.queue.read_desc(d0.next);
+                    let d2 = core_ref.queue.read_desc(d1.next);
                     core::ptr::write_bytes(d1.addr as *mut u8, 0x7A, d1.len as usize);
                     write_volatile(d2.addr as *mut u8, 0u8);
                     write_volatile(
-                        (*used).ring.as_mut_ptr().add(4),
+                        used.cast::<u8>().add(4).cast::<VringUsedElem>().add(4),
                         VringUsedElem {
                             id: u32::from(target_head),
                             len: d1.len + 1,
                         },
                     );
                     mb();
-                    write_volatile(&mut (*used).idx, 5);
+                    core_ref.queue.store_used_idx(5);
                 }
                 // Expire the request wait deadline immediately so `wait_for_slot`
                 // returns `None` and forces the post-timeout full-ring drain!
@@ -5843,7 +5867,7 @@ mod tests {
             || {},
             |lock| {
                 hr.fetch_add(1, Ordering::SeqCst);
-                hc.quarantine_on_unacked_reset_locked(lock);
+                hc.quarantine_on_unacked_reset_locked(lock, None);
                 Err(BlockError::Offline)
             },
         );
@@ -5869,7 +5893,7 @@ mod tests {
         core.queue.set_interrupts_enabled(false);
 
         let is_no_irq = |c: &VirtioBlkCore<FakeDmaBuf>| unsafe {
-            (read_volatile(&(*c.queue.avail).flags) & VRING_AVAIL_F_NO_INTERRUPT) != 0
+            (c.queue.load_avail_flags() & VRING_AVAIL_F_NO_INTERRUPT) != 0
         };
 
         // 1) Nested single-thread transitions: unmask on 0->1, keep unmasked on 1->2->1,
@@ -5918,8 +5942,7 @@ mod tests {
                         let _lock = c.lock.lock();
                         let sw = c.sleeping_waiters.load(Ordering::Acquire);
                         let no_irq = unsafe {
-                            (read_volatile(&(*c.queue.avail).flags) & VRING_AVAIL_F_NO_INTERRUPT)
-                                != 0
+                            (c.queue.load_avail_flags() & VRING_AVAIL_F_NO_INTERRUPT) != 0
                         };
                         assert!(sw >= 1);
                         assert!(
@@ -5944,8 +5967,7 @@ mod tests {
                     let _lock = obs_core.lock.lock();
                     let sw = obs_core.sleeping_waiters.load(Ordering::Acquire);
                     let no_irq = unsafe {
-                        (read_volatile(&(*obs_core.queue.avail).flags) & VRING_AVAIL_F_NO_INTERRUPT)
-                            != 0
+                        (obs_core.queue.load_avail_flags() & VRING_AVAIL_F_NO_INTERRUPT) != 0
                     };
                     assert_eq!(
                         no_irq,

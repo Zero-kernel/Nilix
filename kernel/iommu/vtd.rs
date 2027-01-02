@@ -785,6 +785,11 @@ impl VtdRegisterMapping {
 
 impl Drop for VtdRegisterMapping {
     fn drop(&mut self) {
+        #[cfg(test)]
+        if self.phys_base == 0 {
+            // A hosted unit borrows its register page from the test.
+            self.mapped_bytes = 0;
+        }
         if self.mapped_bytes != 0 {
             let mut frame_allocator = mm::FrameAllocator::new();
             if unsafe {
@@ -2751,6 +2756,8 @@ struct QueuedInvalidationQueue {
     tail: u16,
     status: *mut u32,
     marker: u32,
+    #[cfg(test)]
+    _drop_probe: Option<Arc<()>>,
 }
 
 unsafe impl Send for QueuedInvalidationQueue {}
@@ -3096,6 +3103,40 @@ pub struct VtdUnit {
     _arc_heap_charge: Option<HeapCharge>,
 }
 
+impl Drop for VtdUnit {
+    fn drop(&mut self) {
+        // A timeout can retire late, even if GSTS currently reads as idle.
+        // The register mapping is still owned here, before field destructors run.
+        const ACTIVE: u32 = GSTS_TES | GSTS_RTPS | GSTS_IRES | GSTS_IRTPS | GSTS_QIES;
+        let uncertain = self.translation_enabled.load(Ordering::Acquire)
+            || self.root_pointer_loaded.load(Ordering::Acquire)
+            || self.root_pointer_poisoned.load(Ordering::Acquire)
+            || self.ir_poisoned.load(Ordering::Acquire)
+            || self.qi_poisoned.load(Ordering::Acquire)
+            || self.cache_poisoned.load(Ordering::Acquire)
+            || self.gcmd_in_flight.load(Ordering::Acquire)
+            || self.gcmd_ambiguous.load(Ordering::Acquire)
+            || self.qi_expected_tail.load(Ordering::Acquire) != QI_NO_INFLIGHT_TAIL;
+        if !uncertain
+            && self.reg_base != 0
+            && self.reg_base == self._register_mapping.virt_base
+            && self._register_mapping.mapped_bytes >= VTD_REG_GSTS + size_of::<u32>()
+            // SAFETY: the live mapping covers GSTS and Drop has exclusive ownership.
+            && unsafe { Self::read_reg32(self.reg_base, VTD_REG_GSTS) } & ACTIVE == 0
+        {
+            return;
+        }
+
+        // No proof of quiescence. Retain exactly the DMA owners, including
+        // every SLPT root, while allowing ordinary registry storage to drop.
+        core::mem::forget(self.qi_queue.get_mut().take());
+        core::mem::forget(self.ir_table.get_mut().take());
+        for record in self.attached_devices.get_mut().records.values_mut() {
+            core::mem::forget(record.domain.take());
+        }
+    }
+}
+
 impl VtdUnit {
     /// Create a new VT-d unit from DRHD information.
     ///
@@ -3106,7 +3147,7 @@ impl VtdUnit {
     /// # Returns
     ///
     /// Initialized VT-d unit or error
-    pub fn new(drhd: &DrhdEntry) -> Result<Self, VtdError> {
+    pub(crate) fn new(drhd: &DrhdEntry) -> Result<Self, VtdError> {
         let mut register_mapping = VtdRegisterMapping::new_with_reserved_bytes(
             drhd.register_base(),
             drhd.register_size_bytes(),
@@ -3245,7 +3286,7 @@ impl VtdUnit {
         })
     }
 
-    pub fn try_new_arc(drhd: &DrhdEntry) -> Result<Arc<Self>, VtdError> {
+    pub(crate) fn try_new_arc(drhd: &DrhdEntry) -> Result<Arc<Self>, VtdError> {
         let bytes = arc_charge_bytes::<Self>().map_err(|_| VtdError::HardwareInitFailed)?;
         let reservation =
             try_reserve_heap(HeapClass::Device, bytes).map_err(|_| VtdError::HardwareInitFailed)?;
@@ -3413,6 +3454,8 @@ impl VtdUnit {
             tail: 0,
             status: status_ptr,
             marker: 0,
+            #[cfg(test)]
+            _drop_probe: None,
         });
         // Publish crash-readable QI status storage before enabling QIE so
         // terminal shutdown can distinguish a driver-owned queue from an
@@ -3827,7 +3870,7 @@ impl VtdUnit {
                 core::sync::atomic::fence(Ordering::SeqCst);
                 unsafe { Self::write_reg32(self.reg_base, VTD_REG_GCMD, desired) };
                 #[cfg(test)]
-                if self._register_mapping.mapped_bytes == 0 {
+                if self._register_mapping.phys_base == 0 {
                     // Hosted handoff fixture uses RAM instead of a mapped device.
                     unsafe { Self::write_reg32(self.reg_base, VTD_REG_GSTS, desired) };
                 }
@@ -6487,7 +6530,7 @@ impl VtdUnit {
         }
 
         #[cfg(test)]
-        if self._register_mapping.mapped_bytes == 0 {
+        if self._register_mapping.phys_base == 0 {
             // Hosted handoff fixture uses RAM instead of a mapped device:
             // reflect persistent GCMD bits plus one-shot SRTP ack into GSTS.
             let mut next_gsts = gcmd & (GCMD_TE | GCMD_IRE | GCMD_QIE | GCMD_CFI);

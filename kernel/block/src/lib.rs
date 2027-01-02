@@ -30,6 +30,13 @@
 //! - [`RequestQueue`]: Per-device request queue with FIFO scheduling
 //! - [`BlockDeviceRegistry`]: Global registry for block devices
 //!
+//! # VirtIO discovery
+//!
+//! PCI discovery is automatic. Platforms with a dedicated VirtIO-MMIO block
+//! device can supply one page-aligned physical base via the trusted kernel
+//! command line (`virtio_blk_mmio=0x...`). The page must lie outside usable
+//! RAM. This transport is disabled when per-device IOMMU isolation is required.
+//!
 //! # Security Integration
 //!
 //! Each BIO can carry a [`SecurityTag`] containing inode/path information
@@ -2403,74 +2410,54 @@ unsafe fn map_block_pci_mmio(
     Ok(transaction)
 }
 
-/// Probe for block devices and register them with VFS.
-///
-/// This function:
-/// 1. Tries known virtio-mmio addresses (for embedded/VM configurations)
-/// 2. Scans PCI bus 0 for virtio-blk devices (modern transport)
-/// 3. Initializes found devices
-/// 4. Returns an RAII publication guard for the caller to register atomically
-///
-/// # Returns
-/// A pending device guard if found. Dropping it resets/quarantines the device.
-#[inline(never)]
-pub fn probe_devices(iommu_required: bool) -> Option<ProbedBlockDevice> {
-    // Known virtio-mmio addresses to try (used by some VMs)
-    const VIRTIO_MMIO_BASES: [u64; 2] = [
-        0x10001000, // Common virtio-mmio base
-        0x10002000, // Secondary virtio-mmio base
-    ];
-    // Approach A: reach them through the high-half direct
-    // map (physical 0-1 GiB), never the identity map: a device found here is
-    // driven at run time under process roots, which carry no identity map.
-    const _: () = assert!(VIRTIO_MMIO_BASES[1] + 0x1000 <= 0x4000_0000);
-    let mmio_virt_offset = mm::page_table::PHYSICAL_MEMORY_OFFSET;
-
-    // The virtio-MMIO block transport allocates DMA buffers
-    // (probe_mmio) with NO IOMMU attach/isolation path, so in the Secure profile
-    // it must be refused (fail closed) — there is no per-device bus-master gate to
-    // fall back on for MMIO. Balanced/Performance keep the legacy MMIO probe.
+/// A VirtIO-MMIO transport occupies one page. Validate the entire page
+/// against the boot memory map before any mapping or register access.
+fn configured_virtio_mmio_window(
+    iommu_required: bool,
+    configured_base: Option<u64>,
+) -> Option<mm::memory::DeviceMmioWindow> {
+    // This transport has no PCI requester ID for per-device DMA isolation.
     if iommu_required {
-        klog_force!("    ! [SECURE] Refusing virtio-mmio block transport — no IOMMU isolation");
-    } else {
-        // First, try MMIO transport at known addresses
-        for (idx, &base) in VIRTIO_MMIO_BASES.iter().enumerate() {
-            let name = match idx {
-                0 => "vda",
-                1 => "vdb",
-                _ => "vdx",
-            };
-            klog_always!("[BLOCK-PROBE] mmio candidate {} begin", idx);
-            match unsafe { virtio::VirtioBlkDevice::probe_mmio(base, mmio_virt_offset, name) } {
-                Ok(device) => {
-                    let capacity = device.capacity_sectors();
-                    let sector_size = device.sector_size();
-                    let size_mb = device
-                        .geometry()
-                        .expect("probed virtio geometry validated")
-                        .capacity_bytes()
-                        / (1024 * 1024);
-                    klog!(
-                        Info,
-                        "    virtio-blk (mmio) /dev/{}: {} MB ({} sectors x {} bytes)",
-                        name,
-                        size_mb,
-                        capacity,
-                        sector_size
-                    );
-                    return Some(ProbedBlockDevice::new(device, name));
-                }
-                Err(BlockError::NotFound) => {
-                    klog_always!("[BLOCK-PROBE] mmio candidate {} absent", idx);
-                }
-                Err(e) => {
-                    klog!(Warn, "    MMIO virtio-blk at {:#x} failed: {:?}", base, e);
-                }
-            }
+        return None;
+    }
+    const PAGE: u64 = 4096;
+    mm::memory::checked_device_mmio_window(configured_base?, PAGE, 0, PAGE, PAGE, PAGE)
+}
+
+/// Probe a platform-supplied VirtIO-MMIO block device, if any.
+///
+/// # Safety
+/// A supplied base must identify a dedicated device page from trusted boot
+/// configuration. RAM exclusion alone cannot identify the owner of an MMIO page.
+#[inline(never)]
+pub unsafe fn probe_virtio_mmio(
+    iommu_required: bool,
+    configured_base: Option<u64>,
+) -> Option<ProbedBlockDevice> {
+    let window = configured_virtio_mmio_window(iommu_required, configured_base)?;
+    let base = window.page.as_u64();
+    let mapping = map_single_mmio_window(base, window.map_len).ok()?;
+    let offset = mapping.virt_base().checked_sub(base)?;
+    // SAFETY: the uncached mapping covers the whole validated device page.
+    // The publication guard owns it until rollback or permanent publication.
+    match unsafe { virtio::VirtioBlkDevice::probe_mmio(base, offset, "vda") } {
+        Ok(device) => Some(ProbedBlockDevice::new_single_mmio(device, "vda", mapping)),
+        Err(error) => {
+            klog!(
+                Warn,
+                "    MMIO virtio-blk at {:#x} failed: {:?}",
+                base,
+                error
+            );
+            None
         }
     }
+}
 
-    // Then, try PCI transport (virtio-pci modern)
+/// Discover virtio-blk on PCI. There are no implicit MMIO addresses on x86.
+/// Dropping the returned publication guard resets or quarantines the device.
+#[inline(never)]
+pub fn probe_devices(iommu_required: bool) -> Option<ProbedBlockDevice> {
     klog_always!("[BLOCK-PROBE] pci scan begin");
     if let Some((pci_id, pci_addrs, name, iommu_attached, dma_domain, preprobed_msix)) =
         pci::probe_virtio_blk_with_msix(iommu_required)
@@ -2532,24 +2519,10 @@ pub fn probe_devices(iommu_required: bool) -> Option<ProbedBlockDevice> {
                 return Some(ProbedBlockDevice::new_pci(device, name, mapping));
             }
             Err(e) => {
-                let outcome = pci::disable_memory_and_bus_master(pci_id);
-                let iommu_detached = iommu_attached && pci::detach_or_verify_iommu_isolated(pci_id);
+                // The driver owns PCI disable/detach once it starts probing.
                 klog!(Warn,
-                    "    Failed to probe virtio-blk /dev/{} @ {:02x}:{:02x}.{} (pci caps @ {:#x}): {:?} (MSE/BME teardown={:?}, iommu_detached={})",
-                    name,
-                    pci_id.bus,
-                    pci_id.device,
-                    pci_id.function,
-                    pci_addrs.common_cfg.phys(),
-                    e,
-                    outcome,
-                    iommu_detached
-                );
-                pci::panic_if_uncontained_bme(
-                    pci_id,
-                    outcome,
-                    iommu_detached,
-                    "virtio-blk probe failure",
+                    "    Failed to probe virtio-blk /dev/{} @ {:02x}:{:02x}.{} (pci caps @ {:#x}): {:?}",
+                    name, pci_id.bus, pci_id.device, pci_id.function, pci_addrs.common_cfg.phys(), e
                 );
             }
         }
@@ -2643,6 +2616,30 @@ mod tests {
                 map_single_mmio_window(0xFE00_0000, 1),
                 Err(BlockError::NoMem)
             ));
+        });
+    }
+
+    #[test]
+    fn virtio_mmio_requires_explicit_non_ram_page_and_allows_no_secure_bypass() {
+        const RAM: u64 = 0x1000_1000;
+        const DEVICE: u64 = 0xf100_0000;
+        mm::memory::with_usable_ram_spans_for_test(&[(0x10_0000, 0x4000_0000)], || {
+            // Discovery must stop before mapping or reading either former hint.
+            assert!(configured_virtio_mmio_window(false, None).is_none());
+            for base in [RAM, RAM + 4096, DEVICE + 1, 0, u64::MAX] {
+                assert!(configured_virtio_mmio_window(false, Some(base)).is_none());
+            }
+            assert!(configured_virtio_mmio_window(true, Some(DEVICE)).is_none());
+            let window = configured_virtio_mmio_window(false, Some(DEVICE)).unwrap();
+            assert_eq!(window.page.as_u64(), DEVICE);
+            assert_eq!(window.in_page, 0);
+            assert_eq!(window.map_len, 4096);
+        });
+        mm::memory::with_usable_ram_spans_for_test(&[], || {
+            assert!(configured_virtio_mmio_window(false, Some(DEVICE)).is_none());
+        });
+        mm::memory::with_usable_ram_spans_for_test(&[(DEVICE + 4095, DEVICE + 8192)], || {
+            assert!(configured_virtio_mmio_window(false, Some(DEVICE)).is_none());
         });
     }
 

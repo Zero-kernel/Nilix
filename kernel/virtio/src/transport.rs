@@ -12,7 +12,7 @@
 //! - VirtIO 1.2 Spec Section 4.2 (MMIO Transport)
 
 use core::mem::MaybeUninit;
-use core::ptr::{read_volatile, write_volatile};
+use core::ptr::{addr_of, addr_of_mut, read_volatile, write_volatile};
 use core::sync::atomic::{fence, Ordering};
 
 use crate::{mmio, VIRTIO_MAGIC, VIRTIO_VERSION_MODERN};
@@ -78,7 +78,7 @@ impl VirtioTransport {
         match self {
             VirtioTransport::Mmio(t) => t.write_reg(mmio::STATUS, 0),
             VirtioTransport::Pci(t) => {
-                write_volatile(&mut (*t.common_cfg).device_status, 0);
+                write_volatile(addr_of_mut!((*t.common_cfg).device_status), 0);
             }
         }
     }
@@ -107,7 +107,9 @@ impl VirtioTransport {
     pub unsafe fn status(&self) -> u32 {
         match self {
             VirtioTransport::Mmio(t) => t.read_reg(mmio::STATUS),
-            VirtioTransport::Pci(t) => read_volatile(&(*t.common_cfg).device_status) as u32,
+            VirtioTransport::Pci(t) => {
+                read_volatile(addr_of!((*t.common_cfg).device_status)) as u32
+            }
         }
     }
 
@@ -119,7 +121,7 @@ impl VirtioTransport {
         match self {
             VirtioTransport::Mmio(t) => t.write_reg(mmio::STATUS, status),
             VirtioTransport::Pci(t) => {
-                write_volatile(&mut (*t.common_cfg).device_status, status as u8);
+                write_volatile(addr_of_mut!((*t.common_cfg).device_status), status as u8);
             }
         }
     }
@@ -138,10 +140,10 @@ impl VirtioTransport {
                 ((high as u64) << 32) | (low as u64)
             }
             VirtioTransport::Pci(t) => {
-                write_volatile(&mut (*t.common_cfg).device_feature_select, 0);
-                let low = read_volatile(&(*t.common_cfg).device_feature);
-                write_volatile(&mut (*t.common_cfg).device_feature_select, 1);
-                let high = read_volatile(&(*t.common_cfg).device_feature);
+                write_volatile(addr_of_mut!((*t.common_cfg).device_feature_select), 0);
+                let low = read_volatile(addr_of!((*t.common_cfg).device_feature));
+                write_volatile(addr_of_mut!((*t.common_cfg).device_feature_select), 1);
+                let high = read_volatile(addr_of!((*t.common_cfg).device_feature));
                 ((high as u64) << 32) | (low as u64)
             }
         }
@@ -160,10 +162,16 @@ impl VirtioTransport {
                 t.write_reg(mmio::DRIVER_FEATURES, (features >> 32) as u32);
             }
             VirtioTransport::Pci(t) => {
-                write_volatile(&mut (*t.common_cfg).driver_feature_select, 0);
-                write_volatile(&mut (*t.common_cfg).driver_feature, features as u32);
-                write_volatile(&mut (*t.common_cfg).driver_feature_select, 1);
-                write_volatile(&mut (*t.common_cfg).driver_feature, (features >> 32) as u32);
+                write_volatile(addr_of_mut!((*t.common_cfg).driver_feature_select), 0);
+                write_volatile(
+                    addr_of_mut!((*t.common_cfg).driver_feature),
+                    features as u32,
+                );
+                write_volatile(addr_of_mut!((*t.common_cfg).driver_feature_select), 1);
+                write_volatile(
+                    addr_of_mut!((*t.common_cfg).driver_feature),
+                    (features >> 32) as u32,
+                );
             }
         }
     }
@@ -179,8 +187,8 @@ impl VirtioTransport {
                 t.read_reg(mmio::QUEUE_NUM_MAX) as u16
             }
             VirtioTransport::Pci(t) => {
-                write_volatile(&mut (*t.common_cfg).queue_select, queue);
-                read_volatile(&(*t.common_cfg).queue_size)
+                write_volatile(addr_of_mut!((*t.common_cfg).queue_select), queue);
+                read_volatile(addr_of!((*t.common_cfg).queue_size))
             }
         }
     }
@@ -202,11 +210,11 @@ impl VirtioTransport {
         match self {
             VirtioTransport::Mmio(_) => false,
             VirtioTransport::Pci(t) => {
-                write_volatile(&mut (*t.common_cfg).msix_config, vector);
-                let _ = read_volatile(&(*t.common_cfg).msix_config);
-                write_volatile(&mut (*t.common_cfg).queue_select, queue);
-                write_volatile(&mut (*t.common_cfg).queue_msix_vector, vector);
-                read_volatile(&(*t.common_cfg).queue_msix_vector) == vector
+                write_volatile(addr_of_mut!((*t.common_cfg).msix_config), vector);
+                let _ = read_volatile(addr_of!((*t.common_cfg).msix_config));
+                write_volatile(addr_of_mut!((*t.common_cfg).queue_select), queue);
+                write_volatile(addr_of_mut!((*t.common_cfg).queue_msix_vector), vector);
+                read_volatile(addr_of!((*t.common_cfg).queue_msix_vector)) == vector
             }
         }
     }
@@ -221,8 +229,8 @@ impl VirtioTransport {
         match self {
             VirtioTransport::Mmio(_) => queue,
             VirtioTransport::Pci(t) => {
-                write_volatile(&mut (*t.common_cfg).queue_select, queue);
-                read_volatile(&(*t.common_cfg).queue_notify_off)
+                write_volatile(addr_of_mut!((*t.common_cfg).queue_select), queue);
+                read_volatile(addr_of!((*t.common_cfg).queue_notify_off))
             }
         }
     }
@@ -254,21 +262,23 @@ impl VirtioTransport {
                 fence(Ordering::SeqCst);
             }
             VirtioTransport::Pci(t) => {
-                write_volatile(&mut (*t.common_cfg).queue_select, queue);
-                write_volatile(&mut (*t.common_cfg).queue_size, size);
-                write_volatile(&mut (*t.common_cfg).queue_desc, desc_phys);
-                write_volatile(&mut (*t.common_cfg).queue_avail, avail_phys);
-                write_volatile(&mut (*t.common_cfg).queue_used, used_phys);
+                write_volatile(addr_of_mut!((*t.common_cfg).queue_select), queue);
+                write_volatile(addr_of_mut!((*t.common_cfg).queue_size), size);
+                write_volatile(addr_of_mut!((*t.common_cfg).queue_desc), desc_phys);
+                write_volatile(addr_of_mut!((*t.common_cfg).queue_avail), avail_phys);
+                write_volatile(addr_of_mut!((*t.common_cfg).queue_used), used_phys);
                 // Memory barrier to ensure all writes complete
                 fence(Ordering::SeqCst);
             }
         }
     }
 
-    /// Set queue ready state.
+    /// Publish a configured queue or prepare it for a full device reset.
     ///
     /// # Safety
-    /// Caller must ensure the transport is properly initialized.
+    /// The caller owns queue configuration. After passing `false` it must
+    /// reset the device and await acknowledgement before reclaiming any DMA
+    /// memory. PCI queues are disabled by that reset.
     pub unsafe fn queue_ready(&self, queue: u16, ready: bool) {
         // Ensure prior ring setup and descriptor writes are globally visible
         // before publishing QUEUE_READY / queue_enable to the device.
@@ -276,16 +286,21 @@ impl VirtioTransport {
         match self {
             VirtioTransport::Mmio(t) => {
                 t.write_reg(mmio::QUEUE_SEL, queue as u32);
-                t.write_reg(mmio::QUEUE_READY, if ready { 1 } else { 0 });
-                fence(Ordering::SeqCst);
+                t.write_reg(mmio::QUEUE_READY, u32::from(ready));
+                if !ready {
+                    // VirtIO 1.2 §4.2.2 requires readback after stopping a queue.
+                    let _ = t.read_reg(mmio::QUEUE_READY);
+                }
             }
-            VirtioTransport::Pci(t) => {
-                write_volatile(&mut (*t.common_cfg).queue_select, queue);
-                write_volatile(&mut (*t.common_cfg).queue_enable, if ready { 1 } else { 0 });
-                // Memory barrier to ensure writes are flushed
-                fence(Ordering::SeqCst);
+            VirtioTransport::Pci(t) if ready => {
+                write_volatile(addr_of_mut!((*t.common_cfg).queue_select), queue);
+                write_volatile(addr_of_mut!((*t.common_cfg).queue_enable), 1);
             }
+            // VirtIO 1.2 §4.1.4.3.2 forbids writing 0 to queue_enable.
+            // We do not negotiate RING_RESET. Only device reset stops PCI queues.
+            VirtioTransport::Pci(_) => {}
         }
+        fence(Ordering::SeqCst);
     }
 
     /// Notify the device that descriptors are available.
@@ -390,9 +405,9 @@ impl VirtioTransport {
             VirtioTransport::Mmio(t) => {
                 read_volatile(t.base.add(mmio::CONFIG_GENERATION) as *const u32)
             }
-            VirtioTransport::Pci(t) => u32::from(read_volatile(core::ptr::addr_of!(
-                (*t.common_cfg).config_generation
-            ))),
+            VirtioTransport::Pci(t) => {
+                u32::from(read_volatile(addr_of!((*t.common_cfg).config_generation)))
+            }
         }
     }
 
@@ -667,7 +682,7 @@ impl VirtioPciBarWindow {
 /// and extracting the virtio-specific capabilities (vendor ID 0x09).
 #[derive(Clone, Copy, Default, Debug)]
 pub struct VirtioPciAddrs {
-    /// VirtIO device type from PCI subsystem ID (e.g., 2 for block device)
+    /// VirtIO device type derived from the modern PCI ID or transitional subsystem ID.
     pub virtio_device_type: u16,
     /// Common configuration window and its BAR authority.
     pub common_cfg: VirtioPciBarWindow,
@@ -885,6 +900,54 @@ mod tests {
             VirtioPciBarWindow::try_new(0x4000, 0x2000, 3, 1, VirtioPciWindowAccess::Device,)
                 .is_some()
         );
+    }
+
+    #[test]
+    fn pci_common_registers_round_trip_with_volatile_access() {
+        use core::ptr::{addr_of, addr_of_mut, read_volatile, write_volatile};
+
+        let mut regs = core::mem::MaybeUninit::<super::VirtioPciCommonCfg>::zeroed();
+        let cfg = regs.as_mut_ptr();
+        let transport = super::VirtioTransport::Pci(VirtioPciTransport {
+            virtio_device_type: crate::VIRTIO_DEVICE_BLK,
+            common_cfg: cfg,
+            notify_base: core::ptr::null_mut(),
+            notify_len: 0,
+            notify_off_multiplier: 0,
+            isr: core::ptr::null_mut(),
+            device_cfg: core::ptr::null_mut(),
+            device_cfg_len: 0,
+        });
+        // SAFETY: only the common configuration is accessed in this fixture.
+        unsafe {
+            write_volatile(addr_of_mut!((*cfg).config_generation), 7);
+            write_volatile(addr_of_mut!((*cfg).queue_size), 128);
+            write_volatile(addr_of_mut!((*cfg).queue_notify_off), 5);
+            transport.set_status(crate::VIRTIO_STATUS_DRIVER);
+            assert_eq!(transport.status(), crate::VIRTIO_STATUS_DRIVER);
+            assert_eq!(transport.config_generation(), 7);
+            transport
+                .write_driver_features(crate::VIRTIO_F_VERSION_1 | crate::VIRTIO_F_ACCESS_PLATFORM);
+            assert_eq!(read_volatile(addr_of!((*cfg).driver_feature_select)), 1);
+            assert_eq!(read_volatile(addr_of!((*cfg).driver_feature)), 3);
+            assert_eq!(transport.queue_max(2), 128);
+            assert_eq!(transport.queue_notify_off(2), 5);
+            assert!(transport.configure_pci_msix_queue_vector(2, 9));
+            transport.setup_queue(2, 64, 0x1_0000_1000, 0x2000, 0x3000);
+            transport.queue_ready(2, true);
+            assert_eq!(read_volatile(addr_of!((*cfg).queue_select)), 2);
+            assert_eq!(read_volatile(addr_of!((*cfg).queue_size)), 64);
+            assert_eq!(read_volatile(addr_of!((*cfg).queue_desc)), 0x1_0000_1000);
+            assert_eq!(read_volatile(addr_of!((*cfg).queue_avail)), 0x2000);
+            assert_eq!(read_volatile(addr_of!((*cfg).queue_used)), 0x3000);
+            assert_eq!(read_volatile(addr_of!((*cfg).queue_enable)), 1);
+            // RAM cannot clear queue_enable autonomously. A zero here would
+            // mean the driver attempted a prohibited PCI configuration write.
+            transport.queue_ready(2, false);
+            assert_eq!(read_volatile(addr_of!((*cfg).queue_enable)), 1);
+            assert!(transport.reset_and_await_ack(1));
+            assert_eq!(transport.status(), 0);
+        }
     }
 
     #[test]

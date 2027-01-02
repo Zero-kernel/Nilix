@@ -53,6 +53,8 @@ pub const VIRTIO_STATUS_FAILED: u32 = 128;
 
 /// VirtIO feature bits.
 pub const VIRTIO_F_VERSION_1: u64 = 1 << 32;
+/// Device DMA follows the platform's address translation and access rules.
+pub const VIRTIO_F_ACCESS_PLATFORM: u64 = 1 << 33;
 pub const VIRTIO_F_RING_INDIRECT_DESC: u64 = 1 << 28;
 pub const VIRTIO_F_RING_EVENT_IDX: u64 = 1 << 29;
 
