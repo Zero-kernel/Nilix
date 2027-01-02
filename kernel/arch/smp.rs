@@ -1930,6 +1930,7 @@ fn parse_madt_entries(table: &[u8], x2apic: bool) -> Option<Vec<u32>> {
 
     // Parse MADT entries
     let mut ids = Vec::new();
+    ids.try_reserve_exact(MAX_CPUS).ok()?;
     let mut offset = core::mem::size_of::<Madt>();
 
     while offset + 2 <= total_len {
@@ -1966,6 +1967,13 @@ fn parse_madt_entries(table: &[u8], x2apic: bool) -> Option<Vec<u32>> {
             }
             _ => continue,
         };
+        // Only enabled processors participate in the online topology.
+        // ACPI firmware may emit disabled placeholder entries (flags & 1 == 0)
+        // carrying 0xFF (Type 0) or 0xFFFFFFFF (Type 9); skip them before
+        // validating unicast IDs so empty sockets do not reject the whole MADT.
+        if flags & 1 == 0 {
+            continue;
+        }
         if !cpu_local::is_unicast_lapic_id(apic_id, entry_type == 9) {
             klog_always!(
                 "[SMP] rejecting MADT broadcast ID (type={}, id={})",
@@ -1975,20 +1983,17 @@ fn parse_madt_entries(table: &[u8], x2apic: bool) -> Option<Vec<u32>> {
             return None;
         }
 
-        // Only enabled processors participate in the online topology.
-        if flags & 1 != 0 {
-            if ids.len() >= MAX_CPUS || ids.contains(&apic_id) {
-                // Reject the entire table. A partial topology could cause
-                // duplicate INIT/SIPI or leave a deferred acknowledgement pending.
-                klog_always!(
-                    "[SMP] rejecting invalid MADT LAPIC topology (id={}, count={})",
-                    apic_id,
-                    ids.len()
-                );
-                return None;
-            }
-            ids.push(apic_id);
+        if ids.len() >= MAX_CPUS || ids.contains(&apic_id) {
+            // Reject the entire table. A partial topology could cause
+            // duplicate INIT/SIPI or leave a deferred acknowledgement pending.
+            klog_always!(
+                "[SMP] rejecting invalid MADT LAPIC topology (id={}, count={})",
+                apic_id,
+                ids.len()
+            );
+            return None;
         }
+        ids.push(apic_id);
     }
 
     // The walk must consume the table exactly. A 1-byte trailing
@@ -2343,6 +2348,31 @@ mod topology_tests {
         let end = table.len();
         table[end - 12..end - 8].copy_from_slice(&u32::MAX.to_le_bytes());
         assert_eq!(super::parse_madt_entries(&table, true), None);
+    }
+
+    #[test]
+    fn madt_disabled_broadcast_placeholders_are_skipped_without_rejecting_table() {
+        let mut table = alloc::vec![0; core::mem::size_of::<super::Madt>()];
+        // Enabled BSP (Type 0, id=0, flags=1)
+        table.extend_from_slice(&[0, 8, 0, 0, 1, 0, 0, 0]);
+        // Disabled Type 0 placeholder with id=0xFF (flags=0)
+        table.extend_from_slice(&[0, 8, 1, 0xff, 0, 0, 0, 0]);
+        // Enabled AP (Type 0, id=2, flags=1)
+        table.extend_from_slice(&[0, 8, 2, 2, 1, 0, 0, 0]);
+        // Disabled Type 9 placeholder with id=0xFFFF_FFFF (flags=0)
+        table.extend_from_slice(&[9, 16, 0, 0]);
+        table.extend_from_slice(&u32::MAX.to_le_bytes());
+        table.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0]);
+        // Enabled x2APIC AP (Type 9, id=0x100, flags=1)
+        table.extend_from_slice(&[9, 16, 0, 0]);
+        table.extend_from_slice(&0x100u32.to_le_bytes());
+        table.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0]);
+
+        assert_eq!(super::parse_madt_entries(&table, false).unwrap(), [0, 2]);
+        assert_eq!(
+            super::parse_madt_entries(&table, true).unwrap(),
+            [0, 2, 0x100]
+        );
     }
 
     #[test]
