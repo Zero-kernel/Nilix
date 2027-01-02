@@ -829,6 +829,21 @@ pub fn is_local_veth_ip(ns_id: u64, ip: Ipv4Addr) -> bool {
     found
 }
 
+/// Returns `true` iff `ip` is the directed subnet broadcast address of any
+/// `veth` endpoint address in `ns_id`.
+pub fn is_local_veth_broadcast(ns_id: u64, ip: Ipv4Addr) -> bool {
+    let reg = VETH_REGISTRY.read();
+    let found = reg.endpoints.iter().any(|(_, ep)| {
+        ep.net_ns_id == ns_id
+            && ep
+                .addrs
+                .as_slice()
+                .iter()
+                .any(|a| crate::stack::is_directed_subnet_broadcast(a.addr, a.prefix_len, ip))
+    });
+    found
+}
+
 /// Return the primary IPv4 address assigned to `(ns_id, ifindex)`, if any.
 pub fn veth_primary_ip(ns_id: u64, ifindex: u32) -> Option<Ipv4Addr> {
     let reg = VETH_REGISTRY.read();

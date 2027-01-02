@@ -402,13 +402,32 @@ struct NetStats {
 /// Driver-owned metadata for inflight RX buffers.
 ///
 /// Tracks the buffer and the maximum payload capacity we told the device.
-/// This allows us to clamp device-reported lengths to prevent DMA overrun
-/// attacks where a malicious device reports a larger length than the buffer.
+/// A completion must fit the posted payload descriptor, even if the backing
+/// page has additional tailroom.
 struct RxInflight {
     /// The actual buffer
     buf: NetBuf,
     /// Maximum payload capacity posted to the device (excluding virtio-net header)
     capacity: usize,
+}
+
+impl RxInflight {
+    /// Reject a short header or an oversized frame before inspecting DMA data.
+    /// Never pass a truncated prefix to the protocol stack.
+    fn complete(
+        mut self,
+        total_len: usize,
+        recycle: &mut Vec<NetBuf>,
+        pool: Option<&BufPool>,
+    ) -> Result<NetBuf, RxError> {
+        if let Some(len) = total_len.checked_sub(VIRTIO_NET_HDR_SIZE) {
+            if len <= self.capacity && self.buf.set_len(len) {
+                return Ok(self.buf);
+            }
+        }
+        recycle_rx_buffer_into(recycle, pool, self.buf);
+        Err(RxError::InvalidPacket)
+    }
 }
 
 /// A device-supplied ID is authority only for a driver-recorded outstanding
@@ -771,68 +790,23 @@ impl VirtioNetDevice {
         }
         let head = head_raw as u16;
 
-        let Some((next, RxInflight { buf, capacity })) =
+        let Some((next, inflight)) =
             take_completed_chain(head_raw, &mut self.rx_chain_next, &mut self.rx_inflight)
         else {
             self.stats.rx_errors += 1;
             self.queue_fault_pending = true;
             return Err(RxError::BufferError);
         };
-        let data_idx = Some(next);
-
-        // Calculate payload length (total - header)
-        let total_len = used.len as usize;
-
-        // Validate length before consuming the buffer
-        // If length is invalid, return buffer to pool instead of leaking it
-        //
-        // When pool is None, recycle buffer locally to rx_ready
-        // instead of dropping it. Although NetBuf now has Drop that frees
-        // the page, recycling avoids the allocation overhead of getting a
-        // new page from the buddy allocator on the next replenish.
-        if total_len < VIRTIO_NET_HDR_SIZE {
-            self.stats.rx_errors += 1;
-            // Recycle buffer via dedicated method to prevent pool drain
-            self.recycle_rx_buffer(pool, buf);
-            // Free descriptors using driver-owned metadata
-            if let Some(next) = data_idx {
-                self.rx_queue.free_desc(next);
+        // Both descriptors are ours again, including on malformed completions.
+        self.rx_queue.free_desc(next);
+        self.rx_queue.free_desc(head);
+        let mut buf = match inflight.complete(used.len as usize, &mut self.rx_recycle, pool) {
+            Ok(buf) => buf,
+            Err(err) => {
+                self.stats.rx_errors += 1;
+                return Err(err);
             }
-            self.rx_queue.free_desc(head);
-            return Err(RxError::InvalidPacket);
-        }
-
-        // Clamp payload length to driver-posted capacity
-        // This prevents DMA overrun attacks where device reports larger length
-        // than the buffer we actually posted. The DMA may have corrupted adjacent
-        // memory, but we at least won't propagate the inflated length upstream.
-        let raw_payload_len = total_len - VIRTIO_NET_HDR_SIZE;
-        let payload_len = if raw_payload_len > capacity {
-            // Device reported more bytes than we posted - log and count as error
-            // This makes device misbehavior visible while still delivering data
-            self.stats.rx_errors += 1;
-            kprintln!(
-                "[net] WARNING: device reported len {} > posted capacity {}, clamping",
-                raw_payload_len,
-                capacity
-            );
-            capacity
-        } else {
-            raw_payload_len
         };
-
-        let mut buf = buf;
-        if !buf.set_len(payload_len) {
-            self.stats.rx_errors += 1;
-            // Recycle buffer via dedicated method to prevent pool drain
-            self.recycle_rx_buffer(pool, buf);
-            // Free descriptors using driver-owned metadata
-            if let Some(next) = data_idx {
-                self.rx_queue.free_desc(next);
-            }
-            self.rx_queue.free_desc(head);
-            return Err(RxError::InvalidPacket);
-        }
 
         // Inspect device-written VirtIO header for RX checksum offload metadata
         // (`NEEDS_CSUM` partial completion / `DATA_VALID`).
@@ -846,23 +820,13 @@ impl VirtioNetDevice {
             Err(err) => {
                 self.stats.rx_errors += 1;
                 self.recycle_rx_buffer(pool, buf);
-                if let Some(next) = data_idx {
-                    self.rx_queue.free_desc(next);
-                }
-                self.rx_queue.free_desc(head);
                 return Err(err);
             }
         };
         buf.set_rx_offload(rx_offload);
 
-        // Free descriptors using driver-owned metadata
-        if let Some(next) = data_idx {
-            self.rx_queue.free_desc(next);
-        }
-        self.rx_queue.free_desc(head);
-
         self.stats.rx_packets += 1;
-        self.stats.rx_bytes += payload_len as u64;
+        self.stats.rx_bytes += buf.len() as u64;
 
         Ok(Some(buf))
     }
@@ -1788,6 +1752,47 @@ mod completion_tests {
             assert_eq!(rx_ready.pop_front(), Some(expected));
         }
         assert!(rx_ready.is_empty());
+    }
+
+    #[test]
+    fn issue915_rx_completions_preserve_full_frames_and_recycle_invalid_lengths() {
+        let pool = BufPool::new_host_with_mtu_for_test(1, crate::stack::RX_INGRESS_FRAME_CAPACITY);
+        let mut recycle = Vec::new();
+        let post = || {
+            let buf = pool.alloc().expect("RX buffer recycled");
+            let capacity = buf.payload_capacity();
+            assert_eq!(capacity, 1518);
+            RxInflight { buf, capacity }
+        };
+        for frame_len in [1514, 1518] {
+            let mut posted = post();
+            posted.buf.dirty_all_dma_bytes(0x5a);
+            let buf = posted
+                .complete(VIRTIO_NET_HDR_SIZE + frame_len, &mut recycle, Some(&pool))
+                .unwrap();
+            assert_eq!(buf.len(), frame_len);
+            assert_eq!(buf.data()[frame_len - 1], 0x5a);
+            pool.free(buf);
+        }
+        for len in [
+            VIRTIO_NET_HDR_SIZE - 1,
+            VIRTIO_NET_HDR_SIZE + 1519,
+            u32::MAX as usize,
+        ] {
+            assert!(matches!(
+                post().complete(len, &mut recycle, Some(&pool)),
+                Err(RxError::InvalidPacket)
+            ));
+            assert!(recycle.is_empty());
+        }
+        let mut posted = post();
+        posted.capacity = 1500;
+        assert!(matches!(
+            posted.complete(VIRTIO_NET_HDR_SIZE + 1514, &mut recycle, None),
+            Err(RxError::InvalidPacket)
+        ));
+        assert_eq!(recycle.len(), 1);
+        assert!(recycle[0].is_empty());
     }
 
     #[test]

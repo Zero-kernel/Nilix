@@ -2029,9 +2029,8 @@ struct TcpSocketState {
     /// Pre-segmented MSS-sized replacement segments for an oversized TFO SYN payload
     /// that was not fully acknowledged by SYN-ACK (RFC 7413 §4.2.2).
     pending_tfo_segments: Option<AdmittedVec<crate::tcp::TcpSegment>>,
-    /// True only when `cleanup_tcp_connection_inner` retired the connection on
-    /// keepalive timeout and retained this Closed TCB solely to let an open
-    /// descriptor drain already-acknowledged `recv_buffer` bytes.
+    /// After timeout or FIN, keep a closed TCB only while an open descriptor
+    /// still has acknowledged bytes to drain from `recv_buffer`.
     retained_for_unread_drain: bool,
     /// Synchronous virtual egress may deliver another ACK before returning.
     /// Leave nested retransmissions to the next ACK or the timer.
@@ -3458,6 +3457,8 @@ pub struct SocketState {
     waiters: WaitQueue,
     /// Socket closed flag
     closed: AtomicBool,
+    /// The current peer sent FIN. Survives TCB retirement while the FD is open.
+    eof_latched: AtomicBool,
     /// Claimed under the TCP port map before publishing a listener. Readers
     /// under that map must not acquire the socket's TCP or accept queue lock.
     listen_claimed: AtomicBool,
@@ -3710,6 +3711,7 @@ impl SocketState {
             rx_queued_bytes: AtomicUsize::new(0),
             waiters: WaitQueue::new_for_socket(id),
             closed: AtomicBool::new(false),
+            eof_latched: AtomicBool::new(false),
             listen_claimed: AtomicBool::new(false),
             counted_in_active: AtomicBool::new(false),
             accept_queue_listener: AtomicU64::new(0),
@@ -5430,6 +5432,8 @@ impl SocketState {
         if self.timestamp_mode() != 0 {
             state.control.enable_rx_ts_tracking();
         }
+        self.eof_latched
+            .store(state.control.fin_received, Ordering::Release);
         *guard = Some(state);
         self.active_tcp_conn_gen.store(new_gen, Ordering::Release);
         Ok(())
@@ -5449,6 +5453,20 @@ impl SocketState {
         if let Some(listen) = self.listen.lock().as_ref() {
             listen.accept_waiters.bind_socket_id(id);
         }
+    }
+
+    fn record_received_fin(&self, control: &mut TcpControlBlock) {
+        control.fin_received = true;
+        self.eof_latched.store(true, Ordering::Release);
+    }
+
+    /// Live SHUT_WR descriptors can still receive indefinitely. Only an
+    /// orphan has an idle deadline, starting at close or the latest data.
+    fn fin_wait2_expired(&self, control: &TcpControlBlock, now_ms: u64) -> bool {
+        control.state == TcpState::FinWait2
+            && self.is_closed()
+            && control.fin_wait2_start != 0
+            && now_ms.saturating_sub(control.fin_wait2_start) >= TCP_FIN_WAIT_2_TIMEOUT_MS
     }
 
     /// Publish terminal `TcpState::Closed` on a locked `TcpControlBlock`,
@@ -5569,6 +5587,14 @@ impl SocketState {
                         hup: false,
                         err: false,
                         rdhup: false,
+                    },
+                    None if self.eof_latched.load(Ordering::Acquire) => SockPollReadiness {
+                        readable: true,
+                        writable: true,
+                        hup: true,
+                        err: self.has_errqueue_pending()
+                            || (self.opt_pending_error.load(Ordering::Acquire) & 0xffff_ffff) != 0,
+                        rdhup: true,
                     },
                     // Not-yet-connected or post-RST stream: report all-ready so a
                     // read/write/recv/send fails fast (never blocks). Documented
@@ -6448,6 +6474,8 @@ pub enum SocketError {
     PermissionDenied,
     /// Port already in use
     PortInUse,
+    /// Requested IPv4 address is not assigned in this network namespace.
+    AddrNotAvailable,
     /// No ephemeral ports available
     NoPorts,
     /// Socket ID space exhausted (u64 counter wrapped around)
@@ -6527,11 +6555,8 @@ impl From<LsmError> for SocketError {
 // TcpLookupKey is defined earlier in this file, near TcpListenState.
 
 /// Lifetime contract of a port binding (see `PortBinding.kind`).
-/// `Explicit` = user-requested specific port via `bind(non-zero)`; a CHARGED
-/// entry of this kind is HOLD-UNTIL-CLOSE. `Ephemeral` = kernel-chosen
-/// (connect auto-alloc, send_to_udp/listener auto-bind, and `bind(0)` — which
-/// keeps its already-shipped charged-Ephemeral ghost-bind teardown this slice)
-/// plus every uncharged/repair insert.
+/// Explicit binds (including bind(0)) survive a failed active open. An
+/// implicit bind made by connect, sendto or listen may be released earlier.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum BindKind {
     Ephemeral,
@@ -6547,22 +6572,10 @@ enum BindKind {
 /// (`ports_current(g)` == count of live entries with `charged_cgroup == g`, by
 /// construction). `charged_cgroup == 0` means "not charged" (passive-open
 /// child, root cgroup, or pre-hook-registration) — a no-op at uncharge.
-/// The listener auto-bind is CHARGED (kernel-chosen ephemeral
-/// port). R169-6 slice 2: an explicit `bind(non-zero)` is now ALSO charged,
-/// stamped `BindKind::Explicit`.
 ///
-/// `kind` records the bind's LIFETIME contract, not how the port number was
-/// chosen. It is load-bearing ONLY for CHARGED entries: a charged `Explicit`
-/// binding is HOLD-UNTIL-CLOSE — the five while-alive teardown arms PURE-SKIP
-/// it via `resolve_while_alive_teardown` (POSIX: an explicitly bound socket
-/// keeps its port across failed connects until close), while a charged
-/// `Ephemeral` binding gets the ghost-bind teardown (remove + refund + clear
-/// `local_*` so a retry re-allocates and re-charges). An UNcharged entry's
-/// kind is never CONSULTED (the `cgid != 0` qualifier in
-/// `resolve_while_alive_teardown` is load-bearing): a root/pre-hook explicit
-/// bind stamps `Explicit` with cgid 0 and keeps today's remove-while-alive +
-/// connect-repair semantics. For UDP the kind is INERT — UDP has no
-/// while-alive teardown arm (see the UDP-EXPLICIT INVARIANT in `bind_udp`).
+/// `kind` is independent of port selection and accounting. Even a root-cgroup
+/// socket retains an explicit bind until close. Removing an implicit binding
+/// clears its local endpoint, with a refund only if it carried a charge.
 ///
 /// Changing the value type from a bare `Weak<SocketState>` is deliberate: it is
 /// the single source of truth, evicted atomically with the entry by
@@ -6932,13 +6945,9 @@ enum InsertOutcome {
     DisplacedCharge(u64),
 }
 
-/// Charge policy a caller passes to `bind_udp` / `bind_tcp`
-/// (replaces the old `charge_ephemeral: bool`). `Ephemeral` REQUIRES
-/// `port == None` (kernel-chosen; charged, ghost-bind teardown); `Explicit`
-/// REQUIRES `port == Some(p)` (user-chosen; charged, hold-until-close); `None`
-/// is the kept-total no-charge arm (no live caller today — every current bind
-/// path charges; root resolves to cgid 0 and is exempted at the charge layer
-/// instead).
+/// Port accounting and lifetime, independent of how the port is selected.
+/// Explicit binds include bind(0). Ephemeral is for implicit auto-binds.
+/// None skips charging (used by internal test fixtures).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum BindCharge {
     None,
@@ -6960,21 +6969,12 @@ impl BindCharge {
     }
 }
 
-/// Outcome of `resolve_while_alive_teardown` — the single
-/// choke-point decision for the five while-alive teardown arms.
-/// `SkipExplicit` = the entry is this socket's own CHARGED `Explicit` binding:
-/// HOLD-UNTIL-CLOSE — the caller must do NOTHING (no remove, no refund, no
-/// `local_*` clear). `Removed(Some(cgid))` = an own CHARGED `Ephemeral`
-/// binding was removed — the caller refunds it (direct in process ctx /
-/// enqueue under L8) AND clears `local_ip`/`local_port` (the ghost-bind fix;
-/// lexically unreachable for a charged Explicit entry by the match in
-/// `resolve_while_alive_teardown`). `Removed(None)` = uncharged own entry
-/// removed, foreign ptr-miss (entry restored), or absent — nothing to refund,
-/// nothing to clear.
+/// Binding ownership determines whether to clear the local endpoint.
+/// The optional cgroup determines whether a refund is due.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum TeardownAction {
     SkipExplicit,
-    Removed(Option<u64>),
+    Removed(Option<u64>, bool /* was_owned_by_self */),
 }
 
 /// The kernel-wide cgroup registry admits at most 4096 simultaneously pinned
@@ -8266,6 +8266,44 @@ impl SocketTable {
         self.build_tcb_ack(tcb, src_ip, dst_ip, src_port, dst_port, adv)
     }
 
+    fn passive_ack_sequence_valid(
+        tcb: &TcpControlBlock,
+        header: &TcpHeader,
+        payload: &[u8],
+    ) -> bool {
+        if payload.is_empty() && header.flags & TCP_FLAG_FIN == 0 {
+            seq_in_window(header.seq_num, tcb.rcv_nxt, tcb.rcv_wnd.max(1))
+        } else {
+            // Handshake payload and FIN can only be committed in order.
+            header.seq_num == tcb.rcv_nxt
+        }
+    }
+
+    /// A stray segment must not consume a pending handshake. Reply with
+    /// SND.NXT and RCV.NXT, subject to the normal per-connection cooldown.
+    fn syn_received_window_ack(&self, tcb: &mut TcpControlBlock) -> Option<WirePacket> {
+        let now_ms = self.time_wait_now();
+        if !tcb.allow_oow_ack(now_ms) {
+            return None;
+        }
+        let key = tcb.key;
+        let (seq, ack, wnd) = (tcb.snd_nxt, tcb.rcv_nxt, Self::current_adv_window(tcb));
+        Self::try_build_tcb_segment(
+            tcb,
+            key.local_ip,
+            key.remote_ip,
+            key.local_port,
+            key.remote_port,
+            seq,
+            ack,
+            TCP_FLAG_ACK,
+            wnd,
+            &[],
+            now_ms,
+        )
+        .ok()
+    }
+
     /// Build a per-socket rate-limited ACK (at most 1 per 500 ms per socket,
     /// mirroring Linux `tcp_invalid_ratelimit`) for PAWS rejections,
     /// out-of-window segments, and unacceptable ACKs that carry no new
@@ -9346,28 +9384,37 @@ impl SocketTable {
         })
     }
 
-    /// The while-alive teardown decision for the five
-    /// remove-first arms (the four connect cleanup arms + the
-    /// `cleanup_tcp_connection` survivor branch). The connect registration
-    /// ROLLBACK is deliberately NOT one of them — it is gated by its local
-    /// `binding_registered` flag and must never adopt this helper (see the
-    /// comment there). Fuses the kind peek and the ptr-eq remove under the
-    /// caller's SINGLE guard hold (no TOCTOU). The `cgid != 0` qualifier is
-    /// load-bearing: an uncharged (root / pre-hook) Explicit entry keeps
-    /// today's remove-while-alive + connect-repair semantics.
+    /// Inspect and remove under the same binding lock. Ownership, including
+    /// SO_REUSEPORT peer ownership, is independent of cgroup accounting.
     fn resolve_while_alive_teardown(
         bindings: &mut AdmittedMap<(NamespaceId, u16), PortBinding>,
         key: (NamespaceId, u16),
         expect_ptr: *const SocketState,
     ) -> TeardownAction {
         match Self::peek_binding_kind(bindings, key, expect_ptr) {
-            Some((BindKind::Explicit, cgid)) if cgid != 0 => TeardownAction::SkipExplicit,
-            _ => TeardownAction::Removed(Self::remove_binding_charged(
-                bindings,
-                key,
-                Some(expect_ptr),
-            )),
+            Some((BindKind::Explicit, _)) => TeardownAction::SkipExplicit,
+            Some((BindKind::Ephemeral, _)) => TeardownAction::Removed(
+                Self::remove_binding_charged(bindings, key, Some(expect_ptr)),
+                true,
+            ),
+            None => TeardownAction::Removed(None, false),
         }
+    }
+
+    fn teardown_tcp_binding(
+        bindings: &mut AdmittedMap<(NamespaceId, u16), PortBinding>,
+        key: (NamespaceId, u16),
+        sock: &SocketArc,
+    ) -> TeardownAction {
+        let ptr = Arc::as_ptr(sock);
+        if !sock.is_closed() {
+            return Self::resolve_while_alive_teardown(bindings, key, ptr);
+        }
+        let owned = Self::peek_binding_kind(bindings, key, ptr).is_some();
+        TeardownAction::Removed(
+            Self::remove_binding_charged(bindings, key, Some(ptr)),
+            owned,
+        )
     }
 
     /// Single choke-point for INSERTING/replacing a binding entry carrying
@@ -9961,6 +10008,8 @@ impl SocketTable {
             next.control.enable_rx_ts_tracking();
         }
         let _ = sock.take_pending_error_if(110);
+        sock.eof_latched
+            .store(next.control.fin_received, Ordering::Release);
         *g = Some(next);
         sock.active_tcp_conn_gen.store(new_gen, Ordering::Release);
     }
@@ -11269,37 +11318,34 @@ impl SocketTable {
             SocketTable::insert_binding_charged(&mut b, (ns, 5101), &s_x, 223, BindKind::Ephemeral);
             assert_eq!(
                 SocketTable::resolve_while_alive_teardown(&mut b, (ns, 5101), Arc::as_ptr(&s_x)),
-                TeardownAction::Removed(Some(223)),
+                TeardownAction::Removed(Some(223), true),
                 "R169-6 s2: own charged Ephemeral is removed + refunded while alive"
             );
             assert!(!b.contains_key(&(ns, 5101)));
 
-            // (12) own UNcharged Ephemeral -> Removed(None): removed, no refund.
+            // (12) An uncharged implicit bind still releases the endpoint.
             SocketTable::insert_binding_charged(&mut b, (ns, 5102), &s_x, 0, BindKind::Ephemeral);
             assert_eq!(
                 SocketTable::resolve_while_alive_teardown(&mut b, (ns, 5102), Arc::as_ptr(&s_x)),
-                TeardownAction::Removed(None)
+                TeardownAction::Removed(None, true)
             );
             assert!(!b.contains_key(&(ns, 5102)));
 
-            // (12b) own UNcharged EXPLICIT (root / pre-hook) -> Removed(None):
-            //      the `cgid != 0` qualifier is load-bearing — an uncharged
-            //      Explicit keeps today's remove-while-alive + connect-repair
-            //      semantics (no hold, no refund, no clear).
+            // (12b) Root-cgroup explicit binds survive while the FD is open.
             SocketTable::insert_binding_charged(&mut b, (ns, 5105), &s_x, 0, BindKind::Explicit);
             assert_eq!(
                 SocketTable::resolve_while_alive_teardown(&mut b, (ns, 5105), Arc::as_ptr(&s_x)),
-                TeardownAction::Removed(None),
-                "R169-6 s2: an UNcharged Explicit (cgid 0) is NOT held"
+                TeardownAction::SkipExplicit,
             );
-            assert!(!b.contains_key(&(ns, 5105)));
+            assert!(b.contains_key(&(ns, 5105)));
+            SocketTable::remove_binding_charged(&mut b, (ns, 5105), Some(Arc::as_ptr(&s_x)));
 
             // (13) FOREIGN ptr-miss: a passive-open child can neither hold-skip
             //      nor remove the owner's Explicit binding; entry restored.
             let child2 = mk(601, ns);
             assert_eq!(
                 SocketTable::resolve_while_alive_teardown(&mut b, (ns, 5100), Arc::as_ptr(&child2)),
-                TeardownAction::Removed(None),
+                TeardownAction::Removed(None, false),
                 "R169-6 s2: foreign ptr-miss must not skip-hold or uncharge"
             );
             assert_eq!(
@@ -12245,11 +12291,8 @@ impl SocketTable {
     ///
     /// # J2-8 / R169-6: Per-cgroup port budget
     ///
-    /// `policy` selects the charge + teardown contract (replaces the old
-    /// `charge_ephemeral: bool`): `BindCharge::Ephemeral` for a kernel-chosen
-    /// port (`port == None` — send_to_udp auto-bind, explicit `bind(0)`),
-    /// `BindCharge::Explicit` for a user-chosen port (`port == Some(p)` —
-    /// sys_bind non-zero; charged AND hold-until-close, R169-6 slice 2). One
+    /// `policy` selects the binding lifetime independently of the port.
+    /// `bind(0)` selects an available port with an explicit lifetime. One
     /// port is charged to the current cgroup's NET `ports.max` after LSM
     /// admits and before the binding lock; the charge is rolled back if the
     /// port turns out to be in use.
@@ -12321,12 +12364,8 @@ impl SocketTable {
             return Err(SocketError::AlreadyConnected);
         }
 
-        // The charge policy must match the port-argument shape.
-        debug_assert!(
-            matches!(policy, BindCharge::None)
-                || (matches!(policy, BindCharge::Explicit) == port.is_some()),
-            "BindCharge::Explicit <=> explicit port; Ephemeral <=> port == None"
-        );
+        Self::validate_bind_ip(sock, ip)?;
+        let port = port.filter(|&p| p != 0);
 
         // Determine port
         // Pass namespace ID for ephemeral port allocation
@@ -12385,7 +12424,7 @@ impl SocketTable {
         // binding MUST add the same peek_binding_kind PURE-SKIP guard or it
         // reintroduces the TCP undercount class.
         let charged_cgroup = if policy.should_charge() {
-            if matches!(policy, BindCharge::Explicit) {
+            if port.is_some() {
                 // Self-heal for the explicit path: the ephemeral allocator
                 // reaps this namespace's dead bindings before its availability
                 // scan, but an explicit Some(p) bind never runs the allocator —
@@ -12520,16 +12559,8 @@ impl SocketTable {
     ///
     /// # J2-8 / R169-6
     ///
-    /// `policy` mirrors `bind_udp` (see there, incl. the errno-precedence and
-    /// capability-persistence notes): `BindCharge::Ephemeral` for `bind(0)` /
-    /// `listen()` auto-bind (kernel-chosen, charged, ghost-bind teardown),
-    /// `BindCharge::Explicit` for sys_bind non-zero (charged AND
-    /// hold-until-close — the five while-alive teardown arms PURE-SKIP it,
-    /// slice 2). The active-open TCP path (`connect`) allocates inline
-    /// and charges at its own site rather than through `bind_tcp`; its
-    /// `did_alloc==false` reconnect over an own charged `bind(0)`/explicit
-    /// binding preserves that charge (reuse-live-binding) rather than
-    /// displacing it.
+    /// As in `bind_udp`, all explicit binds survive failed opens, including
+    /// bind(0). A listen auto-bind has an ephemeral lifetime.
     pub fn bind_tcp(
         &self,
         sock: &SocketArc,
@@ -12573,6 +12604,7 @@ impl SocketTable {
             return Err(SocketError::AlreadyConnected);
         }
 
+        Self::validate_bind_ip(sock, ip)?;
         let chosen_port = self.register_tcp_port_locked(
             sock,
             current,
@@ -12668,12 +12700,7 @@ impl SocketTable {
         also_v6: bool,
     ) -> Result<u16, SocketError> {
         let allow_reuse = sock.local_port().is_none();
-        // The charge policy must match the port-argument shape.
-        debug_assert!(
-            matches!(policy, BindCharge::None)
-                || (matches!(policy, BindCharge::Explicit) == port.is_some()),
-            "BindCharge::Explicit <=> explicit port; Ephemeral <=> port == None"
-        );
+        let port = port.filter(|&p| p != 0);
 
         // Determine port
         // Pass namespace ID for ephemeral port allocation
@@ -12717,7 +12744,7 @@ impl SocketTable {
         // here the TCP while-alive arms enforce hold-until-close via
         // resolve_while_alive_teardown).
         let charged_cgroup = if policy.should_charge() {
-            if matches!(policy, BindCharge::Explicit) {
+            if port.is_some() {
                 // Self-heal for the explicit path (see bind_udp): reap this
                 // namespace's dead bindings — the explicit Some(p) bind never
                 // runs the allocator's reaper. Own block: the L8 guard MUST
@@ -12909,23 +12936,9 @@ impl SocketTable {
                 .local_ip()
                 .map(Ipv4Addr)
                 .unwrap_or(Ipv4Addr([0, 0, 0, 0]));
-            // The listener auto-bind IS charged to the
-            // current cgroup's `ports.max`. The port is KERNEL-CHOSEN (port==None
-            // → BindCharge::Ephemeral, charged by bind_tcp exactly like an
-            // active-open auto-bind),
-            // it stamps `charged_cgroup` into the single (ns,port) PortBinding, and
-            // it tears down through the EXISTING class-agnostic sites with Ephemeral
-            // semantics: close() (5121) reads the STORED cgid and uncharges (ptr-eq
-            // gated, so a passive-open child sharing this (ns,port) can never
-            // uncharge it), and the dead-Weak triad (lookup cleanup / reap /
-            // sweep / netns-Drop backstop) reclaims a no-close drop. A listener is
-            // charged exactly ONCE: passive-open children share this entry and
-            // never re-insert. Closes the listener-port exhaustion bypass where a
-            // server forking thousands of listeners escaped ports.max entirely.
-            // slice 2 LANDED: explicit bind(non-zero) is now charged as
-            // BindCharge::Explicit with hold-until-close teardown; a listener on
-            // an EXPLICITLY-bound socket skips this auto-bind entirely — its
-            // binding was already charged once at sys_bind.)
+            // Charge ports.max once for this implicit listener binding.
+            // Passive children share it. A prior explicit bind (even port 0)
+            // already owns its port and charge and skips this path.
             let port = self.bind_tcp_locked(
                 sock,
                 current,
@@ -12979,9 +12992,8 @@ impl SocketTable {
         let key = (sock.net_ns_id, lport);
         let v4 = meta.local_ip.is_some();
         let v6 = !v4 || meta.ipv6_bound_v4;
-        // An uncharged IPv4 teardown can keep local_port and unread data
-        // after removing its binding. Reuse the regular LSM and quota path
-        // without disturbing that tuple or the old TCB if admission fails.
+        // A retained local endpoint may have no binding (e.g. after namespace
+        // drain). Revalidate it before publishing a listener.
         let repair = v4
             && !v6
             && auto_bound_port.is_none()
@@ -13346,11 +13358,7 @@ impl SocketTable {
         if crate::tcp::tfo_cache_lookup(sock.net_ns_id.0, peer_key, now_ms).is_none() {
             return Ok(false);
         }
-        let local_ip = sock
-            .local_ip()
-            .map(Ipv4Addr)
-            .filter(|ip| !ip.is_unspecified())
-            .unwrap_or(src_ip);
+        let local_ip = Self::resolve_tcp_source(sock, src_ip, dst_ip)?;
         // Reserve the local ephemeral port now under the operation lock so
         // `hook_net_connect` authorizes the concrete local endpoint and subsequent
         // `bind()`/`listen()` calls cannot mutate the source or repurpose the socket.
@@ -13385,6 +13393,7 @@ impl SocketTable {
         // connection so recv() on the new deferred TFO socket cannot observe
         // stale bytes or a stale ETIMEDOUT from the previous peer.
         self.detach_tcp_uncharged(sock);
+        sock.eof_latched.store(false, Ordering::Release);
         let _ = sock.take_pending_error_if(110);
         *sock.deferred_tfo_connect.lock() = Some((dst_ip, dst_port));
         Ok(true)
@@ -13457,13 +13466,20 @@ impl SocketTable {
         payload: &[u8],
     ) -> Result<WirePacket, SocketError> {
         self.send_to_udp_with_bind_ip(
-            sock, current, cap_id, src_ip, src_ip, dst_ip, dst_port, payload,
+            sock,
+            current,
+            cap_id,
+            Ipv4Addr::UNSPECIFIED,
+            src_ip,
+            dst_ip,
+            dst_port,
+            payload,
         )
     }
 
-    /// Build a UDPv4 datagram using `src_ip` for the UDP pseudo-header checksum while
-    /// binding an unbound socket ephemerally to `bind_ip` (e.g. `0.0.0.0` when `src_ip`
-    /// comes from a per-message `IP_PKTINFO` override so subsequent sends are unaffected).
+    /// The route or IP_PKTINFO source is used for this datagram's LSM check
+    /// and checksum. Use a wildcard `bind_ip` for an implicit port allocation
+    /// so later datagrams may use other local interfaces.
     #[allow(clippy::too_many_arguments)]
     pub fn send_to_udp_with_bind_ip(
         &self,
@@ -13492,7 +13508,9 @@ impl SocketTable {
             return Err(SocketError::Closed);
         }
 
-        // Get or allocate local port
+        // Resolve before auto-binding so an unreachable send consumes no port.
+        let src_ip = Self::resolve_source_ip(sock, src_ip, dst_ip)?;
+
         let local_port = match sock.local_port() {
             Some(p) => p,
             None => {
@@ -13711,7 +13729,8 @@ impl SocketTable {
             }
         }
 
-        // Determine local endpoint (bind if needed)
+        let local_ip = Self::resolve_tcp_source(sock, src_ip, dst_ip)?;
+
         // Allocate port within socket's network namespace
         // `did_alloc` marks an ACTIVE-OPEN ephemeral allocation — the only
         // per-cgroup port-budget charge candidate (an already-bound socket
@@ -13720,11 +13739,6 @@ impl SocketTable {
             Some(p) => (p, false),
             None => (self.alloc_ephemeral_tcp_port(sock.net_ns_id)?, true),
         };
-        let local_ip = sock
-            .local_ip()
-            .map(Ipv4Addr)
-            .filter(|ip| !ip.is_unspecified())
-            .unwrap_or(src_ip);
 
         // Build the connection key for uniqueness check
         let conn_key =
@@ -13948,26 +13962,9 @@ impl SocketTable {
             // Register local port in tcp_bindings
             {
                 let mut bindings = self.tcp_bindings.lock();
-                // Skip the re-insert ONLY when a LIVE binding for this
-                // (ns,port) owned by THIS socket already exists. That entry
-                // already carries the correct stored charge AND kind (bind(0)
-                // Ephemeral, explicit bind Explicit), so overwriting it with
-                // the `did_alloc == false` speculative charge (0) would
-                // displace + refund the live charge while the port stays held —
-                // the R169-6 self-replace undercount. It is NOT safe to gate
-                // purely on `did_alloc`: an UNcharged teardown can remove the
-                // entry while leaving `local_port` set.
-                //
-                // REPAIR PROOF (R169-6 slice 2): a CHARGED Ephemeral
-                // while-alive removal clears `local_port` (ghost-bind fix, so
-                // the retry takes `did_alloc == true`); a CHARGED Explicit
-                // binding is NEVER removed by a while-alive arm
-                // (hold-until-close — removed only by close()/terminal
-                // cleanup/dead-Weak reap/netns drain). So an own binding ABSENT
-                // here with `local_port == Some` is always UNcharged (an
-                // uncharged-teardown survivor, or post-netns-drain where the
-                // drain already enqueued any charge) — repairing it with the
-                // speculative 0 / BindKind::Ephemeral never undercounts.
+                // Keep an existing binding's charge and lifetime, including
+                // explicit bind(0). Only create a new registration if the
+                // endpoint is not already owned by this socket.
                 //
                 // This gate deliberately uses get()+upgrade()+ptr_eq, NOT
                 // peek_binding_kind: it must distinguish a live FOREIGN owner
@@ -14001,10 +13998,7 @@ impl SocketTable {
                     // owns `charged_cgroup`; the failure rollback below removes it
                     // (returning the charge to uncharge), so `binding_registered`
                     // gates direct-vs-via-binding refund of the speculative charge.
-                    // A connect-created/repaired binding is always
-                    // BindKind::Ephemeral (fresh auto-alloc, or an uncharged repair
-                    // — see the REPAIR PROOF above; a non-zero charge here implies
-                    // did_alloc).
+                    // Newly registered active opens have an implicit lifetime.
                     debug_assert!(
                         charged_cgroup == 0 || did_alloc,
                         "connect: non-zero speculative charge implies did_alloc"
@@ -15366,17 +15360,30 @@ impl SocketTable {
     }
 
     #[inline]
-    fn consume_pending_recv_error(sock: &SocketArc) -> SocketError {
+    fn drain_tcp_ooo(&self, sock: &SocketState, control: &mut TcpControlBlock) {
+        let delivered = control.ooo_drain_contiguous();
+        if control.fin_received {
+            sock.eof_latched.store(true, Ordering::Release);
+        } else if delivered != 0 && control.state == TcpState::FinWait2 {
+            control.fin_wait2_start = self.time_wait_now().max(1);
+        }
+    }
+
+    fn terminal_recv_result<E>(sock: &SocketArc) -> Result<usize, RecvTransactionError<E>> {
         if sock.is_closed() {
-            return SocketError::Closed;
+            return Err(RecvTransactionError::Socket(SocketError::Closed));
         }
-        // Only consume ETIMEDOUT (110) so other pending async errors such as
-        // ECONNRESET (104) remain intact for `getsockopt(SO_ERROR)`.
+        // Preserve keepalive timeout reporting after draining buffered data.
+        // Other async errors remain available through SO_ERROR.
         if sock.take_pending_error_if(110) {
-            SocketError::ConnectionTimedOut // ETIMEDOUT
-        } else {
-            SocketError::Closed
+            return Err(RecvTransactionError::Socket(
+                SocketError::ConnectionTimedOut,
+            ));
         }
+        if sock.eof_latched.load(Ordering::Acquire) {
+            return Ok(0);
+        }
+        Err(RecvTransactionError::Socket(SocketError::Closed))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -15430,9 +15437,7 @@ impl SocketTable {
                         .map_err(RecvTransactionError::Socket)?;
                     continue;
                 }
-                return Err(RecvTransactionError::Socket(
-                    Self::consume_pending_recv_error(sock),
-                ));
+                return Self::terminal_recv_result(sock);
             };
 
             let data_epoch = waiters.wake_epoch();
@@ -15448,9 +15453,7 @@ impl SocketTable {
                 let mut guard = sock.tcp.lock();
                 let Some(tcp_state) = guard.as_mut() else {
                     drop(guard);
-                    return Err(RecvTransactionError::Socket(
-                        Self::consume_pending_recv_error(sock),
-                    ));
+                    return Self::terminal_recv_result(sock);
                 };
                 // A fresh data wait queue is allocated on every TCB attach.
                 // Pin its Arc across the LSM and copyout gaps as the connection identity.
@@ -15462,35 +15465,12 @@ impl SocketTable {
                         || !Arc::ptr_eq(&tcp_state.data_waiters, expected)
                     {
                         drop(guard);
-                        return Err(RecvTransactionError::Socket(
-                            Self::consume_pending_recv_error(sock),
-                        ));
+                        return Self::terminal_recv_result(sock);
                     }
                 }
-                let tfo_early = tcp_state.control.state == TcpState::SynReceived
-                    && tcp_state.control.tfo_accepted_early;
+                // Both normal reads and splice must drain acknowledged bytes
+                // before interpreting FIN or any terminal transport state.
                 let has_unread = !tcp_state.control.recv_buffer.is_empty();
-                if tcp_state.retained_for_unread_drain {
-                    if !has_unread {
-                        if !tcp_state.cleanup_in_progress {
-                            *guard = None;
-                        }
-                        drop(guard);
-                        return Err(RecvTransactionError::Socket(
-                            Self::consume_pending_recv_error(sock),
-                        ));
-                    }
-                } else if tcp_state.control.state.is_closed() {
-                    // Keep TIME_WAIT under timer ownership and do not detach a
-                    // Closed TCB before deferred cleanup runs.
-                    drop(guard);
-                    return Err(RecvTransactionError::Socket(
-                        Self::consume_pending_recv_error(sock),
-                    ));
-                } else if !tcp_state.control.state.can_receive() && !tfo_early {
-                    return Err(RecvTransactionError::Socket(SocketError::InvalidState));
-                }
-
                 if has_unread {
                     let requested = core::cmp::min(max_len, tcp_state.control.recv_buffer.len());
                     drop(guard);
@@ -15563,7 +15543,7 @@ impl SocketTable {
                     // Single O(N) prefix drain instead of byte-by-byte O(N^2) pop_front.
                     tcp_state.control.recv_buffer.drain_prefix(actual);
                     tcp_state.control.advance_rx_timestamps(actual);
-                    tcp_state.control.ooo_drain_contiguous();
+                    self.drain_tcp_ooo(sock, &mut tcp_state.control);
                     self.reconcile_ns_recv(sock.net_ns_id, &mut tcp_state.control);
                     let detach_drained_closed = tcp_state.retained_for_unread_drain
                         && !tcp_state.cleanup_in_progress
@@ -15585,7 +15565,10 @@ impl SocketTable {
                     let half_wnd = tcp_state.control.rcv_wnd / 2;
                     let need_win_update = matches!(
                         tcp_state.control.state,
-                        TcpState::Established | TcpState::CloseWait
+                        TcpState::Established
+                            | TcpState::CloseWait
+                            | TcpState::FinWait1
+                            | TcpState::FinWait2
                     ) && ((prev_adv == 0 && new_adv > 0)
                         || (prev_avail < half_wnd && new_avail >= half_wnd));
                     let (direct_loopback_wake, win_ack) = if need_win_update {
@@ -15670,6 +15653,19 @@ impl SocketTable {
                 if tcp_state.control.fin_received {
                     return Ok(0);
                 }
+                if tcp_state.retained_for_unread_drain || tcp_state.control.state.is_closed() {
+                    // TIME_WAIT remains timer-owned until 2MSL.
+                    if tcp_state.retained_for_unread_drain && !tcp_state.cleanup_in_progress {
+                        *guard = None;
+                    }
+                    drop(guard);
+                    return Self::terminal_recv_result(sock);
+                }
+                let tfo_early = tcp_state.control.state == TcpState::SynReceived
+                    && tcp_state.control.tfo_accepted_early;
+                if !tcp_state.control.state.can_receive() && !tfo_early {
+                    return Err(RecvTransactionError::Socket(SocketError::InvalidState));
+                }
             }
 
             match deadline.wait(&waiters, data_epoch) {
@@ -15685,9 +15681,7 @@ impl SocketTable {
                         expected_drain_waiters = Some(waiters);
                         continue;
                     }
-                    return Err(RecvTransactionError::Socket(
-                        Self::consume_pending_recv_error(sock),
-                    ));
+                    return Self::terminal_recv_result(sock);
                 }
                 Err(error) => return Err(RecvTransactionError::Socket(error)),
             }
@@ -16152,6 +16146,7 @@ impl SocketTable {
         }
         if !lsm::is_permissive_noop() {
             let mut ctx = self.ctx_from_socket(sock);
+            ctx.local = ipv4_to_u64(src_ip.0);
             ctx.remote = ipv4_to_u64(dst_ip.0);
             ctx.remote_port = dst_port;
             ctx.cap = Some(cap_id);
@@ -16373,8 +16368,11 @@ impl SocketTable {
                             keep_registered = true;
                             tcp_state.control.tfo_close_pending = true;
                         }
+                        TcpState::FinWait2 => {
+                            tcp_state.control.fin_wait2_start = self.time_wait_now().max(1);
+                            keep_registered = true;
+                        }
                         TcpState::FinWait1
-                        | TcpState::FinWait2
                         | TcpState::Closing
                         | TcpState::LastAck
                         | TcpState::TimeWait => {
@@ -16415,7 +16413,26 @@ impl SocketTable {
             //   cleanup removes the socket itself (its now-dead Weak is swept).
             // Overlap may fire BOTH; every step below is exactly-once gated
             // (sockets-map remove is_some / BTreeMap single arbiter / ptr-eq).
-            let tcb_gone = sock.tcp.lock().is_none();
+            let (tcb_gone, drained_recv_charge, detached_tcb) = {
+                let mut tg = sock.tcp.lock();
+                match tg.as_ref() {
+                    None => (true, 0, None),
+                    Some(ts) if ts.retained_for_unread_drain && !ts.cleanup_in_progress => {
+                        let mut detached = tg.take();
+                        let rcharged = detached.as_mut().map_or(0, |state| {
+                            let c = state.control.ns_charged_recv_bytes;
+                            state.control.ns_charged_recv_bytes = 0;
+                            c
+                        });
+                        (true, rcharged, detached)
+                    }
+                    Some(_) => (false, 0, None),
+                }
+            };
+            drop(detached_tcb);
+            if drained_recv_charge > 0 {
+                self.uncharge_ns_recv_residual(sock.net_ns_id, drained_recv_charge);
+            }
             if tcb_gone {
                 self.remove_socket_and_dec_ns(socket_id, sock.net_ns_id);
                 let meta = sock.meta_snapshot();
@@ -16435,6 +16452,19 @@ impl SocketTable {
                     };
                     if let Some(c) = port_cgid {
                         uncharge_port_cgroup(c, 1);
+                    }
+                    if sock.domain == SocketDomain::Inet6 {
+                        let v6_cgid = {
+                            let mut bindings = self.v6_tcp_bindings.lock();
+                            Self::remove_binding_charged(
+                                &mut bindings,
+                                binding_key,
+                                Some(Arc::as_ptr(&sock)),
+                            )
+                        };
+                        if let Some(c) = v6_cgid {
+                            uncharge_port_cgroup(c, 1);
+                        }
                     }
                 }
             }
@@ -17540,8 +17570,8 @@ impl SocketTable {
             }
         }
         self.handle_ack_reconciled(sock, &mut tcp_state.control, ev.ack_num, ev.observed_at);
-        tcp_state.control.snd_wnd =
-            decode_window(ev.window, tcp_state.control.effective_snd_wscale());
+        // The deferred segment is always a crossing SYN+ACK (RFC 7323 §2.2).
+        tcp_state.control.snd_wnd = decode_window(ev.window, 0);
         tcp_state.control.snd_wl1 = ev.seq_num;
         tcp_state.control.snd_wl2 = ev.ack_num;
         tcp_state.control.state = TcpState::Established;
@@ -18174,6 +18204,7 @@ impl SocketTable {
                         drop(guard);
                         return None;
                     }
+                    let was_passive_open = tcp_state.control.passive_open;
                     let was_early_tfo = tcp_state.control.tfo_accepted_early;
                     let was_detached_tfo = tcp_state.control.tfo_detached_from_listener;
                     let expected_waiters = tcp_state.state_waiters.clone();
@@ -18201,7 +18232,7 @@ impl SocketTable {
                             | TcpState::LastAck
                             | TcpState::TimeWait
                     ) || (old_state == TcpState::SynReceived
-                        && (!tcp_state.control.passive_open || (was_early_tfo && was_detached_tfo)))
+                        && (!was_passive_open || (was_early_tfo && was_detached_tfo)))
                     {
                         104 // ECONNRESET
                     } else {
@@ -18213,10 +18244,9 @@ impl SocketTable {
                     }
                     drop(guard);
 
-                    // When RST aborts an unaccepted early-published TFO child still
-                    // queued in `accept_queue`, mark it closed so `poll_accept_ready`
-                    // retires it instead of handing out a TCB-less descriptor.
-                    if old_state == TcpState::SynReceived && was_early_tfo && !was_detached_tfo {
+                    // A passive child still owned by the listener has no FD
+                    // to close it. Retire its socket and namespace slot too.
+                    if old_state == TcpState::SynReceived && was_passive_open && !was_detached_tfo {
                         sock.mark_closed();
                     }
 
@@ -19354,7 +19384,11 @@ impl SocketTable {
                             snd_wnd: peer_snd_wnd,
                             snd_wl1: peer_irs,
                             snd_wl2: None,
-                            rcv_wnd: control.rcv_wnd,
+                            rcv_wnd: if peer_snd_wscale.is_some() {
+                                control.rcv_wnd
+                            } else {
+                                control.rcv_wnd.min(u16::MAX as u32)
+                            },
                             wake_connect: false,
                             tfo_retransmitted_len: 0,
                         });
@@ -19996,7 +20030,7 @@ impl SocketTable {
                         // the FIN position would be appended to recv_buffer before FIN
                         // acceptance, enabling post-FIN data injection.
                         if !is_fin {
-                            tcp_state.control.ooo_drain_contiguous();
+                            self.drain_tcp_ooo(&sock, &mut tcp_state.control);
 
                             // OOO drain may deliver a buffered FIN,
                             // triggering state transitions inside tcp.rs (e.g.
@@ -20103,7 +20137,7 @@ impl SocketTable {
                                 useful,
                                 pass_fin,
                             );
-                            tcp_state.control.ooo_drain_contiguous();
+                            self.drain_tcp_ooo(&sock, &mut tcp_state.control);
                             // Reconcile to true F after the drain — covers BOTH the
                             // FIN early-return and the dup_ack fall-through.
                             self.reconcile_ns_recv(sock.net_ns_id, &mut tcp_state.control);
@@ -20180,7 +20214,7 @@ impl SocketTable {
                     // (no legitimate data can follow FIN in the same direction);
                     // clearing the OOO queue below prevents further delivery.
                     tcp_state.control.rcv_nxt = expected_fin_pos.wrapping_add(1);
-                    tcp_state.control.fin_received = true;
+                    sock.record_received_fin(&mut tcp_state.control);
 
                     // No data is valid after FIN.  Drop any buffered
                     // OOO segments to prevent delivering data past FIN and to free
@@ -20339,8 +20373,9 @@ impl SocketTable {
                     tcp_state.control.fin_sent_time = 0;
                     tcp_state.control.reset_fin_retries();
                     tcp_state.control.state = TcpState::FinWait2;
-                    // Start FIN_WAIT_2 idle timeout timer
-                    tcp_state.control.fin_wait2_start = self.time_wait_now();
+                    if sock.is_closed() {
+                        tcp_state.control.fin_wait2_start = now_ms.max(1);
+                    }
                 }
 
                 let mut data_received = false;
@@ -20409,7 +20444,7 @@ impl SocketTable {
                         // Snapshot before OOO drain; skip drain if FIN.
                         fin_expected_seq = Some(tcp_state.control.rcv_nxt);
                         if !is_fin {
-                            tcp_state.control.ooo_drain_contiguous();
+                            self.drain_tcp_ooo(&sock, &mut tcp_state.control);
                             // OOO drain may deliver buffered FIN.
                             if tcp_state.control.fin_received {
                                 ooo_fin_delivered = true;
@@ -20513,7 +20548,7 @@ impl SocketTable {
                                 useful,
                                 pass_fin,
                             );
-                            tcp_state.control.ooo_drain_contiguous();
+                            self.drain_tcp_ooo(&sock, &mut tcp_state.control);
                             // Reconcile to true F after the drain — covers BOTH the
                             // FIN early-return and the dup_ack fall-through.
                             self.reconcile_ns_recv(sock.net_ns_id, &mut tcp_state.control);
@@ -20580,7 +20615,7 @@ impl SocketTable {
 
                     // Set rcv_nxt to the FIN position + 1.
                     tcp_state.control.rcv_nxt = expected_fin_seq.wrapping_add(1);
-                    tcp_state.control.fin_received = true;
+                    sock.record_received_fin(&mut tcp_state.control);
 
                     // Clear OOO queue — no data valid past FIN.
                     while let Some(stale) = tcp_state.control.ooo_queue.pop_front() {
@@ -20799,10 +20834,11 @@ impl SocketTable {
                         }
                         tcp_state.control.rcv_nxt =
                             tcp_state.control.rcv_nxt.wrapping_add(payload.len() as u32);
+                        tcp_state.control.fin_wait2_start = now_ms.max(1);
                         // Snapshot before OOO drain; skip drain if FIN.
                         fin_expected_seq = Some(tcp_state.control.rcv_nxt);
                         if !is_fin {
-                            tcp_state.control.ooo_drain_contiguous();
+                            self.drain_tcp_ooo(&sock, &mut tcp_state.control);
                             // OOO drain may deliver buffered FIN
                             // (FinWait2→TimeWait transition inside tcp.rs).
                             if tcp_state.control.fin_received {
@@ -20906,7 +20942,7 @@ impl SocketTable {
                                 useful,
                                 pass_fin,
                             );
-                            tcp_state.control.ooo_drain_contiguous();
+                            self.drain_tcp_ooo(&sock, &mut tcp_state.control);
                             // Reconcile to true F after the drain — covers BOTH the
                             // FIN early-return and the dup_ack fall-through.
                             self.reconcile_ns_recv(sock.net_ns_id, &mut tcp_state.control);
@@ -20973,7 +21009,7 @@ impl SocketTable {
 
                     // Set rcv_nxt to FIN position + 1.
                     tcp_state.control.rcv_nxt = expected_fin_seq.wrapping_add(1);
-                    tcp_state.control.fin_received = true;
+                    sock.record_received_fin(&mut tcp_state.control);
 
                     // Clear OOO queue — no data valid past FIN.
                     while let Some(stale) = tcp_state.control.ooo_queue.pop_front() {
@@ -21564,21 +21600,13 @@ impl SocketTable {
                 let seq_ok = simultaneous_open_synack
                     || seq_in_window(header.seq_num, tcp_state.control.rcv_nxt, recv_wnd);
 
-                if !ack_valid || !seq_ok {
-                    if tcp_state.cleanup_in_progress {
-                        drop(guard);
-                        return None;
-                    }
-                    // Invalid ACK - abort handshake, send RST
-                    sock.publish_tcp_closed_locked(tcp_state);
-                    tcp_state.cleanup_in_progress = true;
-                    let expected_waiters = tcp_state.state_waiters.clone();
+                // RFC 9293 §3.10.7.4 checks sequence before ACK. Neither
+                // rejection consumes the active open or its explicit binding.
+                if !seq_ok {
+                    return self.syn_received_window_ack(&mut tcp_state.control);
+                }
+                if !ack_valid {
                     drop(guard);
-
-                    // Mark socket closed before cleanup to ensure
-                    // it's removed from sockets map (cleanup checks is_closed())
-                    sock.mark_closed();
-                    self.cleanup_tcp_connection_if_matching(&sock, &expected_waiters);
                     return self.build_tcp_rst(net_ns_id, dst_ip, src_ip, header, payload);
                 }
 
@@ -21632,9 +21660,15 @@ impl SocketTable {
                     }
                 }
                 self.handle_ack_reconciled(&sock, &mut tcp_state.control, header.ack_num, now_ms);
-                // Apply window scaling when updating send window
-                tcp_state.control.snd_wnd =
-                    decode_window(header.window, tcp_state.control.effective_snd_wscale());
+                // RFC 7323 §2.2: SYN and SYN+ACK always carry an unscaled window.
+                tcp_state.control.snd_wnd = decode_window(
+                    header.window,
+                    if is_syn {
+                        0
+                    } else {
+                        tcp_state.control.effective_snd_wscale()
+                    },
+                );
                 tcp_state.control.snd_wl1 = header.seq_num;
                 tcp_state.control.snd_wl2 = header.ack_num;
                 tcp_state.control.state = TcpState::Established;
@@ -21741,7 +21775,7 @@ impl SocketTable {
                         == tcp_state.control.rcv_nxt
                 {
                     tcp_state.control.rcv_nxt = tcp_state.control.rcv_nxt.wrapping_add(1);
-                    tcp_state.control.fin_received = true;
+                    sock.record_received_fin(&mut tcp_state.control);
                     tcp_state.control.state = TcpState::CloseWait;
                     let window = tcp_state
                         .control
@@ -21882,88 +21916,20 @@ impl SocketTable {
 
         // RFC 7323 §5.2 PAWS & §4.3 TS.Recent / §4.1 RTTM on completing 3rd ACK.
         let now_ms = self.time_wait_now();
-        // Validate receive sequence BEFORE ACK for early-accepted TFO children
-        // (RFC 9293 §3.10.7.4): an old duplicate segment from a prior connection
-        // or reordered data/FIN must never close/reset an already-accepted socket;
-        // acknowledge `rcv_nxt` so the peer can retransmit cleanly.
-        let recv_wnd = child.control.rcv_wnd.max(1);
-        let in_window = seq_in_window(header.seq_num, child.control.rcv_nxt, recv_wnd);
+        // Keep the queued child, including early TFO, until a valid final
+        // ACK, an acceptable RST, or the handshake timeout.
+        if !Self::passive_ack_sequence_valid(&child.control, header, payload) {
+            return self.syn_received_window_ack(&mut child.control);
+        }
         let ack_valid = if child.control.tfo_accepted_early {
             seq_ge(header.ack_num, child.control.iss.wrapping_add(1))
                 && seq_le(header.ack_num, child.control.snd_nxt)
         } else {
             header.ack_num == child.control.snd_nxt
         };
-        let sequence_valid = if payload.is_empty() && header.flags & TCP_FLAG_FIN == 0 {
-            in_window
-        } else {
-            header.seq_num == child.control.rcv_nxt
-        };
-        if child.control.tfo_accepted_early {
-            if !in_window {
-                if !child.control.allow_oow_ack(now_ms) {
-                    return None;
-                }
-                let adv_wnd = Self::current_adv_window(&child.control);
-                let ack_seq = child.control.snd_nxt;
-                let rcv_nxt = child.control.rcv_nxt;
-                return Self::try_build_tcb_segment(
-                    &mut child.control,
-                    dst_ip,
-                    src_ip,
-                    header.dst_port,
-                    header.src_port,
-                    ack_seq,
-                    rcv_nxt,
-                    TCP_FLAG_ACK,
-                    adv_wnd,
-                    &[],
-                    now_ms,
-                )
-                .ok();
-            }
-            if !ack_valid {
-                sock.publish_tcp_closed_locked(child);
-                child.control.pending_reply_token = None;
-                let retired = listen_state.take_syn(&syn_key, self);
-                drop(child_guard);
-                drop(listen_guard);
-                drop(retired);
-                sock.mark_closed();
-                self.cleanup_tcp_connection(sock);
-                return self.build_tcp_rst(net_ns_id, dst_ip, src_ip, header, payload);
-            }
-            if !sequence_valid {
-                if !child.control.allow_oow_ack(now_ms) {
-                    return None;
-                }
-                let adv_wnd = Self::current_adv_window(&child.control);
-                let ack_seq = child.control.snd_nxt;
-                let rcv_nxt = child.control.rcv_nxt;
-                return Self::try_build_tcb_segment(
-                    &mut child.control,
-                    dst_ip,
-                    src_ip,
-                    header.dst_port,
-                    header.src_port,
-                    ack_seq,
-                    rcv_nxt,
-                    TCP_FLAG_ACK,
-                    adv_wnd,
-                    &[],
-                    now_ms,
-                )
-                .ok();
-            }
-        } else if !ack_valid || !sequence_valid {
-            sock.publish_tcp_closed_locked(child);
-            child.control.pending_reply_token = None;
-            let retired = listen_state.take_syn(&syn_key, self);
+        if !ack_valid {
             drop(child_guard);
             drop(listen_guard);
-            drop(retired);
-            sock.mark_closed();
-            self.cleanup_tcp_connection(sock);
             return self.build_tcp_rst(net_ns_id, dst_ip, src_ip, header, payload);
         }
 
@@ -22097,14 +22063,14 @@ impl SocketTable {
             child.control.reset_fin_retries();
             child.control.tfo_close_pending = false;
             child.control.state = if fin {
-                child.control.fin_received = true;
+                sock.record_received_fin(&mut child.control);
                 TcpState::LastAck
             } else {
                 TcpState::FinWait1
             };
         } else {
             child.control.state = if fin {
-                child.control.fin_received = true;
+                sock.record_received_fin(&mut child.control);
                 TcpState::CloseWait
             } else {
                 TcpState::Established
@@ -22287,73 +22253,14 @@ impl SocketTable {
             return None;
         }
         let now_ms = self.time_wait_now();
-        let recv_wnd = child.control.rcv_wnd.max(1);
-        let in_window = seq_in_window(header.seq_num, child.control.rcv_nxt, recv_wnd);
-        // RFC 9293 §3.10.7.4: validate receive sequence BEFORE ACK so a delayed
-        // segment from a prior connection on the same 4-tuple cannot close an
-        // already-accepted Fast Open child; reply with a rate-limited ACK instead.
-        if !in_window {
-            if !child.control.allow_oow_ack(now_ms) {
-                return None;
-            }
-            let adv_wnd = Self::current_adv_window(&child.control);
-            let ack_seq = child.control.snd_nxt;
-            let rcv_nxt = child.control.rcv_nxt;
-            return Self::try_build_tcb_segment(
-                &mut child.control,
-                dst_ip,
-                src_ip,
-                header.dst_port,
-                header.src_port,
-                ack_seq,
-                rcv_nxt,
-                TCP_FLAG_ACK,
-                adv_wnd,
-                &[],
-                now_ms,
-            )
-            .ok();
+        if !Self::passive_ack_sequence_valid(&child.control, header, payload) {
+            return self.syn_received_window_ack(&mut child.control);
         }
         let ack_valid = seq_ge(header.ack_num, child.control.iss.wrapping_add(1))
             && seq_le(header.ack_num, child.control.snd_nxt);
         if !ack_valid {
-            let retired_gen = sock.publish_tcp_closed_locked(child);
-            child.control.pending_reply_token = None;
-            let _ = crate::qdisc::fq_purge_tcp_connection_v4(sock.net_ns_id.0, retired_gen);
             drop(child_guard);
-            sock.mark_closed();
-            self.cleanup_tcp_connection(sock);
             return self.build_tcp_rst(sock.net_ns_id, dst_ip, src_ip, header, payload);
-        }
-        let sequence_valid = if payload.is_empty() && header.flags & TCP_FLAG_FIN == 0 {
-            true
-        } else {
-            header.seq_num == child.control.rcv_nxt
-        };
-        if !sequence_valid {
-            if !child.control.allow_oow_ack(now_ms) {
-                return None;
-            }
-            // Keep an already-accepted TFO child alive on out-of-order data/FIN
-            // arriving before the final handshake ACK: acknowledge `rcv_nxt` so
-            // the peer retransmits the missing gap without resetting the socket.
-            let adv_wnd = Self::current_adv_window(&child.control);
-            let ack_seq = child.control.snd_nxt;
-            let rcv_nxt = child.control.rcv_nxt;
-            return Self::try_build_tcb_segment(
-                &mut child.control,
-                dst_ip,
-                src_ip,
-                header.dst_port,
-                header.src_port,
-                ack_seq,
-                rcv_nxt,
-                TCP_FLAG_ACK,
-                adv_wnd,
-                &[],
-                now_ms,
-            )
-            .ok();
         }
         if child.control.timestamps_enabled() {
             let Some((seg_ts_val, seg_ts_ecr)) = options.timestamps else {
@@ -22455,14 +22362,14 @@ impl SocketTable {
             child.control.reset_fin_retries();
             child.control.tfo_close_pending = false;
             child.control.state = if fin {
-                child.control.fin_received = true;
+                sock.record_received_fin(&mut child.control);
                 TcpState::LastAck
             } else {
                 TcpState::FinWait1
             };
         } else {
             child.control.state = if fin {
-                child.control.fin_received = true;
+                sock.record_received_fin(&mut child.control);
                 TcpState::CloseWait
             } else {
                 TcpState::Established
@@ -23435,26 +23342,10 @@ impl SocketTable {
                                     }
                                 }
 
-                                // FIN_WAIT_2 idle timeout handling
-                                //
-                                // Without this timeout, connections can remain in FIN_WAIT_2 indefinitely
-                                // if the peer never sends their FIN. This creates a resource exhaustion
-                                // vulnerability: an attacker can establish many connections, send FIN,
-                                // and never complete the close sequence.
-                                //
-                                // Linux uses tcp_fin_timeout sysctl (default 60 seconds). We implement
-                                // the same approach: if no FIN is received within the timeout, clean up
-                                // the connection to reclaim resources.
-                                if tcp_state.control.state == TcpState::FinWait2 && sweep_time_wait
+                                if sweep_time_wait
+                                    && sock.fin_wait2_expired(&tcp_state.control, current_time_ms)
                                 {
-                                    let start = tcp_state.control.fin_wait2_start;
-                                    if start != 0
-                                        && current_time_ms.saturating_sub(start)
-                                            >= TCP_FIN_WAIT_2_TIMEOUT_MS
-                                    {
-                                        // Timeout expired - peer never sent FIN, cleanup connection
-                                        should_cleanup = true;
-                                    }
+                                    should_cleanup = true;
                                 }
 
                                 // FIN retransmission handling for FIN_WAIT_1 / CLOSING / LAST_ACK
@@ -24211,18 +24102,12 @@ impl SocketTable {
                                         }
                                     }
 
-                                    // FIN_WAIT_2 idle timeout handling
-                                    if tcp_state.control.state == TcpState::FinWait2
-                                        && sweep_time_wait
+                                    if sweep_time_wait
+                                        && sock
+                                            .fin_wait2_expired(&tcp_state.control, current_time_ms)
                                     {
-                                        let start = tcp_state.control.fin_wait2_start;
-                                        if start != 0
-                                            && current_time_ms.saturating_sub(start)
-                                                >= TCP_FIN_WAIT_2_TIMEOUT_MS
-                                        {
-                                            should_cleanup = true;
-                                            cleanup_kind = TimerCleanupKind::TimeoutClose;
-                                        }
+                                        should_cleanup = true;
+                                        cleanup_kind = TimerCleanupKind::TimeoutClose;
                                     }
 
                                     // FIN retransmission handling
@@ -25111,104 +24996,40 @@ impl SocketTable {
         }
         let meta = sock.meta_snapshot();
 
-        // Only remove local port binding if this socket owns it.
-        // Child sockets from passive open share the listener's port binding,
-        // so we must not unbind the port when cleaning up a child socket.
-        // Use namespace-scoped binding key.
+        // Passive children share their listener's port and own no binding.
+        // Retire each owned registration under its map lock, then commit the
+        // local and remote metadata changes together after TCB cleanup.
+        let mut clear_local = false;
+        let mut restore_wildcard = false;
         if let Some(port) = meta.local_port {
-            let binding_key = (sock.net_ns_id, port);
-            // ptr-eq-gated, KIND-GATED teardown (the
-            // ownership check is folded into the expect_ptr — a
-            // passive-open child sharing the listener's port leaves the
-            // listener binding intact). This is the funnel for RX-RST / sweep /
-            // abort / TIME_WAIT-evict and runs under the L8 binding lock in
-            // RX-reachable context, so a reclaimed charge is ENQUEUED for
-            // deferred uncharge — never uncharged inline.
-            //
-            // is_closed() gate (load-bearing): is_closed() is set ONLY by
-            // close()/mark_closed — the TCB-Closed transitions (abort_tcp_connect,
-            // forced TIME_WAIT evict) do NOT set it.
-            // - is_closed() == true: TERMINAL teardown (the graceful-close
-            //   funnel — the socket is removed from `sockets` below). Remove
-            //   the binding KIND-AGNOSTICALLY: hold-until-close ends HERE for
-            //   an Explicit binding; deferring to the dead-Weak sweep would
-            //   only add reclaim latency.
-            // - is_closed() == false: the socket SURVIVES (RST-on-Established,
-            //   abort-for-retry, forced TIME_WAIT eviction of a never-closed
-            //   socket). Kind-gated: an own charged Explicit binding is
-            //   PURE-SKIPPED (POSIX hold-until-close — the still-open FD owns
-            //   the port; a retry connect() reuses it with the charge intact;
-            //   if the owner is later dropped without close(), the
-            //   kind-agnostic dead-Weak triad reclaims the charge exactly
-            //   once); an own charged Ephemeral is removed + enqueued +
-            //   local-cleared (ghost-bind fix below).
-            let action = {
-                let mut bindings = self.tcp_bindings.lock();
-                if sock.is_closed() {
-                    TeardownAction::Removed(Self::remove_binding_charged(
-                        &mut bindings,
-                        binding_key,
-                        Some(Arc::as_ptr(sock)),
-                    ))
-                } else {
-                    Self::resolve_while_alive_teardown(
-                        &mut bindings,
-                        binding_key,
-                        Arc::as_ptr(sock),
-                    )
-                }
-            };
-            if let TeardownAction::Removed(Some(cgid)) = action {
-                self.enqueue_port_uncharge(cgid, 1);
-                // Ghost-bind clear: without this, local_port survives as a
-                // charge-less "ghost bind" — the retry sees local_port == Some
-                // -> did_alloc == false -> re-inserts the binding UNCHARGED,
-                // undercounting live ports and bypassing ports.max. Reachable
-                // for a charged-EPHEMERAL removal and for the TERMINAL
-                // (is_closed) removal only (a surviving charged Explicit took
-                // SkipExplicit; uncharged/foreign yield Removed(None)), so a
-                // live user's explicit bind is never silently cleared. (For a
-                // fully-closed socket the clear is a harmless no-op — it is
-                // removed from `sockets` below anyway.)
-                let mut m = sock.meta.lock();
-                m.local_ip = None;
-                m.local_port = None;
-            }
-            if sock.domain == SocketDomain::Inet6 && !matches!(action, TeardownAction::SkipExplicit)
-            {
-                let (v6_uncharge, v6_relinquished) = {
-                    let mut v6t = self.v6_tcp_bindings.lock();
-                    let owned = Self::peek_binding_kind(&v6t, binding_key, Arc::as_ptr(sock));
-                    if sock.is_closed() {
-                        (
-                            Self::remove_binding_charged(
-                                &mut v6t,
-                                binding_key,
-                                Some(Arc::as_ptr(sock)),
-                            ),
-                            owned.is_some(),
-                        )
-                    } else {
-                        match Self::resolve_while_alive_teardown(
-                            &mut v6t,
-                            binding_key,
-                            Arc::as_ptr(sock),
-                        ) {
-                            TeardownAction::Removed(c) => (c, owned.is_some()),
-                            TeardownAction::SkipExplicit => (None, false),
+            let key = (sock.net_ns_id, port);
+            let mut retire = |map: &Mutex<AdmittedMap<(NamespaceId, u16), PortBinding>>| {
+                let mut bindings = map.lock();
+                let action = Self::teardown_tcp_binding(&mut bindings, key, sock);
+                match action {
+                    TeardownAction::SkipExplicit => {
+                        // connect() published the chosen source. Restore the
+                        // original wildcard so a retry may use another route.
+                        restore_wildcard |= bindings
+                            .get(&key)
+                            .and_then(|binding| binding.member_addr(Arc::as_ptr(sock)))
+                            == Some(BoundLocalAddr::Any);
+                    }
+                    TeardownAction::Removed(charge, owned) => {
+                        drop(bindings);
+                        clear_local |= owned;
+                        if let Some(cgid) = charge {
+                            self.enqueue_port_uncharge(cgid, 1);
                         }
                     }
-                };
-                if let Some(cgid) = v6_uncharge {
-                    self.enqueue_port_uncharge(cgid, 1);
                 }
-                if v6_relinquished {
-                    let mut m = sock.meta.lock();
-                    m.local_ip6 = None;
-                    m.local_ip = None;
-                    m.ipv6_bound_v4 = false;
-                    m.local_port = None;
-                }
+                action
+            };
+            // A dual-stack bind uses an uncharged IPv6 mirror. Its lifetime
+            // follows the IPv4 owner even when the mirror is marked ephemeral.
+            let v4 = retire(&self.tcp_bindings);
+            if sock.domain == SocketDomain::Inet6 && v4 != TeardownAction::SkipExplicit {
+                retire(&self.v6_tcp_bindings);
             }
         }
 
@@ -25286,7 +25107,9 @@ impl SocketTable {
             }
             tcp_state.pending_tfo_segments = None;
 
-            if preserve_unread_recv
+            // A slow reader may still have bytes when LAST_ACK or 2MSL
+            // retires the transport. Keep their charge until the last read.
+            if (preserve_unread_recv || tcp_state.control.fin_received)
                 && !sock.is_closed()
                 && !tcp_state.control.recv_buffer.is_empty()
             {
@@ -25324,6 +25147,15 @@ impl SocketTable {
         // only proceed once teardown can no longer touch `sock.tcp`.
         {
             let mut meta = sock.meta.lock();
+            if clear_local {
+                meta.local_ip = None;
+                meta.local_ip6 = None;
+                meta.ipv6_bound_v4 = false;
+                meta.local_port = None;
+            } else if restore_wildcard {
+                meta.local_ip = meta.local_ip.map(|_| Ipv4Addr::UNSPECIFIED.0);
+                meta.local_ip6 = meta.local_ip6.map(|_| crate::ipv6::Ipv6Addr::UNSPECIFIED.0);
+            }
             meta.remote_ip = None;
             meta.remote_ip6 = None;
             meta.remote_port = None;
@@ -25343,7 +25175,7 @@ impl SocketTable {
         // FIN/ACK handling and the TCP state machine has now completed.
         // When removing from sockets map, also decrement per-namespace
         // socket count. This fixes a leak where SynReceived sockets aborted via
-        // invalid ACK or accept-queue-full had try_inc_ns_count() called at
+        // RST or accept-queue-full had try_inc_ns_count() called at
         // creation but dec_ns_count() was never called on abort. The is_some()
         // guard prevents double-decrement when close_socket() or sweep_time_wait
         // already removed the socket from the map.
@@ -25668,6 +25500,56 @@ impl SocketTable {
         Err(SocketError::NoPorts)
     }
 
+    fn resolve_source_ip(
+        sock: &SocketArc,
+        src_ip: Ipv4Addr,
+        dst_ip: Ipv4Addr,
+    ) -> Result<Ipv4Addr, SocketError> {
+        if !src_ip.is_unspecified() {
+            return Ok(src_ip);
+        }
+        let ip = crate::stack::select_source_ip(sock.local_ip(), dst_ip, sock.net_ns_id.0);
+        if ip.is_unspecified() {
+            return Err(SocketError::Tx(crate::TxError::Unreachable));
+        }
+        Ok(ip)
+    }
+
+    fn resolve_tcp_source(
+        sock: &SocketArc,
+        src_ip: Ipv4Addr,
+        dst_ip: Ipv4Addr,
+    ) -> Result<Ipv4Addr, SocketError> {
+        let src_ip = sock
+            .local_ip()
+            .map(Ipv4Addr)
+            .filter(|ip| !ip.is_unspecified())
+            .unwrap_or(src_ip);
+        Self::resolve_source_ip(sock, src_ip, dst_ip)
+    }
+
+    fn validate_bind_ip(sock: &SocketArc, ip: Ipv4Addr) -> Result<(), SocketError> {
+        let is_directed_bcast = crate::stack::is_local_directed_broadcast(sock.net_ns_id.0, ip);
+        if sock.proto == SocketProtocol::Tcp
+            && (ip.is_multicast() || ip.is_broadcast() || is_directed_bcast)
+        {
+            return Err(SocketError::AddrNotAvailable);
+        }
+        if ip.is_unspecified()
+            || ip.is_loopback()
+            || sock.ip_freebind()
+            || sock.ip_transparent()
+            || (sock.proto == SocketProtocol::Udp
+                && (ip.is_multicast() || ip.is_broadcast() || is_directed_bcast))
+            || crate::stack::tx_net_config(sock.net_ns_id.0).is_ok_and(|cfg| cfg.our_ip == ip)
+            || crate::stack::is_local_virtual_ip(sock.net_ns_id.0, ip)
+        {
+            Ok(())
+        } else {
+            Err(SocketError::AddrNotAvailable)
+        }
+    }
+
     /// Check if `ip6` is a bindable local IPv6 address in namespace `ns`.
     fn is_bindable_ipv6(&self, ns: NamespaceId, ip6: crate::ipv6::Ipv6Addr) -> bool {
         if ip6.is_unspecified() || ip6.is_loopback() {
@@ -25726,7 +25608,9 @@ impl SocketTable {
         if sock.is_closed() {
             return Err(SocketError::Closed);
         }
-        let policy = if port.is_some_and(|p| p > 0) {
+        // A syscall passes Some(0) for explicit port selection. Internal
+        // connect/send/listen auto-binds pass None.
+        let policy = if port.is_some() {
             BindCharge::Explicit
         } else {
             BindCharge::Ephemeral
@@ -25788,11 +25672,7 @@ impl SocketTable {
 
         let cgid = resolve_port_cgroup();
         try_charge_port_cgroup(cgid)?;
-        let kind = if port.is_some_and(|p| p > 0) {
-            BindKind::Explicit
-        } else {
-            BindKind::Ephemeral
-        };
+        let kind = policy.kind();
 
         let key = (sock.net_ns_id, chosen_port);
         let bound_addr = BoundLocalAddr::from_v6(ip6);
@@ -25868,7 +25748,9 @@ impl SocketTable {
         if sock.is_closed() {
             return Err(SocketError::Closed);
         }
-        let policy = if port.is_some_and(|p| p > 0) {
+        // A syscall passes Some(0) for explicit port selection. Internal
+        // connect/send/listen auto-binds pass None.
+        let policy = if port.is_some() {
             BindCharge::Explicit
         } else {
             BindCharge::Ephemeral
@@ -25931,11 +25813,7 @@ impl SocketTable {
 
         let cgid = resolve_port_cgroup();
         try_charge_port_cgroup(cgid)?;
-        let kind = if port.is_some_and(|p| p > 0) {
-            BindKind::Explicit
-        } else {
-            BindKind::Ephemeral
-        };
+        let kind = policy.kind();
 
         let key = (sock.net_ns_id, chosen_port);
         let bound_addr = BoundLocalAddr::from_v6(ip6);
@@ -27407,6 +27285,7 @@ impl SocketTable {
                 let mut reply_flags: Option<(u32, u32, u8, u16)> = None;
                 let mut enqueue_to_listener: Option<(u16, Option<u64>)> = None;
                 let mut refresh_egress_route = false;
+                let mut wake_data = false;
 
                 {
                     let mut tcp_guard = sock.tcp.lock();
@@ -27514,7 +27393,7 @@ impl SocketTable {
                                         == tcb.rcv_nxt
                                 {
                                     tcb.rcv_nxt = tcb.rcv_nxt.wrapping_add(1);
-                                    tcb.fin_received = true;
+                                    sock.record_received_fin(tcb);
                                     tcb.state = TcpState::CloseWait;
                                     need_ack = true;
                                 }
@@ -27630,6 +27509,9 @@ impl SocketTable {
                                 }
                                 if tcb.state == TcpState::FinWait1 && tcb.snd_una == tcb.snd_nxt {
                                     tcb.state = TcpState::FinWait2;
+                                    if sock.is_closed() {
+                                        tcb.fin_wait2_start = self.time_wait_now().max(1);
+                                    }
                                 } else if tcb.state == TcpState::Closing
                                     && tcb.snd_una == tcb.snd_nxt
                                 {
@@ -27699,8 +27581,13 @@ impl SocketTable {
                                                         .saturating_add(reserved_charge);
                                                     tcb.rcv_nxt =
                                                         tcb.rcv_nxt.wrapping_add(take as u32);
+                                                    if tcb.state == TcpState::FinWait2 {
+                                                        tcb.fin_wait2_start =
+                                                            self.time_wait_now().max(1);
+                                                    }
                                                     sock.rx_bytes
                                                         .fetch_add(take as u64, Ordering::Relaxed);
+                                                    wake_data = true;
                                                     need_ack = true;
                                                 } else {
                                                     self.uncharge_ns_recv_residual(
@@ -27718,7 +27605,8 @@ impl SocketTable {
                                         == tcb.rcv_nxt
                                 {
                                     tcb.rcv_nxt = tcb.rcv_nxt.wrapping_add(1);
-                                    tcb.fin_received = true;
+                                    sock.record_received_fin(tcb);
+                                    wake_data = true;
                                     tcb.state = match tcb.state {
                                         TcpState::Established => TcpState::CloseWait,
                                         TcpState::FinWait1 => TcpState::Closing,
@@ -27811,6 +27699,9 @@ impl SocketTable {
                 }
 
                 sock.wake_tcp_waiters();
+                if wake_data {
+                    sock.wake_tcp_data_waiters();
+                }
 
                 if let Some((seq, ack, flags, wnd)) = reply_flags {
                     if let Ok(seg) = crate::tcp::build_tcp_segment_v6(
@@ -29240,6 +29131,659 @@ mod tests {
         assert!(listen.as_ref().unwrap().accept_queue.is_empty());
     }
 
+    mod issue915 {
+        use super::*;
+
+        const NS: NamespaceId = NamespaceId(91_500);
+        const LOCAL: Ipv4Addr = Ipv4Addr::LOCALHOST;
+        const PEER: Ipv4Addr = Ipv4Addr([127, 0, 0, 2]);
+        const PORT: u16 = 19_150;
+        const REMOTE: u16 = 19_151;
+        const CAP: CapId = CapId::INVALID;
+
+        fn bind(table: &SocketTable, sock: &SocketArc, port: u16) -> Result<u16, SocketError> {
+            table.bind_tcp(
+                sock,
+                &test_label().creator,
+                CAP,
+                LOCAL,
+                Some(port),
+                false,
+                BindCharge::Explicit,
+            )
+        }
+
+        fn incoming(table: &SocketTable, header: &TcpHeader, data: &[u8]) -> Option<TcpHeader> {
+            table
+                .process_tcp_segment(
+                    NS,
+                    PEER,
+                    LOCAL,
+                    header,
+                    data,
+                    &TcpOptions::default(),
+                    &mut None,
+                    &mut false,
+                    &mut None,
+                )
+                .map(|packet| {
+                    assert!(crate::tcp::verify_tcp_checksum(LOCAL, PEER, &packet));
+                    crate::tcp::parse_tcp_header(&packet).unwrap()
+                })
+        }
+
+        fn send_syn(table: &SocketTable, sock: &SocketArc) -> TcpHeader {
+            let result = table
+                .connect(
+                    sock,
+                    &test_label().creator,
+                    CAP,
+                    Ipv4Addr::UNSPECIFIED,
+                    PEER,
+                    REMOTE,
+                    Some(0),
+                )
+                .unwrap();
+            assert_eq!(result.src_ip, LOCAL);
+            assert!(crate::tcp::verify_tcp_checksum(
+                LOCAL,
+                PEER,
+                &result.segment
+            ));
+            let syn = crate::tcp::parse_tcp_header(&result.segment).unwrap();
+            let mut op = table
+                .lock_tcp_reply_operation(&result.egress_binding, &syn)
+                .unwrap();
+            assert!(op.commit(&syn, 1));
+            assert_eq!(sock.tcp_state(), Some(TcpState::SynSent));
+            syn
+        }
+
+        fn peer_syn(table: &SocketTable, scale: Option<u8>) -> (TcpHeader, TcpReplyBinding) {
+            let syn = TcpHeader::new(REMOTE, PORT, 700, 0, TCP_FLAG_SYN, 32000);
+            let mut binding = None;
+            let options = TcpOptions {
+                window_scale: scale,
+                ..TcpOptions::default()
+            };
+            let packet = table
+                .process_tcp_segment(
+                    NS,
+                    PEER,
+                    LOCAL,
+                    &syn,
+                    &[],
+                    &options,
+                    &mut binding,
+                    &mut false,
+                    &mut None,
+                )
+                .expect("SYN+ACK response");
+            let reply = crate::tcp::parse_tcp_header(&packet).unwrap();
+            assert_eq!(reply.flags, TCP_FLAG_SYN | TCP_FLAG_ACK);
+            assert_eq!(reply.ack_num, 701);
+            (reply, binding.unwrap())
+        }
+
+        fn assert_stray_acks(table: &SocketTable, sock: &SocketArc, ack: u32) {
+            let bad = ack.wrapping_add(17);
+            let oow = TcpHeader::new(REMOTE, PORT, 499, bad, TCP_FLAG_ACK, 1200);
+            let reply = incoming(table, &oow, &[]).unwrap();
+            assert_eq!(
+                (reply.flags, reply.seq_num, reply.ack_num),
+                (TCP_FLAG_ACK, ack, 701)
+            );
+            assert!(incoming(table, &oow, &[]).is_none(), "ACK cooldown");
+            let invalid = TcpHeader::new(REMOTE, PORT, 701, bad, TCP_FLAG_ACK, 1200);
+            let rst = incoming(table, &invalid, &[]).unwrap();
+            assert_eq!((rst.flags, rst.seq_num), (TCP_FLAG_RST, bad));
+            assert!(!sock.is_closed());
+            assert_eq!(sock.tcp_state(), Some(TcpState::SynReceived));
+            assert!(Arc::ptr_eq(&table.get(sock.id).unwrap(), sock));
+            assert!(Arc::ptr_eq(
+                &table
+                    .lookup_tcp_conn(NS, LOCAL, PORT, PEER, REMOTE)
+                    .unwrap(),
+                sock
+            ));
+        }
+
+        #[test]
+        fn simultaneous_open_windows_and_stray_acks() {
+            mm::publish_heap_budgets();
+            let _counter_guard = lock_test_tcp_counters();
+            for (scale, syn, crossing) in [
+                (None, true, false),
+                (Some(8), true, false),
+                (Some(8), false, false),
+                (Some(8), true, true),
+            ] {
+                let table = SocketTable::new();
+                let sock = table.create_tcp_socket(test_label(), NS).unwrap();
+                bind(&table, &sock, PORT).unwrap();
+                let ours = send_syn(&table, &sock);
+                let ack = ours.seq_num.wrapping_add(1);
+                let (synack, binding) = peer_syn(&table, scale);
+                let final_ack = TcpHeader::new(
+                    REMOTE,
+                    PORT,
+                    if syn { 700 } else { 701 },
+                    ack,
+                    if syn {
+                        TCP_FLAG_SYN | TCP_FLAG_ACK
+                    } else {
+                        TCP_FLAG_ACK
+                    },
+                    1234,
+                );
+                let mut op = table.lock_tcp_reply_operation(&binding, &synack).unwrap();
+                if crossing {
+                    assert!(incoming(&table, &final_ack, &[]).is_none());
+                }
+                assert!(op.commit(&synack, 2));
+                drop(op);
+                if !crossing {
+                    let wnd = sock.tcp.lock().as_ref().unwrap().control.rcv_wnd;
+                    if scale.is_none() {
+                        assert_eq!(wnd, u16::MAX as u32);
+                    } else {
+                        assert!(wnd > u16::MAX as u32);
+                    }
+                    assert_stray_acks(&table, &sock, ack);
+                    assert_eq!(
+                        SocketTable::peek_binding_kind(
+                            &table.tcp_bindings.lock(),
+                            (NS, PORT),
+                            Arc::as_ptr(&sock)
+                        ),
+                        Some((BindKind::Explicit, 0))
+                    );
+                    let _ = incoming(&table, &final_ack, &[]);
+                }
+                assert_eq!(sock.tcp_state(), Some(TcpState::Established));
+                let wnd = sock.tcp.lock().as_ref().unwrap().control.snd_wnd;
+                assert_eq!(wnd, if syn { 1234 } else { 1234 << 8 });
+                table.abort_tcp_connect(&sock);
+                table.close(sock.id);
+            }
+        }
+
+        #[test]
+        fn passive_stray_acks_preserve_child_and_rst_releases_quota() {
+            mm::publish_heap_budgets();
+            #[cfg(feature = "conntrack")]
+            let _ct_guard = crate::conntrack::GLOBAL_CONNTRACK_TEST_LOCK.lock();
+            let _counter_guard = lock_test_tcp_counters();
+            let table = SocketTable::new();
+            let listener = table.create_tcp_socket(test_label(), NS).unwrap();
+            bind(&table, &listener, PORT).unwrap();
+            table
+                .listen(&listener, &test_label().creator, CAP, 8, false)
+                .unwrap();
+            let count = || {
+                table
+                    .per_ns_counts
+                    .lock()
+                    .get(&NS)
+                    .map_or(0, |row| row.count)
+            };
+            let baseline = test_get_half_open_count();
+            assert_eq!(count(), 1);
+            for reset in [true, false] {
+                let (synack, binding) = peer_syn(&table, None);
+                let ack = synack.seq_num.wrapping_add(1);
+                assert!(table
+                    .lock_tcp_reply_operation(&binding, &synack)
+                    .unwrap()
+                    .commit(&synack, 1));
+                drop(binding);
+                let child = table
+                    .lookup_tcp_conn(NS, LOCAL, PORT, PEER, REMOTE)
+                    .unwrap();
+                assert_stray_acks(&table, &child, ack);
+                assert_eq!(count(), 2);
+                assert_eq!(test_get_half_open_count(), baseline + 1);
+                assert_eq!(listener.listen.lock().as_ref().unwrap().syn_queue.len(), 1);
+                assert!(table.poll_accept_ready(&listener).unwrap().is_none());
+                if reset {
+                    let rst = TcpHeader::new(REMOTE, PORT, 701, 0, TCP_FLAG_RST, 0);
+                    assert!(incoming(&table, &rst, &[]).is_none());
+                    assert!(child.is_closed());
+                    assert!(table.sockets.read().get(&child.id).is_none());
+                    assert_eq!(table.tcp_conns.len(), 0);
+                    assert_eq!(count(), 1);
+                    let weak = Arc::downgrade(&child);
+                    drop(child);
+                    assert!(weak.upgrade().is_none(), "passive child leaked");
+                } else {
+                    let final_ack = TcpHeader::new(REMOTE, PORT, 701, ack, TCP_FLAG_ACK, 2048);
+                    let _ = incoming(&table, &final_ack, &[]);
+                    let accepted = table.poll_accept_ready(&listener).unwrap().unwrap();
+                    assert!(Arc::ptr_eq(&accepted, &child));
+                    assert_eq!(accepted.tcp_state(), Some(TcpState::Established));
+                    table.abort_tcp_connect(&accepted);
+                    table.close(accepted.id);
+                }
+                assert_eq!(test_get_half_open_count(), baseline);
+                assert!(listener
+                    .listen
+                    .lock()
+                    .as_ref()
+                    .unwrap()
+                    .syn_queue
+                    .is_empty());
+            }
+            table.close(listener.id);
+            assert_eq!(count(), 0);
+        }
+
+        #[test]
+        fn root_explicit_binds_survive_connect_failure_but_auto_bind_is_released() {
+            mm::publish_heap_budgets();
+            #[cfg(feature = "conntrack")]
+            let _ct_guard = crate::conntrack::GLOBAL_CONNTRACK_TEST_LOCK.lock();
+            let table = SocketTable::new();
+            for (ip, requested) in [
+                (LOCAL, Some(PORT)),
+                (LOCAL, Some(0)),
+                (Ipv4Addr::UNSPECIFIED, Some(0)),
+                (Ipv4Addr::UNSPECIFIED, None),
+            ] {
+                let sock = table.create_tcp_socket(test_label(), NS).unwrap();
+                let other = table.create_tcp_socket(test_label(), NS).unwrap();
+                if requested.is_some() {
+                    let port = table
+                        .bind_tcp(
+                            &sock,
+                            &test_label().creator,
+                            CAP,
+                            ip,
+                            requested,
+                            false,
+                            BindCharge::Explicit,
+                        )
+                        .unwrap();
+                    assert_ne!(port, 0);
+                }
+                let syn = send_syn(&table, &sock);
+                let port = syn.src_port;
+                let rst = TcpHeader::new(
+                    REMOTE,
+                    port,
+                    0,
+                    syn.seq_num.wrapping_add(1),
+                    TCP_FLAG_RST | TCP_FLAG_ACK,
+                    0,
+                );
+                assert!(incoming(&table, &rst, &[]).is_none());
+                assert!(!sock.is_closed());
+                assert!(sock.tcp.lock().is_none());
+                assert_eq!(sock.remote_port(), None);
+                if requested.is_some() {
+                    assert_eq!(sock.local_ip(), Some(ip.0));
+                    assert_eq!(sock.local_port(), Some(port));
+                    assert_eq!(
+                        SocketTable::peek_binding_kind(
+                            &table.tcp_bindings.lock(),
+                            (NS, port),
+                            Arc::as_ptr(&sock)
+                        ),
+                        Some((BindKind::Explicit, 0))
+                    );
+                    assert_eq!(bind(&table, &other, port), Err(SocketError::PortInUse));
+                    assert_eq!(send_syn(&table, &sock).src_port, port);
+                    table.abort_tcp_connect(&sock);
+                    assert_eq!(sock.local_ip(), Some(ip.0));
+                    assert_eq!(sock.local_port(), Some(port));
+                } else {
+                    assert_eq!((sock.local_ip(), sock.local_port()), (None, None));
+                    assert!(!table.tcp_bindings.lock().contains_key(&(NS, port)));
+                    assert_eq!(bind(&table, &sock, port), Ok(port));
+                }
+                table.close(sock.id);
+                assert_eq!(bind(&table, &other, port), Ok(port));
+                table.close(other.id);
+            }
+        }
+
+        #[test]
+        fn dual_stack_bind_zero_keeps_both_wildcards_on_abort() {
+            mm::publish_heap_budgets();
+            let table = SocketTable::new();
+            let sock = table
+                .create_tcp_socket_in_domain(SocketDomain::Inet6, test_label(), NS)
+                .unwrap();
+            let any = crate::ipv6::Ipv6Addr::UNSPECIFIED;
+            let port = table
+                .bind_tcp_v6(&sock, &test_label().creator, CAP, any, Some(0), false)
+                .unwrap();
+            assert_ne!(port, 0);
+            assert_eq!(send_syn(&table, &sock).src_port, port);
+            table.abort_tcp_connect(&sock);
+            assert_eq!(sock.local_port(), Some(port));
+            assert_eq!(sock.local_ip(), Some(Ipv4Addr::UNSPECIFIED.0));
+            assert_eq!(sock.local_ip6(), Some(any.0));
+            assert!(table.tcp_bindings.lock().contains_key(&(NS, port)));
+            assert!(table.v6_tcp_bindings.lock().contains_key(&(NS, port)));
+            table.close(sock.id);
+            assert!(!table.tcp_bindings.lock().contains_key(&(NS, port)));
+            assert!(!table.v6_tcp_bindings.lock().contains_key(&(NS, port)));
+        }
+
+        #[test]
+        fn unspecified_source_and_foreign_bind_fail_before_port_allocation() {
+            mm::publish_heap_budgets();
+            let table = SocketTable::new();
+            let tcp = table.create_tcp_socket(test_label(), NS).unwrap();
+            let udp = table.create_udp_socket(test_label(), NS).unwrap();
+            let ctx = test_label().creator;
+            let foreign = Ipv4Addr([192, 0, 2, 19]);
+            let any = Ipv4Addr::UNSPECIFIED;
+            assert_eq!(
+                table.bind_udp(
+                    &udp,
+                    &ctx,
+                    CAP,
+                    foreign,
+                    Some(0),
+                    false,
+                    BindCharge::Explicit
+                ),
+                Err(SocketError::AddrNotAvailable)
+            );
+            assert_eq!(
+                table.bind_tcp(
+                    &tcp,
+                    &ctx,
+                    CAP,
+                    foreign,
+                    Some(PORT),
+                    false,
+                    BindCharge::Explicit
+                ),
+                Err(SocketError::AddrNotAvailable)
+            );
+            assert!(matches!(
+                table.connect(&tcp, &ctx, CAP, any, foreign, REMOTE, Some(0)),
+                Err(SocketError::Tx(crate::TxError::Unreachable))
+            ));
+            assert!(matches!(
+                table.send_to_udp_with_bind_ip(&udp, &ctx, CAP, any, any, foreign, REMOTE, b"no"),
+                Err(SocketError::Tx(crate::TxError::Unreachable))
+            ));
+            assert_eq!((tcp.local_port(), udp.local_port()), (None, None));
+            assert!(matches!(
+                crate::tcp::try_build_tcp_segment(
+                    any,
+                    foreign,
+                    PORT,
+                    REMOTE,
+                    1,
+                    0,
+                    TCP_FLAG_SYN,
+                    10,
+                    &[]
+                ),
+                Err(crate::tcp::TcpError::NoRoute)
+            ));
+            assert!(matches!(
+                try_build_tcp_segment_with_options(
+                    any,
+                    foreign,
+                    PORT,
+                    REMOTE,
+                    1,
+                    0,
+                    TCP_FLAG_SYN,
+                    10,
+                    &[],
+                    &[]
+                ),
+                Err(crate::tcp::TcpError::NoRoute)
+            ));
+            let packet = table
+                .send_to_udp(&udp, &ctx, CAP, any, PEER, REMOTE, b"lo")
+                .unwrap();
+            assert!(crate::udp::verify_udp_checksum(LOCAL, PEER, &packet));
+            assert_eq!(udp.local_ip(), Some(any.0));
+            table.close(udp.id);
+            let udp = table.create_udp_socket(test_label(), NS).unwrap();
+            let port = table
+                .bind_udp(&udp, &ctx, CAP, LOCAL, Some(0), false, BindCharge::Explicit)
+                .unwrap();
+            assert_ne!(port, 0);
+            assert_eq!(
+                SocketTable::peek_binding_kind(
+                    &table.udp_bindings.lock(),
+                    (NS, port),
+                    Arc::as_ptr(&udp)
+                ),
+                Some((BindKind::Explicit, 0))
+            );
+            table.close(udp.id);
+            table.close(tcp.id);
+        }
+
+        fn established(table: &SocketTable) -> SocketArc {
+            let sock = table.create_tcp_socket(test_label(), NS).unwrap();
+            let mut tcb = TcpControlBlock::new_client(LOCAL, PORT, PEER, REMOTE, 200);
+            tcb.state = TcpState::Established;
+            tcb.snd_una = 201;
+            tcb.snd_nxt = 201;
+            tcb.rcv_nxt = 701;
+            table.install_established_tcp_for_test(&sock, tcb);
+            sock
+        }
+
+        fn shutdown_write(table: &SocketTable, sock: &SocketArc) {
+            assert!(table
+                .tcp_shutdown(sock, &test_label().creator, CAP, 1)
+                .unwrap()
+                .is_some());
+            assert!(!sock.is_closed());
+        }
+
+        fn assert_eof(table: &SocketTable, sock: &SocketArc) {
+            let ctx = test_label().creator;
+            assert_eq!(
+                table
+                    .tcp_recv_with_commit::<(), _>(sock, &ctx, CAP, 16, Some(0), |_| panic!(
+                        "unexpected data"
+                    ))
+                    .unwrap(),
+                0
+            );
+            assert_eq!(
+                table
+                    .tcp_recv_with_unlocked_partial_commit::<(), _>(
+                        sock,
+                        &ctx,
+                        CAP,
+                        &mut [0; 8],
+                        Some(0),
+                        |_| panic!("unexpected splice")
+                    )
+                    .unwrap(),
+                0
+            );
+            let ready = sock.poll_readiness();
+            assert!(ready.readable && ready.rdhup && !ready.err);
+        }
+
+        #[test]
+        fn half_close_drains_before_eof_including_after_transport_cleanup() {
+            mm::publish_heap_budgets();
+            let ctx = test_label().creator;
+            for state in [TcpState::Closing, TcpState::LastAck, TcpState::TimeWait] {
+                let table = SocketTable::new();
+                let sock = established(&table);
+                if state != TcpState::LastAck {
+                    shutdown_write(&table, &sock);
+                    assert_eq!(sock.tcp_state(), Some(TcpState::FinWait1));
+                }
+                let ack = if state == TcpState::TimeWait {
+                    202
+                } else {
+                    201
+                };
+                let fin = TcpHeader::new(REMOTE, PORT, 701, ack, TCP_FLAG_ACK | TCP_FLAG_FIN, 4096);
+                assert_eq!(incoming(&table, &fin, b"answer").unwrap().ack_num, 708);
+                if state == TcpState::LastAck {
+                    assert_eq!(sock.tcp_state(), Some(TcpState::CloseWait));
+                    shutdown_write(&table, &sock);
+                }
+                assert_eq!(sock.tcp_state(), Some(state));
+                let mut scratch = [0; 8];
+                let read = table
+                    .tcp_recv_with_unlocked_partial_commit(
+                        &sock,
+                        &ctx,
+                        CAP,
+                        &mut scratch,
+                        Some(0),
+                        |buf| {
+                            assert_eq!(buf, b"answer");
+                            Ok::<_, ()>(2)
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(read, 2);
+                if state == TcpState::LastAck {
+                    // Final ACK may retire the transport before the reader finishes.
+                    let ack = TcpHeader::new(REMOTE, PORT, 708, 202, TCP_FLAG_ACK, 4096);
+                    let _ = incoming(&table, &ack, &[]);
+                    assert_eq!(sock.tcp_state(), Some(TcpState::Closed));
+                }
+                let read = table
+                    .tcp_recv_with_commit(&sock, &ctx, CAP, 16, Some(0), |buf| {
+                        assert_eq!(buf, b"swer");
+                        Ok::<_, ()>(())
+                    })
+                    .unwrap();
+                assert_eq!(read, 4);
+                assert_eof(&table, &sock);
+                if state == TcpState::Closing {
+                    let ack = TcpHeader::new(REMOTE, PORT, 708, 202, TCP_FLAG_ACK, 4096);
+                    let _ = incoming(&table, &ack, &[]);
+                    assert_eq!(sock.tcp_state(), Some(TcpState::TimeWait));
+                }
+                assert!(table.run_tcp_timers_blocking(1 + TCP_TIME_WAIT_MS, true));
+                assert!(sock.tcp.lock().is_none());
+                assert!(!sock.is_closed());
+                assert_eof(&table, &sock);
+                // A fresh connection on this descriptor cannot inherit EOF.
+                let _ = send_syn(&table, &sock);
+                assert!(!sock.eof_latched.load(Ordering::Acquire));
+                table.abort_tcp_connect(&sock);
+                table.close(sock.id);
+            }
+        }
+
+        #[test]
+        fn reordered_fin_preserves_unread_data_past_two_msl() {
+            mm::publish_heap_budgets();
+            let table = SocketTable::new();
+            let sock = established(&table);
+            shutdown_write(&table, &sock);
+            let fin = TcpHeader::new(REMOTE, PORT, 704, 202, TCP_FLAG_ACK | TCP_FLAG_FIN, 4096);
+            let _ = incoming(&table, &fin, b"def");
+            assert_eq!(sock.tcp_state(), Some(TcpState::FinWait2));
+            let gap = TcpHeader::new(REMOTE, PORT, 701, 202, TCP_FLAG_ACK, 4096);
+            let _ = incoming(&table, &gap, b"abc");
+            assert_eq!(sock.tcp_state(), Some(TcpState::TimeWait));
+            assert!(sock.eof_latched.load(Ordering::Acquire));
+            assert!(table.run_tcp_timers_blocking(1 + TCP_TIME_WAIT_MS, true));
+            assert_eq!(table.per_ns_recv_bytes.lock().get(&NS).copied(), Some(6));
+            let n = table
+                .tcp_recv_with_commit(&sock, &test_label().creator, CAP, 16, Some(0), |buf| {
+                    assert_eq!(buf, b"abcdef");
+                    Ok::<_, ()>(())
+                })
+                .unwrap();
+            assert_eq!(n, 6);
+            assert_eq!(
+                table
+                    .per_ns_recv_bytes
+                    .lock()
+                    .get(&NS)
+                    .copied()
+                    .unwrap_or(0),
+                0
+            );
+            assert!(sock.tcp.lock().is_none());
+            assert_eof(&table, &sock);
+            table.close(sock.id);
+        }
+
+        #[test]
+        fn fin_wait2_deadline_starts_at_orphaning_and_refreshes_only_on_progress() {
+            mm::publish_heap_budgets();
+            for close_before_ack in [false, true] {
+                let table = SocketTable::new();
+                let sock = established(&table);
+                shutdown_write(&table, &sock);
+                if close_before_ack {
+                    table.close(sock.id);
+                }
+                let ack = TcpHeader::new(REMOTE, PORT, 701, 202, TCP_FLAG_ACK, 4096);
+                let _ = incoming(&table, &ack, &[]);
+                assert_eq!(sock.tcp_state(), Some(TcpState::FinWait2));
+                let start = || sock.tcp.lock().as_ref().unwrap().control.fin_wait2_start;
+                let mut now = 1;
+                if !close_before_ack {
+                    // Keep the live reader idle beyond the orphan deadline even
+                    // with an old last-payload timestamp in the control block.
+                    let _ = incoming(&table, &ack, b"a");
+                    now += TCP_FIN_WAIT_2_TIMEOUT_MS + 100;
+                    assert!(table.run_tcp_timers(now, true));
+                    assert!(table.run_tcp_timers_blocking(now, true));
+                    assert_eq!(sock.tcp_state(), Some(TcpState::FinWait2));
+                    assert_eq!(sock.take_pending_error(), 0);
+                    assert!(!sock.is_closed());
+                    let late = TcpHeader::new(REMOTE, PORT, 702, 202, TCP_FLAG_ACK, 4096);
+                    let _ = incoming(&table, &late, b"b");
+                    let n = table
+                        .tcp_recv_with_commit(
+                            &sock,
+                            &test_label().creator,
+                            CAP,
+                            2,
+                            Some(0),
+                            |buf| {
+                                assert_eq!(buf, b"ab");
+                                Ok::<_, ()>(())
+                            },
+                        )
+                        .unwrap();
+                    assert_eq!(n, 2);
+                    now += 1000;
+                    assert!(table.run_tcp_timers_blocking(now, true));
+                    table.close(sock.id);
+                }
+                assert!(sock.is_closed());
+                assert_eq!(start(), now);
+                if !close_before_ack {
+                    now += TCP_FIN_WAIT_2_TIMEOUT_MS - 1;
+                    assert!(table.run_tcp_timers_blocking(now, true));
+                    let data = TcpHeader::new(REMOTE, PORT, 703, 202, TCP_FLAG_ACK, 4096);
+                    let _ = incoming(&table, &data, b"c");
+                    assert_eq!(start(), now);
+                    assert!(table.run_tcp_timers_blocking(now + 10, true));
+                    let _ = incoming(&table, &data, b"c");
+                    assert_eq!(start(), now, "duplicate data must not postpone expiry");
+                }
+                let deadline = now + TCP_FIN_WAIT_2_TIMEOUT_MS;
+                assert!(table.run_tcp_timers(deadline - 1, true));
+                assert!(table.run_tcp_timers_blocking(deadline - 1, true));
+                assert_eq!(sock.tcp_state(), Some(TcpState::FinWait2));
+                assert!(!table.run_tcp_timers(deadline, true));
+                assert!(table.run_tcp_timers_blocking(deadline, true));
+                assert!(sock.tcp.lock().is_none());
+                assert!(!table.sockets.read().contains_key(&sock.id));
+            }
+        }
+    }
+
     #[test]
     fn simultaneous_open_build_failure_preserves_complete_tcb() {
         let table = SocketTable::new();
@@ -30357,6 +30901,9 @@ mod tests {
         sock.bind_local(tcb.key.local_ip, tcb.key.local_port);
         sock.set_remote(tcb.key.remote_ip, tcb.key.remote_port);
         sock.attach_tcp(tcb).expect("timer test waiter admission");
+        if state == TcpState::FinWait2 {
+            sock.mark_closed(); // Only orphaned FIN_WAIT_2 sockets expire.
+        }
         table.insert_socket_for_test(&sock);
 
         table
@@ -32375,7 +32922,7 @@ mod tests {
                 sock
             };
             let lo = make_ra(1000, lbl1000);
-            let eth = make_ra(1000, lbl1000);
+            let alias = make_ra(1000, lbl1000);
             let wild = make_ra(1000, lbl1000);
             let foreign = make_ra(2000, lbl2000);
 
@@ -32398,10 +32945,10 @@ mod tests {
             // Distinct specific IP with same owner + SO_REUSEADDR succeeds even after lo listens.
             assert_eq!(
                 table.bind_tcp(
-                    &eth,
+                    &alias,
                     &uid1000,
                     CapId::INVALID,
-                    Ipv4Addr::new(10, 0, 0, 1),
+                    Ipv4Addr::new(127, 0, 0, 2),
                     Some(port),
                     false,
                     BindCharge::Explicit,
@@ -32409,7 +32956,7 @@ mod tests {
                 Ok(port)
             );
             assert_eq!(
-                table.listen(&eth, &uid1000, CapId::INVALID, 8, false),
+                table.listen(&alias, &uid1000, CapId::INVALID, 8, false),
                 Ok(())
             );
             // Wildcard overlaps active specific listeners -> rejected.
@@ -32431,7 +32978,7 @@ mod tests {
                     &foreign,
                     &uid2000,
                     CapId::INVALID,
-                    Ipv4Addr::new(10, 0, 0, 2),
+                    Ipv4Addr::new(127, 0, 0, 3),
                     Some(port),
                     false,
                     BindCharge::Explicit,
@@ -32439,15 +32986,15 @@ mod tests {
                 Err(SocketError::PortInUse)
             );
             // Closing primary promotes peer with its specific BoundLocalAddr preserved:
-            // binding a duplicate on eth's IP (10.0.0.1) is rejected, while 127.0.0.1 succeeds.
+            // binding a duplicate on the second IP (127.0.0.2) is rejected, while 127.0.0.1 succeeds.
             table.close(lo.id);
-            let dup_eth = make_ra(1000, lbl1000);
+            let dup_alias = make_ra(1000, lbl1000);
             assert_eq!(
                 table.bind_tcp(
-                    &dup_eth,
+                    &dup_alias,
                     &uid1000,
                     CapId::INVALID,
-                    Ipv4Addr::new(10, 0, 0, 1),
+                    Ipv4Addr::new(127, 0, 0, 2),
                     Some(port),
                     false,
                     BindCharge::Explicit,
@@ -32471,7 +33018,7 @@ mod tests {
                 table.listen(&rebind_lo, &uid1000, CapId::INVALID, 8, false),
                 Ok(())
             );
-            for sock in [eth, wild, foreign, dup_eth, rebind_lo] {
+            for sock in [alias, wild, foreign, dup_alias, rebind_lo] {
                 if !sock.is_closed() {
                     table.close(sock.id);
                 }
@@ -32624,7 +33171,7 @@ mod tests {
                     &s_b,
                     &uid1000,
                     CapId::INVALID,
-                    Ipv4Addr::new(10, 0, 0, 1),
+                    Ipv4Addr::new(127, 0, 0, 2),
                     Some(port),
                     false,
                     BindCharge::Explicit,
@@ -35654,6 +36201,7 @@ mod tests {
         let reuse_sock = table
             .create_tcp_socket(test_label(), ns_reuse)
             .expect("create reuse sock");
+        let lip = Ipv4Addr::LOCALHOST;
         reuse_sock.bind_local(lip, 43_005);
         reuse_sock.set_remote(rip, 443);
         let mut rt = TcpControlBlock::new_client(lip, 43_005, rip, 443, 1_300);
@@ -36981,7 +37529,7 @@ mod tests {
                 &listener,
                 &ctx,
                 CapId::INVALID,
-                server_ip,
+                Ipv4Addr::UNSPECIFIED,
                 Some(server_port),
                 true,
                 BindCharge::None,
@@ -41814,7 +42362,7 @@ mod tests {
                 &listener,
                 &ctx,
                 CapId::INVALID,
-                Ipv4Addr([10, 50, 0, 10]),
+                Ipv4Addr::UNSPECIFIED,
                 Some(8_080),
                 true,
                 BindCharge::None,
@@ -42609,5 +43157,222 @@ mod tests {
         assert!(sock.poll_readiness().readable);
 
         table.close(sock.id);
+    }
+
+    #[test]
+    fn issue915_validate_bind_ip_honors_freebind_transparent_and_udp_bcast_mcast() {
+        mm::publish_heap_budgets();
+        let table = SocketTable::new();
+        let ctx = lsm::ProcessCtx::new(1, 1, 0, 0, 0, 0);
+        let label = SocketLabel {
+            creator: ctx,
+            secmark: 0,
+        };
+        let ns = NamespaceId(0);
+        let foreign = Ipv4Addr([198, 51, 100, 77]);
+        let mcast = Ipv4Addr([224, 0, 0, 251]);
+        let bcast = Ipv4Addr([255, 255, 255, 255]);
+
+        let udp = table.create_udp_socket(label, ns).expect("udp sock");
+        assert_eq!(
+            SocketTable::validate_bind_ip(&udp, foreign),
+            Err(SocketError::AddrNotAvailable)
+        );
+        assert_eq!(SocketTable::validate_bind_ip(&udp, mcast), Ok(()));
+        assert_eq!(SocketTable::validate_bind_ip(&udp, bcast), Ok(()));
+        udp.set_ip_freebind(true);
+        assert_eq!(SocketTable::validate_bind_ip(&udp, foreign), Ok(()));
+        udp.set_ip_freebind(false);
+        udp.set_ip_transparent(true);
+        assert_eq!(SocketTable::validate_bind_ip(&udp, foreign), Ok(()));
+        table.close(udp.id);
+
+        let tcp = table
+            .create_tcp_socket_in_domain(SocketDomain::Inet4, label, ns)
+            .expect("tcp sock");
+        assert_eq!(
+            SocketTable::validate_bind_ip(&tcp, foreign),
+            Err(SocketError::AddrNotAvailable)
+        );
+        assert_eq!(
+            SocketTable::validate_bind_ip(&tcp, mcast),
+            Err(SocketError::AddrNotAvailable)
+        );
+        assert_eq!(
+            SocketTable::validate_bind_ip(&tcp, bcast),
+            Err(SocketError::AddrNotAvailable)
+        );
+        tcp.set_ip_freebind(true);
+        assert_eq!(SocketTable::validate_bind_ip(&tcp, foreign), Ok(()));
+        assert_eq!(
+            SocketTable::validate_bind_ip(&tcp, mcast),
+            Err(SocketError::AddrNotAvailable)
+        );
+        assert_eq!(
+            SocketTable::validate_bind_ip(&tcp, bcast),
+            Err(SocketError::AddrNotAvailable)
+        );
+        tcp.set_ip_freebind(false);
+        tcp.set_ip_transparent(true);
+        assert_eq!(SocketTable::validate_bind_ip(&tcp, foreign), Ok(()));
+        table.close(tcp.id);
+    }
+
+    #[test]
+    fn issue915_finish_close_reclaims_retained_unread_drain_socket_and_binding() {
+        mm::publish_heap_budgets();
+        let table = SocketTable::new();
+        let ctx = lsm::ProcessCtx::new(1, 1, 0, 0, 0, 0);
+        let label = SocketLabel {
+            creator: ctx,
+            secmark: 0,
+        };
+        let ns = NamespaceId(91_599);
+        let sock = table
+            .create_tcp_socket_in_domain(SocketDomain::Inet4, label, ns)
+            .expect("tcp sock");
+        let port = table
+            .bind_tcp(
+                &sock,
+                &ctx,
+                CapId::from_parts(1, 1),
+                Ipv4Addr::LOCALHOST,
+                Some(41_599),
+                true,
+                BindCharge::Explicit,
+            )
+            .expect("explicit bind");
+        assert_eq!(port, 41_599);
+
+        // Simulate a socket that already entered `retained_for_unread_drain`
+        // with charged unread receive bytes while still owning its explicit
+        // port binding, then closes via `table.close()` (covering both direct
+        // close and the `keep_registered` race backstop).
+        let mut tcb = TcpControlBlock::new_server(
+            Ipv4Addr::LOCALHOST,
+            port,
+            Ipv4Addr::LOCALHOST,
+            41_600,
+            100,
+            200,
+        );
+        tcb.state = TcpState::FinWait2;
+        assert!(tcb.recv_buffer.try_extend_from_slice(b"unread").is_ok());
+        let charge = table
+            .try_reserve_ns_recv_staged(ns, 6)
+            .expect("charge unread recv bytes");
+        tcb.ns_charged_recv_bytes = charge;
+        let mut tcp_state = TcpSocketState::try_new(tcb).expect("tcp state");
+        tcp_state.retained_for_unread_drain = true;
+        *sock.tcp.lock() = Some(tcp_state);
+        {
+            let mut meta = sock.meta.lock();
+            meta.remote_ip = Some(Ipv4Addr::LOCALHOST.0);
+            meta.remote_port = Some(41_600);
+        }
+
+        // Entering `close()` with `FinWait2` takes `keep_registered = true` and
+        // must hit the retained_for_unread_drain backstop to reclaim the TCB,
+        // recv-byte charge, sockets-map slot, and explicit TCP binding.
+        table.close(sock.id);
+        assert!(sock.tcp.lock().is_none(), "retained TCB must be detached");
+        assert!(
+            !table.sockets.read().contains_key(&sock.id),
+            "socket must be removed from sockets map"
+        );
+        assert!(
+            !table.tcp_bindings.lock().contains_key(&(ns, port)),
+            "explicit TCP binding must be retired"
+        );
+        assert_eq!(table.per_ns_recv_bytes.lock().get(&ns).copied(), None);
+    }
+
+    #[test]
+    fn issue915_veth_directed_broadcast_and_v6_data_wakeup_and_finwait2_win_update() {
+        mm::publish_heap_budgets();
+        let table = SocketTable::new();
+        let ctx = lsm::ProcessCtx::new(1, 1, 0, 0, 0, 0);
+        let label = SocketLabel {
+            creator: ctx,
+            secmark: 0,
+        };
+
+        // 1. veth-only namespace directed subnet broadcast: UDP allowed, TCP
+        //    rejected even with IP_FREEBIND and IP_TRANSPARENT.
+        let ns_veth = NamespaceId(91_598);
+        let (a_idx, _b_idx) =
+            crate::veth::create_veth_pair(ns_veth.0, "veth915a", ns_veth.0 + 1, "veth915b")
+                .expect("create veth pair");
+        crate::veth::add_veth_ipv4(ns_veth.0, a_idx, Ipv4Addr([10, 91, 5, 1]), 24)
+            .expect("assign veth ipv4");
+        let bcast = Ipv4Addr([10, 91, 5, 255]);
+        let udp = table.create_udp_socket(label, ns_veth).expect("udp sock");
+        assert_eq!(SocketTable::validate_bind_ip(&udp, bcast), Ok(()));
+        table.close(udp.id);
+
+        let tcp = table
+            .create_tcp_socket_in_domain(SocketDomain::Inet4, label, ns_veth)
+            .expect("tcp sock");
+        tcp.set_ip_freebind(true);
+        tcp.set_ip_transparent(true);
+        assert_eq!(
+            SocketTable::validate_bind_ip(&tcp, bcast),
+            Err(SocketError::AddrNotAvailable)
+        );
+        table.close(tcp.id);
+        let _ = crate::veth::delete_veth_link(ns_veth.0, a_idx);
+
+        // 2. Native IPv6 RX wakes `data_waiters` on both payload and FIN.
+        let ns_v6 = NamespaceId(91_597);
+        let v6_sock = table
+            .create_tcp_socket_in_domain(SocketDomain::Inet6, label, ns_v6)
+            .expect("v6 tcp sock");
+        let lip6 = crate::ipv6::Ipv6Addr::LOOPBACK;
+        let rip6 = crate::ipv6::Ipv6Addr::LOOPBACK;
+        let mut tcb6 = TcpControlBlock::new_server(
+            Ipv4Addr::LOCALHOST,
+            41_597,
+            Ipv4Addr::LOCALHOST,
+            41_598,
+            100,
+            200,
+        );
+        tcb6.state = TcpState::Established;
+        let state6 = TcpSocketState::try_new(tcb6).expect("v6 tcp state");
+        let data_waiters = state6.data_waiters.clone();
+        *v6_sock.tcp.lock() = Some(state6);
+        {
+            let mut meta = v6_sock.meta.lock();
+            meta.local_ip6 = Some(lip6.0);
+            meta.local_port = Some(41_597);
+            meta.remote_ip6 = Some(rip6.0);
+            meta.remote_port = Some(41_598);
+        }
+        table
+            .try_insert_v6_tcp_conn_accounted(
+                (ns_v6, lip6.0, 41_597, rip6.0, 41_598),
+                &v6_sock,
+                true,
+            )
+            .expect("register v6 conn");
+
+        let epoch0 = data_waiters.wake_epoch();
+        let data_hdr = TcpHeader::new(41_598, 41_597, 201, 101, TCP_FLAG_ACK, 4096);
+        let (accepted, _) =
+            table.handle_tcp_v6_segment_counted(ns_v6, rip6, lip6, &data_hdr, b"hi");
+        assert_eq!(accepted, 2);
+        let epoch1 = data_waiters.wake_epoch();
+        assert!(
+            epoch1 > epoch0,
+            "native IPv6 TCP payload must wake data_waiters"
+        );
+
+        let fin_hdr = TcpHeader::new(41_598, 41_597, 203, 101, TCP_FLAG_FIN | TCP_FLAG_ACK, 4096);
+        let _ = table.handle_tcp_v6_segment_counted(ns_v6, rip6, lip6, &fin_hdr, &[]);
+        assert!(
+            data_waiters.wake_epoch() > epoch1,
+            "native IPv6 TCP FIN must wake data_waiters"
+        );
+        table.close(v6_sock.id);
     }
 }

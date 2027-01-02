@@ -3085,7 +3085,7 @@ pub(super) fn sys_bind(fd: i32, addr: *const SockAddrIn, addrlen: u32) -> Syscal
             return Err(SyscallError::EACCES);
         }
         let ip6 = net::Ipv6Addr(user_addr6.sin6_addr);
-        let port_opt = if port == 0 { None } else { Some(port) };
+        let port_opt = Some(port);
         let map_bind_v6_err = |e: net::SocketError| match e {
             net::SocketError::InvalidState => SyscallError::EINVAL,
             other => socket_error_to_syscall(other),
@@ -3122,29 +3122,10 @@ pub(super) fn sys_bind(fd: i32, addr: *const SockAddrIn, addrlen: u32) -> Syscal
         super::uring_security::landlock_check_tcp(port, 1)?;
     }
 
-    // Bind via socket_table (includes LSM hook_net_bind check)
-    // Support both UDP and TCP binding
-    // EVERY bind now charges the per-cgroup
-    // `ports.max` budget (root cgroup id 0 exempt at the charge layer).
-    // - `bind(0)` charges a kernel-chosen port as BindCharge::Ephemeral
-    //   (ghost-bind teardown; POSIX-deviation note: its port does NOT persist
-    //   across a failed connect — unchanged shipped semantics; the
-    //   bind(0)+connect self-replace undercount stays closed on the connect
-    //   side via the reuse-live-binding gate).
-    // - R169-6 slice 2: an explicit NON-zero bind charges as
-    //   BindCharge::Explicit with HOLD-UNTIL-CLOSE teardown (the while-alive
-    //   teardown arms pure-skip it, so the port + charge persist until
-    //   close()/exit) — closing the last ports.max bypass: `socket();
-    //   bind(fd,p); ...` repeated no longer consumes uncharged ports.
-    // A tenant at ports.max gets QuotaExceeded -> EAGAIN (definitively EAGAIN
-    // via socket_error_to_syscall — NOT EADDRINUSE, so a quota failure is
-    // never confused with a real port collision; note quota is checked before
-    // the in-use probe, so a busy-port bind at the cap also reports EAGAIN).
-    let (port_opt, policy) = if port == 0 {
-        (None, net::BindCharge::Ephemeral)
-    } else {
-        (Some(port), net::BindCharge::Explicit)
-    };
+    // bind(0) requests port selection but retains the binding until close,
+    // just like a caller-selected port. Only implicit auto-binds are ephemeral.
+    let port_opt = Some(port);
+    let policy = net::BindCharge::Explicit;
     if socket.ty == net::SocketType::Dgram && socket.proto == net::SocketProtocol::Udp {
         net::socket_table()
             .bind_udp(
@@ -3324,7 +3305,7 @@ pub(super) fn sys_bind_for_process(
                     return Err(SyscallError::EACCES);
                 }
                 let ip6 = net::Ipv6Addr(user_addr6.sin6_addr);
-                let port_opt = if port == 0 { None } else { Some(port) };
+                let port_opt = Some(port);
                 let map_bind_v6_err = |e: net::SocketError| match e {
                     net::SocketError::InvalidState => SyscallError::EINVAL,
                     other => socket_error_to_syscall(other),
@@ -3366,11 +3347,8 @@ pub(super) fn sys_bind_for_process(
             if socket.ty == net::SocketType::Stream && socket.proto == net::SocketProtocol::Tcp {
                 super::uring_security::landlock_check_tcp_for_process(process_arc, port, 1)?;
             }
-            let (port_opt, policy) = if port == 0 {
-                (None, net::BindCharge::Ephemeral)
-            } else {
-                (Some(port), net::BindCharge::Explicit)
-            };
+            let port_opt = Some(port);
+            let policy = net::BindCharge::Explicit;
             if socket.ty == net::SocketType::Dgram && socket.proto == net::SocketProtocol::Udp {
                 net::socket_table()
                     .bind_udp(
@@ -7237,11 +7215,9 @@ fn send_udp_payload_with_cmsg(
     } else {
         net::select_source_ip(socket.local_ip(), dst_ip, socket.net_ns_id.0)
     };
-    let bind_ip = if has_per_msg_src {
-        net::Ipv4Addr::UNSPECIFIED
-    } else {
-        src_ip
-    };
+    // Auto-bind only the port. The route or cmsg source belongs to this
+    // datagram and must not constrain later sends or incoming replies.
+    let bind_ip = net::Ipv4Addr::UNSPECIFIED;
     let eff_ttl = cmsg
         .and_then(|c| c.ip_ttl_override)
         .unwrap_or_else(|| socket.ip_ttl());
@@ -7301,23 +7277,11 @@ fn send_udp_payload_with_cmsg(
         } else {
             src_ip
         };
-        let mcast_bind_ip = if has_per_msg_src {
-            net::Ipv4Addr::UNSPECIFIED
-        } else {
-            mcast_src
-        };
         if udp_gso_size > 0 && data.len() > usize::from(udp_gso_size) {
             for chunk in data.chunks(usize::from(udp_gso_size)) {
                 let datagram = net::socket_table()
                     .send_to_udp_with_bind_ip(
-                        socket,
-                        ctx,
-                        cap_id,
-                        mcast_bind_ip,
-                        mcast_src,
-                        dst_ip,
-                        dst_port,
-                        chunk,
+                        socket, ctx, cap_id, bind_ip, mcast_src, dst_ip, dst_port, chunk,
                     )
                     .map_err(socket_error_to_syscall)?;
                 net::transmit_udp_multicast_tos_opts_if(
@@ -7337,14 +7301,7 @@ fn send_udp_payload_with_cmsg(
         }
         let datagram = net::socket_table()
             .send_to_udp_with_bind_ip(
-                socket,
-                ctx,
-                cap_id,
-                mcast_bind_ip,
-                mcast_src,
-                dst_ip,
-                dst_port,
-                data,
+                socket, ctx, cap_id, bind_ip, mcast_src, dst_ip, dst_port, data,
             )
             .map_err(socket_error_to_syscall)?;
         net::transmit_udp_multicast_tos_opts_if(
@@ -13126,6 +13083,165 @@ mod tests {
             read_sockaddr_in6(core::ptr::null(), 128).err(),
             Some(SyscallError::EFAULT)
         );
+    }
+
+    #[test]
+    #[cfg(all(feature = "host_harness", not(target_os = "none")))]
+    fn issue915_udp_loopback_then_veth_preserves_wildcard_and_reply_port() {
+        use crate::net_namespace::{NetNamespace, ROOT_NET_NAMESPACE};
+        use net::Ipv4Addr;
+
+        mm::publish_heap_budgets();
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        register_netns_device_hooks();
+        let client_ns = NetNamespace::new_child(ROOT_NET_NAMESPACE.clone()).unwrap();
+        let server_ns = NetNamespace::new_child(ROOT_NET_NAMESPACE.clone()).unwrap();
+        let (a, b) =
+            net::veth::create_veth_pair(client_ns.id().0, "udp915a", server_ns.id().0, "udp915b")
+                .unwrap();
+        let client_ip = Ipv4Addr([10, 91, 5, 1]);
+        let server_ip = Ipv4Addr([10, 91, 5, 2]);
+        let port = 19_150;
+        for (ns, ifindex, ip) in [(&client_ns, a, client_ip), (&server_ns, b, server_ip)] {
+            net::veth::set_veth_flags(ns.id().0, ifindex, net::IFF_UP, net::IFF_UP).unwrap();
+            net::veth::add_veth_ipv4(ns.id().0, ifindex, ip, 24).unwrap();
+            ns.add_v4_route(net::Ipv4RouteEntry {
+                dst: Ipv4Addr([10, 91, 5, 0]),
+                prefix_len: 24,
+                gateway: None,
+                ifindex,
+                metric: 0,
+                flags: net::RTF_UP,
+            })
+            .unwrap();
+            net::try_firewall_table_for_ns(ns.id().0)
+                .expect("namespace firewall")
+                .apply_control_command("allow udp dport 19150")
+                .unwrap();
+        }
+
+        let ctx = lsm::ProcessCtx::new(1, 1, 0, 0, 0, 0);
+        let label = net::SocketLabel {
+            creator: ctx,
+            secmark: 0,
+        };
+        let table = net::socket_table();
+        let cap = cap::CapId::INVALID;
+        let client = table.create_udp_socket(label, client_ns.id()).unwrap();
+        let server = table.create_udp_socket(label, server_ns.id()).unwrap();
+        // An address on the peer veth belongs to a different namespace.
+        assert_eq!(
+            table
+                .bind_udp(
+                    &server,
+                    &ctx,
+                    cap,
+                    client_ip,
+                    Some(port),
+                    false,
+                    net::BindCharge::Explicit
+                )
+                .map_err(socket_error_to_syscall),
+            Err(SyscallError::EADDRNOTAVAIL),
+        );
+        table
+            .bind_udp(
+                &server,
+                &ctx,
+                cap,
+                server_ip,
+                Some(port),
+                false,
+                net::BindCharge::Explicit,
+            )
+            .unwrap();
+        assert_eq!(
+            send_udp_payload(&client, &ctx, cap, Ipv4Addr::LOCALHOST, port, b"lo"),
+            Ok(2)
+        );
+        let local_port = client.local_port().unwrap();
+        assert_eq!(client.local_ip(), Some(Ipv4Addr::UNSPECIFIED.0));
+        assert_eq!(
+            send_udp_payload(&client, &ctx, cap, server_ip, port, b"out"),
+            Ok(3)
+        );
+        assert_eq!(client.local_port(), Some(local_port));
+        assert_eq!(client.local_ip(), Some(Ipv4Addr::UNSPECIFIED.0));
+        let check = |sock: &net::SocketArc, src: Ipv4Addr, sport, data: &[u8]| {
+            table
+                .recv_from_udp_with_commit(sock, &ctx, cap, Some(0), |packet| {
+                    assert_eq!((packet.src_ip, packet.src_port), (src, sport));
+                    assert_eq!(packet.payload(), data);
+                    Ok::<_, ()>(data.len())
+                })
+                .unwrap();
+        };
+        check(&server, client_ip, local_port, b"out");
+        assert_eq!(
+            send_udp_payload(&server, &ctx, cap, client_ip, local_port, b"reply"),
+            Ok(5)
+        );
+        check(&client, server_ip, port, b"reply");
+        table.close(server.id);
+        table.close(client.id);
+    }
+
+    #[test]
+    #[cfg(all(feature = "host_harness", not(target_os = "none")))]
+    fn issue915_process_bind_zero_is_explicit_and_rejects_foreign_ipv4() {
+        use crate::process::{self, Process, ProcessNameSnapshot};
+
+        mm::publish_heap_budgets();
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let [pid] = process::reserve_test_pids();
+        let name = ProcessNameSnapshot::from_parts("bind915", "");
+        let proc = Process::try_new_pcb(pid, 0, name, 120).unwrap();
+        struct RestorePid(ProcessId, Option<ProcessId>, ProcessArc);
+        impl Drop for RestorePid {
+            fn drop(&mut self) {
+                process::set_current_pid(self.1);
+                process::remove_process_for_test(self.0, &self.2);
+            }
+        }
+        process::insert_process_for_test(pid, proc.clone());
+        let _restore = RestorePid(pid, current_pid(), proc.clone());
+        process::set_current_pid(Some(pid));
+        let fd = sys_socket(AF_INET as i32, net::SocketType::SOCK_STREAM as i32, 0).unwrap() as i32;
+        let bind = |ip: net::Ipv4Addr| {
+            sys_bind_for_process(&proc, fd, 1, 16, &mut |_, raw| {
+                raw[..2].copy_from_slice(&(AF_INET as u16).to_ne_bytes());
+                raw[4..8].copy_from_slice(&ip.0);
+                Ok(())
+            })
+        };
+        assert_eq!(
+            bind(net::Ipv4Addr([192, 0, 2, 99])),
+            Err(SyscallError::EADDRNOTAVAIL)
+        );
+        assert_eq!(bind(net::Ipv4Addr::LOCALHOST), Ok(0));
+        let ResolvedSocketMeta::Inet { socket, .. } =
+            resolve_socket_meta_fd(fd, Some(&proc), false).unwrap()
+        else {
+            panic!("INET descriptor expected")
+        };
+        let port = socket.local_port().unwrap();
+        assert_ne!(port, 0);
+        let table = net::socket_table();
+        let ctx = lsm::ProcessCtx::new(1, 1, 0, 0, 0, 0);
+        let _pending = table
+            .connect(
+                &socket,
+                &ctx,
+                cap::CapId::INVALID,
+                net::Ipv4Addr::UNSPECIFIED,
+                net::Ipv4Addr::LOCALHOST,
+                19_151,
+                Some(0),
+            )
+            .unwrap();
+        table.abort_tcp_connect(&socket);
+        assert_eq!(socket.local_port(), Some(port));
+        drop(proc.lock().remove_fd(fd));
     }
 
     #[test]

@@ -6425,6 +6425,29 @@ pub fn is_local_virtual_ip(ns_id: u64, ip: Ipv4Addr) -> bool {
     is_local_non_vlan_virtual_ip(ns_id, ip) || crate::vlan::is_local_vlan_ip(ns_id, ip)
 }
 
+/// Returns `true` iff `ip` is the directed subnet broadcast address for
+/// `if_ip/prefix_len` (defined for `/1`..=`/30` with a non-unspecified host IP).
+#[inline]
+pub fn is_directed_subnet_broadcast(if_ip: Ipv4Addr, prefix_len: u8, ip: Ipv4Addr) -> bool {
+    (1..31).contains(&prefix_len) && !if_ip.is_unspecified() && {
+        let host_mask = !0u32 >> prefix_len;
+        let subnet_bcast = u32::from_be_bytes(if_ip.0) | host_mask;
+        u32::from_be_bytes(ip.0) == subnet_bcast
+    }
+}
+
+/// Returns `true` iff `ip` is the directed subnet broadcast address of any
+/// configured interface (primary NIC or virtual `veth`/`bridge`/`tuntap`/`vlan`)
+/// inside `ns_id`.
+pub fn is_local_directed_broadcast(ns_id: u64, ip: Ipv4Addr) -> bool {
+    tx_net_config(ns_id)
+        .is_ok_and(|cfg| is_directed_subnet_broadcast(cfg.our_ip, cfg.subnet_prefix_len, ip))
+        || crate::veth::is_local_veth_broadcast(ns_id, ip)
+        || crate::bridge::is_local_bridge_broadcast(ns_id, ip)
+        || crate::tuntap::is_local_tuntap_broadcast(ns_id, ip)
+        || crate::vlan::is_local_vlan_broadcast(ns_id, ip)
+}
+
 /// Returns `true` iff `ip` is assigned to a non-VLAN virtual interface (`veth`,
 /// `bridge`, or `tuntap`) inside `ns_id`. Used on untagged RX so untagged frames
 /// can never bypass 802.1Q segmentation to reach VLAN-only IPs.
@@ -8833,14 +8856,16 @@ pub fn xps_select_tx_queue(cpu: usize, flow_hash: u32, num_queues: usize) -> usi
 
 #[inline]
 fn with_softnet_lock<R>(cpu: usize, f: impl FnOnce(&mut SoftnetBacklog) -> R) -> R {
-    #[cfg(not(test))]
+    // Hosted kernel-core tests link net as a dependency without cfg(test).
+    // Only the kernel may mask interrupts around the per-CPU queue.
+    #[cfg(all(target_os = "none", not(test)))]
     {
         x86_64::instructions::interrupts::without_interrupts(|| {
             let mut guard = SOFTNET_DATA[cpu].backlog.lock();
             f(&mut guard)
         })
     }
-    #[cfg(test)]
+    #[cfg(any(test, not(target_os = "none")))]
     {
         let mut guard = SOFTNET_DATA[cpu].backlog.lock();
         f(&mut guard)
@@ -8849,11 +8874,11 @@ fn with_softnet_lock<R>(cpu: usize, f: impl FnOnce(&mut SoftnetBacklog) -> R) ->
 
 #[inline]
 fn interrupts_enabled() -> bool {
-    #[cfg(not(test))]
+    #[cfg(all(target_os = "none", not(test)))]
     {
         x86_64::instructions::interrupts::are_enabled()
     }
-    #[cfg(test)]
+    #[cfg(any(test, not(target_os = "none")))]
     {
         true
     }
@@ -18578,6 +18603,10 @@ const _: () = assert!(
 /// [`rx_ingress_pool_stats`].
 pub const RX_BUF_POOL_SIZE: usize = 256;
 
+/// RX descriptors receive the entire Ethernet frame, including a possible VLAN tag.
+pub(crate) const RX_INGRESS_FRAME_CAPACITY: usize =
+    crate::ETH_MAX_FRAME_SIZE + crate::ethernet::ETH_VLAN_TAG_LEN;
+
 /// The most pool buffers one device may OWN at a time — posted descriptors
 /// plus completed-but-undelivered plus recycle-pending (the
 /// `NetDevice::rx_owned_rx_buffers` invariant). Bounds how much of the
@@ -18824,7 +18853,7 @@ fn ensure_rx_ingress_pool_for_device(
     }
     let candidate = BufPool::with_layout_for_domain(
         RX_BUF_POOL_SIZE,
-        crate::DEFAULT_MTU,
+        RX_INGRESS_FRAME_CAPACITY,
         crate::DEFAULT_HEADROOM,
         crate::DEFAULT_TAILROOM,
         dma_domain,
@@ -20715,7 +20744,7 @@ mod tests {
                 &listener,
                 &lsm_ctx,
                 cap::CapId::INVALID,
-                local,
+                Ipv4Addr::UNSPECIFIED,
                 Some(srv_port),
                 true,
                 BindCharge::None,

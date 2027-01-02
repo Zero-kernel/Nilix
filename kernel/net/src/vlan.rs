@@ -825,6 +825,21 @@ pub fn is_local_vlan_ip(net_ns_id: u64, ip: Ipv4Addr) -> bool {
     found
 }
 
+/// Returns `true` iff `ip` is the directed subnet broadcast address of any
+/// UP VLAN interface address in `net_ns_id`.
+pub fn is_local_vlan_broadcast(net_ns_id: u64, ip: Ipv4Addr) -> bool {
+    let reg = VLAN_REGISTRY.read();
+    let found = reg.by_index.values().any(|entry| {
+        entry.net_ns_id == net_ns_id
+            && (entry.flags & IFF_UP) != 0
+            && entry.addrs[..entry.addr_count]
+                .iter()
+                .flatten()
+                .any(|a| crate::stack::is_directed_subnet_broadcast(a.addr, a.prefix_len, ip))
+    });
+    found
+}
+
 /// Return the primary IPv4 address of a VLAN interface in `net_ns_id`.
 pub fn vlan_primary_ip(net_ns_id: u64, ifindex: u32) -> Option<Ipv4Addr> {
     let reg = VLAN_REGISTRY.read();
