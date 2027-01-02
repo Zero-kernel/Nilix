@@ -860,11 +860,12 @@ mod tests {
             Ok(())
         }
 
-        fn test_remove(_name: &str) {
+        fn test_remove(_name: &str) -> Result<(), ProbeError> {
             HOOK_REMOVE_CALLS.fetch_add(1, Ordering::AcqRel);
             if EARLY_KPROBE_OP_LOCK.try_lock().is_some() {
                 EARLY_FREE_IN_REMOVE.fetch_add(1, Ordering::AcqRel);
             }
+            Ok(())
         }
 
         let _serial = TRACE_RING_TEST_LOCK.lock();
