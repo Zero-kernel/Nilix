@@ -562,6 +562,9 @@ impl DrmPixelBuffer {
 
 struct DrmDumbBacking {
     backing_id: u64,
+    /// Assigned once under the device lock on first read-only GEM import.
+    /// All later imports reuse it, including after the last handle closes.
+    read_only_offset: AtomicU64,
     meta: DrmDumbBuffer,
     /// Outer serialization for multi-page coherent direct `read_at`/`write_at`
     /// across all GEM and PRIME aliases (`io_lock` -> `page.lock_io()` -> `pixels`).
@@ -579,15 +582,43 @@ struct DrmDumbBacking {
 #[derive(Clone)]
 pub struct DrmPrimeBuffer {
     backing: Arc<DrmDumbBacking>,
+    // Authority follows this reference, never the shared pixel storage.
+    writable: bool,
 }
 
 impl DrmPrimeBuffer {
+    pub fn is_writable(&self) -> bool {
+        self.writable
+    }
+
+    /// Attenuate this reference without affecting other holders of the backing.
+    pub fn into_read_only(mut self) -> Self {
+        self.writable = false;
+        self
+    }
+
     pub fn backing_id(&self) -> u64 {
         self.backing.backing_id
     }
 
+    /// Canonical page-cache base shared by all DMA-BUF and device aliases.
     pub fn mmap_base_offset(&self) -> u64 {
-        self.backing.backing_id.saturating_mul(DRM_DUMB_MMAP_STRIDE)
+        self.backing.backing_id * DRM_DUMB_MMAP_STRIDE
+    }
+
+    /// Device I/O and MAP_DUMB use one offset per access mode. A read-only
+    /// DMA-BUF has no device offset (zero) until first imported as a handle.
+    pub fn device_offset(&self) -> u64 {
+        if self.writable {
+            self.mmap_base_offset()
+        } else {
+            self.backing.read_only_offset.load(Ordering::Relaxed)
+        }
+    }
+
+    pub fn contains_device_offset(&self, offset: u64) -> bool {
+        let base = self.device_offset();
+        base != 0 && offset >= base && offset - base < self.size()
     }
 
     pub fn size(&self) -> u64 {
@@ -618,8 +649,16 @@ impl DrmPrimeBuffer {
     }
 
     pub fn write_at(&self, rel: usize, src: &[u8]) -> usize {
-        let mut pixels = self.backing.pixels.lock();
-        pixels.write_at(rel, src)
+        if !self.writable {
+            return 0;
+        }
+        self.backing.pixels.lock().write_at(rel, src)
+    }
+
+    /// Kernel writeback of an uptodate, locked page from this backing's shared
+    /// cache. Even a read-only scanout must see stores by authorized writers.
+    pub fn sync_cache_page(&self, rel: usize, page: &[u8; 4096]) {
+        self.backing.pixels.lock().write_at(rel, page);
     }
 
     /// Write `src` at `rel` while holding `backing.pixels` only if `allow()`
@@ -631,6 +670,9 @@ impl DrmPrimeBuffer {
         src: &[u8],
         allow: F,
     ) -> Option<usize> {
+        if !self.writable {
+            return None;
+        }
         let mut pixels = self.backing.pixels.lock();
         if !allow() {
             return None;
@@ -643,7 +685,7 @@ struct DrmDumbSlot {
     owner_id: u64,
     handle: u32,
     handle_refs: u32,
-    backing: Arc<DrmDumbBacking>,
+    prime: DrmPrimeBuffer,
 }
 
 /// DRM property blob created via `DRM_IOCTL_MODE_CREATEPROPBLOB` (e.g. `MODE_ID`
@@ -666,7 +708,7 @@ pub struct DrmFramebufferObj {
     pub pitch: u32,
     pub bpp: u32,
     pub depth: u32,
-    backing: Arc<DrmDumbBacking>,
+    prime: DrmPrimeBuffer,
 }
 
 /// Error returned by `DRM_IOCTL_SET_MASTER`.
@@ -697,13 +739,15 @@ pub struct DrmInitReport {
 /// DRM/KMS device state (`/dev/dri/card0` & `/dev/dri/renderD128`) backed by VirtIO-GPU or UEFI GOP.
 pub struct DrmKmsDevice {
     next_handle: u32,
-    next_backing_id: u64,
+    next_mmap_id: u64,
     next_fb_id: u32,
     next_blob_id: u32,
     modes: Vec<DrmModeInfo>,
     active_mode: DrmModeInfo,
     active_mode_blob_id: u32,
-    active_fb_handle: Option<u32>,
+    /// Only the internal raw flip path uses a GEM handle. Registered scanout
+    /// belongs to the unique live framebuffer, even after its GEM handle closes.
+    active_raw_handle: Option<(u64, u32)>,
     active_fb_id: u32,
     active_x: u32,
     active_y: u32,
@@ -740,13 +784,13 @@ impl DrmKmsDevice {
         };
         Self {
             next_handle: 1,
-            next_backing_id: 1,
+            next_mmap_id: 1,
             next_fb_id: 100,
             next_blob_id: 200,
             modes: alloc::vec![mode],
             active_mode: mode,
             active_mode_blob_id: 0,
-            active_fb_handle: None,
+            active_raw_handle: None,
             active_fb_id: 0,
             active_x: 0,
             active_y: 0,
@@ -817,7 +861,9 @@ impl DrmKmsDevice {
 
     fn handle_in_use(&self, id: u32) -> bool {
         self.buffers.iter().any(|s| s.handle == id)
-            || self.active_fb_handle == Some(id)
+            || self
+                .active_raw_handle
+                .is_some_and(|(_, handle)| handle == id)
             || self
                 .framebuffers
                 .iter()
@@ -829,7 +875,7 @@ impl DrmKmsDevice {
         let mut cand = self.next_handle.max(Self::HANDLE_ID_MIN);
         // `handle_in_use` checks `buffers` (up to MAX_BUFFERS), both `f.handle`
         // and `f.fb_id` on every framebuffer (up to 2 * MAX_FRAMEBUFFERS when
-        // dumb handles were closed after `add_fb`), plus `active_fb_handle` and
+        // dumb handles were closed after `add_fb`), plus `active_raw_handle` and
         // `active_fb_id`.
         let max_probes = Self::MAX_BUFFERS + 2 * Self::MAX_FRAMEBUFFERS + 4;
         for _ in 0..max_probes {
@@ -902,6 +948,13 @@ impl DrmKmsDevice {
         Err(())
     }
 
+    /// Preflight one complete stride in the signed mmap offset space.
+    fn next_mmap_id_after_alloc(&self) -> Option<u64> {
+        self.next_mmap_id
+            .checked_add(1)
+            .filter(|&next| next <= i64::MAX as u64 / DRM_DUMB_MMAP_STRIDE)
+    }
+
     fn insert_preallocated_dumb(
         &mut self,
         owner_id: u64,
@@ -922,10 +975,9 @@ impl DrmKmsDevice {
             .try_reserve(1)
             .map_err(|_| DrmCreateError::OutOfMemory)?;
 
-        let backing_id = self.next_backing_id;
-        let next_backing_id = self
-            .next_backing_id
-            .checked_add(1)
+        let backing_id = self.next_mmap_id;
+        let next_mmap_id = self
+            .next_mmap_id_after_alloc()
             .ok_or(DrmCreateError::QuotaExceeded)?;
         let prev_next_handle = self.next_handle;
         let handle = self
@@ -942,6 +994,7 @@ impl DrmKmsDevice {
         };
         let backing = match Arc::try_new(DrmDumbBacking {
             backing_id,
+            read_only_offset: AtomicU64::new(0),
             meta: buf,
             _quota: quota,
             io_lock: Mutex::new(()),
@@ -953,12 +1006,15 @@ impl DrmKmsDevice {
                 return Err(DrmCreateError::OutOfMemory);
             }
         };
-        self.next_backing_id = next_backing_id;
+        self.next_mmap_id = next_mmap_id;
         self.buffers.push(DrmDumbSlot {
             owner_id,
             handle,
             handle_refs: 1,
-            backing,
+            prime: DrmPrimeBuffer {
+                backing,
+                writable: true,
+            },
         });
         Ok(buf)
     }
@@ -984,24 +1040,23 @@ impl DrmKmsDevice {
             .buffers
             .iter()
             .find(|s| s.handle == handle && s.owner_id == owner_id)?;
-        Some(DrmPrimeBuffer {
-            backing: Arc::clone(&slot.backing),
-        })
+        Some(slot.prime.clone())
     }
 
     /// Import a [`DrmPrimeBuffer`] into `owner_id`'s GEM handle table
     /// (`DRM_IOCTL_PRIME_FD_TO_HANDLE`). Reuses and refcounts an existing handle
-    /// when `owner_id` already holds a handle referencing the same backing object.
+    /// only for the same owner, backing and access mode. A new import must
+    /// neither upgrade an existing handle nor return a stronger alias.
     pub fn import_prime_backing_owned(
         &mut self,
         owner_id: u64,
         prime: &DrmPrimeBuffer,
     ) -> Result<u32, DrmScanoutError> {
-        if let Some(existing) = self
-            .buffers
-            .iter_mut()
-            .find(|s| s.owner_id == owner_id && Arc::ptr_eq(&s.backing, &prime.backing))
-        {
+        if let Some(existing) = self.buffers.iter_mut().find(|s| {
+            s.owner_id == owner_id
+                && s.prime.is_writable() == prime.is_writable()
+                && Arc::ptr_eq(&s.prime.backing, &prime.backing)
+        }) {
             existing.handle_refs = existing
                 .handle_refs
                 .checked_add(1)
@@ -1014,14 +1069,32 @@ impl DrmKmsDevice {
         self.buffers
             .try_reserve(1)
             .map_err(|_| DrmScanoutError::Invalid)?;
+        // A device mmap names an offset. Keep read-only and writable
+        // aliases distinct even when the same client holds both handles.
+        let new_offset = if !prime.is_writable() && prime.device_offset() == 0 {
+            Some(
+                self.next_mmap_id_after_alloc()
+                    .ok_or(DrmScanoutError::Invalid)?,
+            )
+        } else {
+            None
+        };
         let handle = self
             .alloc_free_handle()
             .map_err(|_| DrmScanoutError::Invalid)?;
+        if let Some(next) = new_offset {
+            // Only the offset itself is published, before the handle becomes visible.
+            prime
+                .backing
+                .read_only_offset
+                .store(self.next_mmap_id * DRM_DUMB_MMAP_STRIDE, Ordering::Relaxed);
+            self.next_mmap_id = next;
+        }
         self.buffers.push(DrmDumbSlot {
             owner_id,
             handle,
             handle_refs: 1,
-            backing: Arc::clone(&prime.backing),
+            prime: prime.clone(),
         });
         Ok(handle)
     }
@@ -1037,10 +1110,7 @@ impl DrmKmsDevice {
             .iter()
             .find(|s| s.handle == handle && s.owner_id == owner_id)
             .ok_or(())?;
-        slot.backing
-            .backing_id
-            .checked_mul(DRM_DUMB_MMAP_STRIDE)
-            .ok_or(())
+        Ok(slot.prime.device_offset())
     }
 
     /// Register a DRM framebuffer ID referencing dumb `handle` (`DRM_IOCTL_MODE_ADDFB`).
@@ -1098,11 +1168,11 @@ impl DrmKmsDevice {
             || bpp != 32
             || (depth != 24 && depth != 32)
             || pitch < min_pitch
-            || fb_bytes > slot.backing.meta.size
+            || fb_bytes > slot.prime.size()
         {
             return Err(());
         }
-        let backing = Arc::clone(&slot.backing);
+        let prime = slot.prime.clone();
         self.framebuffers.try_reserve(1).map_err(|_| ())?;
         let fb_id = self.alloc_free_fb_id()?;
         self.framebuffers.push(DrmFramebufferObj {
@@ -1114,7 +1184,7 @@ impl DrmKmsDevice {
             pitch,
             bpp,
             depth,
-            backing,
+            prime,
         });
         Ok(fb_id)
     }
@@ -1280,7 +1350,7 @@ impl DrmKmsDevice {
                 .iter()
                 .find(|f| f.fb_id == self.active_fb_id)
             {
-                let backing = Arc::clone(&fb.backing);
+                let backing = Arc::clone(&fb.prime.backing);
                 let (fb_id, fb_width, fb_height, pitch, bpp) =
                     (fb.fb_id, fb.width, fb.height, fb.pitch, fb.bpp);
                 let (ax, ay) = (self.active_x, self.active_y);
@@ -1328,72 +1398,37 @@ impl DrmKmsDevice {
                 self.disable_crtc()?;
             } else {
                 self.active_fb_id = 0;
-                self.active_fb_handle = None;
+                self.active_raw_handle = None;
             }
         }
         let removed = self.framebuffers.remove(pos);
-        let range = (
-            removed
-                .backing
-                .backing_id
-                .saturating_mul(DRM_DUMB_MMAP_STRIDE),
-            removed.backing.meta.size,
-        );
-        // Caller drops `removed.backing` via `Arc::into_inner` outside
+        let range = (removed.prime.mmap_base_offset(), removed.prime.size());
+        // Caller drops `removed.prime.backing` via `Arc::into_inner` outside
         // `GLOBAL_DRM_DEVICE` so concurrent handle/FB teardowns cannot both
         // observe `strong_count > 1` and skip page-cache eviction.
-        Ok((range, removed.backing))
+        Ok((range, removed.prime.backing))
     }
 
-    fn find_backing_by_backing_id_owned(
-        &self,
-        owner_id: u64,
-        backing_id: u64,
-    ) -> Option<Arc<DrmDumbBacking>> {
-        if let Some(slot) = self
-            .buffers
+    // Only a live GEM handle can authorize a new device mapping.
+    fn mmap_prime_owned(&self, owner_id: u64, offset: u64) -> Option<&DrmPrimeBuffer> {
+        self.buffers
             .iter()
-            .find(|s| s.backing.backing_id == backing_id && s.owner_id == owner_id)
-        {
-            return Some(Arc::clone(&slot.backing));
-        }
-        self.framebuffers
-            .iter()
-            .find(|f| f.backing.backing_id == backing_id && f.owner_id == owner_id)
-            .map(|f| Arc::clone(&f.backing))
+            .find(|s| s.owner_id == owner_id && s.prime.contains_device_offset(offset))
+            .map(|s| &s.prime)
     }
 
     /// Return `true` iff `offset` falls inside a live open dumb/PRIME buffer owned by `owner_id`.
     pub fn owns_mmap_offset(&self, owner_id: u64, offset: u64) -> bool {
-        let backing_id = offset / DRM_DUMB_MMAP_STRIDE;
-        let rel = offset % DRM_DUMB_MMAP_STRIDE;
-        self.buffers.iter().any(|s| {
-            s.backing.backing_id == backing_id
-                && s.owner_id == owner_id
-                && rel < s.backing.meta.size
-        })
+        self.mmap_prime_owned(owner_id, offset).is_some()
     }
 
-    /// Atomically verify that `offset` falls within a live open dumb/PRIME handle owned by
-    /// `owner_id` and clone a [`DrmPrimeBuffer`] reference to its backing so card `mmap`
-    /// faults pin the backing without racing a concurrent handle close.
+    /// Snapshot access and pin the backing atomically with respect to GEM_CLOSE.
     pub fn clone_mmap_prime_owned(&self, owner_id: u64, offset: u64) -> Option<DrmPrimeBuffer> {
-        let backing_id = offset / DRM_DUMB_MMAP_STRIDE;
-        let rel = offset % DRM_DUMB_MMAP_STRIDE;
-        let slot = self.buffers.iter().find(|s| {
-            s.backing.backing_id == backing_id
-                && s.owner_id == owner_id
-                && rel < s.backing.meta.size
-        })?;
-        Some(DrmPrimeBuffer {
-            backing: Arc::clone(&slot.backing),
-        })
+        self.mmap_prime_owned(owner_id, offset).cloned()
     }
 
-    /// Visit and clone all owned dumb-buffer backings whose mmap offset range
-    /// intersects `[start_offset, end_offset)` in a single scan over the handle
-    /// table, letting the caller store cloned handles directly into
-    /// whole-heap-admitted storage without an intermediate un-admitted `Vec`.
+    /// Visit each owned handle overlapping `[start_offset, end_offset)`
+    /// in a single scan without allocating an intermediate vector.
     pub fn try_for_each_mmap_prime_in_range_owned<E>(
         &self,
         owner_id: u64,
@@ -1408,19 +1443,17 @@ impl DrmKmsDevice {
             if slot.owner_id != owner_id {
                 continue;
             }
-            let base = slot.backing.backing_id.saturating_mul(DRM_DUMB_MMAP_STRIDE);
-            let buf_end = base.saturating_add(slot.backing.meta.size);
+            let base = slot.prime.device_offset();
+            let buf_end = base.saturating_add(slot.prime.size());
             if buf_end > start_offset && base < end_offset {
-                on_prime(DrmPrimeBuffer {
-                    backing: Arc::clone(&slot.backing),
-                })?;
+                on_prime(slot.prime.clone())?;
             }
         }
         Ok(())
     }
 
     /// Read bytes from a dumb/PRIME buffer (or surviving FB backing) mapped at
-    /// `offset = backing_id * DRM_DUMB_MMAP_STRIDE + rel`.
+    /// `offset = device_offset + rel`.
     pub fn read_dumb_at(&self, offset: u64, dst: &mut [u8]) -> Result<usize, ()> {
         self.read_dumb_at_owned(0, offset, dst)
     }
@@ -1431,30 +1464,31 @@ impl DrmKmsDevice {
         offset: u64,
         dst: &mut [u8],
     ) -> Result<usize, ()> {
-        let backing_id = offset / DRM_DUMB_MMAP_STRIDE;
-        let rel = (offset % DRM_DUMB_MMAP_STRIDE) as usize;
-        let backing = self
-            .find_backing_by_backing_id_owned(owner_id, backing_id)
+        let prime = self
+            .clone_prime_by_mmap_offset_owned(owner_id, offset)
             .ok_or(())?;
-        let pixels = backing.pixels.lock();
-        Ok(pixels.read_at(rel, dst))
+        Ok(prime.read_at((offset % DRM_DUMB_MMAP_STRIDE) as usize, dst))
     }
 
-    /// Clone a [`DrmPrimeBuffer`] handle for the backing at `offset` owned by `owner_id`,
-    /// allowing `flush_drm_dumb_pages` to flush all pages without re-acquiring the global
-    /// DRM device lock on every 4 KiB page.
+    /// Direct I/O and scanout writeback can also use a surviving FB. Its
+    /// reference retains the creating handle's permissions after GEM_CLOSE.
     pub fn clone_prime_by_mmap_offset_owned(
         &self,
         owner_id: u64,
         offset: u64,
     ) -> Option<DrmPrimeBuffer> {
-        let backing_id = offset / DRM_DUMB_MMAP_STRIDE;
-        let backing = self.find_backing_by_backing_id_owned(owner_id, backing_id)?;
-        Some(DrmPrimeBuffer { backing })
+        self.mmap_prime_owned(owner_id, offset)
+            .or_else(|| {
+                self.framebuffers
+                    .iter()
+                    .find(|fb| fb.owner_id == owner_id && fb.prime.contains_device_offset(offset))
+                    .map(|fb| &fb.prime)
+            })
+            .cloned()
     }
 
     /// Write bytes into a dumb/PRIME buffer (or surviving FB backing) mapped at
-    /// `offset = backing_id * DRM_DUMB_MMAP_STRIDE + rel`.
+    /// `offset = device_offset + rel`.
     pub fn write_dumb_at(&mut self, offset: u64, src: &[u8]) -> Result<usize, ()> {
         self.write_dumb_at_owned(0, offset, src)
     }
@@ -1465,13 +1499,11 @@ impl DrmKmsDevice {
         offset: u64,
         src: &[u8],
     ) -> Result<usize, ()> {
-        let backing_id = offset / DRM_DUMB_MMAP_STRIDE;
-        let rel = (offset % DRM_DUMB_MMAP_STRIDE) as usize;
-        let backing = self
-            .find_backing_by_backing_id_owned(owner_id, backing_id)
+        let prime = self
+            .clone_prime_by_mmap_offset_owned(owner_id, offset)
+            .filter(DrmPrimeBuffer::is_writable)
             .ok_or(())?;
-        let mut pixels = backing.pixels.lock();
-        Ok(pixels.write_at(rel, src))
+        Ok(prime.write_at((offset % DRM_DUMB_MMAP_STRIDE) as usize, src))
     }
 
     pub fn destroy_dumb(&mut self, handle: u32) -> Result<(), ()> {
@@ -1515,17 +1547,11 @@ impl DrmKmsDevice {
             return Ok(None);
         }
         let removed = self.buffers.remove(pos);
-        let range = (
-            removed
-                .backing
-                .backing_id
-                .saturating_mul(DRM_DUMB_MMAP_STRIDE),
-            removed.backing.meta.size,
-        );
-        if self.active_fb_id == 0 && self.active_fb_handle == Some(handle) {
-            self.active_fb_handle = None;
+        let range = (removed.prime.mmap_base_offset(), removed.prime.size());
+        if self.active_fb_id == 0 && self.active_raw_handle == Some((owner_id, handle)) {
+            self.active_raw_handle = None;
         }
-        Ok(Some((range, removed.backing)))
+        Ok(Some((range, removed.prime.backing)))
     }
 
     /// Claim DRM master modesetting authority if no active master exists.
@@ -1635,18 +1661,14 @@ impl DrmKmsDevice {
                     has_more = true;
                     break;
                 }
-                let r = (
-                    self.buffers[i]
-                        .backing
-                        .backing_id
-                        .saturating_mul(DRM_DUMB_MMAP_STRIDE),
-                    self.buffers[i].backing.meta.size,
-                );
                 let removed = self.buffers.swap_remove(i);
-                if self.active_fb_handle == Some(removed.handle) {
+                let r = (removed.prime.mmap_base_offset(), removed.prime.size());
+                if self.active_fb_id == 0
+                    && self.active_raw_handle == Some((owner_id, removed.handle))
+                {
                     active_cleared = true;
                 }
-                deferred[deferred_len] = Some((r, removed.backing));
+                deferred[deferred_len] = Some((r, removed.prime.backing));
                 deferred_len += 1;
             } else {
                 i += 1;
@@ -1660,18 +1682,12 @@ impl DrmKmsDevice {
                         has_more = true;
                         break;
                     }
-                    let r = (
-                        self.framebuffers[j]
-                            .backing
-                            .backing_id
-                            .saturating_mul(DRM_DUMB_MMAP_STRIDE),
-                        self.framebuffers[j].backing.meta.size,
-                    );
                     let removed = self.framebuffers.swap_remove(j);
+                    let r = (removed.prime.mmap_base_offset(), removed.prime.size());
                     if self.active_fb_id == removed.fb_id {
                         active_cleared = true;
                     }
-                    deferred[deferred_len] = Some((r, removed.backing));
+                    deferred[deferred_len] = Some((r, removed.prime.backing));
                     deferred_len += 1;
                 } else {
                     j += 1;
@@ -1687,13 +1703,13 @@ impl DrmKmsDevice {
                     if crate::framebuffer::is_initialized() {
                         crate::framebuffer::clear_black();
                     }
-                    self.active_fb_handle = None;
+                    self.active_raw_handle = None;
                     self.active_fb_id = 0;
                     self.crtc_enabled = false;
                     self.pending_hw_disable = true;
                 }
             } else {
-                self.active_fb_handle = None;
+                self.active_raw_handle = None;
                 self.active_fb_id = 0;
             }
         } else if self.pending_hw_disable {
@@ -1740,7 +1756,7 @@ impl DrmKmsDevice {
             .iter()
             .find(|f| f.fb_id == fb_id && f.owner_id == owner_id)?;
         Some((
-            Arc::clone(&fb.backing),
+            Arc::clone(&fb.prime.backing),
             fb.fb_id,
             fb.width,
             fb.height,
@@ -1763,9 +1779,9 @@ impl DrmKmsDevice {
             .buffers
             .iter()
             .find(|b| b.handle == fb_or_handle && b.owner_id == owner_id)?;
-        let m = slot.backing.meta;
+        let m = slot.prime.meta();
         Some((
-            Arc::clone(&slot.backing),
+            Arc::clone(&slot.prime.backing),
             0,
             m.width,
             m.height,
@@ -1782,10 +1798,7 @@ impl DrmKmsDevice {
             .framebuffers
             .iter()
             .find(|f| f.fb_id == fb_id && f.owner_id == owner_id)?;
-        Some((
-            fb.backing.backing_id.saturating_mul(DRM_DUMB_MMAP_STRIDE),
-            fb.backing.meta.size,
-        ))
+        Some((fb.prime.device_offset(), fb.prime.size()))
     }
 
     /// Configure CRTC 0 with an explicit viewport `(x, y)` and optional requested
@@ -2093,10 +2106,10 @@ impl DrmKmsDevice {
         virtio_presented: bool,
     ) -> ([u8; 48], [u8; 48]) {
         let buf = prep.backing.meta;
-        self.active_fb_handle = Some(buf.handle);
-        if prep.fb_id != 0 {
-            self.active_fb_id = prep.fb_id;
-        }
+        // The backing's creation handle may belong to a different PRIME client
+        // or have been recycled. Only the presenting client identifies a raw flip.
+        self.active_raw_handle = None;
+        self.active_fb_id = prep.fb_id;
         self.active_x = prep.x;
         self.active_y = prep.y;
         self.crtc_enabled = true;
@@ -2155,7 +2168,7 @@ impl DrmKmsDevice {
         let (backing, fb_id, fb_width, fb_height, pitch, bpp) = self
             .resolve_scanout_source(owner_id, fb_or_handle)
             .ok_or(())?;
-        self.present_viewport(
+        let commands = self.present_viewport(
             backing,
             fb_id,
             fb_width,
@@ -2165,7 +2178,11 @@ impl DrmKmsDevice {
             0,
             0,
             Some((fb_width, fb_height, 60)),
-        )
+        )?;
+        if fb_id == 0 {
+            self.active_raw_handle = Some((owner_id, fb_or_handle));
+        }
+        Ok(commands)
     }
 
     pub fn active_mode(&self) -> DrmModeInfo {
@@ -2194,7 +2211,7 @@ impl DrmKmsDevice {
             crate::framebuffer::clear_black();
             crate::framebuffer::set_drm_scanout_active(false);
         }
-        self.active_fb_handle = None;
+        self.active_raw_handle = None;
         self.active_fb_id = 0;
         self.crtc_enabled = false;
         self.pending_hw_disable = false;
@@ -2291,10 +2308,7 @@ impl DrmKmsDevice {
             .buffers
             .iter()
             .find(|b| b.handle == handle && b.owner_id == owner_id)?;
-        Some((
-            slot.backing.backing_id.saturating_mul(DRM_DUMB_MMAP_STRIDE),
-            slot.backing.meta.size,
-        ))
+        Some((slot.prime.device_offset(), slot.prime.size()))
     }
 
     pub fn dumb_mmap_range_owned(&self, owner_id: u64, fb_or_handle: u32) -> Option<(u64, u64)> {
@@ -2306,7 +2320,7 @@ impl DrmKmsDevice {
 
     /// Total virtual mmap aperture size exposed by `/dev/dri/card0` and `/dev/dri/renderD128`.
     pub fn mmap_aperture_bytes(&self) -> u64 {
-        self.next_backing_id
+        self.next_mmap_id
             .max(2)
             .saturating_mul(DRM_DUMB_MMAP_STRIDE)
     }
@@ -2749,7 +2763,7 @@ pub fn set_dpms_master_owned_global(owner_id: u64, mode: u32) -> Result<(), DrmS
             drm.dpms_mode = 0;
             return Ok(None);
         };
-        let backing = Arc::clone(&fb.backing);
+        let backing = Arc::clone(&fb.prime.backing);
         let (fb_id, fb_width, fb_height, pitch, bpp) =
             (fb.fb_id, fb.width, fb.height, fb.pitch, fb.bpp);
         let (ax, ay) = (drm.active_x, drm.active_y);
@@ -2997,6 +3011,127 @@ mod tests {
         for off in &expected_offs {
             assert!(!drm.owns_mmap_offset(400, *off));
         }
+    }
+
+    #[test]
+    fn prime_import_deduplicates_only_equal_rights_and_preserves_fb_access() {
+        let _serial = DRM_TEST_SERIAL.lock();
+        let mut drm = DrmKmsDevice::new(320, 200);
+        let buf = drm.create_dumb_owned(1, 64, 16, 32).unwrap();
+        let rw = drm.export_prime_backing_owned(1, buf.handle).unwrap();
+        let ro = rw.clone().into_read_only();
+        assert_eq!(rw.write_at(0, &[0x37]), 1);
+
+        let initial_aperture = drm.mmap_aperture_bytes();
+        for rw_first in [false, true] {
+            let owner = if rw_first { 2 } else { 3 };
+            let (first, second) = if rw_first { (&rw, &ro) } else { (&ro, &rw) };
+            let a = drm.import_prime_backing_owned(owner, first).unwrap();
+            let b = drm.import_prime_backing_owned(owner, second).unwrap();
+            assert_ne!(a, b);
+            let (reader, writer) = if rw_first { (b, a) } else { (a, b) };
+            assert_eq!(drm.import_prime_backing_owned(owner, &ro), Ok(reader));
+            let offset = drm.map_dumb_offset_owned(owner, reader).unwrap();
+            let rw_offset = drm.map_dumb_offset_owned(owner, writer).unwrap();
+            assert_ne!(offset, rw_offset);
+            assert_eq!(
+                drm.mmap_aperture_bytes(),
+                initial_aperture + DRM_DUMB_MMAP_STRIDE
+            );
+            assert!(drm.write_dumb_at_owned(owner, offset, &[0xff]).is_err());
+            assert!(drm
+                .clone_mmap_prime_owned(owner, rw_offset)
+                .unwrap()
+                .is_writable());
+            let exported = drm.export_prime_backing_owned(owner, reader).unwrap();
+            assert!(!exported.is_writable());
+            assert_eq!(exported.mmap_base_offset(), rw.mmap_base_offset());
+            assert_eq!(exported.write_at(0, &[0xff]), 0);
+            assert_eq!(exported.write_at_if(0, &[0xff], || true), None);
+            assert!(drm
+                .export_prime_backing_owned(owner, writer)
+                .unwrap()
+                .is_writable());
+            assert_eq!(drm.destroy_dumb_owned(owner, writer), Ok(None));
+            assert_eq!(drm.destroy_dumb_owned(owner, reader), Ok(None));
+            assert!(!drm
+                .clone_mmap_prime_owned(owner, offset)
+                .unwrap()
+                .is_writable());
+            assert!(drm.write_dumb_at_owned(owner, offset, &[0xff]).is_err());
+            let fb = drm
+                .add_fb_owned(owner, reader, 64, 16, buf.pitch, 32)
+                .unwrap();
+            assert_eq!(drm.destroy_dumb_owned(owner, reader), Ok(None));
+            assert!(!drm.owns_mmap_offset(owner, offset));
+            assert!(drm.write_dumb_at_owned(owner, offset, &[0xff]).is_err());
+            let mut pixel = [0];
+            assert_eq!(drm.read_dumb_at_owned(owner, offset, &mut pixel), Ok(1));
+            assert_eq!(pixel, [0x37]);
+            assert_eq!(drm.rm_fb_owned(owner, fb), Ok(None));
+        }
+    }
+
+    #[test]
+    fn prime_client_close_preserves_masters_registered_scanout() {
+        let _serial = DRM_TEST_SERIAL.lock();
+        const EXPORTER: u64 = 1;
+        const MASTER: u64 = 2;
+        const PEER: u64 = 3;
+        for recycle in [false, true] {
+            let mut drm = DrmKmsDevice::new(320, 200);
+            assert!(drm.claim_master_if_none(MASTER));
+            let buf = drm.create_dumb_owned(EXPORTER, 320, 200, 32).unwrap();
+            let prime = drm
+                .export_prime_backing_owned(EXPORTER, buf.handle)
+                .unwrap();
+            let handle = drm.import_prime_backing_owned(MASTER, &prime).unwrap();
+            assert_ne!(handle, buf.handle);
+            let fb = drm
+                .add_fb_owned(MASTER, handle, 320, 200, buf.pitch, 32)
+                .unwrap();
+            // A registered FB alone must keep the scanout alive after GEM_CLOSE.
+            assert_eq!(drm.destroy_dumb_owned(MASTER, handle), Ok(None));
+            if recycle {
+                assert_eq!(drm.destroy_dumb_owned(EXPORTER, buf.handle), Ok(None));
+                drm.next_handle = buf.handle;
+                let unrelated = drm.create_dumb_owned(PEER, 16, 16, 32).unwrap();
+                assert_eq!(unrelated.handle, buf.handle);
+            } else {
+                drm.import_prime_backing_owned(PEER, &prime).unwrap();
+            }
+            drm.set_crtc_master_owned(MASTER, fb, 0, 0, None).unwrap();
+            for owner in [PEER, EXPORTER] {
+                drm.destroy_all_for_owner(owner);
+                assert!(drm.is_crtc_enabled());
+                assert_eq!(drm.active_fb_id_for_owner(MASTER), fb);
+                assert_eq!(drm.active_fb_id_for_owner(owner), 0);
+                drm.page_flip_master_owned(MASTER, fb).unwrap();
+            }
+            drm.destroy_all_for_owner(MASTER);
+            assert!(!drm.is_crtc_enabled());
+            assert_eq!(drm.active_fb_id(), 0);
+            assert!(prime.release().is_some());
+        }
+    }
+
+    #[test]
+    fn prime_raw_flip_tracks_the_presenting_clients_handle() {
+        let _serial = DRM_TEST_SERIAL.lock();
+        let mut drm = DrmKmsDevice::new(320, 200);
+        let buf = drm.create_dumb_owned(1, 320, 200, 32).unwrap();
+        let prime = drm.export_prime_backing_owned(1, buf.handle).unwrap();
+        let imported = drm.import_prime_backing_owned(2, &prime).unwrap();
+        let fb = drm
+            .add_fb_owned(1, buf.handle, 320, 200, buf.pitch, 32)
+            .unwrap();
+        drm.page_flip_owned(1, fb).unwrap();
+        drm.page_flip_owned(2, imported).unwrap();
+        assert_eq!(drm.active_fb_id(), 0);
+        drm.destroy_all_for_owner(1);
+        assert!(drm.is_crtc_enabled());
+        drm.destroy_all_for_owner(2);
+        assert!(!drm.is_crtc_enabled());
     }
 
     #[test]

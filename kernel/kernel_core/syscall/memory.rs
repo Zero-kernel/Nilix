@@ -19143,6 +19143,7 @@ fn madvise_contention_rechecks_mapping_after_dropping_all_guards() {
             fn get_or_load_page(
                 &self,
                 _page_index: u64,
+                _writable: bool,
             ) -> Result<Arc<mm::PageCacheEntry>, SyscallError> {
                 Err(SyscallError::EIO)
             }
