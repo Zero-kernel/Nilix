@@ -2105,6 +2105,7 @@ pub fn handle_kprobe_breakpoint(
 }
 
 #[inline]
+#[cfg_attr(target_os = "none", link_section = ".noprobe.text")]
 fn pending_kprobe_stack() -> &'static PendingKprobeStack {
     let cpu = cpu_local::try_current_cpu_id_gs_fast()
         .unwrap_or_else(cpu_local::current_cpu_id)

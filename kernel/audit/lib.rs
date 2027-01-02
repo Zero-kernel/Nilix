@@ -3502,6 +3502,7 @@ where
 
 static BACKGROUND_DRAIN_REQUESTED: AtomicBool = AtomicBool::new(false);
 static DURABLE_EXPORT_DEFERRED: AtomicBool = AtomicBool::new(false);
+static DURABLE_EXPORT_IO_BACKOFF: AtomicBool = AtomicBool::new(false);
 static BG_DRAIN_ACTIVE: AtomicBool = AtomicBool::new(false);
 static BACKGROUND_DRAIN_KICK_CB: spin::Once<fn(usize) -> bool> = spin::Once::new();
 
@@ -3531,12 +3532,15 @@ pub fn has_background_drain_requested() -> bool {
 #[inline]
 pub(crate) fn request_durable_export_drain() {
     DURABLE_EXPORT_DEFERRED.store(false, Ordering::Release);
+    DURABLE_EXPORT_IO_BACKOFF.store(false, Ordering::Release);
     BACKGROUND_DRAIN_REQUESTED.store(true, Ordering::Release);
 }
 
 #[inline]
 pub(crate) fn wake_deferred_durable_export() {
-    if DURABLE_EXPORT_DEFERRED.swap(false, Ordering::AcqRel) {
+    let was_deferred = DURABLE_EXPORT_DEFERRED.swap(false, Ordering::AcqRel);
+    let was_backoff = DURABLE_EXPORT_IO_BACKOFF.swap(false, Ordering::AcqRel);
+    if was_deferred || was_backoff {
         DURABLE_FLUSH_CONTEND_RETRIES.store(0, Ordering::Release);
         BACKGROUND_DRAIN_REQUESTED.store(true, Ordering::Release);
         if let Some(&kick) = BACKGROUND_DRAIN_KICK_CB.get() {
@@ -3792,7 +3796,8 @@ fn flush_new_events_to_durable_sink() {
         }
     });
     let mut all_ok = true;
-    let mut retry_sink = false;
+    let mut sink_contended = false;
+    let mut sink_io_error = false;
     let mut committed_next_id = next_id;
     // #431 `audit-8`: if ring eviction or snapshot drain overtook `next_id`,
     // record an explicit authenticated `AGAP` frame covering `first..=last`
@@ -3803,9 +3808,12 @@ fn flush_new_events_to_durable_sink() {
             durable_sink::DurableExportOutcome::Exported => {
                 committed_next_id = last_missing.saturating_add(1);
             }
-            durable_sink::DurableExportOutcome::Contended
-            | durable_sink::DurableExportOutcome::IoError => {
-                retry_sink = true;
+            durable_sink::DurableExportOutcome::Contended => {
+                sink_contended = true;
+                all_ok = false;
+            }
+            durable_sink::DurableExportOutcome::IoError => {
+                sink_io_error = true;
                 all_ok = false;
             }
             durable_sink::DurableExportOutcome::Failed => {
@@ -3819,9 +3827,13 @@ fn flush_new_events_to_durable_sink() {
                 durable_sink::DurableExportOutcome::Exported => {
                     committed_next_id = ev.id.saturating_add(1);
                 }
-                durable_sink::DurableExportOutcome::Contended
-                | durable_sink::DurableExportOutcome::IoError => {
-                    retry_sink = true;
+                durable_sink::DurableExportOutcome::Contended => {
+                    sink_contended = true;
+                    all_ok = false;
+                    break;
+                }
+                durable_sink::DurableExportOutcome::IoError => {
+                    sink_io_error = true;
                     all_ok = false;
                     break;
                 }
@@ -3835,9 +3847,11 @@ fn flush_new_events_to_durable_sink() {
     if committed_next_id > next_id {
         NEXT_UNEXPORTED_AUDIT_ID.store(committed_next_id, Ordering::Release);
         DURABLE_FLUSH_CONTEND_RETRIES.store(0, Ordering::Release);
+        DURABLE_EXPORT_IO_BACKOFF.store(false, Ordering::Release);
     }
     let latest_id = LATEST_FINALIZED_AUDIT_ID.load(Ordering::Acquire);
-    if ring_contended || retry_sink {
+    let contended = ring_contended || sink_contended;
+    if contended || sink_io_error {
         if DURABLE_FLUSH_CONTEND_RETRIES.load(Ordering::Acquire) < MAX_CONTEND_RETRIES {
             let _ = DURABLE_FLUSH_CONTEND_RETRIES.fetch_update(
                 Ordering::AcqRel,
@@ -3846,18 +3860,28 @@ fn flush_new_events_to_durable_sink() {
             );
             BACKGROUND_DRAIN_REQUESTED.store(true, Ordering::Release);
         } else {
-            // Bound immediate retries under sustained contention or I/O errors. Remember that
-            // unexported events remain so the next lock release or idle readiness
-            // check re-arms the background drain even on a quiet system.
             DURABLE_FLUSH_CONTEND_RETRIES.store(0, Ordering::Release);
-            DURABLE_EXPORT_DEFERRED.store(true, Ordering::Release);
+            if contended {
+                // Contention-only deferral re-arms in `has_background_drain_requested()`
+                // once both locks are released.
+                DURABLE_EXPORT_DEFERRED.store(true, Ordering::Release);
+            } else {
+                // Sustained I/O failure with unlocked ring/sink must NOT set
+                // `DURABLE_EXPORT_DEFERRED`, or idle CPUs would immediately
+                // re-arm before `hlt` and spin at 100% CPU. Park in backoff
+                // until a new event or explicit sink wake arrives.
+                DURABLE_EXPORT_DEFERRED.store(false, Ordering::Release);
+                DURABLE_EXPORT_IO_BACKOFF.store(true, Ordering::Release);
+            }
         }
     } else if count > 0 && all_ok && (has_more || committed_next_id < latest_id) {
         DURABLE_FLUSH_CONTEND_RETRIES.store(0, Ordering::Release);
         DURABLE_EXPORT_DEFERRED.store(false, Ordering::Release);
+        DURABLE_EXPORT_IO_BACKOFF.store(false, Ordering::Release);
         BACKGROUND_DRAIN_REQUESTED.store(true, Ordering::Release);
     } else if committed_next_id >= latest_id {
         DURABLE_EXPORT_DEFERRED.store(false, Ordering::Release);
+        DURABLE_EXPORT_IO_BACKOFF.store(false, Ordering::Release);
     }
 }
 

@@ -1226,6 +1226,65 @@ mod tests {
     }
 
     #[test]
+    fn sustained_io_error_parks_in_backoff_without_idle_livelock() {
+        let _guard = crate::tests::PER_CPU_TEST_LOCK.lock();
+        let latest = crate::LATEST_FINALIZED_AUDIT_ID.load(Ordering::Acquire);
+        let mut ring = crate::AuditRing::with_capacity(8).unwrap();
+        ring.set_key(&[0x53; 32]).unwrap();
+        ring.push(make_chained_event(1, [0; 32]));
+        let sink = MemorySegmentSink::new(2 * AUDIT_FRAME_SIZE);
+        let pipe = AuditSinkPipeline::new(sink, AuditRotationConfig::default());
+        let old_ring = crate::AUDIT_RING.lock().replace(ring);
+        let old_sink = GLOBAL_DURABLE_SINK.lock().replace(pipe);
+        let enabled = DURABLE_SINK_ENABLED.swap(true, Ordering::AcqRel);
+        let active = crate::AUDIT_ACTIVE.swap(true, Ordering::AcqRel);
+        let cursor = crate::NEXT_UNEXPORTED_AUDIT_ID.swap(0, Ordering::AcqRel);
+        let retries = crate::DURABLE_FLUSH_CONTEND_RETRIES.swap(0, Ordering::AcqRel);
+        let requested = crate::BACKGROUND_DRAIN_REQUESTED.swap(false, Ordering::AcqRel);
+        let deferred = crate::DURABLE_EXPORT_DEFERRED.swap(false, Ordering::AcqRel);
+        let backoff = crate::DURABLE_EXPORT_IO_BACKOFF.swap(false, Ordering::AcqRel);
+
+        // Exhaust the immediate retry budget with consecutive I/O failures.
+        for _ in 0..=16 {
+            GLOBAL_DURABLE_SINK
+                .lock()
+                .as_mut()
+                .unwrap()
+                .backend()
+                .fail_next_write
+                .store(true, Ordering::Relaxed);
+            crate::BACKGROUND_DRAIN_REQUESTED.store(false, Ordering::Release);
+            crate::flush_new_events_to_durable_sink();
+        }
+        // After exceeding MAX_CONTEND_RETRIES on unlocked IoError, idle loops
+        // MUST observe `has_background_drain_requested() == false` so CPUs can
+        // execute `hlt` instead of spinning at 100%.
+        let idle_spin = crate::has_background_drain_requested();
+        let in_backoff = crate::DURABLE_EXPORT_IO_BACKOFF.load(Ordering::Acquire);
+
+        // Explicit wake clears backoff and exports the pending event cleanly.
+        crate::wake_deferred_durable_export();
+        let rearmed = crate::has_background_drain_requested();
+        crate::try_background_drain();
+        let exported_cursor = crate::NEXT_UNEXPORTED_AUDIT_ID.swap(cursor, Ordering::AcqRel);
+
+        DURABLE_SINK_ENABLED.store(enabled, Ordering::Release);
+        crate::AUDIT_ACTIVE.store(active, Ordering::Release);
+        crate::LATEST_FINALIZED_AUDIT_ID.store(latest, Ordering::Release);
+        crate::DURABLE_FLUSH_CONTEND_RETRIES.store(retries, Ordering::Release);
+        crate::BACKGROUND_DRAIN_REQUESTED.store(requested, Ordering::Release);
+        crate::DURABLE_EXPORT_DEFERRED.store(deferred, Ordering::Release);
+        crate::DURABLE_EXPORT_IO_BACKOFF.store(backoff, Ordering::Release);
+        *GLOBAL_DURABLE_SINK.lock() = old_sink;
+        *crate::AUDIT_RING.lock() = old_ring;
+
+        assert!(!idle_spin, "sustained IoError must not spin idle CPUs");
+        assert!(in_backoff, "sustained IoError must enter backoff state");
+        assert!(rearmed, "wake_deferred_durable_export must re-arm drain");
+        assert_eq!(exported_cursor, 1);
+    }
+
+    #[test]
     fn durable_audit_sink_rotation_hash_chain_and_backpressure() {
         // Each frame is 256 bytes; rotate every 2 frames/segment, keep 2 segments (4 frames total).
         let sink = MemorySegmentSink::new(4 * AUDIT_FRAME_SIZE);
