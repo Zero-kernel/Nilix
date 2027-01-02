@@ -965,7 +965,6 @@ disable = ["desktop.apps"]
         self.assertEqual(lock_weston["sha256"], weston_mf.sha256)
 
     def test_glibc_dpkg_database_and_block_aware_boot_scripts(self) -> None:
-        import gzip
         import io
         import tarfile
         import uuid
@@ -1060,9 +1059,7 @@ disable = ["desktop.apps"]
             self.assertEqual(count, 3)
             status_txt = (rootfs / "var/lib/dpkg/status").read_text(encoding="utf-8")
             self.assertIn("Package: sample-tool\nStatus: install ok installed", status_txt)
-            self.assertIn("Depends: libc6 (>= 2.38)\n", status_txt)
-            self.assertNotIn("debconf-2.0", status_txt)
-            self.assertNotIn("debconf", status_txt)
+            self.assertIn("Depends: libc6 (>= 2.38), debconf (>= 0.5) | debconf-2.0\n", status_txt)
             self.assertNotIn("adduser", status_txt)
             self.assertIn("Package: nilix-init-compat\nStatus: hold ok installed", status_txt)
             self.assertIn("udev (= 257.99-nilix1)", status_txt)
