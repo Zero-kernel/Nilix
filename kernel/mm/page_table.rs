@@ -3016,36 +3016,45 @@ impl PageTableManager {
     /// subtree.
     /// Unmap all user leaf entries in `[start, start + len)` without flushing TLB,
     /// invoking `on_frame(page, frame)` for each removed physical frame.
-    pub fn unmap_user_range_no_flush<F>(&mut self, start: VirtAddr, len: usize, mut on_frame: F)
+    /// Returns the number of Swap PTEs removed (separate from leaf frames).
+    pub fn unmap_user_range_no_flush<F>(
+        &mut self,
+        start: VirtAddr,
+        len: usize,
+        mut on_frame: F,
+    ) -> usize
     where
         F: FnMut(Page<Size4KiB>, PhysFrame<Size4KiB>),
     {
         self.unmap_user_range_with_flags_no_flush(start, len, |page, frame, _flags| {
             on_frame(page, frame);
-        });
+        })
     }
 
     /// Unmap all user leaf entries in `[start, start + len)` without flushing TLB,
     /// atomically clearing each present user leaf via `AtomicU64::swap(0, AcqRel)`
     /// and passing the cleared entry's final [`PageTableFlags`] (including any
     /// hardware `DIRTY` bit set before clear) to `on_frame`.
+    /// Returns the number of Swap PTEs removed. The slot hook releases
+    /// references here. Owners settle cgroup charges after leaving AS_PT_LOCK.
     pub fn unmap_user_range_with_flags_no_flush<F>(
         &mut self,
         start: VirtAddr,
         len: usize,
         mut on_frame: F,
-    ) where
+    ) -> usize
+    where
         F: FnMut(Page<Size4KiB>, PhysFrame<Size4KiB>, PageTableFlags),
     {
         if len == 0 || (start.as_u64() & 0xfff) != 0 || (len & 0xfff) != 0 {
-            return;
+            return 0;
         }
         let start_u = start.as_u64();
         let Some(end_u) = start_u.checked_add(len as u64) else {
-            return;
+            return 0;
         };
         if end_u > USER_HALF_END {
-            return;
+            return 0;
         }
         let first_page = Page::containing_address(start);
         let last_page = Page::containing_address(VirtAddr::new(end_u - 4096));
@@ -3061,6 +3070,7 @@ impl PageTableManager {
         let phys_offset = self.mapper.phys_offset().as_u64();
         let pml4 = self.mapper.level_4_table_mut();
 
+        let mut swapped = 0;
         let mut cur_v = start_u;
         while cur_v < end_u {
             let addr = VirtAddr::new(cur_v);
@@ -3151,6 +3161,7 @@ impl PageTableManager {
                                 if is_swap_pte(raw_pte) {
                                     pte.set_unused();
                                     notify_swap_pte_freed(raw_pte);
+                                    swapped += 1;
                                 } else {
                                     let phys = pte.addr();
                                     if phys.as_u64() != 0 {
@@ -3174,6 +3185,7 @@ impl PageTableManager {
 
             cur_v = pt_end;
         }
+        swapped
     }
 
     /// Read the raw 64-bit leaf PTE for a user-half virtual address, including
@@ -3625,6 +3637,73 @@ impl PageTableManager {
             table = unsafe { &*(offset.wrapping_add(phys) as *const PageTable) };
         }
         unreachable!()
+    }
+}
+
+/// Outcome of probing at most one user page-table window for swap spill candidates.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SwapProbeResult {
+    /// Next virtual address to resume from.
+    pub next: usize,
+    /// Number of eligible 4 KiB physical frames written to `out`.
+    pub candidates: usize,
+    /// Number of real present 4 KiB user leaf PTEs inspected.
+    pub leaf_probes: usize,
+    /// Bounded traversal cost charged against the scan budget (including
+    /// skipped missing/huge subtrees and empty PTE slots).
+    pub steps: usize,
+}
+
+impl PageTableManager {
+    /// Probe at most one PT and `out.len()` leaves in a private anonymous
+    /// VMA. A missing or huge subtree costs one traversal step without
+    /// counting as an inspected leaf PTE. LRU membership, reverse mapping and
+    /// hardware second chances are checked after dropping this PT lock.
+    pub fn probe_swap_candidates(
+        &self,
+        start: usize,
+        end: usize,
+        out: &mut [u64],
+    ) -> SwapProbeResult {
+        if start >= end || out.is_empty() {
+            return SwapProbeResult {
+                next: start,
+                candidates: 0,
+                leaf_probes: 0,
+                steps: 0,
+            };
+        }
+        let (span, next) = self.user_pt_span(start, end);
+        if span != UserPtSpan::Table {
+            return SwapProbeResult {
+                next,
+                candidates: 0,
+                leaf_probes: 0,
+                steps: 1,
+            };
+        }
+        let limit = next.min(start.saturating_add(out.len().saturating_mul(4096)));
+        let mut n = 0;
+        let mut leaf_probes = 0;
+        for addr in (start..limit).step_by(4096) {
+            if let Some(UserLeafEntry::Leaf4K { frame, flags }) =
+                self.inspect_user_leaf(VirtAddr::new(addr as u64))
+            {
+                leaf_probes += 1;
+                if flags.contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE)
+                    && !flags.intersects(PTE_SWAP_WP | PTE_UFFD_WP)
+                {
+                    out[n] = frame.start_address().as_u64();
+                    n += 1;
+                }
+            }
+        }
+        SwapProbeResult {
+            next: limit,
+            candidates: n,
+            leaf_probes,
+            steps: (limit - start).div_ceil(4096),
+        }
     }
 
     /// Inspect the active leaf translation for a user-half virtual address,
@@ -4942,14 +5021,15 @@ impl PageTableManager {
         [Option<PhysFrame<Size4KiB>>; 2],
         usize,
     ) {
-        let (leaf, pruned, pruned_len) =
+        let (leaf, pruned, pruned_len, _) =
             self.unmap_single_user_page_with_flags_and_prune_no_flush(start);
         (leaf.map(|(f, _)| f), pruned, pruned_len)
     }
 
     /// Single-page leaf unmap + empty PT/PD pruning without TLB flush, atomically
     /// clearing a present user PTE via `AtomicU64::swap(0, AcqRel)` and returning
-    /// its final [`PageTableFlags`] alongside the removed frame.
+    /// its final [`PageTableFlags`] alongside the removed frame. The last
+    /// return value records whether a Swap PTE was cleared.
     ///
     /// # Safety
     ///
@@ -4961,6 +5041,7 @@ impl PageTableManager {
         Option<(PhysFrame<Size4KiB>, PageTableFlags)>,
         [Option<PhysFrame<Size4KiB>>; 2],
         usize,
+        bool,
     ) {
         let start_u = start.as_u64();
         if (start_u & 0xfff) != 0
@@ -4968,7 +5049,7 @@ impl PageTableManager {
                 .checked_add(0x1000)
                 .map_or(true, |e| e > USER_HALF_END)
         {
-            return (None, [None; 2], 0);
+            return (None, [None; 2], 0, false);
         }
         let page = Page::<Size4KiB>::containing_address(start);
         self.assert_domain_allows_mutation(page);
@@ -5008,7 +5089,7 @@ impl PageTableManager {
         let pml4 = self.mapper.level_4_table_mut();
         let pml4e = &pml4[p4];
         if !user_parent(pml4e.flags()) || !page_table_frame_address_valid(pml4e.addr().as_u64()) {
-            return (None, [None; 2], 0);
+            return (None, [None; 2], 0, false);
         }
         let pdpt = &mut *(phys_offset.wrapping_add(pml4e.addr().as_u64()) as *mut PageTable);
         let pdpte = &mut pdpt[p3];
@@ -5017,7 +5098,7 @@ impl PageTableManager {
             || f3.contains(PageTableFlags::HUGE_PAGE)
             || !page_table_frame_address_valid(pdpte.addr().as_u64())
         {
-            return (None, [None; 2], 0);
+            return (None, [None; 2], 0, false);
         }
         let pd = &mut *(phys_offset.wrapping_add(pdpte.addr().as_u64()) as *mut PageTable);
         let pde = &mut pd[p2];
@@ -5026,11 +5107,12 @@ impl PageTableManager {
             || f2.contains(PageTableFlags::HUGE_PAGE)
             || !page_table_frame_address_valid(pde.addr().as_u64())
         {
-            return (None, [None; 2], 0);
+            return (None, [None; 2], 0, false);
         }
         let pt = &mut *(phys_offset.wrapping_add(pde.addr().as_u64()) as *mut PageTable);
         let pte = &mut pt[p1];
         let flags = pte.flags();
+        let mut swapped = false;
         let removed_leaf = if flags.contains(PageTableFlags::PRESENT) {
             if !flags.contains(PageTableFlags::USER_ACCESSIBLE) {
                 None
@@ -5047,6 +5129,7 @@ impl PageTableManager {
             if is_swap_pte(raw_pte) {
                 pte.set_unused();
                 notify_swap_pte_freed(raw_pte);
+                swapped = true;
                 None
             } else {
                 let phys = pte.addr();
@@ -5080,7 +5163,7 @@ impl PageTableManager {
                 pdpte.set_unused();
             }
         }
-        (removed_leaf, pruned, pruned_len)
+        (removed_leaf, pruned, pruned_len, swapped)
     }
 
     /// Single-page leaf unmap without scanning/pruning empty PT/PD tables
@@ -5859,14 +5942,11 @@ impl PageTableManager {
                     FlagUpdateError::ParentEntryHugePage => UpdateFlagsError::ParentEntryHugePage,
                 })?
                 .ignore();
+            #[cfg(not(feature = "host_harness"))]
             crate::tlb_shootdown::flush_page_local(page.start_address());
         }
-        if flags.contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE) {
-            if let Some(phys) = self.translate_addr(page.start_address()) {
-                let _ = crate::reclaim::lru_mark_accessed(phys.as_u64());
-            }
-        }
-
+        // Protection edits and clearing hardware A/D bits are not accesses.
+        // Fault/aging callers record real references after releasing the PT lock.
         Ok(())
     }
 
@@ -9985,6 +10065,115 @@ mod tests {
     }
 
     #[test]
+    fn swap_spill_probe_finds_only_eligible_untracked_leaves_with_bounded_work() {
+        use PageTableFlags as F;
+        let mut arena = HostedPtArena::new();
+        let mut mgr = unsafe { arena.manager(PtDomain::UserAddressSpace) };
+        let mut alloc = HostedFrameAlloc {
+            next_idx: 2,
+            limit_idx: 10,
+        };
+        let start = 0x40_0000;
+        let end = start + 5 * 4096;
+        let tracked = 0x2150_0000;
+        let spilled = tracked + 4096;
+        let user = F::PRESENT | F::USER_ACCESSIBLE;
+        let ptes = [
+            tracked | user.bits(),
+            encode_swap_pte(1, 9, true, true, false),
+            (tracked + 8192) | (user | PTE_UFFD_WP).bits(),
+            (tracked + 12288) | (user | PTE_SWAP_WP).bits(),
+            spilled | (user | F::ACCESSED).bits(),
+        ];
+        for (idx, raw) in ptes.into_iter().enumerate() {
+            let va = VirtAddr::new((start + idx * 4096) as u64);
+            unsafe {
+                mgr.write_raw_user_pte_alloc_no_flush(va, raw, &mut alloc)
+                    .unwrap()
+            };
+        }
+        // Simulate failed LRU insertion with resident accounting intact.
+        crate::reclaim::lru_untrack_page(spilled);
+        assert!(crate::reclaim::has_spilled_anon());
+        let mut out = [0; 4];
+        assert_eq!(
+            mgr.probe_swap_candidates(0, end, &mut out),
+            SwapProbeResult {
+                next: 0x20_0000,
+                candidates: 0,
+                leaf_probes: 0,
+                steps: 1,
+            }
+        );
+        let first = mgr.probe_swap_candidates(start, end, &mut out);
+        assert_eq!(
+            first,
+            SwapProbeResult {
+                next: end - 4096,
+                candidates: 1,
+                leaf_probes: 3,
+                steps: 4,
+            }
+        );
+        assert_eq!(out[0], tracked);
+        assert!(!crate::reclaim::is_spilled_anon(out[0]));
+        assert_eq!(
+            mgr.probe_swap_candidates(first.next, end, &mut out),
+            SwapProbeResult {
+                next: end,
+                candidates: 1,
+                leaf_probes: 1,
+                steps: 1,
+            }
+        );
+        assert_eq!(out[0], spilled);
+        assert!(crate::reclaim::is_spilled_anon(out[0]));
+        assert_eq!(
+            mgr.unmap_user_range_no_flush(VirtAddr::new(start as u64), end - start, |_, _| {}),
+            1
+        );
+    }
+
+    #[test]
+    fn swap_unmap_counts_moved_ptes_separately_from_resident_frames() {
+        let mut arena = HostedPtArena::new();
+        let mut alloc = HostedFrameAlloc {
+            next_idx: 2,
+            limit_idx: 10,
+        };
+        let mut mgr = unsafe { arena.manager(PtDomain::UserAddressSpace) };
+        let src = VirtAddr::new(0x10_000);
+        let dst = VirtAddr::new(0x40_0000);
+        let swap = encode_swap_pte(1, 123, true, true, false);
+        let flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
+        unsafe {
+            for (idx, raw) in [swap, 0x2100_0000 | flags.bits(), swap]
+                .into_iter()
+                .enumerate()
+            {
+                mgr.write_raw_user_pte_alloc_no_flush(src + 4096u64 * idx as u64, raw, &mut alloc)
+                    .unwrap();
+            }
+            mgr.reserve_user_move_no_flush(src, dst, false, &mut alloc)
+                .unwrap();
+            assert!(mgr.commit_user_move_no_flush(src, dst, false));
+        }
+        let mut frames = 0;
+        let swapped = mgr.unmap_user_range_no_flush(src, 3 * 4096, |_, frame| {
+            assert_eq!(frame.start_address().as_u64(), 0x2100_0000);
+            frames += 1;
+        });
+        assert_eq!((frames, swapped), (1, 1));
+        assert_eq!(
+            mgr.unmap_user_range_no_flush(src, 3 * 4096, |_, _| panic!()),
+            0
+        );
+        let (leaf, _, _, was_swapped) =
+            unsafe { mgr.unmap_single_user_page_with_flags_and_prune_no_flush(dst) };
+        assert!(leaf.is_none() && was_swapped);
+    }
+
+    #[test]
     fn mremap_reloads_cow_leaf_and_preserves_write_barriers() {
         use PageTableFlags as F;
         let mut arena = HostedPtArena::new();
@@ -10141,6 +10330,39 @@ mod tests {
         assert_eq!(
             virt_to_phys_direct(VirtAddr::new(KERNEL_VIRT_BASE + 0x1000), 4096),
             None
+        );
+    }
+
+    #[test]
+    fn housekeeping_flag_edits_do_not_promote_cold_anon() {
+        use crate::reclaim::{lru_anon_pages_in_range, lru_mark_accessed};
+        use PageTableFlags as F;
+        let mut arena = HostedPtArena::new();
+        let mut mgr = unsafe { arena.manager(PtDomain::UserAddressSpace) };
+        let mut alloc = HostedFrameAlloc {
+            next_idx: 2,
+            limit_idx: 10,
+        };
+        let va = VirtAddr::new(0x400000);
+        let page = Page::containing_address(va);
+        let phys = 0x2210_0000;
+        let frame = PhysFrame::containing_address(PhysAddr::new(phys));
+        let flags = F::PRESENT | F::USER_ACCESSIBLE | F::WRITABLE | F::DIRTY;
+        mgr.map_user_pages_no_flush(page, &[frame], flags | F::ACCESSED, 3, &mut alloc)
+            .unwrap();
+        assert_eq!(lru_anon_pages_in_range(phys, 1), (0, 1));
+        mgr.update_flags(page, flags).unwrap();
+        assert!(lru_mark_accessed(phys));
+        assert_eq!(lru_anon_pages_in_range(phys, 1), (0, 1));
+        mgr.update_flags(page, (flags & !(F::WRITABLE | F::DIRTY)) | PTE_SWAP_WP)
+            .unwrap();
+        mgr.update_flags(page, flags).unwrap();
+        assert_eq!(lru_anon_pages_in_range(phys, 1), (0, 1));
+        assert!(lru_mark_accessed(phys));
+        assert_eq!(lru_anon_pages_in_range(phys, 1), (1, 0));
+        assert_eq!(
+            unsafe { mgr.unmap_single_user_page_no_flush(va) },
+            Some(frame)
         );
     }
 
@@ -10399,8 +10621,9 @@ mod tests {
         assert!(mgr.translate_with_flags(va1).is_none());
 
         // Single-page unmap+prune captures DIRTY on va2 and clears the leaf.
-        let (removed, _pruned, _pruned_len) =
+        let (removed, _pruned, _pruned_len, swapped) =
             unsafe { mgr.unmap_single_user_page_with_flags_and_prune_no_flush(va2) };
+        assert!(!swapped);
         let (rf, rflags) = removed.expect("va2 removed");
         assert_eq!(rf.start_address().as_u64(), 0x2100_2000);
         assert!(rflags.contains(PageTableFlags::DIRTY));

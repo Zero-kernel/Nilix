@@ -338,6 +338,7 @@ fn rollback_migrate_wp(
     va: usize,
     expected_phys: u64,
     was_writable: bool,
+    was_dirty: bool,
 ) {
     let try_rollback_with_owner = |owner: &ProcessArc| -> Option<Option<bool>> {
         let proc = owner.lock();
@@ -350,7 +351,6 @@ fn rollback_migrate_wp(
         let user_root_phys = proc.user_memory_space as u64;
         let is_current_as = is_current_address_space(proc.memory_space, proc.user_memory_space);
         let mm_guard = proc.mm.lock();
-        let cow_bit = crate::fork::cow_flag();
         let updated = unsafe {
             with_user_root_manager_sync(orig_root_phys, user_root_phys, |mgr| -> (bool, bool) {
                 let virt = VirtAddr::new(va as u64);
@@ -368,14 +368,12 @@ fn rollback_migrate_wp(
                 let page_vma_writable = mm_guard.mmap_regions.range(..=va).next_back().is_some_and(
                     |(&base, &entry)| va < base.saturating_add(entry.len()) && entry.prot_write(),
                 );
-                let mut restored = flags & !mm::page_table::PTE_SWAP_WP;
-                if was_writable
-                    && page_vma_writable
-                    && !restored.contains(cow_bit)
-                    && !restored.contains(mm::page_table::PTE_UFFD_WP)
-                {
-                    restored |= PageTableFlags::WRITABLE;
-                }
+                let restored = crate::swap::rollback_wp_flags(
+                    flags,
+                    was_writable,
+                    was_dirty,
+                    page_vma_writable,
+                );
                 (mgr.update_flags(page, restored).is_ok(), false)
             })
         }
@@ -716,6 +714,7 @@ fn migrate_anon_page_inner(
         va: usize,
         expected_phys: u64,
         was_writable: bool,
+        was_dirty: bool,
         active: bool,
     }
     impl Drop for MigrateWpRollbackGuard<'_> {
@@ -728,6 +727,7 @@ fn migrate_anon_page_inner(
                     self.va,
                     self.expected_phys,
                     self.was_writable,
+                    self.was_dirty,
                 );
             }
         }
@@ -739,6 +739,7 @@ fn migrate_anon_page_inner(
         va,
         expected_phys: src_phys,
         was_writable,
+        was_dirty,
         active: true,
     };
 

@@ -1843,15 +1843,7 @@ pub(super) fn exec_from_bytes(
             }
             if let Some(ref old_mm_arc) = owned_old_mm {
                 let mut old_mm = old_mm_arc.lock();
-                for (&_base, &len_with_flags) in old_mm.mmap_regions.iter() {
-                    if len_with_flags.is_prot_none() || len_with_flags.is_shared() {
-                        continue;
-                    }
-                    let len = mmap_region_len(len_with_flags) as u64;
-                    if len > 0 {
-                        cgroup::uncharge_memory(cgroup_id, len);
-                    }
-                }
+                cgroup::uncharge_memory(cgroup_id, old_mm.take_private_mapping_charge(cgroup_id));
                 let heap_bytes = page_align_up(old_mm.brk)
                     .saturating_sub(page_align_up(old_mm.brk_start))
                     as u64;
@@ -1906,15 +1898,7 @@ pub(super) fn exec_from_bytes(
         } else {
             let cgroup_id = proc.cgroup_id;
             let mut mm = proc.mm.lock();
-            for (&_base, &len_with_flags) in mm.mmap_regions.iter() {
-                if len_with_flags.is_prot_none() || len_with_flags.is_shared() {
-                    continue;
-                }
-                let len = mmap_region_len(len_with_flags) as u64;
-                if len > 0 {
-                    cgroup::uncharge_memory(cgroup_id, len);
-                }
-            }
+            cgroup::uncharge_memory(cgroup_id, mm.take_private_mapping_charge(cgroup_id));
 
             // Uncharge brk heap from the old image before resetting
             // brk_start/brk. Without this, the old image's heap charges remain

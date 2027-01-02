@@ -96,11 +96,252 @@ static SHMEM_SWAP_CALLBACKS: spin::Once<ShmemSwapCallbacks> = spin::Once::new();
 pub fn register_vfs_swap_callbacks(callbacks: VfsSwapCallbacks) {
     register_swap_pte_drop_hook(free_swap_slot);
     VFS_SWAP_CALLBACKS.call_once(|| callbacks);
+    mm::reclaim::register_direct_swap_reclaim_hook(direct_swap_reclaim);
 }
 
 /// Register VFS `tmpfs`/shmem swap-out and `swapoff` recall callbacks.
 pub fn register_shmem_swap_callbacks(callbacks: ShmemSwapCallbacks) {
     SHMEM_SWAP_CALLBACKS.call_once(|| callbacks);
+}
+
+// Reclaim can also recurse through allocations made by MADV_PAGEOUT,
+// swap-in or background writeback. Count those paths independently of
+// the direct-reclaim guard. I/O can sleep and resume on another CPU.
+static SWAP_ACTIVITY: AtomicUsize = AtomicUsize::new(0);
+static FAULT_RECLAIMERS: AtomicUsize = AtomicUsize::new(0);
+
+/// A page fault has a bounded wait for a user frame. Let it take the
+/// next swap batch before kswapd starts another sweep of referenced
+/// pages. The count follows nested or concurrent faults across CPUs.
+pub(crate) fn prioritize_fault_reclaim() -> impl Drop {
+    struct FaultReclaim;
+    impl Drop for FaultReclaim {
+        fn drop(&mut self) {
+            FAULT_RECLAIMERS.fetch_sub(1, Ordering::Release);
+        }
+    }
+    // lint-fetch-add: allow (bounded by live page-fault reclaim calls)
+    FAULT_RECLAIMERS.fetch_add(1, Ordering::AcqRel);
+    FaultReclaim
+}
+
+struct SwapActivity(usize);
+
+impl SwapActivity {
+    // Direct reclaim must not race a new kswapd batch between the check
+    // for nested swap and its second look at the same cold PTEs. Reserve
+    // the high bit for that interval. Ordinary faults and file I/O use
+    // the count in the low bits and never wait on a reclaim operation.
+    const DIRECT: usize = 1 << (usize::BITS - 1);
+
+    fn try_direct() -> Option<Self> {
+        SWAP_ACTIVITY
+            .compare_exchange(0, Self::DIRECT, Ordering::AcqRel, Ordering::Relaxed)
+            .ok()
+            .map(|_| Self(Self::DIRECT))
+    }
+
+    fn background_should_yield() -> bool {
+        FAULT_RECLAIMERS.load(Ordering::Acquire) != 0
+            && SWAP_ACTIVITY.load(Ordering::Acquire) & Self::DIRECT == 0
+    }
+
+    fn try_background() -> Option<Self> {
+        if FAULT_RECLAIMERS.load(Ordering::Acquire) != 0 {
+            return None;
+        }
+        SWAP_ACTIVITY
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n & Self::DIRECT == 0).then_some(n + 1)
+            })
+            .ok()
+            .map(|_| Self(1))
+    }
+
+    fn enter() -> Self {
+        // lint-fetch-add: allow (bounded by the number of live swap call frames)
+        SWAP_ACTIVITY.fetch_add(1, Ordering::AcqRel);
+        Self(1)
+    }
+}
+
+impl Drop for SwapActivity {
+    fn drop(&mut self) {
+        SWAP_ACTIVITY.fetch_sub(self.0, Ordering::Release);
+    }
+}
+
+/// PCB and MM locks can be held with interrupts enabled. In particular
+/// the clear_child_tid check can visit any PCB, including the caller's.
+fn direct_swap_context_available() -> bool {
+    if PROCESS_TABLE.held_by_current_cpu() {
+        return false;
+    }
+    let Some(table) = PROCESS_TABLE.try_read() else {
+        return false;
+    };
+    for task in table.iter().flatten() {
+        if task.held_by_current_cpu() || task.try_lock().is_none_or(|p| p.mm.held_by_current_cpu())
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn direct_swap_reclaim_with(
+    target: usize,
+    ignore_low: bool,
+    retained: &mut mm::reclaim::DirectLowBatch,
+    mut scan_candidates: impl FnMut(usize, &mut [u64]) -> mm::reclaim::InactiveAnonScan,
+    mut reclaim_anon: impl FnMut(&[u64], usize, bool) -> (usize, usize, usize),
+    mut reclaim_shmem: impl FnMut(usize, bool) -> (usize, usize),
+) -> mm::reclaim::DirectSwapOutcome {
+    let target = target.min(retained.frames.len());
+    if ignore_low && retained.len > 0 {
+        let saved_len = retained.len.min(retained.frames.len());
+        let saved_batch = retained.frames;
+        retained.len = 0;
+        let saved_scan = mm::reclaim::InactiveAnonScan {
+            candidates: saved_len,
+            scanned: saved_len,
+            promoted: 0,
+            exhausted: false,
+            contended: false,
+        };
+        let first = reclaim_direct_batch(
+            target,
+            saved_scan,
+            &saved_batch[..saved_len],
+            |batch, remaining| reclaim_anon(batch, remaining, true),
+            |remaining| reclaim_shmem(remaining, true),
+        );
+        if first.reclaimed_pages >= target {
+            return first;
+        }
+        let rem_target = target - first.reclaimed_pages;
+        let mut candidates = [0u64; 16];
+        let scan = scan_candidates(rem_target * 4, &mut candidates);
+        let second = reclaim_direct_batch(
+            rem_target,
+            scan,
+            &candidates[..scan.candidates],
+            |batch, remaining| reclaim_anon(batch, remaining, true),
+            |remaining| reclaim_shmem(remaining, true),
+        );
+        return mm::reclaim::DirectSwapOutcome {
+            reclaimed_pages: first.reclaimed_pages.saturating_add(second.reclaimed_pages),
+            scanned_pages: first.scanned_pages.saturating_add(second.scanned_pages),
+            low_protected_skipped: first
+                .low_protected_skipped
+                .saturating_add(second.low_protected_skipped),
+            contended: first.contended || second.contended,
+        };
+    }
+
+    let mut candidates = [0u64; 16];
+    let scan = scan_candidates(target * 4, &mut candidates);
+    let mut anon_low_skipped = 0usize;
+    let outcome = reclaim_direct_batch(
+        target,
+        scan,
+        &candidates[..scan.candidates],
+        |batch, remaining| {
+            let (attempted, anon, anon_low) = reclaim_anon(batch, remaining, ignore_low);
+            anon_low_skipped = anon_low_skipped.saturating_add(anon_low);
+            (attempted, anon, anon_low)
+        },
+        |remaining| reclaim_shmem(remaining, ignore_low),
+    );
+    if !ignore_low {
+        if anon_low_skipped > 0 && scan.candidates > 0 {
+            let n = scan.candidates.min(retained.frames.len());
+            retained.frames[..n].copy_from_slice(&candidates[..n]);
+            retained.len = n;
+        } else {
+            retained.len = 0;
+        }
+    }
+    outcome
+}
+
+fn direct_swap_reclaim(
+    target: usize,
+    ignore_low: bool,
+    retained: &mut mm::reclaim::DirectLowBatch,
+) -> mm::reclaim::DirectSwapOutcome {
+    use mm::reclaim::DirectSwapOutcome;
+    if target == 0 || !has_active_swap() {
+        return DirectSwapOutcome::default();
+    }
+    let busy = DirectSwapOutcome {
+        contended: true,
+        ..Default::default()
+    };
+    let Some(_guard) = SwapActivity::try_direct() else {
+        return busy;
+    };
+    if !direct_swap_context_available() {
+        return busy;
+    }
+    {
+        let Some(areas) = SWAP_AREAS.try_lock() else {
+            return busy;
+        };
+        if !areas.iter().filter_map(SwapSlot::as_active).any(|area| {
+            !area.swapoff_in_progress.load(Ordering::Acquire)
+                && area.used_slots.load(Ordering::Acquire) < area.total_slots
+        }) {
+            return DirectSwapOutcome::default();
+        }
+    }
+    direct_swap_reclaim_with(
+        target,
+        ignore_low,
+        retained,
+        |budget, candidates| scan_swap_candidates(budget, candidates, None),
+        |batch, remaining, ignore| {
+            swap_out_inactive_anon_candidates_with_low(batch, remaining, ignore)
+        },
+        |remaining, ignore| reclaim_shmem_pages(None, remaining, ignore),
+    )
+}
+
+fn reclaim_direct_batch(
+    target: usize,
+    scan: mm::reclaim::InactiveAnonScan,
+    batch: &[u64],
+    mut reclaim_anon: impl FnMut(&[u64], usize) -> (usize, usize, usize),
+    reclaim_shmem: impl FnOnce(usize) -> (usize, usize),
+) -> mm::reclaim::DirectSwapOutcome {
+    let (attempted, mut anon, anon_low) = reclaim_anon(batch, target);
+    let (shmem, shmem_low) = reclaim_shmem(target.saturating_sub(anon));
+    let mut scanned_pages = scan.scanned.saturating_add(shmem);
+    // The LRU scan rotates candidates to the head. On a large working set
+    // every fault retry could clear ACCESSED on a different batch and reach
+    // OOM before coming back to a single cold page. After the shootdowns
+    // and shmem pass, revisit this same small batch once if still stalled.
+    // Revalidate rmap, owner, protection and hardware ACCESSED from scratch.
+    if attempted > 0 && anon == 0 && shmem == 0 {
+        crate::scheduler_hook::cond_resched();
+        let (_, reclaimed, _) = reclaim_anon(batch, target);
+        anon = reclaimed;
+        scanned_pages = scanned_pages.saturating_add(batch.len());
+    }
+    mm::reclaim::DirectSwapOutcome {
+        reclaimed_pages: anon + shmem,
+        scanned_pages,
+        low_protected_skipped: anon_low.saturating_add(shmem_low),
+        contended: scan.contended,
+    }
+}
+
+/// Background shmem must yield to a waiting fault just like anon.
+pub(crate) fn reclaim_kswapd_shmem(target_pages: usize, ignore_low: bool) -> (usize, usize) {
+    let Some(_activity) = SwapActivity::try_background() else {
+        return (0, 0);
+    };
+    reclaim_shmem_pages(None, target_pages, ignore_low)
 }
 
 /// Ask VFS `tmpfs`/shmem to swap out up to `target_pages` cold resident pages.
@@ -116,6 +357,7 @@ pub fn reclaim_shmem_pages(
     let Some(cb) = SHMEM_SWAP_CALLBACKS.get() else {
         return (0, 0);
     };
+    let _activity = SwapActivity::enter();
     (cb.reclaim_pages)(cgroup_filter, target_pages, ignore_low_protection)
 }
 
@@ -689,6 +931,7 @@ impl SwapArea {
 ///
 /// MUST be called in safe process/kthread context with no inode or MM locks held.
 pub fn swap_out_kernel_page(data: &[u8; 4096]) -> Result<u64, SyscallError> {
+    let _activity = SwapActivity::enter();
     if !has_active_swap() {
         return Err(SyscallError::ENOSPC);
     }
@@ -708,6 +951,7 @@ pub fn swap_out_kernel_page(data: &[u8; 4096]) -> Result<u64, SyscallError> {
 ///
 /// MUST be called in safe process/kthread context with no inode or MM locks held.
 pub fn swap_in_kernel_page(key: u64, dst: &mut [u8; 4096]) -> Result<(), SyscallError> {
+    let _activity = SwapActivity::enter();
     let (swap_type, swap_slot) = decode_kernel_swap_key(key).ok_or(SyscallError::EINVAL)?;
     let cb = swap_callbacks()?;
     let (area, slot) = match pin_swap_slot_raw(swap_type, swap_slot) {
@@ -780,6 +1024,8 @@ pub enum SwapInSyscallError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SwapInInnerError {
     Retry,
+    /// Hard memcg denial must not trigger global OOM reclaim.
+    ChargeDenied,
     NeedsReclaim,
     Fatal,
 }
@@ -793,7 +1039,7 @@ fn resolve_swap_in_inner_error(
 ) -> SwapInError {
     match err {
         SwapInInnerError::Retry => SwapInError::Retry,
-        SwapInInnerError::Fatal => SwapInError::Fatal,
+        SwapInInnerError::Fatal | SwapInInnerError::ChargeDenied => SwapInError::Fatal,
         SwapInInnerError::NeedsReclaim => {
             if reclaim_fn(pid, fault_addr) {
                 SwapInError::Retry
@@ -914,6 +1160,7 @@ pub fn handle_swap_in_fault_for_syscall(
                 Err(SwapInSyscallError::OutOfMemory)
             }
         }
+        Err(SwapInInnerError::ChargeDenied) => Err(SwapInSyscallError::OutOfMemory),
         Err(SwapInInnerError::Fatal) => Err(SwapInSyscallError::Fatal),
     }
 }
@@ -965,11 +1212,35 @@ pub(crate) fn swap_in_remote_page(
                 }
                 return Err(SwapInError::Fatal);
             }
-            Err(SwapInInnerError::Fatal) => {
+            Err(SwapInInnerError::Fatal | SwapInInnerError::ChargeDenied) => {
                 return Err(SwapInError::Fatal);
             }
         }
     }
+}
+
+/// Keep the PT lock strictly inside `install`. Both the fault and swapoff
+/// paths reserve memory.current before publishing a frame. A lost PTE race
+/// rolls back the reservation and leaves the swap charge with the winner.
+fn commit_swap_in(
+    mm: &mut crate::process::MmState,
+    owner: u64,
+    lazy: bool,
+    install: impl FnOnce() -> bool,
+) -> Result<bool, SwapInInnerError> {
+    const PAGE: u64 = 4096;
+    crate::cgroup::try_charge_memory_precharge(owner, PAGE)
+        .map_err(|_| SwapInInnerError::ChargeDenied)?;
+    if !install() {
+        crate::cgroup::uncharge_memory(owner, PAGE);
+        return Ok(false);
+    }
+    mm.remove_swap_charges(owner, 1);
+    if lazy {
+        mm.lazy_anon_resident_bytes = mm.lazy_anon_resident_bytes.saturating_add(PAGE);
+    }
+    crate::cgroup::commit_memory_peak(owner);
+    Ok(true)
 }
 
 /// Returns `Ok(true)` if the Swap PTE was replaced or cleared, `Ok(false)` if the
@@ -981,6 +1252,7 @@ fn swap_in_page_for_process_inner(
     for_swapoff: bool,
     allow_transient: bool,
 ) -> Result<bool, SwapInInnerError> {
+    let _activity = SwapActivity::enter();
     let (_, _, prot_r, prot_w, prot_x) =
         decode_swap_pte(expected_swap_pte).ok_or(SwapInInnerError::Fatal)?;
     let cb = swap_callbacks().map_err(|_| SwapInInnerError::Fatal)?;
@@ -1034,11 +1306,9 @@ fn swap_in_page_for_process_inner(
     // Acquire Process -> MmState -> AS_PT_LOCK and install the present PTE ONLY
     // if the leaf PTE still equals `expected_swap_pte`.
     // Freshly allocated private frames start untracked (refcount slot == 0).
-    let mut replaced_pte = false;
-    let mut installed_frame = false;
     let mut pre_flushed_for_swap_out = false;
     let is_current_as;
-    loop {
+    let result = loop {
         let proc = process.lock();
         // Allow `ProcessState::Zombie` while `memory_space != 0` so `swapoff`
         // can drain Swap PTEs owned by unreaped zombies.
@@ -1110,87 +1380,55 @@ fn swap_in_page_for_process_inner(
         let can_install = eff_r || eff_w || eff_x;
         let virt = VirtAddr::new(page_base as u64);
 
-        if can_install {
-            let mut pte_flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
+        let flags = if can_install {
+            let mut flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
             if eff_w {
-                pte_flags |= PageTableFlags::WRITABLE;
+                flags |= PageTableFlags::WRITABLE;
             }
             if !eff_x {
-                pte_flags |= PageTableFlags::NO_EXECUTE;
+                flags |= PageTableFlags::NO_EXECUTE;
             }
-            let raw_new_pte = (new_phys as u64) | pte_flags.bits();
-            let outcome = unsafe {
-                with_user_root_manager_sync(root_phys, user_root_phys, |mgr| -> (bool, bool) {
-                    if mgr.read_raw_user_pte(virt) != Some(expected_swap_pte) {
-                        return (false, false);
-                    }
-                    if mgr.write_raw_user_pte_no_flush(virt, raw_new_pte).is_err() {
-                        return (false, false);
-                    }
-                    (true, false)
-                })
-            };
-            if outcome == Some(true) {
-                replaced_pte = true;
-                installed_frame = true;
-                if vma_entry.is_some_and(|e| e.is_lazy_anon()) {
-                    mm_guard.lazy_anon_resident_bytes =
-                        mm_guard.lazy_anon_resident_bytes.saturating_add(0x1000);
-                }
-            }
+            flags
         } else if for_swapoff {
-            // `PROT_NONE` Swap PTE encountered during `swapoff`: restore as a
-            // non-present `PROT_NONE` leaf (`USER_ACCESSIBLE | NO_EXECUTE`) so
-            // the swap slot drains cleanly without losing `PROT_NONE` page data.
-            let prot_none_flags = PageTableFlags::USER_ACCESSIBLE | PageTableFlags::NO_EXECUTE;
-            let raw_prot_none_pte = (new_phys as u64) | prot_none_flags.bits();
-            let outcome = unsafe {
-                with_user_root_manager_sync(root_phys, user_root_phys, |mgr| -> (bool, bool) {
-                    if mgr.read_raw_user_pte(virt) != Some(expected_swap_pte) {
-                        return (false, false);
-                    }
-                    if mgr
-                        .write_raw_user_pte_no_flush(virt, raw_prot_none_pte)
-                        .is_err()
-                    {
-                        return (false, false);
-                    }
-                    (true, false)
-                })
-            };
-            if outcome == Some(true) {
-                replaced_pte = true;
-                installed_frame = true;
-                if vma_entry.is_some_and(|e| e.is_lazy_anon()) {
-                    mm_guard.lazy_anon_resident_bytes =
-                        mm_guard.lazy_anon_resident_bytes.saturating_add(0x1000);
-                }
-            }
+            // Preserve the data of an inaccessible leaf without granting access.
+            PageTableFlags::USER_ACCESSIBLE | PageTableFlags::NO_EXECUTE
         } else {
-            // Fault on a `PROT_NONE` Swap PTE: cannot install a present mapping;
-            // fail closed so the caller delivers SIGSEGV instead of livelocking.
-            drop(mm_guard);
-            drop(proc);
-            if PAGE_REF_COUNT.release(new_phys).should_free_unmapped() {
-                frame_alloc.deallocate_frame(new_frame);
-            }
-            return Err(SwapInInnerError::Fatal);
+            break Err(SwapInInnerError::Fatal);
+        };
+        let raw = (new_phys as u64) | flags.bits();
+        let lazy = vma_entry.is_some_and(|entry| entry.is_lazy_anon());
+        let result = commit_swap_in(&mut mm_guard, proc.cgroup_id, lazy, || unsafe {
+            with_user_root_manager_sync(root_phys, user_root_phys, |mgr| {
+                let installed = mgr.read_raw_user_pte(virt) == Some(expected_swap_pte)
+                    && mgr.write_raw_user_pte_no_flush(virt, raw).is_ok();
+                (installed, false)
+            }) == Some(true)
+        });
+        // A concurrent resolver may have consumed the last byte of room in
+        // memory.max before we obtained the MM lock. Its success wins.
+        if result == Err(SwapInInnerError::ChargeDenied)
+            && unsafe {
+                mm::page_table::with_user_root_manager(root_phys, |mgr| {
+                    mgr.read_raw_user_pte(virt) != Some(expected_swap_pte)
+                })
+            } == Some(true)
+        {
+            break Ok(false);
         }
-        break;
-    }
+        break result;
+    };
 
-    if replaced_pte {
+    if result == Ok(true) {
         if is_current_as && !pre_flushed_for_swap_out {
             mm::tlb_shootdown::flush_page_local(VirtAddr::new(page_base as u64));
         }
         mm::reclaim::record_swap_in(1);
         // Release the PTE's own reference to the swap slot (`_pin_guard` releases our reader pin).
         free_swap_slot(expected_swap_pte);
-    }
-    if !installed_frame && PAGE_REF_COUNT.release(new_phys).should_free_unmapped() {
+    } else if PAGE_REF_COUNT.release(new_phys).should_free_unmapped() {
         frame_alloc.deallocate_frame(new_frame);
     }
-    Ok(replaced_pte)
+    result
 }
 
 /// Swap in all Swap PTEs within `[start, start + len)` for `process` (used by `mlock`).
@@ -1270,7 +1508,9 @@ pub fn swap_in_user_range(
                         crate::scheduler_hook::force_reschedule();
                     }
                     Err(SwapInInnerError::Retry) => return Err(SyscallError::EAGAIN),
-                    Err(SwapInInnerError::Fatal) => return Err(SyscallError::ENOMEM),
+                    Err(SwapInInnerError::Fatal | SwapInInnerError::ChargeDenied) => {
+                        return Err(SyscallError::ENOMEM)
+                    }
                 }
             }
         }
@@ -1529,7 +1769,7 @@ pub fn swap_out_user_range(
     start: usize,
     len: usize,
 ) -> Result<usize, SyscallError> {
-    swap_out_user_range_inner(process, start, len, false, None, None, None)
+    swap_out_user_range_inner(process, start, len, None, None, None)
 }
 
 /// Swap out a user address range ONLY if `process.mm` still matches the exact
@@ -1541,7 +1781,28 @@ pub fn swap_out_user_range_for_mm(
     start: usize,
     len: usize,
 ) -> Result<usize, SyscallError> {
-    swap_out_user_range_inner(process, start, len, false, None, Some(expected_mm), None)
+    swap_out_user_range_inner(process, start, len, None, Some(expected_mm), None)
+}
+
+/// Shared by swap-out and migration after verifying the live marker and
+/// frame. Preserve any dirty bit set since write protection as well.
+pub(crate) fn rollback_wp_flags(
+    flags: PageTableFlags,
+    was_writable: bool,
+    was_dirty: bool,
+    vma_writable: bool,
+) -> PageTableFlags {
+    let mut restored = flags & !mm::page_table::PTE_SWAP_WP;
+    if was_dirty {
+        restored |= PageTableFlags::DIRTY;
+    }
+    if was_writable
+        && vma_writable
+        && !restored.intersects(crate::fork::cow_flag() | mm::page_table::PTE_UFFD_WP)
+    {
+        restored |= PageTableFlags::WRITABLE;
+    }
+    restored
 }
 
 /// Restore a transiently write-protected (`PTE_SWAP_WP`) PTE if swap-out aborts
@@ -1560,6 +1821,7 @@ fn rollback_swap_wp_pte(
     page_va: usize,
     expected_phys: usize,
     was_writable: bool,
+    was_dirty: bool,
 ) {
     let virt = VirtAddr::new(page_va as u64);
     let page = Page::<Size4KiB>::containing_address(virt);
@@ -1594,14 +1856,7 @@ fn rollback_swap_wp_pte(
                 {
                     return (false, false);
                 }
-                let mut restored = flags & !mm::page_table::PTE_SWAP_WP;
-                if was_writable
-                    && vma_writable
-                    && !restored.contains(crate::fork::cow_flag())
-                    && !restored.contains(mm::page_table::PTE_UFFD_WP)
-                {
-                    restored |= PageTableFlags::WRITABLE;
-                }
+                let restored = rollback_wp_flags(flags, was_writable, was_dirty, vma_writable);
                 (mgr.update_flags(page, restored).is_ok(), false)
             })
         }
@@ -1884,12 +2139,31 @@ impl Drop for DeferredAccessedFlushBatch {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ReclaimCandidate {
+    phys: usize,
+    root: u64,
+    cgroup: u64,
+    ignore_low: bool,
+}
+
+impl ReclaimCandidate {
+    fn still_eligible(self, owner: u64) -> bool {
+        use crate::cgroup::MemoryProtection;
+        owner == self.cgroup
+            && match crate::cgroup::memory_protection_state(owner) {
+                MemoryProtection::MinProtected => false,
+                MemoryProtection::LowProtected => self.ignore_low,
+                MemoryProtection::None => true,
+            }
+    }
+}
+
 fn swap_out_user_range_inner(
     process: &ProcessArc,
     start: usize,
     len: usize,
-    honor_accessed: bool,
-    expected_phys_and_as: Option<(usize, u64)>,
+    candidate: Option<ReclaimCandidate>,
     expected_mm: Option<&Arc<crate::process::MmLock>>,
     shared_stage_buf: Option<&mut mm::AdmittedVec<u8>>,
 ) -> Result<usize, SyscallError> {
@@ -1906,6 +2180,7 @@ fn swap_out_user_range_inner(
         return Err(SyscallError::EINVAL);
     }
 
+    let _activity = SwapActivity::enter();
     // Serialize concurrent `swap_out_user_range` calls on the same `MmState` so
     // two workers cannot clear hardware `DIRTY` / `PTE_SWAP_WP` bits beneath each other.
     // Capture the exact `Arc<OwnerCpuMutex<MmState>>` so `SwapOutGuard` always
@@ -1918,8 +2193,8 @@ fn swap_out_user_range_inner(
             return Ok(0);
         }
         let root_phys = proc.memory_space as u64;
-        if let Some((_, exp_as)) = expected_phys_and_as {
-            if root_phys != exp_as {
+        if let Some(expected) = candidate {
+            if root_phys != expected.root || proc.cgroup_id != expected.cgroup {
                 return Ok(0);
             }
         }
@@ -1998,7 +2273,7 @@ fn swap_out_user_range_inner(
                 was_dirty: bool,
                 wp_installed: bool,
             },
-            AccessedPromoted {
+            AccessedCleared {
                 phys: usize,
                 is_current_as: bool,
             },
@@ -2032,12 +2307,7 @@ fn swap_out_user_range_inner(
             } else {
                 let vma_ok = mm_guard.mmap_regions.range(..=cur).next_back().is_some_and(
                     |(&base, &entry)| {
-                        cur < base.saturating_add(entry.len())
-                            && !entry.is_shared()
-                            && !entry.is_file()
-                            && !entry.is_prot_none()
-                            && !entry.is_mlocked()
-                            && !entry.has_transient()
+                        cur < base.saturating_add(entry.len()) && swap_vma_eligible(entry)
                     },
                 );
                 if vma_ok {
@@ -2062,22 +2332,23 @@ fn swap_out_user_range_inner(
                                     return (Step1Outcome::Skip, false);
                                 }
                                 let phys = frame.start_address().as_u64() as usize;
-                                if let Some((exp_phys, _)) = expected_phys_and_as {
-                                    if phys != exp_phys {
+                                if let Some(expected) = candidate {
+                                    if phys != expected.phys {
                                         return (Step1Outcome::Skip, false);
                                     }
                                 }
                                 if !PAGE_REF_COUNT.is_sole_owner(phys) {
                                     return (Step1Outcome::Skip, false);
                                 }
-                                // Background kswapd reclaim honors the hardware ACCESSED bit:
-                                // clear ACCESSED, promote in LRU, and give the page a second
-                                // chance instead of swapping out actively touched memory.
-                                if honor_accessed && flags.contains(PageTableFlags::ACCESSED) {
+                                // Clear the hardware bit here and record one real
+                                // reference after leaving the page-table lock.
+                                if candidate.is_some() && flags.contains(PageTableFlags::ACCESSED) {
                                     let cleared = flags & !PageTableFlags::ACCESSED;
-                                    let _ = mgr.update_flags(page, cleared);
+                                    if mgr.update_flags(page, cleared).is_err() {
+                                        return (Step1Outcome::Skip, false);
+                                    }
                                     return (
-                                        Step1Outcome::AccessedPromoted {
+                                        Step1Outcome::AccessedCleared {
                                             phys,
                                             is_current_as,
                                         },
@@ -2131,7 +2402,7 @@ fn swap_out_user_range_inner(
                     was_dirty,
                     wp_installed,
                 } => (phys, is_current_as, was_writable, was_dirty, wp_installed),
-                Step1Outcome::AccessedPromoted {
+                Step1Outcome::AccessedCleared {
                     phys,
                     is_current_as,
                 } => {
@@ -2161,6 +2432,7 @@ fn swap_out_user_range_inner(
             page_va: usize,
             expected_phys: usize,
             was_writable: bool,
+            was_dirty: bool,
             active: bool,
         }
         impl Drop for SwapWpRollbackGuard<'_> {
@@ -2173,6 +2445,7 @@ fn swap_out_user_range_inner(
                         self.page_va,
                         self.expected_phys,
                         self.was_writable,
+                        self.was_dirty,
                     );
                 }
             }
@@ -2184,6 +2457,7 @@ fn swap_out_user_range_inner(
             page_va: cur,
             expected_phys: cand_phys,
             was_writable: cand_was_writable,
+            was_dirty: cand_was_dirty,
             active: cand_wp_installed,
         };
 
@@ -2296,6 +2570,7 @@ fn swap_out_user_range_inner(
                 || proc.memory_space as u64 != orig_root_phys
                 || !Arc::ptr_eq(&proc.mm, &pinned_mm)
                 || area.swapoff_in_progress.load(Ordering::Acquire)
+                || candidate.is_some_and(|expected| !expected.still_eligible(proc.cgroup_id))
             {
                 None
             } else {
@@ -2304,32 +2579,28 @@ fn swap_out_user_range_inner(
                 let is_current_as =
                     is_current_address_space(proc.memory_space, proc.user_memory_space);
                 let mut mm_guard = proc.mm.lock();
-                let live_vma =
-                    if mm_guard.fork_in_progress
-                        || (mm_guard.vvar_va != 0 && cur == mm_guard.vvar_va)
-                        || (mm_guard.vdso_va != 0 && cur == mm_guard.vdso_va)
-                        || mm_guard.is_secret_page(cur)
-                        || mm_guard.is_range_sealed(cur, cur + 4096)
-                        || crate::probes::has_uprobe_on_page(proc.tgid, root_phys, cur as u64)
-                    {
-                        None
-                    } else {
-                        mm_guard.mmap_regions.range(..=cur).next_back().and_then(
-                            |(&base, &entry)| {
-                                if cur >= base.saturating_add(entry.len())
-                                    || entry.is_shared()
-                                    || entry.is_file()
-                                    || entry.is_prot_none()
-                                    || entry.is_mlocked()
-                                    || entry.has_transient()
-                                {
-                                    None
-                                } else {
-                                    Some(entry)
-                                }
-                            },
-                        )
-                    };
+                let live_vma = if mm_guard.fork_in_progress
+                    || (mm_guard.vvar_va != 0 && cur == mm_guard.vvar_va)
+                    || (mm_guard.vdso_va != 0 && cur == mm_guard.vdso_va)
+                    || mm_guard.is_secret_page(cur)
+                    || mm_guard.is_range_sealed(cur, cur + 4096)
+                    || crate::probes::has_uprobe_on_page(proc.tgid, root_phys, cur as u64)
+                {
+                    None
+                } else {
+                    mm_guard
+                        .mmap_regions
+                        .range(..=cur)
+                        .next_back()
+                        .and_then(|(&base, &entry)| {
+                            if cur >= base.saturating_add(entry.len()) || !swap_vma_eligible(entry)
+                            {
+                                None
+                            } else {
+                                Some(entry)
+                            }
+                        })
+                };
                 if let Some(entry) = live_vma {
                     let committed = unsafe {
                         with_user_root_manager_sync(
@@ -2383,10 +2654,7 @@ fn swap_out_user_range_inner(
                     }
                     .flatten();
                     if let Some(frame) = committed {
-                        if entry.is_lazy_anon() {
-                            mm_guard.lazy_anon_resident_bytes =
-                                mm_guard.lazy_anon_resident_bytes.saturating_sub(0x1000);
-                        }
+                        mm_guard.account_swap_out(proc.cgroup_id, entry.is_lazy_anon());
                         Some((frame, is_current_as))
                     } else {
                         None
@@ -2418,26 +2686,314 @@ fn swap_out_user_range_inner(
     Ok(swapped_out)
 }
 
-/// Find a live process whose kernel `memory_space` matches `as_id` using
-/// nonblocking `try_lock()` so `kswapd0` never blocks on a contended process
-/// lock while scanning PIDs.
-fn find_live_process_by_as_id(as_id: u64, pids: &[ProcessId]) -> Option<ProcessArc> {
-    if as_id == 0 {
-        return None;
+/// Resume sparse walks across passes, including when the first process
+/// has a large resident VMA. A stale cursor is only a hint. Every leaf
+/// will be checked again by rmap and the ordinary swap-out transaction.
+#[derive(Clone, Copy, Default)]
+struct SpillCursor {
+    pid: usize,
+    va: usize,
+}
+
+static SPILL_CURSOR: Mutex<SpillCursor> = Mutex::new(SpillCursor { pid: 0, va: 0 });
+const SPILL_WINDOW: usize = 16;
+
+/// Count only non-present Swap PTEs in a frozen range. Skip absent page
+/// tables in one step and release AS_PT_LOCK at every 2 MiB table boundary.
+/// Callers freeze the VMA against faults and swap-out before counting.
+pub(crate) fn count_swap_ptes(
+    proc: &crate::process::Process,
+    mut start: usize,
+    end: usize,
+) -> Option<u32> {
+    let root = proc.memory_space;
+    let mut count = 0u32;
+    while start < end {
+        // SAFETY: the locked process pins the root, and the walk is read-only.
+        let (next, found) = unsafe {
+            mm::page_table::with_user_root_manager(root as u64, |mgr| {
+                let (span, next) = mgr.user_pt_span(start, end);
+                let mut found = 0;
+                if span == mm::page_table::UserPtSpan::Table {
+                    for va in (start..next).step_by(4096) {
+                        if mgr
+                            .read_raw_user_pte(VirtAddr::new(va as u64))
+                            .is_some_and(is_swap_pte)
+                        {
+                            found += 1;
+                        }
+                    }
+                }
+                (next, found)
+            })
+        }?;
+        if next <= start {
+            return None;
+        }
+        count = count.checked_add(found)?;
+        start = next;
     }
-    for &pid in pids {
-        let Some(proc_arc) = get_process(pid) else {
-            continue;
+    Some(count)
+}
+
+fn swap_vma_eligible(entry: crate::syscall::MmapEntry) -> bool {
+    !entry.is_shared()
+        && !entry.is_file()
+        && !entry.is_prot_none()
+        && !entry.is_mlocked()
+        && !entry.has_transient()
+}
+
+/// Return the next eligible span or skip just one ineligible VMA. Do not
+/// walk an arbitrary number of VMAs under the process/MM locks.
+fn spill_span(mm: &crate::process::MmState, va: usize) -> Option<(usize, usize)> {
+    let (&base, &entry) = mm
+        .mmap_regions
+        .range(..=va)
+        .next_back()
+        .filter(|(start, entry)| va < start.saturating_add(entry.len()))
+        .or_else(|| mm.mmap_regions.range(va..).next())?;
+    let end = base.checked_add(entry.len())?;
+    let start = if swap_vma_eligible(entry) && !entry.is_unfaulted() {
+        base.max(va)
+    } else {
+        end
+    };
+    Some((start, end))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpillStep {
+    /// Reached the end of `PROCESS_TABLE` and wrapped cursor to PID 0.
+    Wrapped,
+    /// Could not acquire `PROCESS_TABLE` without blocking; caller should yield.
+    TableContended,
+    /// Could not acquire a task/MM lock or task is temporarily inhibited from swap-out.
+    TaskContended,
+    /// Empty slot, non-user/exited/filtered task, invalid root, or empty VMA span.
+    Skipped,
+    /// Traversed `steps` page-table units, inspected `leaf_probes` real present
+    /// 4 KiB user leaf PTEs, and collected `candidates` raw frames in `out`.
+    Probed {
+        candidates: usize,
+        leaf_probes: usize,
+        steps: usize,
+    },
+}
+
+/// Probe one PID slot and at most one small PT window. No LRU operations,
+/// allocation, or I/O under the process, MM or page-table locks.
+fn read_spill_window(
+    cursor: &mut SpillCursor,
+    owners: Option<&[u64]>,
+    out: &mut [u64],
+) -> SpillStep {
+    let task = {
+        let Some(table) = PROCESS_TABLE.try_read() else {
+            return SpillStep::TableContended;
         };
-        let matched = proc_arc.try_lock().is_some_and(|guard| {
-            !matches!(guard.state, ProcessState::Zombie | ProcessState::Terminated)
-                && guard.memory_space as u64 == as_id
-        });
-        if matched {
-            return Some(proc_arc);
+        if cursor.pid >= table.len() {
+            *cursor = SpillCursor::default();
+            return SpillStep::Wrapped;
+        }
+        table[cursor.pid].clone()
+    };
+    let va = cursor.va;
+    let pid = cursor.pid;
+    cursor.pid += 1;
+    cursor.va = 0;
+    let Some(task) = task else {
+        return SpillStep::Skipped;
+    };
+    let Some(proc) = task.try_lock() else {
+        return SpillStep::TaskContended;
+    };
+    if proc.memory_space == 0
+        || matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
+        || owners.is_some_and(|ids| !ids.contains(&proc.cgroup_id))
+    {
+        return SpillStep::Skipped;
+    }
+    let Some(mm) = proc.mm.try_lock() else {
+        return SpillStep::TaskContended;
+    };
+    if mm.swap_out_in_progress || mm.swap_out_inhibit != 0 || mm.fork_in_progress {
+        return SpillStep::TaskContended;
+    }
+    let Some((start, end)) = spill_span(&mm, va) else {
+        return SpillStep::Skipped;
+    };
+    *cursor = SpillCursor { pid, va: end };
+    if start >= end {
+        return SpillStep::Skipped;
+    }
+
+    // SAFETY: Process and MmState pin the root. Only inspect user leaves.
+    match unsafe {
+        mm::page_table::with_user_root_manager(proc.memory_space as u64, |mgr| {
+            let probe = mgr.probe_swap_candidates(start, end, out);
+            cursor.va = probe.next;
+            SpillStep::Probed {
+                candidates: probe.candidates,
+                leaf_probes: probe.leaf_probes,
+                steps: probe.steps,
+            }
+        })
+    } {
+        Some(step) => step,
+        None => {
+            *cursor = SpillCursor {
+                pid: pid + 1,
+                va: 0,
+            };
+            SpillStep::Skipped
         }
     }
-    None
+}
+
+fn fill_spilled_candidates(
+    out: &mut [u64],
+    scan: &mut mm::reclaim::InactiveAnonScan,
+    budget: usize,
+    mut read: impl FnMut(&mut [u64]) -> SpillStep,
+    is_spilled: impl Fn(u64) -> Option<bool>,
+) {
+    let mut window = [0; SPILL_WINDOW];
+    let mut remaining = budget.min(128);
+    let mut saw_contention = false;
+    let mut probed_any = false;
+    while remaining > 0 && scan.candidates < out.len() {
+        let limit = SPILL_WINDOW.min(remaining).min(out.len() - scan.candidates);
+        match read(&mut window[..limit]) {
+            SpillStep::Wrapped => {
+                if saw_contention {
+                    scan.exhausted = false;
+                }
+                return;
+            }
+            SpillStep::TableContended => {
+                scan.contended = true;
+                scan.exhausted = false;
+                return;
+            }
+            SpillStep::TaskContended => {
+                saw_contention = true;
+                scan.contended = true;
+                remaining = remaining.saturating_sub(1);
+            }
+            SpillStep::Skipped => {
+                remaining = remaining.saturating_sub(1);
+            }
+            SpillStep::Probed {
+                candidates,
+                leaf_probes,
+                steps,
+            } => {
+                probed_any |= leaf_probes > 0;
+                remaining = remaining.saturating_sub(steps.max(leaf_probes).max(1));
+                scan.scanned = scan.scanned.saturating_add(leaf_probes);
+                for &phys in &window[..candidates] {
+                    match is_spilled(phys) {
+                        Some(true) => {
+                            if scan.candidates < out.len()
+                                && !out[..scan.candidates].contains(&phys)
+                            {
+                                out[scan.candidates] = phys;
+                                scan.candidates += 1;
+                            }
+                        }
+                        Some(false) => {}
+                        None => {
+                            saw_contention = true;
+                            scan.contended = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // A full output window or budget does not imply end of address space.
+    // Allow another bounded round even if the tracked LRU was empty.
+    // If empty/skipped PID slots or sparse page-table subtrees exhausted the
+    // spill budget before wrapping without inspecting any real present leaf
+    // PTE, mark contended so direct reclaim advances the cursor instead of
+    // prematurely invoking OOM.
+    if remaining == 0 && !probed_any {
+        scan.contended = true;
+    }
+    scan.exhausted = false;
+}
+
+fn scan_swap_candidates_with(
+    budget: usize,
+    out: &mut [u64],
+    initial_spill: mm::reclaim::SpilledAnonCheck,
+    mut lru_scan: impl FnMut(usize, &mut [u64]) -> mm::reclaim::InactiveAnonScan,
+    check_spilled: impl Fn() -> mm::reclaim::SpilledAnonCheck,
+    read_spill: impl FnMut(&mut [u64]) -> SpillStep,
+    is_spilled: impl Fn(u64) -> Option<bool>,
+) -> mm::reclaim::InactiveAnonScan {
+    let reserve_spill = initial_spill.has_spilled || initial_spill.contended;
+    let reserve_budget = if reserve_spill && budget > 1 {
+        (budget / 4).clamp(1, SPILL_WINDOW)
+    } else {
+        0
+    };
+    let reserve_out = if reserve_spill && budget > 1 && out.len() > 1 {
+        (out.len() / 4).clamp(1, SPILL_WINDOW).min(out.len() - 1)
+    } else {
+        0
+    };
+    let lru_out_len = out.len() - reserve_out;
+    let mut scan = lru_scan(budget - reserve_budget, &mut out[..lru_out_len]);
+    let post_spill = if initial_spill.has_spilled {
+        initial_spill
+    } else {
+        check_spilled()
+    };
+    if initial_spill.contended || post_spill.contended {
+        scan.contended = true;
+        scan.exhausted = false;
+    }
+    let remaining = budget.saturating_sub(scan.scanned);
+    // Draining pending pagevecs in the LRU scan may itself have spilled.
+    if remaining > 0
+        && scan.candidates < out.len()
+        && (initial_spill.has_spilled
+            || initial_spill.contended
+            || post_spill.has_spilled
+            || post_spill.contended)
+    {
+        fill_spilled_candidates(out, &mut scan, remaining, read_spill, is_spilled);
+    }
+    scan
+}
+
+/// Share the bounded scan budget between the LRU and an overflow probe.
+/// Leave tracked active, pending and recently accessed pages to normal aging.
+pub(crate) fn scan_swap_candidates(
+    budget: usize,
+    out: &mut [u64],
+    owners: Option<&[u64]>,
+) -> mm::reclaim::InactiveAnonScan {
+    let initial_spill = mm::reclaim::check_spilled_anon();
+    let mut cursor_guard = None;
+    let scan = scan_swap_candidates_with(
+        budget,
+        out,
+        initial_spill,
+        mm::reclaim::lru_scan_inactive_anon_candidates,
+        mm::reclaim::check_spilled_anon,
+        |window| {
+            let cursor = cursor_guard.get_or_insert_with(|| *SPILL_CURSOR.lock());
+            read_spill_window(cursor, owners, window)
+        },
+        mm::reclaim::try_is_spilled_anon,
+    );
+    if let Some(cursor) = cursor_guard {
+        *SPILL_CURSOR.lock() = cursor;
+    }
+    scan
 }
 
 /// Background `kswapd0` anonymous page swap-out pass over cold `InactiveAnon`
@@ -2447,8 +3003,8 @@ fn find_live_process_by_as_id(as_id: u64, pids: &[ProcessId]) -> Option<ProcessA
 /// 1. Queries `mm::rmap_collect_for_frame_checked` for a sole-owner private
 ///    4 KiB anonymous mapping (`RMAP_FLAG_ANON`, not `SHARED` or `HUGE_2M`).
 /// 2. Resolves the owning live process by `as_id` without nesting locks.
-/// 3. Invokes `swap_out_user_range_inner` with `honor_accessed = true` (giving
-///    recently touched pages a hardware second-chance promotion instead of
+/// 3. Invokes `swap_out_user_range_inner` with a reclaim candidate (giving
+///    recently touched pages a hardware second chance instead of
 ///    swapping them out) and a single pre-allocated 4 KiB staging buffer.
 ///
 /// Returns `(attempted, swapped_out)`.
@@ -2459,6 +3015,19 @@ pub fn swap_out_inactive_anon_candidates(
     let (attempted, swapped, _) =
         swap_out_inactive_anon_candidates_with_low(candidates, target_pages, false);
     (attempted, swapped)
+}
+
+/// Yield the current kswapd batch to a fault that already reserved
+/// direct reclaim. Never wait on swap I/O or block an ordinary fault.
+pub(crate) fn swap_out_kswapd_anon(
+    candidates: &[u64],
+    target_pages: usize,
+    ignore_low_protection: bool,
+) -> (usize, usize, usize) {
+    let Some(_activity) = SwapActivity::try_background() else {
+        return (0, 0, 0);
+    };
+    swap_out_inactive_anon_candidates_with_low(candidates, target_pages, ignore_low_protection)
 }
 
 /// Memcg-protection-aware variant of [`swap_out_inactive_anon_candidates`]:
@@ -2478,20 +3047,68 @@ pub fn swap_out_inactive_anon_candidates_with_low(
     if swap_callbacks().is_err() {
         return (0, 0, 0);
     }
-    let Ok(pids) = snapshot_live_pids() else {
-        return (0, 0, 0);
-    };
+    let _activity = SwapActivity::enter();
     let Ok(mut stage_buf) = alloc_zeroed_page_buf() else {
         return (0, 0, 0);
     };
 
+    swap_candidate_batch(
+        candidates,
+        target_pages,
+        ignore_low_protection,
+        None,
+        &mut stage_buf,
+        &mut None,
+    )
+}
+
+/// A hint for one bounded scan only. A charging task may own its PCB
+/// during a later round. Reuse a successful lookup instead of racing
+/// another try-lock on every leaf. swap_out_user_range_inner checks
+/// root and cgroup under the PCB lock before staging and at commit.
+struct SwapOwner {
+    root: u64,
+    process: ProcessArc,
+    cgroup: u64,
+}
+
+impl SwapOwner {
+    fn resolve(
+        cached: &mut Option<Self>,
+        root: u64,
+        lookup: impl FnOnce(usize) -> Option<(ProcessArc, u64)>,
+    ) -> Option<&Self> {
+        if cached.as_ref().is_none_or(|owner| owner.root != root) {
+            let (process, cgroup) = lookup(root as usize)?;
+            *cached = Some(Self {
+                root,
+                process,
+                cgroup,
+            });
+        }
+        cached.as_ref()
+    }
+}
+
+fn swap_candidate_batch(
+    candidates: &[u64],
+    target_pages: usize,
+    ignore_low_protection: bool,
+    owners: Option<&[u64]>,
+    stage_buf: &mut mm::AdmittedVec<u8>,
+    cached_proc: &mut Option<SwapOwner>,
+) -> (usize, usize, usize) {
     let mut attempted = 0usize;
     let mut swapped = 0usize;
     let mut low_skipped = 0usize;
-    let mut cached_proc: Option<(u64, ProcessArc)> = None;
 
     for &phys in candidates {
-        if swapped >= target_pages || !has_active_swap() {
+        // Finish any page already in flight. Stop a background batch
+        // between leaves if a fault arrived after try_background().
+        if swapped >= target_pages
+            || !has_active_swap()
+            || (owners.is_none() && SwapActivity::background_should_yield())
+        {
             break;
         }
         let mut rmap_entries = [mm::RmapEntry {
@@ -2511,29 +3128,19 @@ pub fn swap_out_inactive_anon_candidates_with_low(
         {
             continue;
         }
-        let proc_arc = if let Some((cached_as_id, ref cached_arc)) = cached_proc {
-            if cached_as_id == mapping.as_id
-                && cached_arc.try_lock().is_some_and(|guard| {
-                    !matches!(guard.state, ProcessState::Zombie | ProcessState::Terminated)
-                        && guard.memory_space as u64 == mapping.as_id
-                })
-            {
-                Arc::clone(cached_arc)
-            } else {
-                let Some(found) = find_live_process_by_as_id(mapping.as_id, pids.as_slice()) else {
-                    continue;
-                };
-                cached_proc = Some((mapping.as_id, Arc::clone(&found)));
-                found
-            }
-        } else {
-            let Some(found) = find_live_process_by_as_id(mapping.as_id, pids.as_slice()) else {
-                continue;
-            };
-            cached_proc = Some((mapping.as_id, Arc::clone(&found)));
-            found
+        let Some(owner) = SwapOwner::resolve(
+            cached_proc,
+            mapping.as_id,
+            crate::process::find_live_memory_owner,
+        ) else {
+            continue;
         };
-        let proc_cgroup_id = proc_arc.lock().cgroup_id;
+        let proc_cgroup_id = owner.cgroup;
+        if owners.is_some_and(|ids| !ids.contains(&proc_cgroup_id))
+            || owner.process.held_by_current_cpu()
+        {
+            continue;
+        }
         let prot = crate::cgroup::memory_protection_state(proc_cgroup_id);
         match prot {
             crate::cgroup::MemoryProtection::MinProtected => continue,
@@ -2545,13 +3152,17 @@ pub fn swap_out_inactive_anon_candidates_with_low(
         }
         attempted += 1;
         if let Ok(n) = swap_out_user_range_inner(
-            &proc_arc,
+            &owner.process,
             mapping.va,
             4096,
-            true,
-            Some((phys as usize, mapping.as_id)),
+            Some(ReclaimCandidate {
+                phys: phys as usize,
+                root: mapping.as_id,
+                cgroup: proc_cgroup_id,
+                ignore_low: ignore_low_protection,
+            }),
             None,
-            Some(&mut stage_buf),
+            Some(stage_buf),
         ) {
             if n > 0 && prot == crate::cgroup::MemoryProtection::LowProtected {
                 crate::cgroup::record_memory_low_event(proc_cgroup_id);
@@ -2561,6 +3172,18 @@ pub fn swap_out_inactive_anon_candidates_with_low(
     }
 
     (attempted, swapped, low_skipped)
+}
+
+/// memory.high and memory.reclaim can run without global pressure.
+/// Give referenced pages a second chance, then age them back into
+/// circulation even when kswapd has no global aging work to do.
+/// Include aging in the existing budget of 64 probes per round.
+fn scan_cgroup_swap_candidates(ids: &[u64], out: &mut [u64]) -> mm::reclaim::InactiveAnonScan {
+    let (aged, _) = mm::reclaim::lru_age_active_counted(16);
+    let mut scan = scan_swap_candidates(64 - aged, out, Some(ids));
+    scan.exhausted &= aged == 0 && scan.promoted == 0;
+    scan.scanned += aged;
+    scan
 }
 
 /// Swap out up to `target_pages` cold inactive anonymous 4 KiB pages owned by
@@ -2580,9 +3203,7 @@ pub fn swap_out_cgroup_subtree_anon(
     if swap_callbacks().is_err() {
         return (0, 0);
     }
-    let Ok(pids) = snapshot_live_pids() else {
-        return (0, 0);
-    };
+    let _activity = SwapActivity::enter();
     let Ok(mut stage_buf) = alloc_zeroed_page_buf() else {
         return (0, 0);
     };
@@ -2590,70 +3211,25 @@ pub fn swap_out_cgroup_subtree_anon(
     let mut swapped = 0usize;
     let mut low_skipped = 0usize;
     let mut cands = [0u64; 64];
+    let mut cached_proc = None;
     for _ in 0..4 {
         if swapped >= target_pages || !has_active_swap() {
             break;
         }
-        let scan = mm::reclaim::lru_scan_inactive_anon_candidates(64, &mut cands);
-        if scan.candidates == 0 {
-            if scan.exhausted {
-                break;
-            }
-            continue;
-        }
-        for &phys in &cands[..scan.candidates] {
-            if swapped >= target_pages || !has_active_swap() {
-                break;
-            }
-            let mut rmap_entries = [mm::RmapEntry {
-                phys_addr: 0,
-                as_id: 0,
-                va: 0,
-                flags: 0,
-            }; 2];
-            let rmap = mm::rmap_collect_for_frame_checked(phys, &mut rmap_entries);
-            if rmap.incomplete || rmap.total_matching != 1 || rmap.entries != 1 {
-                continue;
-            }
-            let mapping = rmap_entries[0];
-            if (mapping.flags & mm::RMAP_FLAG_ANON) == 0
-                || (mapping.flags & (mm::RMAP_FLAG_SHARED | mm::RMAP_FLAG_HUGE_2M)) != 0
-            {
-                continue;
-            }
-            let Some(proc_arc) = find_live_process_by_as_id(mapping.as_id, pids.as_slice()) else {
-                continue;
-            };
-            let proc_cg = proc_arc.lock().cgroup_id;
-            if !cgroup_ids.contains(&proc_cg) {
-                continue;
-            }
-            // N-23: Always respect child memory.min; respect memory.low on pass 1.
-            let prot = crate::cgroup::memory_protection_state(proc_cg);
-            match prot {
-                crate::cgroup::MemoryProtection::MinProtected => continue,
-                crate::cgroup::MemoryProtection::LowProtected if !ignore_low_protection => {
-                    low_skipped = low_skipped.saturating_add(1);
-                    continue;
-                }
-                _ => {}
-            }
-            if let Ok(n) = swap_out_user_range_inner(
-                &proc_arc,
-                mapping.va,
-                4096,
-                true,
-                Some((phys as usize, mapping.as_id)),
-                None,
-                Some(&mut stage_buf),
-            ) {
-                if n > 0 && prot == crate::cgroup::MemoryProtection::LowProtected {
-                    crate::cgroup::record_memory_low_event(proc_cg);
-                }
-                swapped = swapped.saturating_add(n);
-            }
-        }
-        if scan.exhausted {
+        let scan = scan_cgroup_swap_candidates(cgroup_ids, &mut cands);
+        let (_, pages, skipped) = swap_candidate_batch(
+            &cands[..scan.candidates],
+            target_pages - swapped,
+            ignore_low_protection,
+            Some(cgroup_ids),
+            &mut stage_buf,
+            &mut cached_proc,
+        );
+        swapped += pages;
+        low_skipped += skipped;
+        // A busy owner can make every try-lock fail despite a full
+        // candidate list. Keep the remaining rounds in the fixed budget.
+        if scan.exhausted && scan.candidates == 0 {
             break;
         }
     }
@@ -2797,7 +3373,7 @@ pub fn swapoff_path(path: &str) -> Result<(), SyscallError> {
                                 }
                                 return Err(SyscallError::ENOMEM);
                             }
-                            Err(SwapInInnerError::Fatal) => {
+                            Err(SwapInInnerError::Fatal | SwapInInnerError::ChargeDenied) => {
                                 return Err(SyscallError::ENOMEM);
                             }
                         }
@@ -2832,6 +3408,92 @@ pub fn swapoff_path(path: &str) -> Result<(), SyscallError> {
 mod tests {
     use super::*;
     use mm::page_table::{decode_swap_pte, encode_swap_pte, is_swap_pte, update_swap_pte_prot};
+
+    #[test]
+    fn anon_swap_in_recharges_before_install_and_rolls_back_denial_and_lost_races() {
+        use crate::cgroup::{self, CgroupControllers, CgroupLimits};
+        let _context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let _cg_reg = cgroup::THROTTLE_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        const PAGE: u64 = 4096;
+        let cg = cgroup::create_cgroup(0, CgroupControllers::MEMORY).unwrap();
+        let id = cg.id();
+        let counts = || {
+            let stats = cg.get_stats();
+            (stats.memory_current, stats.memory_swap_current)
+        };
+        let mut state = crate::process::MmState::new(0);
+        cgroup::try_charge_memory(id, 2 * PAGE).unwrap();
+        state.lazy_anon_resident_bytes = 2 * PAGE;
+        state.account_swap_out(id, true);
+        assert_eq!(counts(), (PAGE, PAGE));
+        assert_eq!(state.lazy_anon_resident_bytes, PAGE);
+        assert_eq!(
+            commit_swap_in(&mut state, id, true, || {
+                assert_eq!(counts(), (2 * PAGE, PAGE));
+                false
+            }),
+            Ok(false)
+        );
+        assert_eq!(counts(), (PAGE, PAGE));
+        cg.set_limit(CgroupLimits {
+            memory_max: Some(PAGE),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            commit_swap_in(&mut state, id, true, || panic!("over limit")),
+            Err(SwapInInnerError::ChargeDenied)
+        );
+        assert_eq!(counts(), (PAGE, PAGE));
+        assert_eq!(state.swapped_anon_pages, 1);
+        cg.set_limit(CgroupLimits {
+            memory_max: Some(2 * PAGE),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            commit_swap_in(&mut state, id, true, || {
+                assert_eq!(counts(), (2 * PAGE, PAGE));
+                true
+            }),
+            Ok(true)
+        );
+        assert_eq!(state.lazy_anon_resident_bytes, 2 * PAGE);
+        assert_eq!(state.swapped_anon_pages, 0);
+        assert_eq!(counts(), (2 * PAGE, 0));
+        cgroup::uncharge_memory(id, 2 * PAGE);
+        cgroup::delete_cgroup(id).unwrap();
+    }
+
+    #[test]
+    fn swap_and_migration_wp_rollback_preserve_dirty_without_granting_writes() {
+        use PageTableFlags as F;
+        let wp = mm::page_table::PTE_SWAP_WP;
+        let base = F::PRESENT | F::USER_ACCESSIBLE | F::ACCESSED;
+        for original_dirty in [false, true] {
+            for live_dirty in [false, true] {
+                for extra in [
+                    F::empty(),
+                    crate::fork::cow_flag(),
+                    mm::page_table::PTE_UFFD_WP,
+                ] {
+                    let mut live = base | wp | extra;
+                    live.set(F::DIRTY, live_dirty);
+                    for (old_w, vma_w) in [(true, true), (false, true), (true, false)] {
+                        let restored = rollback_wp_flags(live, old_w, original_dirty, vma_w);
+                        assert!(!restored.contains(wp));
+                        assert!(restored.contains(base | extra));
+                        assert_eq!(restored.contains(F::DIRTY), original_dirty || live_dirty);
+                        assert_eq!(
+                            restored.contains(F::WRITABLE),
+                            old_w && vma_w && extra.is_empty()
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn swap_pte_roundtrip_and_disjoint_from_present_and_prot_none() {
@@ -2911,6 +3573,594 @@ mod tests {
             validate_swap_header(&bad_ver, 256 * 4096),
             Err(SyscallError::EINVAL)
         );
+    }
+
+    #[test]
+    fn spilled_anon_scan_resumes_at_vma_boundaries_and_filters_tracked_pages() {
+        use crate::syscall::MmapEntry;
+        let _context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let mut state = crate::process::MmState::new(0);
+        state
+            .mmap_regions
+            .try_insert(0x1000, MmapEntry::prot_none(0x2000))
+            .unwrap();
+        state
+            .mmap_regions
+            .try_insert(
+                0x5000,
+                MmapEntry::from_len_flags(0x6000, crate::syscall::MMAP_REGION_FLAG_PROT_READ),
+            )
+            .unwrap();
+        assert_eq!(spill_span(&state, 0), Some((0x3000, 0x3000)));
+        assert_eq!(spill_span(&state, 0x3000), Some((0x5000, 0xb000)));
+        assert_eq!(spill_span(&state, 0x8000), Some((0x8000, 0xb000)));
+        assert_eq!(spill_span(&state, 0xb000), None);
+
+        let mut scan = mm::reclaim::InactiveAnonScan {
+            candidates: 1,
+            scanned: 1,
+            ..Default::default()
+        };
+        let mut out = [0x7000, 0, 0, 0];
+        let mut next = 0x6000;
+        fill_spilled_candidates(
+            &mut out,
+            &mut scan,
+            4,
+            |window| {
+                for phys in window.iter_mut() {
+                    *phys = next;
+                    next += 0x1000;
+                }
+                SpillStep::Probed {
+                    candidates: window.len(),
+                    leaf_probes: window.len(),
+                    steps: window.len(),
+                }
+            },
+            |phys| Some(phys != 0x6000),
+        );
+        assert_eq!(out, [0x7000, 0x8000, 0x9000, 0]);
+        assert_eq!((scan.candidates, scan.scanned), (3, 5));
+        fill_spilled_candidates(
+            &mut out,
+            &mut scan,
+            0,
+            |_| panic!("budget exhausted"),
+            |_| Some(true),
+        );
+    }
+
+    #[test]
+    fn scan_swap_candidates_reserves_output_slots_for_spilled_pages() {
+        let mut out = [0u64; 8];
+        let mut lru_out_cap = 0usize;
+        let scan = scan_swap_candidates_with(
+            32,
+            &mut out,
+            mm::reclaim::SpilledAnonCheck {
+                has_spilled: true,
+                contended: false,
+            },
+            |lru_budget, lru_out| {
+                lru_out_cap = lru_out.len();
+                for (idx, slot) in lru_out.iter_mut().enumerate() {
+                    *slot = 0x1000 + (idx as u64) * 0x1000;
+                }
+                mm::reclaim::InactiveAnonScan {
+                    candidates: lru_out.len(),
+                    scanned: lru_out.len().min(lru_budget),
+                    promoted: 0,
+                    exhausted: false,
+                    contended: false,
+                }
+            },
+            || mm::reclaim::SpilledAnonCheck {
+                has_spilled: true,
+                contended: false,
+            },
+            |window| {
+                assert!(!window.is_empty());
+                window[0] = 0x9000_0000;
+                SpillStep::Probed {
+                    candidates: 1,
+                    leaf_probes: 1,
+                    steps: 1,
+                }
+            },
+            |phys| Some(phys == 0x9000_0000),
+        );
+        // Normal LRU must leave reserved output slots so a full protected LRU
+        // batch cannot starve spilled anonymous pages.
+        assert_eq!(lru_out_cap, 6);
+        assert_eq!(scan.candidates, 7);
+        assert!(out[..scan.candidates].contains(&0x9000_0000));
+
+        // Contended spill discovery must reserve spill slots AND propagate
+        // `contended == true, exhausted == false` even if tracked shards fill.
+        let mut out2 = [0u64; 8];
+        let mut lru_out_cap2 = 0usize;
+        let scan2 = scan_swap_candidates_with(
+            32,
+            &mut out2,
+            mm::reclaim::SpilledAnonCheck {
+                has_spilled: false,
+                contended: true,
+            },
+            |lru_budget, lru_out| {
+                lru_out_cap2 = lru_out.len();
+                for (idx, slot) in lru_out.iter_mut().enumerate() {
+                    *slot = 0x2000 + (idx as u64) * 0x1000;
+                }
+                mm::reclaim::InactiveAnonScan {
+                    candidates: lru_out.len(),
+                    scanned: lru_out.len().min(lru_budget),
+                    promoted: 0,
+                    exhausted: true,
+                    contended: false,
+                }
+            },
+            || mm::reclaim::SpilledAnonCheck {
+                has_spilled: false,
+                contended: true,
+            },
+            |_| SpillStep::Wrapped,
+            |_| Some(false),
+        );
+        assert_eq!(lru_out_cap2, 6);
+        assert!(scan2.contended);
+        assert!(!scan2.exhausted);
+    }
+
+    #[test]
+    fn direct_swap_low_fallback_revalidates_retained_batch_across_rotated_lru() {
+        let mut batch_a = mm::reclaim::DirectLowBatch::default();
+        let mut batch_b = mm::reclaim::DirectLowBatch::default();
+        let mut scan_round = 0usize;
+        let low_frames: [u64; 16] = core::array::from_fn(|i| 0x1000_0000 + (i as u64) * 0x1000);
+        let min_frames: [u64; 16] = core::array::from_fn(|i| 0x2000_0000 + (i as u64) * 0x1000);
+
+        // Caller A pass 1 (`ignore_low = false`): LRU yields 16 low-protected
+        // pages and rotates them behind 16 min-protected pages.
+        let pass1_a = direct_swap_reclaim_with(
+            16,
+            false,
+            &mut batch_a,
+            |_budget, out| {
+                scan_round += 1;
+                let src = if scan_round % 2 == 1 {
+                    &low_frames
+                } else {
+                    &min_frames
+                };
+                out[..16].copy_from_slice(src);
+                mm::reclaim::InactiveAnonScan {
+                    candidates: 16,
+                    scanned: 16,
+                    promoted: 0,
+                    exhausted: false,
+                    contended: false,
+                }
+            },
+            |batch, _rem, ignore_low| {
+                let mut low_skipped = 0;
+                let mut swapped = 0;
+                for &p in batch {
+                    if p >= 0x2000_0000 {
+                        // memory.min protected
+                    } else if !ignore_low {
+                        low_skipped += 1;
+                    } else {
+                        swapped += 1;
+                    }
+                }
+                (swapped, swapped, low_skipped)
+            },
+            |_, _| (0, 0),
+        );
+        assert_eq!(pass1_a.reclaimed_pages, 0);
+        assert_eq!(pass1_a.low_protected_skipped, 16);
+        assert_eq!(batch_a.len, 16);
+
+        // Interleaved Caller B pass 1 (`ignore_low = false`) sees only
+        // min-protected pages and leaves `batch_b` empty; Caller A's local
+        // `batch_a` must remain completely intact.
+        let pass1_b = direct_swap_reclaim_with(
+            16,
+            false,
+            &mut batch_b,
+            |_budget, out| {
+                scan_round += 1;
+                out[..16].copy_from_slice(&min_frames);
+                mm::reclaim::InactiveAnonScan {
+                    candidates: 16,
+                    scanned: 16,
+                    promoted: 0,
+                    exhausted: false,
+                    contended: false,
+                }
+            },
+            |_batch, _rem, _ignore_low| (0, 0, 0),
+            |_, _| (0, 0),
+        );
+        assert_eq!(pass1_b.reclaimed_pages, 0);
+        assert_eq!(batch_b.len, 0);
+        assert_eq!(batch_a.len, 16);
+
+        // Caller A pass 2 (`ignore_low = true`): must reclaim its own retained
+        // 16 low-protected pages without rescanning into the min-protected batch.
+        let pass2_a = direct_swap_reclaim_with(
+            16,
+            true,
+            &mut batch_a,
+            |_budget, _out| panic!("should satisfy target from caller-local retained low batch"),
+            |batch, _rem, ignore_low| {
+                assert!(ignore_low);
+                let mut swapped = 0;
+                for &p in batch {
+                    if p < 0x2000_0000 {
+                        swapped += 1;
+                    }
+                }
+                (swapped, swapped, 0)
+            },
+            |_, _| (0, 0),
+        );
+        assert_eq!(pass2_a.reclaimed_pages, 16);
+        assert_eq!(batch_a.len, 0);
+    }
+
+    #[test]
+    fn spill_skipped_and_contended_slots_do_not_inflate_scanned_or_trigger_premature_oom() {
+        // Case 1: Empty/skipped PID slots exhaust budget before wrapping ->
+        // `scanned` stays 0, `contended` becomes true, and `exhausted` becomes false
+        // so `reclaim_direct_batch` reports `contended == true` and advances cursor.
+        let mut out = [0u64; 4];
+        let mut scan = mm::reclaim::InactiveAnonScan {
+            candidates: 0,
+            scanned: 0,
+            promoted: 0,
+            exhausted: true,
+            contended: false,
+        };
+        let mut steps = 0usize;
+        fill_spilled_candidates(
+            &mut out,
+            &mut scan,
+            4,
+            |_| {
+                steps += 1;
+                SpillStep::Skipped
+            },
+            |_| Some(true),
+        );
+        assert_eq!(steps, 4);
+        assert_eq!(scan.scanned, 0);
+        assert!(scan.contended);
+        assert!(!scan.exhausted);
+        let outcome = reclaim_direct_batch(
+            4,
+            scan,
+            &out[..scan.candidates],
+            |_, _| (0, 0, 0),
+            |_| (0, 0),
+        );
+        assert!(outcome.contended);
+        assert_eq!(outcome.scanned_pages, 0);
+
+        // Case 2: Task contention followed by wrap still reports `contended == true`.
+        let mut scan_contended = mm::reclaim::InactiveAnonScan {
+            candidates: 0,
+            scanned: 0,
+            promoted: 0,
+            exhausted: true,
+            contended: false,
+        };
+        let mut seq = [
+            SpillStep::Skipped,
+            SpillStep::TaskContended,
+            SpillStep::Wrapped,
+        ]
+        .into_iter();
+        fill_spilled_candidates(
+            &mut out,
+            &mut scan_contended,
+            8,
+            |_| seq.next().unwrap_or(SpillStep::Wrapped),
+            |_| Some(true),
+        );
+        assert_eq!(scan_contended.scanned, 0);
+        assert!(scan_contended.contended);
+        assert!(!scan_contended.exhausted);
+        let outcome_contended =
+            reclaim_direct_batch(4, scan_contended, &[], |_, _| (0, 0, 0), |_| (0, 0));
+        assert!(outcome_contended.contended);
+
+        // Case 3: Clean wrap with only skipped slots and no contention ->
+        // `exhausted` remains true and `contended` is false so OOM does not livelock.
+        let mut scan_clean = mm::reclaim::InactiveAnonScan {
+            candidates: 0,
+            scanned: 0,
+            promoted: 0,
+            exhausted: true,
+            contended: false,
+        };
+        let mut seq_clean =
+            [SpillStep::Skipped, SpillStep::Skipped, SpillStep::Wrapped].into_iter();
+        fill_spilled_candidates(
+            &mut out,
+            &mut scan_clean,
+            8,
+            |_| seq_clean.next().unwrap_or(SpillStep::Wrapped),
+            |_| Some(true),
+        );
+        assert_eq!(scan_clean.scanned, 0);
+        assert!(scan_clean.exhausted);
+        assert!(!scan_clean.contended);
+        let outcome_clean = reclaim_direct_batch(4, scan_clean, &[], |_, _| (0, 0, 0), |_| (0, 0));
+        assert!(!outcome_clean.contended);
+
+        // Case 4: Mixed scan — earlier LRU or spill probes succeeded (`scanned > 0`)
+        // before encountering lock contention (`TaskContended` / `TableContended` /
+        // shard lock contention during `try_is_spilled_anon` filtering / contended
+        // LRU shard). Prior scanned count must NOT hide contention from OOM.
+        let mut scan_mixed_task = mm::reclaim::InactiveAnonScan {
+            candidates: 0,
+            scanned: 2,
+            promoted: 2,
+            exhausted: true,
+            contended: false,
+        };
+        let mut seq_mixed = [
+            SpillStep::Probed {
+                candidates: 0,
+                leaf_probes: 1,
+                steps: 1,
+            },
+            SpillStep::TaskContended,
+            SpillStep::Wrapped,
+        ]
+        .into_iter();
+        fill_spilled_candidates(
+            &mut out,
+            &mut scan_mixed_task,
+            8,
+            |_| seq_mixed.next().unwrap_or(SpillStep::Wrapped),
+            |_| Some(true),
+        );
+        assert_eq!(scan_mixed_task.scanned, 3);
+        assert!(scan_mixed_task.contended);
+        assert!(!scan_mixed_task.exhausted);
+        let outcome_mixed_task =
+            reclaim_direct_batch(4, scan_mixed_task, &[], |_, _| (0, 0, 0), |_| (0, 0));
+        assert!(outcome_mixed_task.contended);
+
+        let mut scan_mixed_table = mm::reclaim::InactiveAnonScan {
+            candidates: 0,
+            scanned: 1,
+            promoted: 1,
+            exhausted: true,
+            contended: false,
+        };
+        fill_spilled_candidates(
+            &mut out,
+            &mut scan_mixed_table,
+            8,
+            |_| SpillStep::TableContended,
+            |_| Some(true),
+        );
+        assert!(scan_mixed_table.contended);
+        let outcome_mixed_table =
+            reclaim_direct_batch(4, scan_mixed_table, &[], |_, _| (0, 0, 0), |_| (0, 0));
+        assert!(outcome_mixed_table.contended);
+
+        let mut scan_filter_contended = mm::reclaim::InactiveAnonScan {
+            candidates: 0,
+            scanned: 1,
+            promoted: 0,
+            exhausted: true,
+            contended: false,
+        };
+        let mut filter_calls = 0usize;
+        fill_spilled_candidates(
+            &mut out,
+            &mut scan_filter_contended,
+            8,
+            |window| {
+                filter_calls += 1;
+                if filter_calls == 1 {
+                    window[0] = 0xa000_0000;
+                    SpillStep::Probed {
+                        candidates: 1,
+                        leaf_probes: 1,
+                        steps: 1,
+                    }
+                } else {
+                    SpillStep::Wrapped
+                }
+            },
+            |_| None,
+        );
+        assert_eq!(scan_filter_contended.candidates, 0);
+        assert!(scan_filter_contended.contended);
+        assert!(!scan_filter_contended.exhausted);
+        let outcome_filter_contended =
+            reclaim_direct_batch(4, scan_filter_contended, &[], |_, _| (0, 0, 0), |_| (0, 0));
+        assert!(outcome_filter_contended.contended);
+
+        let scan_lru_contended = mm::reclaim::InactiveAnonScan {
+            candidates: 0,
+            scanned: 3,
+            promoted: 3,
+            exhausted: false,
+            contended: true,
+        };
+        let outcome_lru_contended =
+            reclaim_direct_batch(4, scan_lru_contended, &[], |_, _| (0, 0, 0), |_| (0, 0));
+        assert!(outcome_lru_contended.contended);
+
+        // Case 5: Persistent physical OOM (`LruAllocError::Unavailable` ->
+        // `exhausted == false`, `scanned == 0`, `contended == false`) must NOT
+        // report `contended == true` so OOM killer can breach `memory.low` and
+        // select a victim without livelocking.
+        let scan_growth_oom = mm::reclaim::InactiveAnonScan {
+            candidates: 0,
+            scanned: 0,
+            promoted: 0,
+            exhausted: false,
+            contended: false,
+        };
+        let outcome_growth_oom =
+            reclaim_direct_batch(4, scan_growth_oom, &[], |_, _| (0, 0, 0), |_| (0, 0));
+        assert!(!outcome_growth_oom.contended);
+
+        // Case 6: Sparse page-table subtrees (`leaf_probes == 0, steps == 1`)
+        // charge traversal budget without setting `probed_any` or inflating
+        // `scan.scanned`, so exhausting budget mid-sparse-VMA reports
+        // `contended == true` to advance the cursor rather than triggering OOM.
+        let mut scan_sparse = mm::reclaim::InactiveAnonScan {
+            candidates: 0,
+            scanned: 0,
+            promoted: 0,
+            exhausted: true,
+            contended: false,
+        };
+        let mut sparse_steps = 0usize;
+        fill_spilled_candidates(
+            &mut out,
+            &mut scan_sparse,
+            4,
+            |_| {
+                sparse_steps += 1;
+                SpillStep::Probed {
+                    candidates: 0,
+                    leaf_probes: 0,
+                    steps: 1,
+                }
+            },
+            |_| Some(true),
+        );
+        assert_eq!(sparse_steps, 4);
+        assert_eq!(scan_sparse.scanned, 0);
+        assert!(scan_sparse.contended);
+        assert!(!scan_sparse.exhausted);
+        let outcome_sparse =
+            reclaim_direct_batch(4, scan_sparse, &[], |_, _| (0, 0, 0), |_| (0, 0));
+        assert!(outcome_sparse.contended);
+    }
+
+    #[test]
+    fn memcg_swap_reuses_owner_only_for_the_same_root_and_rejects_migration() {
+        use crate::process::{Process, ProcessNameSnapshot};
+        let _context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let process =
+            Process::try_new_pcb(9235, 1, ProcessNameSnapshot::from_parts("owner", ""), 10)
+                .unwrap();
+        let mut cached = None;
+        let root = 0x1000;
+        let cgroup = 41;
+        SwapOwner::resolve(&mut cached, root, |_| Some((Arc::clone(&process), cgroup))).unwrap();
+        let owner = SwapOwner::resolve(&mut cached, root, |_| panic!("second lookup")).unwrap();
+        assert!(Arc::ptr_eq(&owner.process, &process));
+        let candidate = ReclaimCandidate {
+            root,
+            cgroup: owner.cgroup,
+            phys: 0x4000,
+            ignore_low: true,
+        };
+        assert!(!candidate.still_eligible(cgroup + 1));
+        assert!(SwapOwner::resolve(&mut cached, 0x2000, |_| None).is_none());
+    }
+
+    #[test]
+    fn swap_background_yields_at_page_boundaries_until_last_fault_finishes() {
+        let _context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let batch = SwapActivity::try_background().unwrap();
+        assert!(!SwapActivity::background_should_yield());
+        let first = prioritize_fault_reclaim();
+        assert!(SwapActivity::background_should_yield());
+        assert!(SwapActivity::try_direct().is_none());
+        drop(batch);
+        let second = prioritize_fault_reclaim();
+        let direct = SwapActivity::try_direct().unwrap();
+        assert!(!SwapActivity::background_should_yield());
+        assert!(SwapActivity::try_background().is_none());
+        drop(direct);
+        drop(first);
+        assert!(SwapActivity::try_background().is_none());
+        drop(second);
+        assert!(SwapActivity::try_background().is_some());
+    }
+
+    #[test]
+    fn direct_swap_excludes_racing_kswapd_batches_and_nested_swap_io() {
+        let _context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        {
+            let _background = SwapActivity::try_background().unwrap();
+            assert!(SwapActivity::try_direct().is_none());
+        }
+        let direct = SwapActivity::try_direct().unwrap();
+        assert!(SwapActivity::try_background().is_none());
+        assert!(SwapActivity::try_direct().is_none());
+        let reader = SwapActivity::enter();
+        drop(direct);
+        assert!(SwapActivity::try_direct().is_none());
+        drop(reader);
+        assert!(SwapActivity::try_direct().is_some());
+    }
+
+    #[test]
+    fn direct_swap_rechecks_the_same_batch_once_when_accessed_bits_block_progress() {
+        let frames = [0x1000, 0x2000];
+        for (first, shmem, retry) in [(0, 0, 2), (0, 0, 0), (1, 0, 0), (0, 1, 0)] {
+            let mut calls = 0;
+            let out = reclaim_direct_batch(
+                2,
+                mm::reclaim::InactiveAnonScan {
+                    scanned: 4,
+                    candidates: 2,
+                    ..Default::default()
+                },
+                &frames,
+                |batch, target| {
+                    assert_eq!(batch, &frames);
+                    assert_eq!(target, 2);
+                    calls += 1;
+                    (2, if calls == 1 { first } else { retry }, 0)
+                },
+                |remaining| {
+                    assert_eq!(remaining, 2 - first);
+                    (shmem, 0)
+                },
+            );
+            let rechecked = first + shmem == 0;
+            assert_eq!(calls, if rechecked { 2 } else { 1 });
+            assert_eq!(out.reclaimed_pages, first + shmem + retry);
+            assert_eq!(out.scanned_pages, 4 + shmem + if rechecked { 2 } else { 0 });
+        }
+    }
+
+    #[test]
+    fn memcg_swap_revisits_a_referenced_page_without_global_pressure() {
+        use mm::reclaim::{lru_mark_accessed, lru_track_page, lru_untrack_page, LruPageKind};
+        let _context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let phys = 0x3500_0000;
+        lru_track_page(phys, LruPageKind::Anon);
+        let mut out = [0; 64];
+        let first = scan_cgroup_swap_candidates(&[0], &mut out);
+        assert!(out[..first.candidates].contains(&phys));
+        // The first attempt cleared ACCESSED and recorded one reference.
+        assert!(lru_mark_accessed(phys));
+        let second = scan_cgroup_swap_candidates(&[0], &mut out);
+        assert!(!out[..second.candidates].contains(&phys));
+        assert!(!second.exhausted);
+        let third = scan_cgroup_swap_candidates(&[0], &mut out);
+        assert!(out[..third.candidates].contains(&phys));
+        assert!(third.scanned <= 64);
+        lru_untrack_page(phys);
     }
 
     #[test]

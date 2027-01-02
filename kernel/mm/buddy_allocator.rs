@@ -6131,23 +6131,10 @@ fn effective_alloc_class(class: AllocClass) -> AllocClass {
     }
 }
 
-/// Pure RAM -> minimum reserve watermark formula in 4 KiB pages.
-///
-/// Matches [`crate::reclaim::ZoneWatermarks::from_total_pages`] for all normal
-/// systems (`total_pages >= 64`) and clamps to `total_pages / 4` on tiny
-/// synthetic unit-test pools (`total_pages < 64`).
+/// Minimum reserve shared with direct reclaim and OOM selection.
 #[inline]
 pub const fn compute_min_watermark_pages(total_pages: usize) -> usize {
-    if total_pages == 0 {
-        return 0;
-    }
-    let wm = crate::reclaim::ZoneWatermarks::from_total_pages(total_pages).min_pages;
-    let max_quarter = total_pages / 4;
-    if wm > max_quarter {
-        max_quarter
-    } else {
-        wm
-    }
+    crate::reclaim::ZoneWatermarks::from_total_pages(total_pages).min_pages
 }
 
 /// Active global buddy minimum reserve watermark in 4 KiB pages.
@@ -6186,25 +6173,10 @@ static LOW_WATERMARK_RECLAIM_ACTIVE: AtomicBool = AtomicBool::new(false);
 static LOW_WATERMARK_INVOCATIONS: AtomicU64 = AtomicU64::new(0);
 static LOW_WATERMARK_PAGES_RECLAIMED: AtomicU64 = AtomicU64::new(0);
 
-/// Pure RAM -> buddy low-watermark formula: `3.125%` (`total_pages / 32`),
-/// clamped to `[64, 4096]` pages (`256 KiB .. 16 MiB`).
+/// Use the same wake threshold as kswapd and LRU reserve refill.
 #[inline]
 pub const fn compute_low_watermark_pages(total_pages: usize) -> usize {
-    if total_pages == 0 {
-        return 0;
-    }
-    let raw = total_pages / 32;
-    if raw < 64 {
-        if total_pages < 64 {
-            total_pages / 4
-        } else {
-            64
-        }
-    } else if raw > 4096 {
-        4096
-    } else {
-        raw
-    }
+    crate::reclaim::ZoneWatermarks::from_total_pages(total_pages).low_pages
 }
 
 /// Register the buddy low-watermark reclaim callback (e.g., clean page-cache
@@ -8056,11 +8028,11 @@ mod tests {
     fn buddy_low_watermark_formula_and_reclaim_hook_nonreentrant() {
         // Pure watermark formula across tiny, 256M, 2G, 4G, and 64G page counts.
         assert_eq!(compute_low_watermark_pages(0), 0);
-        assert_eq!(compute_low_watermark_pages(32), 8);
+        assert_eq!(compute_low_watermark_pages(32), 16);
         assert_eq!(compute_low_watermark_pages(1024), 64);
         assert_eq!(compute_low_watermark_pages(49_152), 1536); // ~192 MiB -> 6 MiB
-        assert_eq!(compute_low_watermark_pages(512 * 1024), 4096); // 2 GiB -> 16 MiB cap
-        assert_eq!(compute_low_watermark_pages(1024 * 1024), 4096); // 4 GiB -> 16 MiB cap
+        assert_eq!(compute_low_watermark_pages(512 * 1024), 5120); // 2 GiB, above the 16 MiB min
+        assert_eq!(compute_low_watermark_pages(1024 * 1024), 5120); // 4 GiB
 
         static REENTRANT_CALLS: AtomicUsize = AtomicUsize::new(0);
         fn reentrant_hook(target: usize) -> LowWatermarkReclaimOutcome {

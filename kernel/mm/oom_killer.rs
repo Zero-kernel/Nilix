@@ -241,6 +241,7 @@ pub(crate) fn oom_context_safe() -> bool {
     {
         if !x86_64::instructions::interrupts::are_enabled()
             || crate::page_table::pt_lock_held_by_current_cpu()
+            || crate::buddy_allocator::is_global_buddy_held_by_current_cpu()
         {
             return false;
         }
@@ -294,6 +295,24 @@ fn handle_pressure(nr_pages_needed: usize) -> OomOutcome {
     }
     if reclaimed > 0 {
         return OomOutcome::Freed;
+    }
+    // A full clean-cache sweep says nothing about cold anonymous pages.
+    // Let swap make progress before posting an irreversible fatal exit.
+    let mut low_batch = crate::reclaim::DirectLowBatch::default();
+    let mut try_swap = |ignore_low| {
+        let swap = crate::reclaim::direct_swap_reclaim(reclaim_target, ignore_low, &mut low_batch);
+        crate::reclaim::record_direct_scan(swap.scanned_pages, swap.reclaimed_pages);
+        swap
+    };
+    let mut swap = try_swap(false);
+    if swap.reclaimed_pages == 0 && !swap.contended && swap.low_protected_skipped > 0 {
+        swap = try_swap(true);
+    }
+    if swap.reclaimed_pages > 0 || !still_under_pressure(nr_pages_needed) {
+        return OomOutcome::Freed;
+    }
+    if swap.contended {
+        return OomOutcome::Contended;
     }
     kill_best_candidate(nr_pages_needed)
 }
@@ -736,6 +755,45 @@ mod tests {
         let mut nicer = base;
         nicer.nice = 1;
         assert!(score_process(&nicer) > score_process(&base));
+    }
+
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn handle_pressure_reclaims_swap_before_selecting_a_victim() {
+        use super::{handle_pressure, OomOutcome};
+        use crate::reclaim::{tests::with_test_swap_hook, DirectSwapOutcome};
+        with_test_swap_hook(
+            |target, ignore_low, low_batch| {
+                if !ignore_low {
+                    low_batch.frames[0] = 0x7777_0000;
+                    low_batch.len = 1;
+                } else {
+                    assert_eq!(low_batch.len, 1);
+                    assert_eq!(low_batch.frames[0], 0x7777_0000);
+                }
+                DirectSwapOutcome {
+                    reclaimed_pages: if ignore_low { target.min(1) } else { 0 },
+                    low_protected_skipped: usize::from(!ignore_low),
+                    scanned_pages: 2,
+                    ..Default::default()
+                }
+            },
+            || {
+                // No hosted victims. A fall-through to selection returns NoVictim.
+                let before = crate::reclaim::vmstat_snapshot();
+                assert_eq!(handle_pressure(64), OomOutcome::Freed);
+                let after = crate::reclaim::vmstat_snapshot();
+                assert!(after.pgscan_direct >= before.pgscan_direct + 4);
+                assert!(after.pgsteal_direct > before.pgsteal_direct);
+            },
+        );
+        with_test_swap_hook(
+            |_, _, _| DirectSwapOutcome {
+                contended: true,
+                ..Default::default()
+            },
+            || assert_eq!(handle_pressure(64), OomOutcome::Contended),
+        );
     }
 
     #[test]

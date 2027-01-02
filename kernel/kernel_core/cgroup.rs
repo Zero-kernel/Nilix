@@ -14598,6 +14598,8 @@ pub struct CgroupStats {
 
     /// Current memory usage in bytes (updated by memory controller).
     pub memory_current: AtomicU64,
+    /// Logical swapped bytes owned by this subtree (anonymous PTEs and shmem).
+    pub memory_swap_current: AtomicU64,
 
     /// Number of times memory.low protection was breached under reclaim/OOM pressure.
     pub memory_events_low: AtomicU64,
@@ -14665,16 +14667,11 @@ pub struct CgroupStats {
     /// charged_cgroup` stores the bare leaf id while a NET-disabled leaf's
     /// `ports_current` is permanently 0.
     pub ports_pinned: AtomicU64,
-    /// Number of live MEMORY charges (in bytes) KEYED to this
-    /// cgroup id — controller-INDEPENDENT origin pin (twin of `fds_pinned`/
-    /// `ports_pinned`). Incremented at the charge ORIGIN by every
-    /// `try_charge_memory`/`charge_memory_forced` and decremented by every
-    /// `uncharge_memory`, REGARDLESS of this node's MEMORY controller bit — so a
-    /// MEMORY-disabled leaf whose display counter `memory_current` is permanently
-    /// 0 still records its live keyed charges here. Pinning EVERY mutation inside
-    /// the three primitives (not just the fork lump) makes the pin telescope on
-    /// SUM equality (Σpin == Σunpin), defeating the historical FA-04 objection
-    /// recorded at the delete-gate (which assumed a naive fork-only pin).
+    /// Bytes owned by this origin, including both memory.current and
+    /// memory.swap.current. As with fds_pinned and ports_pinned, charge
+    /// and release move the pin even if the leaf controller is disabled.
+    /// An eviction or fault pins its destination before releasing its
+    /// source, so deletion never observes a gap in ownership.
     ///
     /// NOT exposed in cgroupfs / the stats snapshot (display semantics stay
     /// byte-identical, exactly like `fds_pinned`/`ports_pinned`).
@@ -14724,6 +14721,7 @@ impl CgroupStats {
             cpu_system_ns: AtomicU64::new(0),
             cpu_unclassified_ns: AtomicU64::new(0),
             memory_current: AtomicU64::new(0),
+            memory_swap_current: AtomicU64::new(0),
             memory_events_low: AtomicU64::new(0),
             memory_events_high: AtomicU64::new(0),
             memory_events_max: AtomicU64::new(0),
@@ -14784,6 +14782,7 @@ impl CgroupStats {
             cpu_user_ns,
             cpu_system_ns,
             memory_current: mem_cur,
+            memory_swap_current: self.memory_swap_current.load(Ordering::Acquire),
             memory_peak: mem_peak,
             memory_events_low: self.memory_events_low.load(Ordering::Relaxed),
             memory_events_high: self.memory_events_high.load(Ordering::Relaxed),
@@ -15191,6 +15190,7 @@ pub struct CgroupStatsSnapshot {
     pub cpu_user_ns: u64,
     pub cpu_system_ns: u64,
     pub memory_current: u64,
+    pub memory_swap_current: u64,
     pub memory_peak: u64,
     pub memory_events_low: u64,
     pub memory_events_high: u64,
@@ -28506,6 +28506,57 @@ pub fn uncharge_memory(cgroup_id: CgroupId, bytes: u64) {
     }
 }
 
+/// One swap charge per owning PTE or tmpfs page. Temporary I/O pins do
+/// not own a charge. Keep the same controller-independent deletion pin as
+/// for resident memory, including when the origin has no MEMORY controller.
+fn update_swap_charge(id: CgroupId, bytes: u64, charge: bool) {
+    if bytes == 0 {
+        return;
+    }
+    let Some(origin) = lookup_cgroup(id) else {
+        return;
+    };
+    if charge {
+        origin.stats.pin_origin(&origin.stats.mem_pinned, bytes);
+    }
+    let mut cursor = Some(origin.clone());
+    for _ in 0..=MAX_CGROUP_DEPTH {
+        let Some(node) = cursor else { break };
+        if node.controllers.contains(CgroupControllers::MEMORY) {
+            let _ = node.stats.memory_swap_current.fetch_update(
+                Ordering::SeqCst,
+                Ordering::Relaxed,
+                |n| {
+                    Some(if charge {
+                        n.saturating_add(bytes)
+                    } else {
+                        n.saturating_sub(bytes)
+                    })
+                },
+            );
+        }
+        cursor = node.parent();
+    }
+    if !charge {
+        origin.stats.unpin_origin_mem(bytes);
+    }
+}
+
+pub fn charge_swap(id: CgroupId, bytes: u64) {
+    update_swap_charge(id, bytes, true);
+}
+
+pub fn uncharge_swap(id: CgroupId, bytes: u64) {
+    update_swap_charge(id, bytes, false);
+}
+
+pub fn move_swap_charge(from: CgroupId, to: CgroupId, bytes: u64) {
+    if from != to && bytes != 0 {
+        charge_swap(to, bytes);
+        uncharge_swap(from, bytes);
+    }
+}
+
 /// Force-charges `bytes` of kernel memory to a cgroup + every
 /// MEMORY-controller ancestor WITHOUT rejecting on `memory.max` (saturating add
 /// over the same chain `uncharge_memory` walks). This is the SOFT-cap charge for
@@ -28630,10 +28681,8 @@ pub fn migrate_memory_charges(
 /// without introducing a `kernel_core -> vfs` dependency cycle.
 pub type RamfsCgroupReparentFn = fn(CgroupId, CgroupId);
 
-/// Lock-free predicate registered by `vfs` reporting whether any swapped-out
-/// `RamFsPage::Swapped` entries currently exist (which carry zero `mem_pinned`
-/// while swapped out yet still hold a `cgroup_id` tag that must be reparented
-/// before `delete_cgroup` removes the node).
+/// Lock-free VFS hint to check swapped tmpfs owners during deletion.
+/// Each such entry also holds its own origin pin.
 pub type RamfsHasSwappedPagesFn = fn() -> bool;
 
 static RAMFS_CGROUP_REPARENT_FN: core::sync::atomic::AtomicUsize =
@@ -28687,6 +28736,19 @@ fn invoke_ramfs_cgroup_reparent(from_id: CgroupId, to_parent_id: CgroupId) {
 ///    `memory_peak` completely untouched (no transient double-count, no false
 ///    peak inflation, no `memory.max` rejection, exact `MEM_UNPIN_UNDERFLOW == 0`).
 pub fn reparent_memory_charge(from_id: CgroupId, to_parent_id: CgroupId, bytes: u64) {
+    reparent_memory_and_swap_charges(from_id, to_parent_id, bytes, 0);
+}
+
+/// A parent already accounts for both kinds of pages in its subtree.
+/// Move their pins and subtract only from the disappearing leaf. This
+/// also avoids a temporary double charge at every common ancestor.
+pub fn reparent_memory_and_swap_charges(
+    from_id: CgroupId,
+    to_parent_id: CgroupId,
+    resident: u64,
+    swapped: u64,
+) {
+    let bytes = resident.saturating_add(swapped);
     if bytes == 0 || from_id == 0 || from_id == to_parent_id {
         return;
     }
@@ -28714,11 +28776,16 @@ pub fn reparent_memory_charge(from_id: CgroupId, to_parent_id: CgroupId, bytes: 
         .pin_origin(&parent_node.stats.mem_pinned, bytes);
     from_node.stats.unpin_origin_mem(bytes);
     if from_node.controllers.contains(CgroupControllers::MEMORY) {
-        let _ = from_node.stats.memory_current.fetch_update(
-            Ordering::SeqCst,
-            Ordering::Relaxed,
-            |current| Some(current.saturating_sub(bytes)),
-        );
+        for (counter, amount) in [
+            (&from_node.stats.memory_current, resident),
+            (&from_node.stats.memory_swap_current, swapped),
+        ] {
+            if amount != 0 {
+                let _ = counter.fetch_update(Ordering::SeqCst, Ordering::Relaxed, |current| {
+                    Some(current.saturating_sub(amount))
+                });
+            }
+        }
     }
 }
 
@@ -33985,6 +34052,20 @@ pub fn collect_subtree_ids(cgroup_id: CgroupId, out: &mut [CgroupId]) -> usize {
 /// and cold `tmpfs`/shmem pages belonging to the subtree. Returns the number of
 /// bytes actually reclaimed.
 pub fn reclaim_cgroup_memory(cgroup_id: CgroupId, target_bytes: u64) -> Result<u64, CgroupError> {
+    reclaim_cgroup_memory_with(
+        cgroup_id,
+        target_bytes,
+        crate::swap::has_active_swap,
+        crate::swap::swap_out_cgroup_subtree_anon,
+    )
+}
+
+fn reclaim_cgroup_memory_with(
+    cgroup_id: CgroupId,
+    target_bytes: u64,
+    has_swap: impl Fn() -> bool,
+    mut swap_anon: impl FnMut(&[u64], usize, bool) -> (usize, usize),
+) -> Result<u64, CgroupError> {
     let cgroup = lookup_cgroup(cgroup_id).ok_or(CgroupError::NotFound)?;
     if cgroup.deleted.load(Ordering::Acquire) {
         return Err(CgroupError::NotFound);
@@ -34042,21 +34123,18 @@ pub fn reclaim_cgroup_memory(cgroup_id: CgroupId, target_bytes: u64) -> Result<u
         }
 
         // Channel 2: if still short and swap is active, swap out cold anonymous pages across the subtree.
-        if reclaimed_pages < target_pages && crate::swap::has_active_swap() {
+        if reclaimed_pages < target_pages && has_swap() {
             let mut cursor = None;
             loop {
-                if reclaimed_pages >= target_pages || !crate::swap::has_active_swap() {
+                if reclaimed_pages >= target_pages || !has_swap() {
                     break;
                 }
                 let n = collect_subtree_ids_batch(cgroup_id, &mut cursor, &mut ids);
                 if n == 0 {
                     break;
                 }
-                let (anon_swapped, low_skipped) = crate::swap::swap_out_cgroup_subtree_anon(
-                    &ids[..n],
-                    target_pages - reclaimed_pages,
-                    ignore_low,
-                );
+                let (anon_swapped, low_skipped) =
+                    swap_anon(&ids[..n], target_pages - reclaimed_pages, ignore_low);
                 reclaimed_pages = reclaimed_pages.saturating_add(anon_swapped);
                 if low_skipped > 0 {
                     any_low_skipped = true;
@@ -34068,10 +34146,10 @@ pub fn reclaim_cgroup_memory(cgroup_id: CgroupId, target_bytes: u64) -> Result<u
         }
 
         // Channel 3: if still short and swap is active, swap out cold tmpfs/shmem pages across the subtree.
-        if reclaimed_pages < target_pages && crate::swap::has_active_swap() {
+        if reclaimed_pages < target_pages && has_swap() {
             let mut cursor = None;
             loop {
-                if reclaimed_pages >= target_pages || !crate::swap::has_active_swap() {
+                if reclaimed_pages >= target_pages || !has_swap() {
                     break;
                 }
                 let n = collect_subtree_ids_batch(cgroup_id, &mut cursor, &mut ids);
@@ -34101,46 +34179,108 @@ pub fn reclaim_cgroup_memory(cgroup_id: CgroupId, target_bytes: u64) -> Result<u
     Ok((reclaimed_pages as u64).saturating_mul(mm::PAGE_SIZE as u64))
 }
 
-fn reclaim_over_high_cgroup(cg_id: CgroupId) -> usize {
-    const MAX_HIGH_EXCESS_BYTES: u64 = 16 * 1024 * 1024;
+/// Re-read the live excess, including on a delayed attempt. Return the
+/// reclaimed pages and any part of this request that remains unserved.
+fn reclaim_over_high_cgroup_with(
+    cg_id: CgroupId,
+    budget: u64,
+    reclaim: impl FnOnce(CgroupId, u64) -> Result<u64, CgroupError>,
+) -> (usize, u64) {
     let Some(cg) = lookup_cgroup(cg_id) else {
-        return 0;
+        return (0, 0);
     };
     if cg.deleted.load(Ordering::Acquire) {
-        return 0;
+        return (0, 0);
     }
-    let (_, high_opt) = cg.memory_limits_atomic();
-    let Some(high) = high_opt else {
-        return 0;
+    let Some(high) = cg.memory_limits_atomic().1 else {
+        return (0, 0);
     };
     let cur = cg.stats.memory_current.load(Ordering::Acquire);
-    if cur <= high {
-        return 0;
+    let target = cur.saturating_sub(high).min(budget);
+    if target == 0 {
+        return (0, 0);
     }
-    let excess = (cur - high).min(MAX_HIGH_EXCESS_BYTES);
-    match reclaim_cgroup_memory(cg_id, excess) {
-        Ok(reclaimed_bytes) => (reclaimed_bytes / mm::PAGE_SIZE as u64) as usize,
-        Err(_) => 0,
+    match reclaim(cg_id, target) {
+        Ok(bytes) => (
+            (bytes / mm::PAGE_SIZE as u64) as usize,
+            target.saturating_sub(bytes),
+        ),
+        Err(_) => (0, 0),
     }
 }
 
-/// Drain pending over-`memory.high` cgroups in safe lock-free `kswapd0` context,
-/// reclaiming each cgroup's excess over `memory.high`. If the lock-free queue
-/// overflowed, performs a bounded full-registry rescan so no cgroup is dropped.
+/// A charge can wake kswapd on another CPU before the owner drops its
+/// PCB lock. Swap scans skip busy owners. Keep one batch of shortfalls
+/// local to kswapd for its next wake, without arming a wakeup ourselves.
+#[derive(Default)]
+pub(crate) struct HighReclaimRetries {
+    batch: [(CgroupId, u64); HIGH_RECLAIM_QUEUE_LEN],
+    len: usize,
+}
+
+impl HighReclaimRetries {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn first_pass(
+        &mut self,
+        id: CgroupId,
+        has_swap: bool,
+        reclaim: impl FnOnce(CgroupId, u64) -> Result<u64, CgroupError>,
+    ) -> usize {
+        const MAX_HIGH_EXCESS_BYTES: u64 = 16 * 1024 * 1024;
+        let (pages, remaining) = reclaim_over_high_cgroup_with(id, MAX_HIGH_EXCESS_BYTES, reclaim);
+        if has_swap
+            && remaining > 0
+            && self.len < self.batch.len()
+            && !self.batch[..self.len].iter().any(|&(cg, _)| cg == id)
+        {
+            self.batch[self.len] = (id, remaining);
+            self.len += 1;
+        }
+        pages
+    }
+
+    fn retry(
+        &mut self,
+        mut reclaim: impl FnMut(CgroupId, u64) -> Result<u64, CgroupError>,
+    ) -> usize {
+        // Drain before new requests. A protected or unreclaimable owner
+        // cannot perpetually requeue itself.
+        let mut pages: usize = 0;
+        for &(id, budget) in &self.batch[..self.len] {
+            let (freed, _) = reclaim_over_high_cgroup_with(id, budget, &mut reclaim);
+            pages = pages.saturating_add(freed);
+        }
+        self.len = 0;
+        pages
+    }
+}
+
+/// One-shot drain for callers without a background worker.
 pub fn drain_pending_high_reclaim_cgroups() -> usize {
+    drain_pending_high_reclaim_cgroups_with(&mut HighReclaimRetries::default())
+}
+
+/// Drain pending over-`memory.high` cgroups in safe lock-free `kswapd0` context.
+/// On overflow, scan the registry in bounded batches so every cgroup is served.
+pub(crate) fn drain_pending_high_reclaim_cgroups_with(retries: &mut HighReclaimRetries) -> usize {
+    let mut total_pages = retries.retry(reclaim_cgroup_memory);
     let had_pending = HIGH_RECLAIM_PENDING.swap(false, Ordering::AcqRel);
     let had_overflow = HIGH_RECLAIM_OVERFLOW.swap(false, Ordering::AcqRel);
     if !had_pending && !had_overflow {
-        return 0;
+        return total_pages;
     }
-    let mut total_pages = 0usize;
+    let mut reclaim =
+        |id| retries.first_pass(id, crate::swap::has_active_swap(), reclaim_cgroup_memory);
     for slot in &HIGH_RECLAIM_SLOTS {
         let encoded = slot.swap(0, Ordering::AcqRel);
         if encoded == 0 {
             continue;
         }
         let cg_id = encoded.wrapping_sub(1);
-        total_pages = total_pages.saturating_add(reclaim_over_high_cgroup(cg_id));
+        total_pages = total_pages.saturating_add(reclaim(cg_id));
     }
     if had_overflow {
         const SCAN_BATCH: usize = 16;
@@ -34178,7 +34318,7 @@ pub fn drain_pending_high_reclaim_cgroups() -> usize {
                 break;
             }
             for &cg_id in &batch[..len] {
-                total_pages = total_pages.saturating_add(reclaim_over_high_cgroup(cg_id));
+                total_pages = total_pages.saturating_add(reclaim(cg_id));
             }
             if len < SCAN_BATCH {
                 break;
@@ -37691,6 +37831,142 @@ mod cgroup_limit_tests {
         delete_cgroup(other.id()).expect("delete other");
         delete_cgroup(parent.id()).expect("delete parent");
         assert_eq!(ANY_CGROUP_FROZEN.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn swapped_tmpfs_reparent_keeps_ancestor_charges_and_moves_origin_pin() {
+        let _context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let _cg_reg = THROTTLE_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let parent = create_cgroup(0, CgroupControllers::MEMORY).unwrap();
+        let child = create_cgroup(parent.id(), CgroupControllers::MEMORY).unwrap();
+        const PAGE: u64 = 4096;
+        try_charge_memory(child.id(), PAGE).unwrap();
+        charge_swap(child.id(), 2 * PAGE);
+        let before = parent.get_stats();
+        reparent_memory_and_swap_charges(child.id(), parent.id(), PAGE, 2 * PAGE);
+        let after = parent.get_stats();
+        assert_eq!(before.memory_current, after.memory_current);
+        assert_eq!(before.memory_swap_current, after.memory_swap_current);
+        assert_eq!(after.memory_swap_current, 2 * PAGE);
+        assert_eq!(child.get_stats().memory_current, 0);
+        assert_eq!(child.get_stats().memory_swap_current, 0);
+        assert_eq!(child.stats.mem_pinned.load(Ordering::Acquire), 0);
+        assert_eq!(parent.stats.mem_pinned.load(Ordering::Acquire), 3 * PAGE);
+        delete_cgroup(child.id()).unwrap();
+        uncharge_memory(parent.id(), PAGE);
+        uncharge_swap(parent.id(), 2 * PAGE);
+        delete_cgroup(parent.id()).unwrap();
+    }
+
+    #[test]
+    fn memory_high_retry_is_bounded_and_rechecks_current_on_next_wake() {
+        let _cg_reg = THROTTLE_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let cg = create_cgroup(0, CgroupControllers::MEMORY).unwrap();
+        const PAGE: u64 = 4096;
+        try_charge_memory(cg.id(), 4 * PAGE).unwrap();
+        cg.set_limit(CgroupLimits {
+            memory_high: Some(PAGE),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut pending = HighReclaimRetries::default();
+        assert_eq!(
+            pending.first_pass(cg.id(), true, |id, target| {
+                assert_eq!(target, 3 * PAGE);
+                uncharge_memory(id, 2 * PAGE);
+                Ok(2 * PAGE)
+            }),
+            2
+        );
+        assert!(!pending.is_empty());
+        // Lowering high in between wakes cannot expand the original request.
+        cg.set_limit(CgroupLimits {
+            memory_high: Some(0),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            pending.retry(|id, bytes| {
+                assert_eq!(bytes, PAGE);
+                uncharge_memory(id, bytes);
+                Ok(bytes)
+            }),
+            1
+        );
+        assert!(pending.is_empty());
+        assert_eq!(cg.get_stats().memory_current, PAGE);
+        let stall = |_, _| Ok(0);
+        assert_eq!(pending.first_pass(cg.id(), false, stall), 0);
+        assert!(pending.is_empty());
+        assert_eq!(pending.first_pass(cg.id(), true, stall), 0);
+        assert!(!pending.is_empty());
+        assert_eq!(pending.retry(stall), 0);
+        assert!(pending.is_empty());
+        pending.first_pass(cg.id(), true, stall);
+        uncharge_memory(cg.id(), PAGE);
+        assert_eq!(pending.retry(|_, _| panic!("already balanced")), 0);
+        delete_cgroup(cg.id()).unwrap();
+    }
+
+    #[test]
+    fn memory_reclaim_and_high_swap_reduce_current_and_stop_at_limit() {
+        let _context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let _cg_reg = THROTTLE_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let parent = create_cgroup(0, CgroupControllers::MEMORY).unwrap();
+        let child = create_cgroup(parent.id(), CgroupControllers::MEMORY).unwrap();
+        const PAGE: u64 = 4096;
+        try_charge_memory(child.id(), 4 * PAGE).unwrap();
+        let mut state = crate::process::MmState::new(0);
+        let mut reclaim = |id, bytes| {
+            reclaim_cgroup_memory_with(
+                id,
+                bytes,
+                || true,
+                |ids, target, ignore_low| {
+                    assert!(ids.contains(&child.id()));
+                    assert!(!ignore_low);
+                    for _ in 0..target {
+                        state.account_swap_out(child.id(), false);
+                    }
+                    (target, 0)
+                },
+            )
+        };
+        assert_eq!(reclaim(parent.id(), PAGE), Ok(PAGE));
+        assert_eq!(parent.get_stats().memory_current, 3 * PAGE);
+        assert_eq!(child.get_stats().memory_swap_current, PAGE);
+        parent
+            .set_limit(CgroupLimits {
+                memory_high: Some(PAGE),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut pending = HighReclaimRetries::default();
+        // The charging task is still busy on the first wake.
+        assert_eq!(pending.first_pass(parent.id(), true, |_, _| Ok(0)), 0);
+        assert_eq!(pending.retry(&mut reclaim), 2);
+        assert_eq!(
+            pending.first_pass(parent.id(), true, |_, _| panic!("already balanced")),
+            0
+        );
+        assert!(pending.is_empty());
+        for cg in [&child, &parent] {
+            let stats = cg.get_stats();
+            assert_eq!(
+                (stats.memory_current, stats.memory_swap_current),
+                (PAGE, 3 * PAGE)
+            );
+        }
+        assert_eq!(child.stats.mem_pinned.load(Ordering::Acquire), 4 * PAGE);
+        uncharge_memory(child.id(), PAGE);
+        assert_eq!(child.stats.mem_pinned.load(Ordering::Acquire), 3 * PAGE);
+        state.remove_swap_charges(child.id(), 3);
+        assert_eq!(parent.get_stats().memory_swap_current, 0);
+        delete_cgroup(child.id()).unwrap();
+        delete_cgroup(parent.id()).unwrap();
     }
 
     #[test]

@@ -300,8 +300,7 @@ static RAMFS_CGROUP_REGISTRY: spin::Mutex<InodeRegistry> = spin::Mutex::new(Inod
 /// inodes (incremented on swap-out commit, decremented in `RamFsPage::drop`).
 static TOTAL_SWAPPED_RAMFS_PAGES: AtomicUsize = AtomicUsize::new(0);
 
-/// Lock-free fast check used by `delete_cgroup()` to decide whether swapped-out
-/// `RamFsPage::Swapped` owner tags must be reparented even when `mem_pinned == 0`.
+/// Lock-free hint for `delete_cgroup()` to check swapped tmpfs owners.
 #[inline]
 pub fn has_swapped_ramfs_pages() -> bool {
     TOTAL_SWAPPED_RAMFS_PAGES.load(Ordering::Acquire) > 0
@@ -332,6 +331,7 @@ pub fn reparent_ramfs_cgroup_pages(from_id: u64, to_parent_id: u64) {
                 };
                 let mut state = state_lock.write();
                 let mut resident_bytes = 0u64;
+                let mut swapped_bytes = 0u64;
                 for (_, page) in state.pages.iter_mut() {
                     match page {
                         RamFsPage::Resident { cgroup_id, .. } if *cgroup_id == from_id => {
@@ -339,21 +339,20 @@ pub fn reparent_ramfs_cgroup_pages(from_id: u64, to_parent_id: u64) {
                             resident_bytes = resident_bytes.saturating_add(RAMFS_PAGE_SIZE as u64);
                         }
                         RamFsPage::Swapped { cgroup_id, .. } if *cgroup_id == from_id => {
+                            swapped_bytes = swapped_bytes.saturating_add(RAMFS_PAGE_SIZE as u64);
                             *cgroup_id = to_parent_id;
                         }
                         _ => {}
                     }
                 }
-                if resident_bytes > 0 {
-                    // Hold `state_lock.write()` across `reparent_memory_charge` so no
-                    // concurrent truncate/drop can uncharge `to_parent_id` before the
-                    // origin pin moves from `from_id` to `to_parent_id`.
-                    kernel_core::cgroup::reparent_memory_charge(
-                        from_id,
-                        to_parent_id,
-                        resident_bytes,
-                    );
-                }
+                // Keep the lock until the new owner holds both pins. A
+                // concurrent truncate can then release them exactly once.
+                kernel_core::cgroup::reparent_memory_and_swap_charges(
+                    from_id,
+                    to_parent_id,
+                    resident_bytes,
+                    swapped_bytes,
+                );
             }
         }
     }
@@ -858,7 +857,11 @@ impl Drop for RamFsPage {
                 mm::buddy_allocator::free_physical_pages(frame, 1);
                 kernel_core::cgroup::uncharge_memory(cgroup_id, RAMFS_PAGE_SIZE as u64);
             }
-            Self::Swapped { swap_key, .. } => {
+            Self::Swapped {
+                swap_key,
+                cgroup_id,
+            } => {
+                kernel_core::cgroup::uncharge_swap(cgroup_id, RAMFS_PAGE_SIZE as u64);
                 TOTAL_SWAPPED_RAMFS_PAGES.fetch_sub(1, Ordering::AcqRel);
                 kernel_core::swap::free_kernel_swap_slot(swap_key);
             }
@@ -3801,6 +3804,7 @@ impl RamFsInode {
                     // Replace Resident with Swapped; old Resident drops -> frees frame & uncharges cgroup.
                     TOTAL_SWAPPED_RAMFS_PAGES.fetch_add(1, Ordering::AcqRel); // lint-fetch-add: allow (global tmpfs swapped page count)
                     if let Some(slot) = state.pages.get_mut(&idx) {
+                        kernel_core::cgroup::charge_swap(cgroup_id, RAMFS_PAGE_SIZE as u64);
                         *slot = RamFsPage::Swapped {
                             swap_key,
                             cgroup_id,

@@ -434,6 +434,7 @@ struct ForkChargeGuard {
     cgroup_id: crate::cgroup::CgroupId,
     fd_count: u64,
     memory_bytes: u64,
+    swap_bytes: u64,
     committed: bool,
 }
 
@@ -443,6 +444,7 @@ impl ForkChargeGuard {
             cgroup_id,
             fd_count: 0,
             memory_bytes: 0,
+            swap_bytes: 0,
             committed: false,
         }
     }
@@ -457,6 +459,7 @@ impl Drop for ForkChargeGuard {
         if self.committed {
             return;
         }
+        crate::cgroup::uncharge_swap(self.cgroup_id, self.swap_bytes);
         if self.memory_bytes != 0 {
             crate::cgroup::uncharge_memory(self.cgroup_id, self.memory_bytes);
         }
@@ -3389,7 +3392,7 @@ fn fork_prepare_child_state(
     // We pre-allocate into a Vec first to detect OOM early.
     //
     // Lock ordering: Process (held) → MmState — never reverse.
-    let (fork_charge_bytes, child_vdso_va, child_set_tid_plan) = {
+    let (fork_charge_bytes, fork_swap_bytes, child_vdso_va, child_set_tid_plan) = {
         let parent_mm = parent.mm.lock();
 
         // Re-check every transient at the actual snapshot point.  The early
@@ -3555,6 +3558,25 @@ fn fork_prepare_child_state(
             .saturating_add(parent_mm.elf_charged_bytes)
             .saturating_add(parent_mm.pt_charged_bytes)
             .saturating_add(child_set_tid_plan.extra_pt_bytes);
+
+        // The shared-MM fork reservation freezes swap PTEs. A normal
+        // fork copies the count in O(1). DONTFORK and WIPEONFORK ranges
+        // contribute no swap references to the child.
+        let mut swapped_anon_pages = parent_mm.swapped_anon_pages;
+        for &(start, end) in skip_ranges.as_slice() {
+            if swapped_anon_pages == 0 {
+                break;
+            }
+            let omitted = crate::swap::count_swap_ptes(parent, start, end)
+                .ok_or(ForkError::MmapTransientState)?;
+            swapped_anon_pages = swapped_anon_pages
+                .checked_sub(omitted)
+                .ok_or(ForkError::MmapTransientState)?;
+        }
+        let swap_bytes = u64::from(swapped_anon_pages) * PAGE_SIZE as u64;
+        charge_bytes = charge_bytes
+            .checked_sub(swap_bytes)
+            .ok_or(ForkError::MmapTransientState)?;
 
         let region_count = inherited_count;
         // Re-assert the MAX_MAP_COUNT bound before cloning. mmap()
@@ -3893,8 +3915,8 @@ fn fork_prepare_child_state(
             fork_inhibit: 0,
             fork_waiters: 0,
             uffd_inhibit: 0,
-            lazy_anon_region_count: crate::process::LAZY_ANON_CACHE_INVALID,
-            lazy_pt_bound_slots: 0,
+            swapped_anon_pages,
+            lazy_pt_bound_slots: crate::process::LAZY_ANON_CACHE_INVALID,
             mdwe_flags: crate::process::inherit_mdwe_flags(u64::from(parent_mm.mdwe_flags)) as u8,
         };
         for &(df_start, df_end) in dontfork_ranges.as_slice() {
@@ -3947,7 +3969,7 @@ fn fork_prepare_child_state(
         // instead of allocating and dropping a second `Arc`.
         *child_mm_guard = child_mm;
         drop(child_mm_guard);
-        (charge_bytes, child_vdso_va, child_set_tid_plan)
+        (charge_bytes, swap_bytes, child_vdso_va, child_set_tid_plan)
     };
 
     // 复制 TLS 状态（FS/GS base）
@@ -4111,6 +4133,8 @@ fn fork_prepare_child_state(
         charge_guard.fd_count = child_fd_count;
         charge_guard.memory_bytes = fork_charge_bytes;
     }
+    crate::cgroup::charge_swap(target_cgroup_id, fork_swap_bytes);
+    charge_guard.swap_bytes = fork_swap_bytes;
 
     let child_cpuset_id = child.cpuset_id;
     drop(child);
@@ -5200,6 +5224,7 @@ pub unsafe fn handle_cow_page_fault(pid: ProcessId, fault_addr: usize) -> CowFau
     // 使用基于当前 CR3 的页表管理器，确保操作正确的地址空间
     let mut frame_alloc = FrameAllocator::new();
     let mut need_huge_split = false;
+    let mut accessed_phys = None;
 
     // non-blocking acquisition (see the deadlock rationale above).
     // `None` means PT_LOCK is contended, which is transient and retryable — it is
@@ -5287,7 +5312,6 @@ pub unsafe fn handle_cow_page_fault(pid: ProcessId, fault_addr: usize) -> CowFau
                     debug_assert!(restored, "failed to restore unique COW claim");
                     return CowFaultResult::Fatal(CowFaultFailure::MappingFailed);
                 }
-                let _ = mm::reclaim::lru_mark_accessed(old_frame.start_address().as_u64());
                 if !PAGE_REF_COUNT.finish_unique_claim(old_frame.start_address().as_u64() as usize)
                 {
                     // Metadata corruption: restore the read-only PTE and the
@@ -5301,6 +5325,7 @@ pub unsafe fn handle_cow_page_fault(pid: ProcessId, fault_addr: usize) -> CowFau
                     return CowFaultResult::Fatal(CowFaultFailure::MetadataCorrupt);
                 }
                 mm::flush_current_as_page(virt);
+                accessed_phys = Some(old_frame.start_address().as_u64());
                 return CowFaultResult::Handled;
             }
             CowUniqueClaim::Shared => {}
@@ -5395,6 +5420,9 @@ pub unsafe fn handle_cow_page_fault(pid: ProcessId, fault_addr: usize) -> CowFau
         CowFaultResult::Handled
     });
 
+    if let Some(phys) = accessed_phys {
+        let _ = mm::reclaim::lru_mark_accessed(phys);
+    }
     if need_huge_split {
         return split_huge_cow_page_for_fault(pid, virt);
     }
@@ -5596,7 +5624,7 @@ pub fn reclaim_for_page_fault_bounded(pid: ProcessId, fault_addr: usize) -> bool
     reclaim_for_page_fault()
 }
 
-/// Synchronous clean page-cache / slab direct reclaim invoked strictly outside
+/// Synchronous page-cache, slab and swap reclaim invoked strictly outside
 /// all spinlocks (`PROCESS_TABLE`, `Process`, `MmState`, `VmaReadLock`, `PT_LOCK`,
 /// `GLOBAL_BUDDY`) with interrupts enabled (`IF=1`) after a `#PF` physical frame
 /// allocation returned `AllocError::Exhausted`.
@@ -5607,6 +5635,7 @@ pub fn reclaim_for_page_fault_bounded(pid: ProcessId, fault_addr: usize) -> bool
 pub fn reclaim_for_page_fault() -> bool {
     const MAX_PF_RECLAIM_ROUNDS: usize = 6;
 
+    let _priority = crate::swap::prioritize_fault_reclaim();
     crate::kswapd::kick_kswapd_now();
     let min_wm = mm::buddy_allocator::min_watermark_pages();
     let free_before = mm::buddy_allocator::free_and_total_pages_fast()
@@ -12972,6 +13001,33 @@ unsafe fn build_user_low_skeleton(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fork_swap_charge_rolls_back_before_commit_and_survives_slot_sharing() {
+        use crate::cgroup::{self, CgroupControllers};
+        let _context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let _cg_reg = cgroup::THROTTLE_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let cg = cgroup::create_cgroup(0, CgroupControllers::MEMORY).unwrap();
+        let id = cg.id();
+        const PAGE: u64 = 4096;
+        cgroup::charge_swap(id, PAGE);
+        for commit in [false, true] {
+            let mut guard = ForkChargeGuard::new(id);
+            cgroup::charge_swap(id, PAGE);
+            guard.swap_bytes = PAGE;
+            assert_eq!(cg.get_stats().memory_swap_current, 2 * PAGE);
+            if commit {
+                guard.commit();
+            }
+            drop(guard);
+            let expected = if commit { 2 * PAGE } else { PAGE };
+            assert_eq!(cg.get_stats().memory_swap_current, expected);
+            assert_eq!(cg.get_stats().memory_current, 0);
+        }
+        cgroup::uncharge_swap(id, 2 * PAGE);
+        cgroup::delete_cgroup(id).unwrap();
+    }
 
     #[test]
     fn inline_leaf_updates_and_table_frames_spill_to_heap_cleanly() {
