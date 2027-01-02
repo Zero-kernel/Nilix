@@ -7450,4 +7450,42 @@ mod spurious_idt_tests {
         ));
         assert!(!is_valid_ptrace_return(0x40_1000, 0xffff_8000_0000_0000));
     }
+
+    /// Regression test for #453 / PR #857: `PER_CPU_BREAKPOINT_COUNT` slots are
+    /// cache-line padded and summed across all CPUs in `INTERRUPT_STATS.snapshot().breakpoint`.
+    #[test]
+    fn per_cpu_breakpoint_counters_aggregate_in_interrupt_stats_snapshot() {
+        static BP_STAT_TEST_LOCK: spin::Mutex<()> = spin::Mutex::new(());
+        let _serial = BP_STAT_TEST_LOCK.lock();
+
+        assert_eq!(core::mem::align_of::<PerCpuBreakpointCounter>(), 64);
+        assert!(core::mem::size_of::<PerCpuBreakpointCounter>() >= 64);
+
+        const SLOTS: [(usize, u64); 4] = [(0, 3), (1, 5), (17, 11), (BREAKPOINT_STAT_CPUS - 1, 19)];
+        struct RestoreSlots;
+        impl Drop for RestoreSlots {
+            fn drop(&mut self) {
+                for &(cpu, delta) in &SLOTS {
+                    PER_CPU_BREAKPOINT_COUNT[cpu]
+                        .0
+                        .fetch_sub(delta, Ordering::Relaxed);
+                }
+            }
+        }
+
+        let before = INTERRUPT_STATS.snapshot().breakpoint;
+        for &(cpu, delta) in &SLOTS {
+            PER_CPU_BREAKPOINT_COUNT[cpu]
+                .0
+                .fetch_add(delta, Ordering::Relaxed);
+        }
+        let _restore = RestoreSlots;
+
+        let expected_delta: u64 = SLOTS.iter().map(|&(_, d)| d).sum();
+        assert_eq!(
+            INTERRUPT_STATS.snapshot().breakpoint,
+            before.saturating_add(expected_delta),
+            "INTERRUPT_STATS.snapshot().breakpoint must sum all per-CPU #BP slots"
+        );
+    }
 }

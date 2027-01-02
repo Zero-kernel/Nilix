@@ -5951,6 +5951,55 @@ mod tests {
         );
     }
 
+    /// Regression test for PR #546: `bind_unix_pathname` must reject an already-
+    /// closed/unregistered socket with `EBADF` without inserting an orphan
+    /// `FsSocketBinding` or leaking `SocketInodePin`.
+    #[test]
+    fn bind_unix_pathname_rejects_closed_socket_without_retaining_pin() {
+        let _wait_serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        let _serial = RIGHTS_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let cred = UnixPeerCred {
+            host_tgid: 54601,
+            host_uid: Some(1000),
+            host_gid: Some(1000),
+        };
+        let sock = create_unix_socket(
+            UnixSockType::Stream,
+            cap::NamespaceId(0),
+            test_ctx(54601),
+            cred,
+        )
+        .expect("create unix socket");
+        let sock_id = sock.id;
+        // Close removes the socket from `UNIX_TABLE.sockets` while our `Arc`
+        // models a racing `bind()` caller that still holds the handle.
+        close_unix_socket(sock_id);
+
+        let key = FsSocketKey {
+            dev: 0x5460_0001,
+            ino: 0x5460_0002,
+        };
+        let path = UnixPathBuf::from_slice(b"/tmp/pr546-closed-bind.sock").expect("path");
+        let pin: SocketInodePin = Arc::new(());
+        let weak_pin = Arc::downgrade(&pin);
+
+        assert_eq!(
+            bind_unix_pathname(&sock, key, path, &pin),
+            Err(SyscallError::EBADF),
+            "binding a closed/unregistered unix socket must fail with EBADF"
+        );
+        drop(pin);
+        assert!(
+            weak_pin.upgrade().is_none(),
+            "rejected bind_unix_pathname must not retain SocketInodePin"
+        );
+        assert!(
+            lookup_unix_by_fs_key(key).is_none(),
+            "rejected bind_unix_pathname must not publish an orphan FsSocketBinding"
+        );
+    }
+
     #[test]
     fn audit_449_scm_rights_cycle_check_o_v_plus_e_fast_skip_and_wrap() {
         let _wait_serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();

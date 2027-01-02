@@ -1157,6 +1157,65 @@ mod tests {
         flush_console_input();
         set_termios_bytes(&saved, true);
     }
+
+    /// Regression test for PR #511: `deliver_latched_signals_after_hangup` must
+    /// suppress `LATCH_SIGTSTP` while delivering `SIGINT` and `SIGQUIT`.
+    #[test]
+    fn deliver_latched_signals_after_hangup_drops_sigtstp_and_delivers_sigint_sigquit() {
+        use crate::signal::Signal;
+        use alloc::sync::Arc;
+
+        let _cpu_lock = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let [pid] = crate::process::reserve_test_pids::<1>();
+        let pcb = crate::process::Process::try_new_pcb(
+            pid,
+            1,
+            crate::process::ProcessNameSnapshot::from_parts("tty-hup", ""),
+            120,
+        )
+        .expect("tty-hup pcb");
+        let job = {
+            let mut p = pcb.lock();
+            p.pid = pid;
+            p.tgid = pid;
+            p.state = crate::process::ProcessState::Running;
+            p.blocked |= Signal::SIGINT.bit() | Signal::SIGQUIT.bit() | Signal::SIGTSTP.bit();
+            p.thread_group.job()
+        };
+        {
+            let mut table = crate::process::PROCESS_TABLE.lock();
+            let prev = table[pid].replace(Arc::clone(&pcb));
+            drop(prev);
+        }
+        struct Cleanup(crate::process::ProcessId, crate::process::ProcessArc);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                crate::process::remove_process_for_test(self.0, &self.1);
+            }
+        }
+        let _cleanup = Cleanup(pid, Arc::clone(&pcb));
+
+        deliver_latched_signals_after_hangup(job, LATCH_SIGINT | LATCH_SIGQUIT | LATCH_SIGTSTP);
+
+        let pending = pcb.lock().pending_bits();
+        assert_ne!(
+            pending & Signal::SIGINT.bit(),
+            0,
+            "SIGINT must be delivered after hangup"
+        );
+        assert_ne!(
+            pending & Signal::SIGQUIT.bit(),
+            0,
+            "SIGQUIT must be delivered after hangup"
+        );
+        assert_eq!(
+            pending & Signal::SIGTSTP.bit(),
+            0,
+            "SIGTSTP must be suppressed by deliver_latched_signals_after_hangup"
+        );
+    }
 }
 
 #[cfg(test)]

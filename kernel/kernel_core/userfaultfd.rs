@@ -406,6 +406,26 @@ impl UserfaultfdState {
         !self.inner.lock().queue.is_empty()
     }
 
+    #[cfg(all(test, feature = "host_harness"))]
+    pub(crate) fn push_test_event_and_notify(&self, page_va: usize) {
+        {
+            let mut inner = self.inner.lock();
+            inner.next_msg_seq = inner.next_msg_seq.saturating_add(1);
+            let seq = inner.next_msg_seq;
+            inner.queue.try_reserve(1).expect("uffd test queue reserve");
+            inner
+                .queue
+                .push_reserved(QueuedUffdMsg {
+                    seq,
+                    waiter_id: 0,
+                    msg: UffdMsg::pagefault(page_va, 0, 0),
+                })
+                .ok()
+                .expect("uffd test push");
+        }
+        notify_wait_key(WaitKey::Userfaultfd(self.id));
+    }
+
     /// Returns `true` when the last userfaultfd descriptor has been closed.
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)

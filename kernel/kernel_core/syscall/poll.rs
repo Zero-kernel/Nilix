@@ -2509,4 +2509,81 @@ mod select_fdset_tests {
         high_set.as_mut_slice()[1023] = 1u64 << 63; // FD 65535
         assert_eq!(high_set[1023], 1u64 << 63);
     }
+
+    /// Regression test for PR #498: `check_poll_nfds` enforces `RLIMIT_NOFILE`
+    /// on a `ProcessArc`, and `poll_snapshot_kinds_with_proc` checks
+    /// `wait_should_abort` between 64-entry chunks and returns `EINTR`.
+    #[test]
+    fn poll_check_nfds_enforces_rlimit_nofile_and_snapshot_aborts_every_64() {
+        let _cpu_lock = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let [pid] = crate::process::reserve_test_pids::<1>();
+        let pcb = crate::process::Process::try_new_pcb(
+            pid,
+            1,
+            crate::process::ProcessNameSnapshot::from_parts("poll-nfds", ""),
+            120,
+        )
+        .expect("poll-nfds pcb");
+        {
+            let mut p = pcb.lock();
+            let mut nofile_lim = p.effective_rlimit(crate::process::RLIMIT_NOFILE);
+            nofile_lim.rlim_cur = 8;
+            p.set_rlimit(crate::process::RLIMIT_NOFILE, nofile_lim);
+        }
+        {
+            let mut table = crate::process::PROCESS_TABLE.lock();
+            let prev = table[pid].replace(Arc::clone(&pcb));
+            drop(prev);
+        }
+        struct ProcCleanup(crate::process::ProcessId, crate::process::ProcessArc);
+        impl Drop for ProcCleanup {
+            fn drop(&mut self) {
+                crate::process::remove_process_for_test(self.0, &self.1);
+            }
+        }
+        let _cleanup = ProcCleanup(pid, Arc::clone(&pcb));
+
+        // 1. `check_poll_nfds` honors `RLIMIT_NOFILE` on `Some(&proc)`.
+        assert_eq!(check_poll_nfds(0, Some(&pcb)), Ok(()));
+        assert_eq!(check_poll_nfds(8, Some(&pcb)), Ok(()));
+        assert_eq!(check_poll_nfds(9, Some(&pcb)), Err(SyscallError::EINVAL));
+
+        // 2. 65-entry `poll_snapshot_kinds_with_proc` aborts with EINTR on chunk 1
+        //    when an aborting signal is pending, and succeeds once cleared.
+        let mut entries: alloc::vec::Vec<PollEntry> = (0..65)
+            .map(|_| PollEntry {
+                fd: -1,
+                events: 0,
+                revents: 0,
+                kind: FdKind::Nval,
+                psi_event_gen: 0,
+            })
+            .collect();
+
+        pcb.lock()
+            .pending_kill
+            .store(true, core::sync::atomic::Ordering::Release);
+        // 64-entry negative control: a single chunk completes without hitting
+        // the inter-chunk cancellation point.
+        assert_eq!(
+            poll_snapshot_kinds_with_proc(pid, Some(&pcb), &mut entries[..64]),
+            Ok(()),
+            "64-entry poll snapshot must complete within one chunk before checking signal"
+        );
+        assert_eq!(
+            poll_snapshot_kinds_with_proc(pid, Some(&pcb), &mut entries),
+            Err(SyscallError::EINTR),
+            "65-entry poll snapshot must abort with EINTR at 64-entry chunk boundary"
+        );
+
+        pcb.lock()
+            .pending_kill
+            .store(false, core::sync::atomic::Ordering::Release);
+        assert_eq!(
+            poll_snapshot_kinds_with_proc(pid, Some(&pcb), &mut entries),
+            Ok(())
+        );
+    }
 }

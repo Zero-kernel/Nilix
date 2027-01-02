@@ -64537,6 +64537,780 @@ mod uring_wave4_tests {
         );
     }
 
+    /// Regression test for #445 / PR #849 (`kc-memory-syscalls-3`):
+    /// `init_bpf_ringbuf_mmap_backing()` must return `max_prot == PROT_READ | PROT_WRITE`
+    /// for the consumer page `(0, 4096)` and `max_prot == PROT_READ` for producer+data
+    /// `(1, 4096 + N)` / `(1, 4096 + 2*N)` and combined `(0, 8192 + N)` / `(0, 8192 + 2*N)`.
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn bpf_ringbuf_mmap_backing_returns_expected_max_prot_for_all_valid_layouts() {
+        mm::publish_heap_budgets();
+
+        const MAX_ENTRIES: usize = 4096;
+        let pages = crate::fork::SharedAnonPages::try_new_hosted_for_test(4 * 4096)
+            .expect("hosted ringbuf shared pages");
+        let buf = mm::AdmittedVec::try_zeroed(mm::HeapClass::CoreProcess, 16 + MAX_ENTRIES)
+            .expect("hosted ringbuf buf");
+        let base = buf.as_slice().as_ptr() as usize;
+        let rb_once = spin::Once::new();
+        rb_once.call_once(|| BpfRingBufBacking {
+            pages: Some(Arc::clone(&pages)),
+            cons_page_va: base,
+            prod_page_va: base + 8,
+            data_page_vas: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+            hosted_buf: Some(buf),
+            data_size: MAX_ENTRIES,
+            mask: MAX_ENTRIES - 1,
+            prod_pos: spin::Mutex::new(0),
+        });
+        let rb_map = Arc::try_new(BpfMapState {
+            id: 99_849,
+            map_type: BPF_MAP_TYPE_RINGBUF,
+            key_size: 0,
+            value_size: 0,
+            max_entries: MAX_ENTRIES as u32,
+            map_flags: 0,
+            name: [0u8; 16],
+            num_cpus: 1,
+            uref: AtomicUsize::new(1),
+            owner_prog_type: AtomicU32::new(0),
+            owner_net_ns_id: 0,
+            frozen: AtomicBool::new(false),
+            entries: spin::Mutex::new(BpfMapEntries::new()),
+            prog_slots: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
+            ringbuf: rb_once,
+            ringbuf_bytes: AtomicU64::new(0),
+            flat_array: None,
+        })
+        .expect("rb_map");
+
+        // 1. Consumer page `(0, 4096)` allows RW max_prot whether mapped RO or RW.
+        for prot in [PROT_READ, PROT_READ | PROT_WRITE] {
+            let (ret_pages, page_off, max_prot) =
+                init_bpf_ringbuf_mmap_backing(&rb_map, true, 0, 0, 4096, true, prot)
+                    .expect("consumer page mmap backing");
+            assert!(Arc::ptr_eq(&ret_pages, &pages));
+            assert_eq!(page_off, 0);
+            assert_eq!(
+                max_prot,
+                PROT_READ | PROT_WRITE,
+                "consumer page (0, 4096) must return PROT_READ | PROT_WRITE max_prot"
+            );
+        }
+
+        // 2. Producer + single/double data ring `(1, 4096 + N)` and `(1, 4096 + 2*N)` -> PROT_READ.
+        for len in [4096 + MAX_ENTRIES, 4096 + 2 * MAX_ENTRIES] {
+            let (ret_pages, page_off, max_prot) =
+                init_bpf_ringbuf_mmap_backing(&rb_map, true, 0, 4096, len, true, PROT_READ)
+                    .expect("producer+data RO mmap backing");
+            assert!(Arc::ptr_eq(&ret_pages, &pages));
+            assert_eq!(page_off, 1);
+            assert_eq!(
+                max_prot, PROT_READ,
+                "producer+data (1, {}) must cap max_prot at PROT_READ",
+                len
+            );
+            assert_eq!(
+                init_bpf_ringbuf_mmap_backing(
+                    &rb_map,
+                    true,
+                    0,
+                    4096,
+                    len,
+                    true,
+                    PROT_READ | PROT_WRITE
+                )
+                .err(),
+                Some(SyscallError::EPERM)
+            );
+        }
+
+        // 3. Combined consumer+producer+data `(0, 8192 + N)` and `(0, 8192 + 2*N)` -> PROT_READ.
+        for len in [8192 + MAX_ENTRIES, 8192 + 2 * MAX_ENTRIES] {
+            let (ret_pages, page_off, max_prot) =
+                init_bpf_ringbuf_mmap_backing(&rb_map, true, 0, 0, len, true, PROT_READ)
+                    .expect("combined RO mmap backing");
+            assert!(Arc::ptr_eq(&ret_pages, &pages));
+            assert_eq!(page_off, 0);
+            assert_eq!(
+                max_prot, PROT_READ,
+                "combined (0, {}) must cap max_prot at PROT_READ",
+                len
+            );
+            assert_eq!(
+                init_bpf_ringbuf_mmap_backing(
+                    &rb_map,
+                    true,
+                    0,
+                    0,
+                    len,
+                    true,
+                    PROT_READ | PROT_WRITE
+                )
+                .err(),
+                Some(SyscallError::EPERM)
+            );
+        }
+
+        // 4. Out-of-contract offset/length combinations still return EINVAL.
+        assert_eq!(
+            init_bpf_ringbuf_mmap_backing(&rb_map, true, 0, 8192, 4096, true, PROT_READ).err(),
+            Some(SyscallError::EINVAL)
+        );
+    }
+
+    /// Regression test for #441 / PR #864 (`kc-ebpf-probes-kexec-8` & `-11`):
+    /// - `sys_perf_event_open(PERF_TYPE_KPROBE)` with `config1 == 0` and
+    ///   non-zero `config2` (raw kernel address) fails closed with `EINVAL`.
+    /// - `BPF_PROG_TEST_RUN` with `repeat > 1` completes normally without a
+    ///   signal and aborts with `EINTR` when `SIGKILL` is pending.
+    #[cfg(all(feature = "host_harness", not(target_os = "none")))]
+    #[test]
+    fn bpf_prog_test_run_aborts_on_sigkill_and_perf_kprobe_rejects_raw_address() {
+        let _cpu_lock = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        struct UsercopyCr3Guard {
+            prev_boot: u64,
+            prev_cr3: u64,
+        }
+        impl Drop for UsercopyCr3Guard {
+            fn drop(&mut self) {
+                mm::tlb_shootdown::track_cr3_switch(self.prev_cr3);
+                let _ = crate::process::swap_boot_cr3_phys_for_test(self.prev_boot);
+            }
+        }
+        let prev_boot = crate::process::swap_boot_cr3_phys_for_test(0x1000);
+        let prev_cr3 = mm::tlb_shootdown::current_cpu_cr3();
+        mm::tlb_shootdown::track_cr3_switch(0x2000);
+        let _cr3_guard = UsercopyCr3Guard {
+            prev_boot,
+            prev_cr3,
+        };
+
+        let [pid] = crate::process::reserve_test_pids::<1>();
+        let saved_pid = crate::process::current_pid();
+        let pcb = crate::process::Process::try_new_pcb(
+            pid,
+            1,
+            crate::process::ProcessNameSnapshot::from_parts("bpf-test-run", ""),
+            120,
+        )
+        .expect("bpf-test-run pcb");
+        {
+            let mut p = pcb.lock();
+            p.pid = pid;
+            p.tgid = pid;
+            p.state = crate::process::ProcessState::Running;
+            p.memory_space = 0x2000;
+            p.shared_credentials().hosted_mutate_credentials(|c| {
+                c.uid = 0;
+                c.euid = 0;
+                c.cap_effective |= (1u64 << CAP_PERFMON) | (1u64 << CAP_SYS_ADMIN);
+                c.cap_permitted |= (1u64 << CAP_PERFMON) | (1u64 << CAP_SYS_ADMIN);
+            });
+        }
+        {
+            let mut table = crate::process::PROCESS_TABLE.lock();
+            let prev = table[pid].replace(Arc::clone(&pcb));
+            drop(prev);
+        }
+        struct ProcCleanup {
+            pid: crate::process::ProcessId,
+            pcb: crate::process::ProcessArc,
+            saved_pid: Option<crate::process::ProcessId>,
+        }
+        impl Drop for ProcCleanup {
+            fn drop(&mut self) {
+                crate::process::set_current_pid(self.saved_pid);
+                crate::process::remove_process_for_test(self.pid, &self.pcb);
+            }
+        }
+        let _proc_cleanup = ProcCleanup {
+            pid,
+            pcb: Arc::clone(&pcb),
+            saved_pid,
+        };
+        crate::process::set_current_pid(Some(pid));
+
+        // 1. `sys_perf_event_open(PERF_TYPE_KPROBE, config1=0, config2!=0)` -> EINVAL.
+        let mut perf_attr = [0u8; 72];
+        perf_attr[0..4].copy_from_slice(&PERF_TYPE_KPROBE.to_ne_bytes());
+        perf_attr[4..8].copy_from_slice(&72u32.to_ne_bytes());
+        perf_attr[8..16].copy_from_slice(&0u64.to_ne_bytes()); // entry kprobe
+        perf_attr[56..64].copy_from_slice(&0u64.to_ne_bytes()); // config1 == 0 (no symbol)
+        perf_attr[64..72].copy_from_slice(&0xffff_ffff_8010_0000u64.to_ne_bytes()); // config2 != 0
+        assert_eq!(
+            sys_perf_event_open(perf_attr.as_ptr(), 0, -1, -1, 0),
+            Err(SyscallError::EINVAL),
+            "PERF_TYPE_KPROBE with config1==0 and raw address config2!=0 must fail with EINVAL"
+        );
+
+        // 2. `BPF_PROG_TEST_RUN` with `repeat > 1`: succeeds normally and aborts on SIGKILL.
+        let insns: [[u8; 8]; 2] = [
+            [0xb7, 0x00, 0, 0, 7, 0, 0, 0], // mov r0, 7
+            [0x95, 0x00, 0, 0, 0, 0, 0, 0], // exit
+        ];
+        let verified = crate::ebpf::verify_ebpf_program(&insns, |_| Err(SyscallError::EBADF), None)
+            .expect("verify mov r0, 7; exit");
+        let prog_state = Arc::try_new(BpfProgState {
+            id: 99_864,
+            prog_type: BPF_PROG_TYPE_SOCKET_FILTER,
+            insn_cnt: 2,
+            name: [0u8; 16],
+            verified,
+            bound_maps: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+            jited_image: None,
+            jited_len: 0,
+            expected_attach_type: 0,
+            attach_btf_id: 0,
+            trampoline_site: None,
+            owner_net_ns_id: 0,
+        })
+        .expect("prog_state");
+        let prog_fd_obj = FileDescriptor::try_new(
+            BpfProgFile { state: prog_state },
+            mm::HeapClass::CoreProcess,
+        )
+        .expect("prog fd");
+        let prog_fd = pcb.lock().allocate_fd(prog_fd_obj).expect("alloc prog fd");
+
+        let mut bpf_attr = [0u8; 64];
+        bpf_attr[0..4].copy_from_slice(&(prog_fd as u32).to_ne_bytes());
+        bpf_attr[32..36].copy_from_slice(&5u32.to_ne_bytes()); // repeat = 5
+        assert_eq!(
+            sys_bpf(BPF_PROG_TEST_RUN, bpf_attr.as_mut_ptr(), 64),
+            Ok(0),
+            "BPF_PROG_TEST_RUN with repeat=5 and no pending signal must succeed"
+        );
+        assert_eq!(
+            u32::from_ne_bytes(bpf_attr[4..8].try_into().unwrap()),
+            7,
+            "BPF_PROG_TEST_RUN must write program retval back into bpf_attr"
+        );
+
+        // Post pending fatal SIGKILL -> BPF_PROG_TEST_RUN aborts with EINTR.
+        pcb.lock()
+            .pending_signals
+            .set(crate::signal::Signal::SIGKILL);
+        assert!(crate::signal::pending_fatal_signal(pid).is_some());
+        assert_eq!(
+            sys_bpf(BPF_PROG_TEST_RUN, bpf_attr.as_mut_ptr(), 64),
+            Err(SyscallError::EINTR),
+            "BPF_PROG_TEST_RUN must abort with EINTR when SIGKILL is pending"
+        );
+        pcb.lock().pending_signals.clear_all();
+    }
+
+    /// Regression test for PR #504: `IoWqSubscription` parks and resumes on
+    /// pipe read/write, fanotify, and userfaultfd streams (releasing
+    /// `iowq_inflight == 0` while parked), and `handle_immediate_link_timeout`
+    /// defers onto a running stream `IoWq` job, emitting `(-ECANCELED, -ETIME)`
+    /// on blocked `EAGAIN` and `(n, -ECANCELED)` on data completion.
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn io_uring_iowq_parks_pipe_fanotify_and_uffd_and_defers_immediate_timeout() {
+        let _wait_key = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let _test_guard = IO_URING_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        struct MockPipeState {
+            id: u64,
+            buf: spin::Mutex<alloc::vec::Vec<u8>>,
+            cap: usize,
+        }
+        struct MockPipeEnd {
+            pipe: Arc<MockPipeState>,
+            is_read: bool,
+        }
+        impl crate::process::FileOps for MockPipeEnd {
+            fn clone_box(&self) -> Result<FileDescriptor, ()> {
+                let prepared = FileDescriptor::try_prepare(mm::HeapClass::CoreProcess)?;
+                Ok(prepared.finalize(Self {
+                    pipe: Arc::clone(&self.pipe),
+                    is_read: self.is_read,
+                }))
+            }
+            fn as_any(&self) -> &dyn core::any::Any {
+                self
+            }
+            fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
+                self
+            }
+            fn type_name(&self) -> &'static str {
+                "mock_pipe"
+            }
+            fn status_flags(&self) -> Result<u32, SyscallError> {
+                Ok(0)
+            }
+            fn pipe_id(&self) -> Option<u64> {
+                Some(self.pipe.id)
+            }
+            fn pipe_is_read_end(&self) -> Option<bool> {
+                Some(self.is_read)
+            }
+            fn pipe_read_with_partial_commit_opt_nonblock(
+                &self,
+                buf: &mut [u8],
+                _force_nonblock: bool,
+                consume: &mut dyn FnMut(&[u8]) -> Result<usize, SyscallError>,
+            ) -> Result<usize, SyscallError> {
+                let data = self.pipe.buf.lock();
+                if data.is_empty() {
+                    return Err(SyscallError::EAGAIN);
+                }
+                let n = data.len().min(buf.len());
+                buf[..n].copy_from_slice(&data[..n]);
+                drop(data);
+                let taken = consume(&buf[..n])?;
+                let mut data = self.pipe.buf.lock();
+                let drop_n = taken.min(data.len());
+                data.drain(..drop_n);
+                drop(data);
+                crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::Pipe(self.pipe.id));
+                Ok(taken)
+            }
+            fn pipe_write_opt_nonblock(
+                &self,
+                src: &[u8],
+                _force_nonblock: bool,
+            ) -> Result<usize, SyscallError> {
+                let mut data = self.pipe.buf.lock();
+                let avail = self.pipe.cap.saturating_sub(data.len());
+                if avail == 0 {
+                    return Err(SyscallError::EAGAIN);
+                }
+                let n = src.len().min(avail);
+                data.extend_from_slice(&src[..n]);
+                drop(data);
+                crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::Pipe(self.pipe.id));
+                Ok(n)
+            }
+            fn direct_rw_arm(&self) -> Option<crate::poll::OwnedDirectRw> {
+                unsafe fn read_commit(
+                    _ptr: *const (),
+                    _is_write: bool,
+                    _buf: &mut [u8],
+                    _commit: &mut dyn FnMut(&[u8]) -> Result<(), SyscallError>,
+                ) -> Result<usize, SyscallError> {
+                    Err(SyscallError::EINVAL)
+                }
+                unsafe fn write_fn(
+                    _ptr: *const (),
+                    _is_write: bool,
+                    _buf: &[u8],
+                ) -> Result<usize, SyscallError> {
+                    Err(SyscallError::EINVAL)
+                }
+                unsafe fn try_read_nb(
+                    _ptr: *const (),
+                    _is_write: bool,
+                    _buf: &mut [core::mem::MaybeUninit<u8>],
+                    _commit: &mut dyn FnMut(&[u8]) -> Result<(), SyscallError>,
+                ) -> Option<Result<usize, SyscallError>> {
+                    None
+                }
+                unsafe fn try_write_nb(
+                    _ptr: *const (),
+                    _is_write: bool,
+                    _buf: &[u8],
+                ) -> Option<Result<usize, SyscallError>> {
+                    None
+                }
+                unsafe fn drop_owner(ptr: *const (), _is_write: bool) {
+                    drop(Arc::from_raw(ptr as *const MockPipeState));
+                }
+                let raw = Arc::into_raw(Arc::clone(&self.pipe)) as *const ();
+                Some(unsafe {
+                    crate::poll::OwnedDirectRw::from_raw_owned(
+                        raw,
+                        !self.is_read,
+                        read_commit,
+                        write_fn,
+                        try_read_nb,
+                        try_write_nb,
+                        drop_owner,
+                    )
+                })
+            }
+        }
+
+        let [pid] = crate::process::reserve_test_pids::<1>();
+        let saved_pid = crate::process::current_pid();
+        let proc = crate::process::Process::try_new_pcb(
+            pid,
+            0,
+            crate::process::ProcessNameSnapshot::from_parts("uring-504", ""),
+            120,
+        )
+        .expect("owner pcb");
+        {
+            let mut p = proc.lock();
+            p.pid = pid;
+            p.tgid = pid;
+            p.state = crate::process::ProcessState::Running;
+        }
+        {
+            let mut table = crate::process::PROCESS_TABLE.lock();
+            let prev = table[pid].replace(Arc::clone(&proc));
+            drop(prev);
+        }
+        let fan_id = crate::fs_notify::create_fanotify_for_principal(
+            crate::fs_notify::FAN_CLASS_NOTIF | crate::fs_notify::FAN_REPORT_FID,
+            0,
+            false,
+            mm::ResourcePrincipal::effective_host_uid(50_401, false),
+        )
+        .expect("create blocking fanotify");
+        let fan_inst = crate::fs_notify::get_fanotify(fan_id).expect("fan inst");
+        fan_inst
+            .apply_mark(
+                crate::fs_notify::FAN_MARK_ADD,
+                crate::fs_notify::FAN_MODIFY,
+                0x5040_0001,
+                0,
+                504,
+            )
+            .expect("mark fanotify");
+
+        struct Cleanup {
+            pid: crate::process::ProcessId,
+            proc: crate::process::ProcessArc,
+            saved_pid: Option<crate::process::ProcessId>,
+            fan_id: u64,
+            ring_id: u64,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = IO_URING_RINGS.lock().remove(&self.ring_id);
+                {
+                    let mut subs = IO_URING_POLL_SUBS.lock();
+                    subs.remove(&crate::wait_key::WaitKey::Pipe(99_504_001));
+                    subs.remove(&crate::wait_key::WaitKey::Fanotify(self.fan_id));
+                    subs.remove(&crate::wait_key::WaitKey::Userfaultfd(99_504_002));
+                }
+                crate::process::set_current_pid(self.saved_pid);
+                crate::fs_notify::close_fanotify(self.fan_id);
+                crate::process::remove_process_for_test(self.pid, &self.proc);
+            }
+        }
+        let _cleanup = Cleanup {
+            pid,
+            proc: Arc::clone(&proc),
+            saved_pid,
+            fan_id,
+            ring_id: 99_504,
+        };
+        crate::process::set_current_pid(Some(pid));
+
+        let state = make_test_io_uring_state(99_504, 8, 128);
+        state.iowq_max_workers.lock()[0] = 1;
+        let owner = IoUringOwnerCtx::from_process(pid, &proc);
+
+        let pipe_state = Arc::new(MockPipeState {
+            id: 99_504_001,
+            buf: spin::Mutex::new(alloc::vec::Vec::new()),
+            cap: 8,
+        });
+        let pipe_r_fd = FileDescriptor::try_new(
+            MockPipeEnd {
+                pipe: Arc::clone(&pipe_state),
+                is_read: true,
+            },
+            mm::HeapClass::CoreProcess,
+        )
+        .expect("pipe read fd");
+        let pipe_w_fd = FileDescriptor::try_new(
+            MockPipeEnd {
+                pipe: Arc::clone(&pipe_state),
+                is_read: false,
+            },
+            mm::HeapClass::CoreProcess,
+        )
+        .expect("pipe write fd");
+        let fan_fd = FileDescriptor::try_new(
+            super::FanotifyFile::new_detached(fan_id),
+            mm::HeapClass::CoreProcess,
+        )
+        .expect("fanotify fd");
+        let uffd_state = crate::userfaultfd::UserfaultfdState::try_new(
+            99_504_002,
+            pid,
+            alloc::sync::Weak::new(),
+            0,
+            false,
+        )
+        .expect("uffd state");
+        uffd_state.api_initialized.store(true, Ordering::Release);
+        let uffd_fd = FileDescriptor::try_new(
+            UserfaultfdFile {
+                state: Arc::clone(&uffd_state),
+            },
+            mm::HeapClass::CoreProcess,
+        )
+        .expect("uffd fd");
+
+        {
+            let mut reg = state.registered_files.lock();
+            reg.try_push(Some(pipe_r_fd)).unwrap(); // fixed fd 0: pipe read
+            reg.try_push(Some(pipe_w_fd)).unwrap(); // fixed fd 1: pipe write
+            reg.try_push(Some(fan_fd)).unwrap(); // fixed fd 2: fanotify
+            reg.try_push(Some(uffd_fd)).unwrap(); // fixed fd 3: uffd
+        }
+
+        let dispatch = |sqe: &IoUringSqe| {
+            try_dispatch_iowq_sqe(&state, sqe, false, Some(&owner), &mut None, None, None)
+                .expect("submit")
+                .expect("queued")
+        };
+        let wq = io_uring_wq().unwrap();
+        let ctrl = io_uring_ctrl_wq().unwrap();
+
+        #[repr(C)]
+        struct HostedStreamBufs {
+            pipe_rx: [u8; 8],
+            pipe_tx: [u8; 4],
+            fan_rx: [u8; crate::fs_notify::FANOTIFY_FID_RECORD_SIZE],
+            uffd_rx: [u8; 32],
+        }
+        let mut hosted_bufs = HostedStreamBufs {
+            pipe_rx: [0u8; 8],
+            pipe_tx: *b"WXYZ",
+            fan_rx: [0u8; crate::fs_notify::FANOTIFY_FID_RECORD_SIZE],
+            uffd_rx: [0u8; 32],
+        };
+        struct HostedUserRangeGuard;
+        impl Drop for HostedUserRangeGuard {
+            fn drop(&mut self) {
+                *HOSTED_IO_URING_USER_RANGES.lock() = [(0, 0); 4];
+            }
+        }
+        {
+            let lo = (&raw mut hosted_bufs) as usize;
+            let hi = lo + core::mem::size_of::<HostedStreamBufs>();
+            HOSTED_IO_URING_USER_RANGES.lock()[0] = (lo, hi);
+        }
+        let _hosted_ranges = HostedUserRangeGuard;
+
+        // 1. Pipe read parks on empty buffer (`iowq_inflight == 0`) and resumes on write notification.
+        let pipe_read_sqe = IoUringSqe {
+            opcode: IORING_OP_READ,
+            flags: IOSQE_FIXED_FILE | IOSQE_ASYNC,
+            fd: 0,
+            off: u64::MAX,
+            addr: hosted_bufs.pipe_rx.as_mut_ptr() as u64,
+            len: hosted_bufs.pipe_rx.len() as u32,
+            user_data: 0x504_0001,
+            ..IoUringSqe::default()
+        };
+        dispatch(&pipe_read_sqe);
+        wq.run_pending_inline(8);
+        assert_eq!(pop_test_cqe(&state), None);
+        assert_eq!(state.iowq_inflight.load(Ordering::Acquire), 0);
+        assert!(IO_URING_POLL_SUBS
+            .lock()
+            .get(&crate::wait_key::WaitKey::Pipe(pipe_state.id))
+            .is_some());
+        pipe_state.buf.lock().extend_from_slice(b"ABCD");
+        crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::Pipe(pipe_state.id));
+        let _ = ctrl.run_pending_inline(8);
+        check_async_polls(&state);
+        wq.run_pending_inline(8);
+        assert_eq!(pop_test_cqe(&state), Some((0x504_0001, 4, 0)));
+        assert_eq!(&hosted_bufs.pipe_rx[..4], b"ABCD");
+
+        // 2. Pipe write parks on full buffer (`iowq_inflight == 0`) and resumes when space opens.
+        pipe_state.buf.lock().extend_from_slice(&[0x55u8; 8]);
+        let pipe_write_sqe = IoUringSqe {
+            opcode: IORING_OP_WRITE,
+            flags: IOSQE_FIXED_FILE | IOSQE_ASYNC,
+            fd: 1,
+            off: u64::MAX,
+            addr: hosted_bufs.pipe_tx.as_ptr() as u64,
+            len: hosted_bufs.pipe_tx.len() as u32,
+            user_data: 0x504_0002,
+            ..IoUringSqe::default()
+        };
+        dispatch(&pipe_write_sqe);
+        wq.run_pending_inline(8);
+        assert_eq!(pop_test_cqe(&state), None);
+        assert_eq!(state.iowq_inflight.load(Ordering::Acquire), 0);
+        pipe_state.buf.lock().clear();
+        crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::Pipe(pipe_state.id));
+        let _ = ctrl.run_pending_inline(8);
+        check_async_polls(&state);
+        wq.run_pending_inline(8);
+        assert_eq!(pop_test_cqe(&state), Some((0x504_0002, 4, 0)));
+        assert_eq!(pipe_state.buf.lock().as_slice(), b"WXYZ");
+        pipe_state.buf.lock().clear();
+
+        // 3. Fanotify read parks on empty queue and resumes on event emission.
+        let fan_read_sqe = IoUringSqe {
+            opcode: IORING_OP_READ,
+            flags: IOSQE_FIXED_FILE | IOSQE_ASYNC,
+            fd: 2,
+            off: u64::MAX,
+            addr: hosted_bufs.fan_rx.as_mut_ptr() as u64,
+            len: hosted_bufs.fan_rx.len() as u32,
+            user_data: 0x504_0003,
+            ..IoUringSqe::default()
+        };
+        dispatch(&fan_read_sqe);
+        wq.run_pending_inline(8);
+        assert_eq!(pop_test_cqe(&state), None);
+        assert_eq!(state.iowq_inflight.load(Ordering::Acquire), 0);
+        assert!(IO_URING_POLL_SUBS
+            .lock()
+            .get(&crate::wait_key::WaitKey::Fanotify(fan_id))
+            .is_some());
+        crate::fs_notify::emit_vfs_event_with_object(
+            0x5040_0001,
+            0,
+            504,
+            None,
+            crate::fs_notify::IN_MODIFY,
+            0,
+            None,
+            None,
+        );
+        let _ = ctrl.run_pending_inline(8);
+        check_async_polls(&state);
+        wq.run_pending_inline(8);
+        assert_eq!(
+            pop_test_cqe(&state),
+            Some((
+                0x504_0003,
+                crate::fs_notify::FANOTIFY_FID_RECORD_SIZE as i32,
+                0
+            ))
+        );
+
+        // 4. Userfaultfd read (`read_events_mode(..., nowait = true)`) parks and resumes on event.
+        let uffd_read_sqe = IoUringSqe {
+            opcode: IORING_OP_READ,
+            flags: IOSQE_FIXED_FILE | IOSQE_ASYNC,
+            fd: 3,
+            off: u64::MAX,
+            addr: hosted_bufs.uffd_rx.as_mut_ptr() as u64,
+            len: hosted_bufs.uffd_rx.len() as u32,
+            user_data: 0x504_0004,
+            ..IoUringSqe::default()
+        };
+        dispatch(&uffd_read_sqe);
+        wq.run_pending_inline(8);
+        assert_eq!(pop_test_cqe(&state), None);
+        assert_eq!(state.iowq_inflight.load(Ordering::Acquire), 0);
+        assert!(IO_URING_POLL_SUBS
+            .lock()
+            .get(&crate::wait_key::WaitKey::Userfaultfd(uffd_state.id))
+            .is_some());
+        uffd_state.push_test_event_and_notify(0x6000_0000);
+        let _ = ctrl.run_pending_inline(8);
+        check_async_polls(&state);
+        wq.run_pending_inline(8);
+        assert_eq!(pop_test_cqe(&state), Some((0x504_0004, 32, 0)));
+
+        // 5. `ImmediateTimeout` deferral on a running stream `IoWq` job:
+        //    (a) Worker returns blocked EAGAIN -> `(read_ud, -ECANCELED)` + `(timeout_ud, -ETIME)`.
+        let target_a = dispatch(&pipe_read_sqe);
+        {
+            let mut reqs = state.async_reqs.lock();
+            if let Some(entry) = reqs
+                .as_mut_slice()
+                .iter_mut()
+                .find(|r| r.req_id == target_a)
+            {
+                if let AsyncReqKind::IoWq {
+                    ref mut running, ..
+                } = entry.kind
+                {
+                    *running = true;
+                }
+            }
+        }
+        let timeout_sqe_a = IoUringSqe {
+            opcode: IORING_OP_LINK_TIMEOUT,
+            user_data: 0x504_0010,
+            ..IoUringSqe::default()
+        };
+        assert!(
+            !handle_immediate_link_timeout(
+                &state,
+                &timeout_sqe_a,
+                target_a,
+                false,
+                Some(&owner),
+                None
+            ),
+            "ImmediateTimeout on running stream IoWq job must defer without immediate CQE"
+        );
+        {
+            let reqs = state.async_reqs.lock();
+            let entry = reqs
+                .as_slice()
+                .iter()
+                .find(|r| r.req_id == target_a)
+                .expect("target_a entry");
+            assert!(matches!(
+                entry.kind,
+                AsyncReqKind::IoWq {
+                    cancel_if_blocked: true,
+                    immediate_timeout: Some(0x504_0010),
+                    ..
+                }
+            ));
+        }
+        assert_eq!(pop_test_cqe(&state), None);
+        wq.run_pending_inline(8);
+        assert_eq!(
+            pop_test_cqe(&state),
+            Some((0x504_0001, IORING_ERR_ECANCELED, 0))
+        );
+        assert_eq!(
+            pop_test_cqe(&state),
+            Some((0x504_0010, IORING_ERR_ETIME, 0))
+        );
+
+        //    (b) Worker completes with data -> `(read_ud, n)` + `(timeout_ud, -ECANCELED)`.
+        pipe_state.buf.lock().extend_from_slice(b"DATA");
+        let target_b = dispatch(&pipe_read_sqe);
+        {
+            let mut reqs = state.async_reqs.lock();
+            if let Some(entry) = reqs
+                .as_mut_slice()
+                .iter_mut()
+                .find(|r| r.req_id == target_b)
+            {
+                if let AsyncReqKind::IoWq {
+                    ref mut running, ..
+                } = entry.kind
+                {
+                    *running = true;
+                }
+            }
+        }
+        let timeout_sqe_b = IoUringSqe {
+            opcode: IORING_OP_LINK_TIMEOUT,
+            user_data: 0x504_0011,
+            ..IoUringSqe::default()
+        };
+        assert!(!handle_immediate_link_timeout(
+            &state,
+            &timeout_sqe_b,
+            target_b,
+            false,
+            Some(&owner),
+            None
+        ));
+        wq.run_pending_inline(8);
+        assert_eq!(pop_test_cqe(&state), Some((0x504_0001, 4, 0)));
+        assert_eq!(
+            pop_test_cqe(&state),
+            Some((0x504_0011, IORING_ERR_ECANCELED, 0))
+        );
+    }
+
     #[test]
     fn audit_444_secretmem_ftruncate_enforces_rlimit_fsize() {
         use crate::process::{Process, ProcessNameSnapshot, RLIMIT_FSIZE, RLIM_INFINITY};

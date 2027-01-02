@@ -12775,6 +12775,117 @@ mod exact_exec_integration_tests {
         assert_eq!(LAST_NEXT.load(Ordering::Acquire), 0);
     }
 
+    /// Regression test for #443 / PR #853: a Ready task in a quota-throttled
+    /// cgroup is blocked from selection by default, but remains selectable
+    /// while `exec_peak_held` (`is_cgroup_throttle_exempt()`) is set.
+    #[test]
+    fn throttled_cgroup_selection_permits_exec_peak_held_task() {
+        let _serial = SCHED_INTEGRATION_LOCK.lock().expect("sched test lock");
+        let _guard = SchedTestGuard::new(0);
+        install_sched_test_callbacks();
+
+        if kernel_core::get_ticks() < 20 {
+            kernel_core::time::on_timer_tick_delta(20);
+        }
+        let now_ns = kernel_core::get_ticks().saturating_mul(TICK_NS);
+
+        let cg = cgroup::create_cgroup(0, CgroupControllers::CPU).expect("throttle cg");
+        let _cg_guard = CgroupCleanupGuard(cg.id());
+        cg.set_limit(CgroupLimits {
+            cpu_max: Some((1_000, 100_000)),
+            ..Default::default()
+        })
+        .expect("set 1ms/100ms quota");
+
+        let status = cgroup::charge_cpu_quota(cg.id(), 2_000_000, now_ns);
+        assert!(
+            matches!(status, cgroup::CpuQuotaStatus::Throttled(_)),
+            "2ms charge against 1ms quota must throttle cgroup, got {:?}",
+            status
+        );
+        assert!(
+            matches!(
+                cgroup::check_cpu_quota_eligibility_for_cpu(cg.id(), now_ns, None),
+                cgroup::CpuQuotaEligibility::ThrottledUntil(_)
+            ),
+            "cgroup must report ThrottledUntil before selection"
+        );
+
+        let test_pid: Pid = 920_853;
+        let pcb = Process::try_new_pcb(
+            test_pid,
+            0,
+            ProcessNameSnapshot::from_parts("exec_exempt", ""),
+            120,
+        )
+        .expect("exec_exempt pcb");
+        {
+            let mut p = pcb.lock();
+            p.cgroup_id = cg.id();
+            p.state = ProcessState::Ready;
+            p.sched_policy = sched_policy::SCHED_OTHER;
+            p.eevdf.place(10_000_000, false);
+            assert!(!p.is_cgroup_throttle_exempt());
+        }
+
+        let mut queue = ReadyQueues::new();
+        queue
+            .bucket_mut(120)
+            .try_insert(test_pid, pcb.clone())
+            .expect("insert exec_exempt");
+
+        // 1. Without `exec_peak_held`, throttled cgroup suppresses selection.
+        let mut cursor = SelectionCursorState::new();
+        let blocked = Scheduler::select_next_with_cursor(
+            &mut queue,
+            0,
+            None,
+            &mut cursor,
+            1,
+            SELECT_VISIT_BUDGET,
+        );
+        assert!(
+            blocked.candidate.is_none(),
+            "non-exempt task in throttled cgroup must not be selected"
+        );
+
+        // 2. Setting `exec_peak_held` enables `is_cgroup_throttle_exempt()`, so
+        //    selection immediately picks the task despite the throttled cgroup.
+        pcb.lock().exec_peak_held.store(true, Ordering::Release);
+        assert!(pcb.lock().is_cgroup_throttle_exempt());
+        let mut cursor = SelectionCursorState::new();
+        let allowed = Scheduler::select_next_with_cursor(
+            &mut queue,
+            0,
+            None,
+            &mut cursor,
+            2,
+            SELECT_VISIT_BUDGET,
+        );
+        assert_eq!(
+            allowed.candidate.map(|(pid, _, _)| pid),
+            Some(test_pid),
+            "exec_peak_held task must bypass cgroup cpu.max throttling during selection"
+        );
+
+        // 3. Clearing `exec_peak_held` restores cgroup throttling immediately.
+        pcb.lock().exec_peak_held.store(false, Ordering::Release);
+        assert!(!pcb.lock().is_cgroup_throttle_exempt());
+        let mut cursor = SelectionCursorState::new();
+        let blocked_again = Scheduler::select_next_with_cursor(
+            &mut queue,
+            0,
+            None,
+            &mut cursor,
+            3,
+            SELECT_VISIT_BUDGET,
+        );
+        assert!(
+            blocked_again.candidate.is_none(),
+            "clearing exec_peak_held must re-subject task to cgroup throttling"
+        );
+    }
+
     /// Cleanup guard for `sched-3` tests that enqueue many real-range PIDs onto
     /// `READY_QUEUE[cpu]` via `insert_ready_detached`.
     struct MultiPidQueueCleanupGuard {

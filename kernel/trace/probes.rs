@@ -819,4 +819,111 @@ mod tests {
         clear_kprobes();
         clear_uprobes();
     }
+
+    /// Regression test for PR #503: once `set_kprobe_patch_hooks` installs a
+    /// `KprobeOpHook`, `kprobe_op` delegates serialization across
+    /// `register_kprobe`, `unregister_kprobe`, and `clear_kprobes` without
+    /// acquiring or holding `EARLY_KPROBE_OP_LOCK`.
+    #[test]
+    fn trace_kprobe_op_delegates_serialization_hook_without_holding_early_lock() {
+        static HOOK_SERIALIZE_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static HOOK_INSTALL_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static HOOK_REMOVE_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static EARLY_FREE_IN_SERIALIZE: AtomicUsize = AtomicUsize::new(0);
+        static EARLY_FREE_IN_INSTALL: AtomicUsize = AtomicUsize::new(0);
+        static EARLY_FREE_IN_REMOVE: AtomicUsize = AtomicUsize::new(0);
+        static HOOK_OP_LOCK: Mutex<()> = Mutex::new(());
+
+        fn test_serialize(
+            op: &mut dyn FnMut() -> Result<(), ProbeError>,
+        ) -> Result<(), ProbeError> {
+            let _guard = HOOK_OP_LOCK.lock();
+            HOOK_SERIALIZE_CALLS.fetch_add(1, Ordering::AcqRel);
+            if EARLY_KPROBE_OP_LOCK.try_lock().is_some() {
+                EARLY_FREE_IN_SERIALIZE.fetch_add(1, Ordering::AcqRel);
+            }
+            op()
+        }
+
+        fn test_install(
+            _name: &str,
+            _symbol: &str,
+            _offset: u64,
+            _kind: ProbeKind,
+        ) -> Result<(), ProbeError> {
+            HOOK_INSTALL_CALLS.fetch_add(1, Ordering::AcqRel);
+            if EARLY_KPROBE_OP_LOCK.try_lock().is_some() {
+                EARLY_FREE_IN_INSTALL.fetch_add(1, Ordering::AcqRel);
+            }
+            Ok(())
+        }
+
+        fn test_remove(_name: &str) {
+            HOOK_REMOVE_CALLS.fetch_add(1, Ordering::AcqRel);
+            if EARLY_KPROBE_OP_LOCK.try_lock().is_some() {
+                EARLY_FREE_IN_REMOVE.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+
+        let _serial = TRACE_RING_TEST_LOCK.lock();
+        let _ = crate::install_read_guard(|| true);
+        clear_kprobes();
+
+        set_kprobe_patch_hooks(test_install, test_remove, test_serialize);
+
+        let ser_before = HOOK_SERIALIZE_CALLS.load(Ordering::Acquire);
+        let inst_before = HOOK_INSTALL_CALLS.load(Ordering::Acquire);
+        let rem_before = HOOK_REMOVE_CALLS.load(Ordering::Acquire);
+        let free_ser_before = EARLY_FREE_IN_SERIALIZE.load(Ordering::Acquire);
+        let free_inst_before = EARLY_FREE_IN_INSTALL.load(Ordering::Acquire);
+        let free_rem_before = EARLY_FREE_IN_REMOVE.load(Ordering::Acquire);
+
+        // 1. With `EARLY_KPROBE_OP_LOCK` unheld, verify `serialize`, `install`,
+        //    and `remove` all observe `EARLY_KPROBE_OP_LOCK` unlocked.
+        register_kprobe("kp_hook_a", "sys_getpid", 0, ProbeKind::Entry)
+            .expect("register kp_hook_a");
+        register_kprobe("kp_hook_b", "sys_getuid", 0, ProbeKind::Entry)
+            .expect("register kp_hook_b");
+        unregister_kprobe("kp_hook_a").expect("unregister kp_hook_a");
+        clear_kprobes();
+
+        assert_eq!(
+            HOOK_SERIALIZE_CALLS.load(Ordering::Acquire) - ser_before,
+            4,
+            "register(x2) + unregister + clear must each invoke KprobeOpHook"
+        );
+        assert_eq!(HOOK_INSTALL_CALLS.load(Ordering::Acquire) - inst_before, 2);
+        assert_eq!(HOOK_REMOVE_CALLS.load(Ordering::Acquire) - rem_before, 2);
+        assert_eq!(
+            EARLY_FREE_IN_SERIALIZE.load(Ordering::Acquire) - free_ser_before,
+            4,
+            "KprobeOpHook must run without EARLY_KPROBE_OP_LOCK held"
+        );
+        assert_eq!(
+            EARLY_FREE_IN_INSTALL.load(Ordering::Acquire) - free_inst_before,
+            2,
+            "install hook must run without EARLY_KPROBE_OP_LOCK held"
+        );
+        assert_eq!(
+            EARLY_FREE_IN_REMOVE.load(Ordering::Acquire) - free_rem_before,
+            2,
+            "remove hook must run without EARLY_KPROBE_OP_LOCK held"
+        );
+
+        // 2. Actively hold `EARLY_KPROBE_OP_LOCK` across register/unregister/clear:
+        //    proves `kprobe_op` never attempts to lock `EARLY_KPROBE_OP_LOCK`
+        //    once `KPROBE_PATCH_HOOKS` is populated (would deadlock otherwise).
+        let ser_held_before = HOOK_SERIALIZE_CALLS.load(Ordering::Acquire);
+        {
+            let _early_held = EARLY_KPROBE_OP_LOCK.lock();
+            register_kprobe("kp_hook_c", "sys_getpid", 0, ProbeKind::Entry)
+                .expect("register while EARLY_KPROBE_OP_LOCK held");
+            unregister_kprobe("kp_hook_c").expect("unregister while EARLY_KPROBE_OP_LOCK held");
+            clear_kprobes();
+        }
+        assert_eq!(
+            HOOK_SERIALIZE_CALLS.load(Ordering::Acquire) - ser_held_before,
+            3
+        );
+    }
 }

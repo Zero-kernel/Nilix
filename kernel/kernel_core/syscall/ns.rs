@@ -2203,4 +2203,150 @@ mod unshare_nproc_rollback_tests {
             "unrelated sibling user_ns must NOT have mount admin over grandchild_mnt_ns"
         );
     }
+
+    /// Regression test for #440 / PR #847 (`kc-cgroup-ns-8`): `sys_setns` on a
+    /// `UserNamespaceFd` must check `ThreadGroup::live()` (rejecting `live() == 2`
+    /// with `EINVAL` and committing `live() == 1` with `Ok(0)`) without locking
+    /// unrelated PCBs across `PROCESS_TABLE`.
+    #[test]
+    fn setns_user_namespace_uses_thread_group_live_without_scanning_unrelated_pcbs() {
+        let _cpu_ctx = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let root_ns = crate::user_namespace::ROOT_USER_NAMESPACE.clone();
+        let child_ns = crate::user_namespace::UserNamespace::new_child(Arc::clone(&root_ns))
+            .expect("child user_ns");
+        let id_map = alloc::vec![crate::user_namespace::UidGidMapping {
+            ns_id: 0,
+            host_id: 0,
+            count: 1,
+        }];
+        child_ns
+            .set_uid_map_from_parent(id_map.clone(), &root_ns, 0, true, true)
+            .expect("set uid_map");
+        child_ns
+            .set_gid_map_from_parent(id_map, &root_ns, 0, true, true)
+            .expect("set gid_map");
+
+        let caller = crate::process::Process::try_new_pcb(
+            9981,
+            1,
+            crate::process::ProcessNameSnapshot::from_parts("setns-live", ""),
+            120,
+        )
+        .expect("caller pcb");
+        let bystander = crate::process::Process::try_new_pcb(
+            9982,
+            1,
+            crate::process::ProcessNameSnapshot::from_parts("setns-bystander", ""),
+            120,
+        )
+        .expect("bystander pcb");
+
+        let r_live = crate::process::NprocReservation::try_acquire_standalone(
+            crate::process::NprocIdentity::new(Arc::clone(&root_ns), 0),
+            64,
+            true,
+        )
+        .expect("live nproc");
+
+        let ns_fd_obj = crate::process::FileDescriptor::try_new(
+            crate::user_namespace::UserNamespaceFd::new(Arc::clone(&child_ns)),
+            mm::HeapClass::CoreProcess,
+        )
+        .expect("user_ns fd");
+
+        let (caller_pid, bystander_pid, group, ns_fd, caller_creds) = {
+            let mut table = crate::process::PROCESS_TABLE.lock();
+            if table.is_empty() {
+                table.try_push(None).expect("reserve pid 0 slot");
+            }
+            let c_pid = table.len();
+            table
+                .try_push(Some(Arc::clone(&caller)))
+                .expect("push caller");
+            let b_pid = table.len();
+            table
+                .try_push(Some(Arc::clone(&bystander)))
+                .expect("push bystander");
+            let (group, fd, creds_arc) = {
+                let mut p = caller.lock();
+                p.pid = c_pid;
+                p.tgid = c_pid;
+                let disarmed = r_live.attach_to_pcb_locked(&mut p, 0);
+                drop(disarmed);
+                p.commit_pending_nproc_locked();
+                let fd = p.allocate_fd(ns_fd_obj).expect("install UserNamespaceFd");
+                (Arc::clone(&p.thread_group), fd, p.shared_credentials())
+            };
+            {
+                let mut bp = bystander.lock();
+                bp.pid = b_pid;
+                bp.tgid = b_pid;
+            }
+            (c_pid, b_pid, group, fd, creds_arc)
+        };
+        caller_creds
+            .mutate(|c| {
+                c.uid = 0;
+                c.euid = 0;
+                c.suid = 0;
+                c.fsuid = 0;
+                c.gid = 0;
+                c.egid = 0;
+                c.sgid = 0;
+                c.fsgid = 0;
+                c.cap_effective = crate::process::CAP_VALID_MASK;
+                c.cap_permitted = crate::process::CAP_VALID_MASK;
+                Ok(crate::process::CredentialMutation::Changed(()))
+            })
+            .expect("grant root creds to setns caller");
+
+        let saved_pid = crate::process::current_pid();
+        struct Cleanup {
+            caller_pid: usize,
+            caller: crate::process::ProcessArc,
+            bystander_pid: usize,
+            bystander: crate::process::ProcessArc,
+            saved_pid: Option<crate::process::ProcessId>,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                crate::process::set_current_pid(self.saved_pid);
+                crate::process::remove_process_for_test(self.caller_pid, &self.caller);
+                crate::process::remove_process_for_test(self.bystander_pid, &self.bystander);
+            }
+        }
+        let _cleanup = Cleanup {
+            caller_pid,
+            caller: Arc::clone(&caller),
+            bystander_pid,
+            bystander: Arc::clone(&bystander),
+            saved_pid,
+        };
+        crate::process::set_current_pid(Some(caller_pid));
+
+        // Hold an unrelated bystander PCB lock across `sys_setns(CLONE_NEWUSER)`:
+        // any full-table PCB scan would deadlock.
+        {
+            let _bystander_guard = bystander.lock();
+
+            group.join_locked();
+            assert_eq!(group.live(), 2);
+            assert_eq!(
+                sys_setns(ns_fd, CLONE_NEWUSER as i32),
+                Err(SyscallError::EINVAL),
+                "multi-threaded ThreadGroup::live() == 2 must fail sys_setns(User) with EINVAL"
+            );
+
+            assert!(!group.leave_live());
+            assert_eq!(group.live(), 1);
+            assert_eq!(
+                sys_setns(ns_fd, CLONE_NEWUSER as i32),
+                Ok(0),
+                "single-threaded ThreadGroup::live() == 1 must commit sys_setns(User) while bystander PCB is locked"
+            );
+            assert!(Arc::ptr_eq(&caller.lock().user_ns, &child_ns));
+        }
+    }
 }
