@@ -56,6 +56,21 @@ fn wait_until(
     false
 }
 
+/// Outcome of [`start`], distinguishing confirmed DMA quiescence from
+/// uncertain hardware teardown so callers never free DMA pages while the
+/// controller may still perform bus-master accesses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartOutcome {
+    /// Controller started cleanly (`HCH == 0 && CNR == 0 && HCE == 0`).
+    Running,
+    /// Controller did not start, and rollback confirmed both `HCH == 1` (or
+    /// start was never armed) and Bus Master disabled. Safe to free DMA pages.
+    FailedQuiesced,
+    /// Controller failed to start and could not be confirmed halted with Bus
+    /// Master disabled. Caller MUST quarantine published DMA pages.
+    FailedDmaActive,
+}
+
 /// Run with memory decoding enabled and bus mastering disabled. A controller
 /// that fails to halt must never receive HCRST or new DMA addresses.
 pub fn halt_and_reset(
@@ -65,7 +80,10 @@ pub fn halt_and_reset(
     mut now: impl FnMut() -> u64,
 ) -> bool {
     write_cmd(read_cmd() & !RS);
-    if !wait_until(HALT_NS, &mut now, || read_sts() & HCH != 0) {
+    if !wait_until(HALT_NS, &mut now, || {
+        let sts = read_sts();
+        sts != u32::MAX && (sts & HCH != 0)
+    }) {
         return false;
     }
     write_cmd(HCRST);
@@ -75,28 +93,41 @@ pub fn halt_and_reset(
 }
 
 /// All fallible provisioning must be finished before this transition.
-/// Roll back RS and bus mastering before the caller can release DMA frames.
+/// Roll back RS and bus mastering before returning; only [`StartOutcome::FailedQuiesced`]
+/// permits the caller to release published DMA frames.
 pub fn start(
     mut bus_master: impl FnMut(bool) -> bool,
     publish_erst: impl FnOnce(),
     mut write_cmd: impl FnMut(u32),
     mut read_sts: impl FnMut() -> u32,
     mut now: impl FnMut() -> u64,
-) -> bool {
-    if bus_master(true) {
+) -> StartOutcome {
+    let halted = if bus_master(true) {
         // Writing ERSTBA can itself fetch the segment table (e.g. QEMU).
         // It must be the last step between enabling DMA and setting RS.
         publish_erst();
         write_cmd(RS | INTE);
         if wait_until(HALT_NS, &mut now, || read_sts() & (HCH | CNR | HCE) == 0) {
-            return true;
+            return StartOutcome::Running;
         }
         write_cmd(0);
-        // Flush the stop write and wait for a racing start to settle.
-        wait_until(HALT_NS, &mut now, || read_sts() & HCH != 0);
+        // Flush the stop write and confirm the controller actually reached HCH=1
+        // (rejecting all-ones PCI disconnect reads).
+        wait_until(HALT_NS, &mut now, || {
+            let sts = read_sts();
+            sts != u32::MAX && (sts & HCH != 0)
+        })
+    } else {
+        // Controller was already halted by `halt_and_reset`, and ERSTBA / RS
+        // were never written; still confirm BME is cleared below before freeing.
+        true
+    };
+    let bm_disabled = bus_master(false);
+    if halted && bm_disabled {
+        StartOutcome::FailedQuiesced
+    } else {
+        StartOutcome::FailedDmaActive
     }
-    bus_master(false);
-    false
 }
 
 #[cfg(test)]
@@ -194,19 +225,26 @@ mod tests {
 
     #[test]
     fn xhci_start_checks_hch_and_rolls_back_rs_before_disabling_dma() {
-        for (enable, sts, success) in [
-            (true, HCH, false),
-            (true, HCE, false),
-            (true, CNR, false),
-            (true, 0, true),
-            (false, 0, false),
+        for (enable, disable_ok, sts, expected_outcome) in [
+            (true, true, HCH, StartOutcome::FailedQuiesced),
+            (true, true, HCE, StartOutcome::FailedDmaActive),
+            (true, true, CNR, StartOutcome::FailedDmaActive),
+            (true, true, u32::MAX, StartOutcome::FailedDmaActive),
+            (true, false, HCH, StartOutcome::FailedDmaActive),
+            (true, true, 0, StartOutcome::Running),
+            (false, true, 0, StartOutcome::FailedQuiesced),
+            (false, false, 0, StartOutcome::FailedDmaActive),
         ] {
             let log = RefCell::new(Vec::new());
             assert_eq!(
                 start(
                     |on| {
                         log.borrow_mut().push(if on { "enable" } else { "disable" });
-                        enable
+                        if on {
+                            enable
+                        } else {
+                            disable_ok
+                        }
                     },
                     || log.borrow_mut().push("erst"),
                     |cmd| log.borrow_mut().push(match cmd {
@@ -217,9 +255,9 @@ mod tests {
                     || sts,
                     clock(),
                 ),
-                success
+                expected_outcome
             );
-            let expected: &[&str] = if success {
+            let expected: &[&str] = if expected_outcome == StartOutcome::Running {
                 &["enable", "erst", "run"][..]
             } else if enable {
                 &["enable", "erst", "run", "stop", "disable"]

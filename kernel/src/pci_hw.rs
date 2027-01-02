@@ -2485,9 +2485,10 @@ pub fn init_xhci_hw(iommu_required: bool) -> Option<XhciRuntimeSummary> {
         ptr::write_volatile((rt_va + 0x20) as *mut u32, 0x02);
 
         // No fallible allocations remain on the path to runtime publication.
-        // A failed start clears RS and disables bus mastering before DMA drop.
+        // Only free published DMA pages if start rollback confirms both HCH=1
+        // and Bus Master disabled; otherwise quarantine them permanently.
         fence(Ordering::SeqCst);
-        if !xhci_init::start(
+        match xhci_init::start(
             |enable| {
                 if enable {
                     block::pcie::enable_memory_and_bus_master(xhci_bdf)
@@ -2500,7 +2501,23 @@ pub fn init_xhci_hw(iommu_required: bool) -> Option<XhciRuntimeSummary> {
             read_sts,
             kernel_core::time::monotonic_ns,
         ) {
-            return None;
+            xhci_init::StartOutcome::Running => {
+                // Controller is live and owns the published DMA rings/scratchpads.
+                dma.disarm();
+            }
+            xhci_init::StartOutcome::FailedQuiesced => {
+                return None;
+            }
+            xhci_init::StartOutcome::FailedDmaActive => {
+                dma.disarm();
+                klog_always!(
+                    "      ! xHCI {:02x}:{:02x}.{} failed to quiesce after start failure; quarantining DMA pages",
+                    ctrl.bus,
+                    ctrl.device,
+                    ctrl.function
+                );
+                return None;
+            }
         }
 
         let mut rt = XhciRuntime {
@@ -2558,7 +2575,6 @@ pub fn init_xhci_hw(iommu_required: bool) -> Option<XhciRuntimeSummary> {
         // Drain any initial Port Status Change events and process any early HID reports.
         rt.drain_event_ring(false, |_| false);
         *XHCI_RUNTIME.lock() = Some(rt);
-        dma.disarm();
         XHCI_HW_ACTIVE.store(true, Ordering::Release);
 
         // Arm PCI MSI-X / MSI for xHCI Interrupter 0 so USB HID tablet & keyboard
