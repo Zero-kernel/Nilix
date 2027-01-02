@@ -12837,7 +12837,7 @@ mod exact_exec_integration_tests {
         // 1. Without `exec_peak_held`, throttled cgroup suppresses selection.
         let mut cursor = SelectionCursorState::new();
         let blocked = Scheduler::select_next_with_cursor(
-            &queue,
+            &mut queue,
             0,
             None,
             &mut cursor,
@@ -12855,7 +12855,7 @@ mod exact_exec_integration_tests {
         assert!(pcb.lock().is_cgroup_throttle_exempt());
         let mut cursor = SelectionCursorState::new();
         let allowed = Scheduler::select_next_with_cursor(
-            &queue,
+            &mut queue,
             0,
             None,
             &mut cursor,
@@ -12873,7 +12873,7 @@ mod exact_exec_integration_tests {
         assert!(!pcb.lock().is_cgroup_throttle_exempt());
         let mut cursor = SelectionCursorState::new();
         let blocked_again = Scheduler::select_next_with_cursor(
-            &queue,
+            &mut queue,
             0,
             None,
             &mut cursor,

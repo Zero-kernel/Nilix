@@ -3350,6 +3350,7 @@ fn fork_prepare_child_state(
     let mut child_credentials = child_credentials;
     if clone_config.new_user_ns.is_some() {
         child_credentials.inherit_dac_ids(&parent.user_ns);
+        child_credentials.grant_new_user_ns_caps();
     }
     child.install_credentials_for_fork(child_credentials);
     // Re-check `CLONE_NEWUSER` chroot restriction under `parent` lock BEFORE
@@ -3905,8 +3906,41 @@ fn fork_prepare_child_state(
             child_mm.clear_mbind_policies_range(df_start, df_end);
         }
         let child_vdso_va = parent_mm.vdso_va;
+        let mut growsdown_extra_pt = 0usize;
+        let mut non_lazy_growsdown = 0usize;
+        if child_mm.has_growsdown_regions() {
+            let rlim_stack = parent
+                .effective_rlimit(crate::process::RLIMIT_STACK)
+                .rlim_cur;
+            for (&base, &entry) in child_mm.mmap_regions.iter() {
+                if !entry.is_shared()
+                    && !entry.is_file()
+                    && !entry.is_prot_none()
+                    && (child_mm.query_madv_flags(base) & crate::process::VMA_FLAG_GROWSDOWN) != 0
+                {
+                    let coalesces = entry.is_lazy_anon() && !entry.is_mlocked();
+                    if !coalesces {
+                        non_lazy_growsdown = non_lazy_growsdown.saturating_add(1);
+                    }
+                    growsdown_extra_pt = growsdown_extra_pt.saturating_add(
+                        crate::syscall::growsdown_extra_pt_slots(
+                            base,
+                            entry.len(),
+                            rlim_stack,
+                            coalesces,
+                        ),
+                    );
+                }
+            }
+            if non_lazy_growsdown > 0 {
+                child_mm
+                    .mmap_regions
+                    .try_reserve(non_lazy_growsdown)
+                    .map_err(|_| ForkError::MemoryAllocationFailed)?;
+            }
+        }
         child_mm
-            .reserve_shared_fault_pt(None)
+            .reserve_shared_fault_pt_extra(None, growsdown_extra_pt)
             .map_err(|_| ForkError::MemoryAllocationFailed)?;
         // `child` is unpublished and owns a freshly admitted, unshared
         // `Arc<OwnerCpuMutex<MmState>>` from `try_new_pcb`; populate it in place
@@ -13574,5 +13608,137 @@ mod tests {
         assert_eq!(lookup(0x1000_5000), Some(0x1000_5000));
         assert_eq!(lookup(0x1000_7abc), Some(0x1000_5000));
         assert_eq!(lookup(0x1000_8000), None);
+    }
+
+    #[test]
+    fn fork_prepare_child_state_clone_newuser_grants_caps_and_clears_ambient_keepcaps() {
+        mm::publish_heap_budgets();
+        crate::cgroup::init();
+
+        let [parent_pid, child_pid_newns, child_pid_same] =
+            crate::process::reserve_test_pids::<3>();
+        struct PlaceholderCleanup([ProcessId; 3]);
+        impl Drop for PlaceholderCleanup {
+            fn drop(&mut self) {
+                let mut table = crate::process::PROCESS_TABLE.lock();
+                for pid in self.0 {
+                    if let Some(slot) = table.get_mut(pid) {
+                        *slot = None;
+                    }
+                }
+            }
+        }
+        let _cleanup = PlaceholderCleanup([parent_pid, child_pid_newns, child_pid_same]);
+
+        let parent_arc = crate::process::Process::try_new_pcb(
+            parent_pid,
+            1,
+            crate::process::ProcessNameSnapshot::from_parts("fork-userns-p", ""),
+            120,
+        )
+        .expect("parent pcb");
+        let child_newns_arc = crate::process::Process::try_new_pcb(
+            child_pid_newns,
+            parent_pid,
+            crate::process::ProcessNameSnapshot::from_parts("fork-userns-c1", ""),
+            120,
+        )
+        .expect("child1 pcb");
+        child_newns_arc.lock().state = crate::process::ProcessState::Provisioning;
+        let child_same_arc = crate::process::Process::try_new_pcb(
+            child_pid_same,
+            parent_pid,
+            crate::process::ProcessNameSnapshot::from_parts("fork-userns-c2", ""),
+            120,
+        )
+        .expect("child2 pcb");
+        child_same_arc.lock().state = crate::process::ProcessState::Provisioning;
+
+        let make_unpriv_creds = || {
+            let mut creds = crate::process::Credentials::with_ids(1000, 1000, 1000, 1000);
+            creds.suid = 1000;
+            creds.fsuid = 1000;
+            creds.sgid = 1000;
+            creds.fsgid = 1000;
+            creds.cap_effective = 0;
+            creds.cap_permitted = 0;
+            creds.cap_inheritable = 1u64 << 5;
+            creds.cap_bounding = 0;
+            creds.cap_ambient = 1u64 << 5;
+            creds.keepcaps = true;
+            creds
+        };
+
+        let child_user_ns = crate::user_namespace::UserNamespace::new_child(
+            crate::user_namespace::ROOT_USER_NAMESPACE.clone(),
+        )
+        .expect("child user_ns");
+
+        // 1. With `clone_config.new_user_ns = Some(...)`: child receives CAP_VALID_MASK
+        //    in effective/permitted/bounding while clearing inheritable/ambient/keepcaps.
+        {
+            let mut parent = parent_arc.lock();
+            let rlimit_nproc = parent.effective_rlimits()[crate::process::RLIMIT_NPROC];
+            parent.mm.lock().fork_in_progress = true;
+            let mut cfg = ForkCloneConfig::default();
+            cfg.new_user_ns = Some(Arc::clone(&child_user_ns));
+            let res = fork_prepare_child_state(
+                &mut parent,
+                &child_newns_arc,
+                0x1000,
+                make_unpriv_creds(),
+                rlimit_nproc,
+                &mut cfg,
+            );
+            parent.mm.lock().fork_in_progress = false;
+            assert!(
+                res.is_ok(),
+                "fork_prepare_child_state(CLONE_NEWUSER) failed: {:?}",
+                res.err()
+            );
+        }
+        {
+            let creds_arc = child_newns_arc.lock().shared_credentials();
+            let auth = creds_arc.begin_authorization();
+            let c = auth.read();
+            assert_eq!(c.cap_effective, crate::process::CAP_VALID_MASK);
+            assert_eq!(c.cap_permitted, crate::process::CAP_VALID_MASK);
+            assert_eq!(c.cap_bounding, crate::process::CAP_VALID_MASK);
+            assert_eq!(c.cap_inheritable, 0);
+            assert_eq!(c.cap_ambient, 0);
+            assert!(!c.keepcaps);
+        }
+
+        // 2. Without `CLONE_NEWUSER`: child retains the unprivileged credential set verbatim.
+        {
+            let mut parent = parent_arc.lock();
+            let rlimit_nproc = parent.effective_rlimits()[crate::process::RLIMIT_NPROC];
+            parent.mm.lock().fork_in_progress = true;
+            let mut cfg = ForkCloneConfig::default();
+            let res = fork_prepare_child_state(
+                &mut parent,
+                &child_same_arc,
+                0x1000,
+                make_unpriv_creds(),
+                rlimit_nproc,
+                &mut cfg,
+            );
+            parent.mm.lock().fork_in_progress = false;
+            assert!(
+                res.is_ok(),
+                "fork_prepare_child_state(same userns) failed: {:?}",
+                res.err()
+            );
+        }
+        {
+            let creds_arc = child_same_arc.lock().shared_credentials();
+            let auth = creds_arc.begin_authorization();
+            let c = auth.read();
+            assert_eq!(c.cap_effective, 0);
+            assert_eq!(c.cap_permitted, 0);
+            assert_eq!(c.cap_inheritable, 1u64 << 5);
+            assert_eq!(c.cap_ambient, 1u64 << 5);
+            assert!(c.keepcaps);
+        }
     }
 }

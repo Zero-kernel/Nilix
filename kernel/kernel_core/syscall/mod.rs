@@ -81,6 +81,7 @@ mod futex;
 pub(crate) mod helpers;
 mod ipc_sysv;
 mod memory;
+pub(crate) use memory::growsdown_extra_pt_slots;
 mod modern;
 mod mount_vfs_modern;
 mod net_ioctl;

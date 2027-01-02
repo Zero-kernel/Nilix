@@ -13915,6 +13915,9 @@ fn write_vm_flags(
     if (madv_flags & kernel_core::VMA_MADV_WIPEONFORK) != 0 {
         out.try_push_str(" wf").map_err(|_| FsError::NoMem)?;
     }
+    if (madv_flags & kernel_core::VMA_FLAG_GROWSDOWN) != 0 {
+        out.try_push_str(" gd").map_err(|_| FsError::NoMem)?;
+    }
     out.try_push_str("\n").map_err(|_| FsError::NoMem)?;
     Ok(())
 }
@@ -19813,6 +19816,113 @@ mod thread_listing_tests {
             fields[27],
             alloc::format!("{startstack_addr}"),
             "stat field 28 startstack"
+        );
+    }
+
+    #[test]
+    fn test_proc_smaps_reports_gd_vmflag_for_growsdown_vma() {
+        let _guard = TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        use process::{ProcessNameSnapshot, ProcessState};
+
+        let pid = 489usize;
+        let proc_arc =
+            Process::try_new_pcb(pid, 1, ProcessNameSnapshot::from_parts("smaps_gd", ""), 120)
+                .expect("smaps_gd pcb");
+
+        let gd_base = 0x2000_0000usize;
+        let plain_base = 0x2001_0000usize;
+        {
+            let mut p = proc_arc.lock();
+            p.state = ProcessState::Ready;
+            let mut mm = p.mm.lock();
+            let entry = kernel_core::syscall::MmapEntry::from_raw(0x1000);
+            mm.mmap_regions
+                .try_insert(gd_base, entry)
+                .expect("insert growsdown vma");
+            mm.mmap_regions
+                .try_insert(plain_base, entry)
+                .expect("insert plain vma");
+            mm.update_madv_flags(
+                gd_base,
+                gd_base + 0x1000,
+                kernel_core::VMA_FLAG_GROWSDOWN,
+                0,
+            )
+            .expect("tag VMA_FLAG_GROWSDOWN");
+        }
+
+        {
+            let mut table = PROCESS_TABLE.lock();
+            if table.len() <= pid {
+                let missing = pid + 1 - table.len();
+                table.try_reserve_exact(missing).expect("reserve table");
+                while table.len() <= pid {
+                    table.push_reserved(None).expect("push slot");
+                }
+            }
+            table[pid] = Some(proc_arc.clone());
+        }
+        struct Cleanup(usize, Option<usize>);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                process::set_current_pid(self.1);
+                let mut table = PROCESS_TABLE.lock();
+                if let Some(slot) = table.get_mut(self.0) {
+                    *slot = None;
+                }
+            }
+        }
+        let _cleanup = Cleanup(pid, process::current_pid());
+        process::set_current_pid(Some(pid));
+
+        let fs = ProcFs::try_new().expect("procfs");
+        let root = fs.root_inode();
+        // lint-fallible: INFALLIBLE-OK(hosted unit test)
+        let pid_str = alloc::format!("{}", pid);
+        let pid_dir = fs.lookup(&root, &pid_str).expect("lookup /proc/<pid>");
+        let smaps_inode = fs.lookup(&pid_dir, "smaps").expect("lookup smaps");
+
+        // lint-fallible: INFALLIBLE-OK(hosted unit test)
+        let mut raw = alloc::vec::Vec::new();
+        let mut chunk = [0u8; 4096];
+        let mut off = 0u64;
+        loop {
+            let n = smaps_inode.read_at(off, &mut chunk).expect("read smaps");
+            if n == 0 {
+                break;
+            }
+            // lint-fallible: INFALLIBLE-OK(hosted unit test)
+            raw.extend_from_slice(&chunk[..n]);
+            off += n as u64;
+        }
+        let smaps = core::str::from_utf8(&raw).expect("smaps utf8");
+
+        let find_vmflags = |start_hex: &str| -> Option<&str> {
+            let mut in_vma = false;
+            for line in smaps.lines() {
+                if line.starts_with(start_hex) {
+                    in_vma = true;
+                } else if in_vma && line.starts_with("VmFlags:") {
+                    return Some(line);
+                } else if in_vma && !line.contains(':') {
+                    break;
+                }
+            }
+            None
+        };
+
+        let gd_flags =
+            find_vmflags("0000000020000000-0000000020001000").expect("growsdown VMA VmFlags line");
+        assert!(
+            gd_flags.contains(" gd"),
+            "growsdown VMA VmFlags must include ' gd', got: {gd_flags}"
+        );
+        let plain_flags =
+            find_vmflags("0000000020010000-0000000020011000").expect("plain VMA VmFlags line");
+        assert!(
+            !plain_flags.contains(" gd"),
+            "non-growsdown VMA VmFlags must not include ' gd', got: {plain_flags}"
         );
     }
 }
