@@ -1097,8 +1097,23 @@ fn futex_callback(
         request,
         FutexRequest::LockPi { .. } | FutexRequest::UnlockPi
     );
-    fault_in_user_page(UserAddr::new(uaddr), uaddr_write_intent)
-        .map_err(|()| SyscallError::EFAULT)?;
+    let uaddr_needs_mapping = !private
+        || uaddr_write_intent
+        || matches!(
+            request,
+            FutexRequest::Wait { .. }
+                | FutexRequest::Requeue {
+                    compare: Some(_),
+                    ..
+                }
+                | FutexRequest::WaitRequeuePi { .. }
+                | FutexRequest::CmpRequeuePi { .. }
+                | FutexRequest::WaitV { .. }
+        );
+    if uaddr_needs_mapping {
+        fault_in_user_page(UserAddr::new(uaddr), uaddr_write_intent)
+            .map_err(|()| SyscallError::EFAULT)?;
+    }
 
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
 
@@ -1219,10 +1234,7 @@ fn futex_callback(
             uaddr2,
         } => {
             validate_futex_uaddr(uaddr2)?;
-            if !private {
-                fault_in_user_page(UserAddr::new(uaddr2), false)
-                    .map_err(|()| SyscallError::EFAULT)?;
-            }
+            fault_in_user_page(UserAddr::new(uaddr2), true).map_err(|()| SyscallError::EFAULT)?;
             let (space2, key_addr2) = resolve_futex_key(&mm_arc, &private_space, uaddr2, private)?;
             match pi_caller.as_ref() {
                 Some(caller) => futex_wait_requeue_pi_with_keys(

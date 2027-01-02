@@ -2760,38 +2760,33 @@ fn try_dispatch_tier1_leaf(
         202 => {
             let op_u32 = arg1 as u32;
             if op_u32 == (1 | 0x80) {
-                // FUTEX_WAKE_PRIVATE: zero-bucket inline fast path. Non-private
-                // wakes fall through so `resolve_futex_key` validates mapping
-                // permissions consistently whether or not buckets are active.
+                // FUTEX_WAKE_PRIVATE: zero-bucket inline fast path. Private wakes
+                // key on the virtual address without dereferencing `*uaddr`, so
+                // unlock-and-munmap patterns succeed cleanly when no waiters exist.
+                // Non-private wakes fall through so `resolve_futex_key` validates
+                // mapping permissions consistently whether or not buckets are active.
                 let uaddr = arg0 as usize;
                 if uaddr == 0 {
                     Err(SyscallError::EFAULT)
                 } else if (uaddr & 3) != 0 {
                     Err(SyscallError::EINVAL)
+                } else if let Err(err) =
+                    validate_user_ptr(uaddr as *const u8, core::mem::size_of::<u32>())
+                {
+                    Err(err)
                 } else {
-                    let mut value_bytes = [0u8; 4];
-                    match crate::usercopy::copy_from_user_safe_on_cpu(
-                        cpu,
-                        pid,
-                        &mut value_bytes,
-                        uaddr as *const u8,
-                    ) {
-                        Err(()) => Err(SyscallError::EFAULT),
-                        Ok(()) => {
-                            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-                            if !futex_has_active_buckets() {
-                                Ok(0)
-                            } else {
-                                sys_futex(
-                                    uaddr,
-                                    arg1 as i32,
-                                    arg2 as u32,
-                                    arg3 as usize,
-                                    arg4 as usize,
-                                    arg5 as u32,
-                                )
-                            }
-                        }
+                    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+                    if !futex_has_active_buckets() {
+                        Ok(0)
+                    } else {
+                        sys_futex(
+                            uaddr,
+                            arg1 as i32,
+                            arg2 as u32,
+                            arg3 as usize,
+                            arg4 as usize,
+                            arg5 as u32,
+                        )
                     }
                 }
             } else if op_u32 == 0x80 && arg3 == 0 {
@@ -2990,7 +2985,7 @@ fn try_dispatch_tier1_leaf(
                 sys_getrlimit(arg0 as u32, arg1 as *mut u8, None, Some(&ext))
             }
         }
-        302 if arg0 == 0 && arg2 == 0 => {
+        302 if (arg0 as i32) == 0 && arg2 == 0 => {
             if arg1 as u32 == crate::process::RLIMIT_NOFILE as u32 {
                 let packed = slot.rlim_nofile_packed();
                 let cur = packed as u32;
@@ -3038,7 +3033,7 @@ fn try_dispatch_tier1_leaf(
                 )
             }
         }
-        302 if arg0 == 0
+        302 if (arg0 as i32) == 0
             && arg2 != 0
             && arg3 == 0
             && arg1 as u32 == crate::process::RLIMIT_NOFILE as u32 =>
@@ -6651,7 +6646,7 @@ fn syscall_dispatcher_full(
             // profile, stage=cgroup_child_wait errno=14). rusage (arg3) is
             // accepted and ignored — Linux permits NULL.
             Sc::Wait4 => sys_wait4(
-                arg0 as i64,
+                (arg0 as i32) as i64,
                 arg1 as *mut i32,
                 arg2 as i32,
                 arg3 as *mut u8,
@@ -7439,7 +7434,7 @@ fn syscall_dispatcher_full(
             ),
             Sc::Setrlimit => sys_setrlimit(arg0 as u32, arg1 as *const u8, entry_proc.as_ref()),
             Sc::Prlimit64 => sys_prlimit64(
-                arg0 as ProcessId,
+                arg0 as i32,
                 arg1 as u32,
                 arg2 as *const u8,
                 arg3 as *mut u8,
@@ -8357,6 +8352,226 @@ pub fn run_pledge_semantic_parity_self_test() {
             seccomp::pledge_syscall_list(bit).len() > base,
             "M0-6: list-bearing promise contributes no syscalls (vacuous)"
         );
+    }
+}
+
+#[cfg(all(test, feature = "host_harness", not(target_os = "none")))]
+mod syscall_abi_tests {
+    use super::*;
+    use crate::pid_namespace::{PidNamespaceMembership, ROOT_PID_NAMESPACE};
+    use crate::process::{self, Process, ProcessNameSnapshot};
+
+    struct Task(ProcessId, ProcessArc);
+
+    impl Task {
+        fn new(parent: ProcessId) -> Self {
+            let [pid] = process::reserve_test_pids::<1>();
+            let task = Process::try_new_pcb(
+                pid,
+                parent,
+                ProcessNameSnapshot::from_parts("syscall-abi", ""),
+                120,
+            )
+            .unwrap();
+            task.lock()
+                .pid_ns_chain
+                .try_push(PidNamespaceMembership {
+                    ns: ROOT_PID_NAMESPACE.clone(),
+                    pid,
+                })
+                .unwrap();
+            process::insert_process_for_test(pid, task.clone());
+            Self(pid, task)
+        }
+    }
+
+    impl Drop for Task {
+        fn drop(&mut self) {
+            process::remove_process_for_test(self.0, &self.1);
+        }
+    }
+
+    fn with_caller(test: impl FnOnce(ProcessId, &ProcessArc)) {
+        struct RestorePid(Option<ProcessId>);
+        impl Drop for RestorePid {
+            fn drop(&mut self) {
+                process::set_current_pid(self.0);
+            }
+        }
+
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        lsm::register_context_provider(
+            crate::lsm_get_pid,
+            crate::lsm_get_credentials,
+            crate::lsm_get_ticks,
+        );
+        lsm::register_tgid_provider(crate::lsm_get_tgid);
+        lsm::register_subject_provider(crate::lsm_get_subject);
+        let caller = Task::new(1);
+        caller.1.lock().state = ProcessState::Running;
+        let _restore = RestorePid(current_pid());
+        process::set_current_pid(Some(caller.0));
+        test(caller.0, &caller.1);
+    }
+
+    #[test]
+    fn wait4_and_prlimit64_decode_signed_pid_t_at_dispatch() {
+        with_caller(|pid, caller| {
+            let child = Task::new(pid);
+            caller.lock().children.try_push(child.0).unwrap();
+            let dirty = 0xdead_beef_0000_0000;
+            let wait = |raw| syscall_dispatcher_full(61, raw, 0, WNOHANG as u64, 0, 0, 0);
+            // A matching live child yields zero. An unrelated PID yields ECHILD.
+            for raw in [0xffff_ffff, dirty | 0xffff_ffff, dirty | child.0 as u64] {
+                assert_eq!(wait(raw), 0, "wait4({raw:#x})");
+            }
+            assert_eq!(wait(dirty | pid as u64), SyscallError::ECHILD.as_i64());
+
+            let limit =
+                |raw| syscall_dispatcher_full(302, raw, process::RLIMIT_NOFILE as u64, 0, 0, 0, 0);
+            for raw in [dirty, dirty | pid as u64] {
+                assert_eq!(limit(raw), 0, "prlimit64({raw:#x})");
+            }
+            for raw in [0xffff_ffff, dirty | 0xffff_ffff, u64::MAX, 0x8000_0000] {
+                assert_eq!(limit(raw), SyscallError::ESRCH.as_i64());
+            }
+        });
+    }
+
+    #[test]
+    fn no_new_privs_checks_every_reserved_argument_before_mutation() {
+        with_caller(|_, caller| {
+            let prctl =
+                |option, [a, b, c, d]: [u64; 4]| sys_prctl(option, a, b, c, d, Some(caller));
+            for (op, arg2) in [(PR_SET_NO_NEW_PRIVS, 1), (PR_GET_NO_NEW_PRIVS, 0)] {
+                for i in 0..4 {
+                    let mut args = [arg2, 0, 0, 0];
+                    args[i] ^= 1;
+                    assert_eq!(prctl(op, args), Err(SyscallError::EINVAL));
+                }
+            }
+            assert_eq!(prctl(PR_GET_NO_NEW_PRIVS, [0; 4]), Ok(0));
+            assert_eq!(prctl(PR_SET_NO_NEW_PRIVS, [1, 0, 0, 0]), Ok(0));
+            assert_eq!(prctl(PR_GET_NO_NEW_PRIVS, [0; 4]), Ok(1));
+        });
+    }
+
+    #[test]
+    fn mmap_rejects_unknown_prot_and_reports_auto_exhaustion() {
+        run_mmap_flags_self_test();
+        with_caller(|_, caller| {
+            let mm = caller.lock().mm.clone();
+            // No room even after the automatic placement search wraps (PastTop).
+            mm.lock().mmap_base = USER_SPACE_TOP;
+            mm.lock().next_mmap_addr = USER_SPACE_TOP;
+            let map = |prot| {
+                sys_mmap(
+                    0,
+                    PAGE_SIZE,
+                    prot,
+                    MAP_PRIVATE | MAP_ANONYMOUS,
+                    -1,
+                    0,
+                    Some(caller),
+                )
+            };
+            assert_eq!(map(PROT_READ | 8), Err(SyscallError::EINVAL));
+            assert_eq!(map(-1), Err(SyscallError::EINVAL));
+            assert_eq!(map(PROT_NONE), Err(SyscallError::ENOMEM));
+            assert!(mm.lock().mmap_regions.is_empty());
+
+            // Also verify Occupied fallback on MmapArm::Auto returns ENOMEM.
+            let last_page = USER_SPACE_TOP - 2 * PAGE_SIZE;
+            mm.lock().mmap_base = last_page;
+            mm.lock().next_mmap_addr = last_page;
+            mm.lock()
+                .mmap_regions
+                .try_insert(last_page, MmapEntry::prot_none(PAGE_SIZE))
+                .unwrap();
+            assert_eq!(map(PROT_NONE), Err(SyscallError::ENOMEM));
+        });
+    }
+
+    #[test]
+    fn mprotect_rejection_preserves_both_boundary_vmas() {
+        with_caller(|_, caller| {
+            let mm = caller.lock().mm.clone();
+            let base = 0x1000_0000;
+            let edge = MmapEntry::prot_none(2 * PAGE_SIZE);
+            let middle = base + 2 * PAGE_SIZE;
+            let last = middle + PAGE_SIZE;
+            let snapshot = || {
+                mm.lock()
+                    .mmap_regions
+                    .iter()
+                    .map(|(&b, &v)| (b, v))
+                    .collect::<Vec<_>>()
+            };
+            for at in [base, last] {
+                mm.lock().mmap_regions.try_insert(at, edge).unwrap();
+            }
+            let protect = || sys_mprotect(base + PAGE_SIZE, 3 * PAGE_SIZE, PROT_READ);
+            let before = snapshot();
+            assert_eq!(protect(), Err(SyscallError::ENOMEM));
+            assert_eq!(snapshot(), before);
+
+            let pending = MmapEntry::from_len_flags(PAGE_SIZE, MMAP_REGION_FLAG_PENDING_MAP);
+            mm.lock().mmap_regions.try_insert(middle, pending).unwrap();
+            let before = snapshot();
+            assert_eq!(protect(), Err(SyscallError::EBUSY));
+            assert_eq!(snapshot(), before);
+
+            // Committed brk heap mprotect (no VMA in mmap_regions) still succeeds.
+            let brk_base = 0x2000_0000;
+            {
+                let mut m = mm.lock();
+                m.brk_start = brk_base;
+                m.brk = brk_base + 2 * PAGE_SIZE;
+            }
+            assert_eq!(sys_mprotect(brk_base, PAGE_SIZE, PROT_READ), Ok(0));
+            assert_eq!(snapshot(), before);
+        });
+    }
+
+    #[test]
+    fn private_futex_wake_and_requeue_key_on_unmapped_va_and_wait_requeue_pi_checks_uaddr2() {
+        with_caller(|_, _| {
+            const PRIVATE: i32 = 128;
+            let wake = |addr| sys_futex(addr, 1 | PRIVATE, 1, 0, 0, 0);
+            let addr = USER_SPACE_TOP - 4;
+            let addr2 = USER_SPACE_TOP - 8;
+            assert_eq!(wake(addr), Ok(0));
+            assert_eq!(sys_futex(addr, 10 | PRIVATE, 1, 0, 0, 1), Ok(0));
+            assert_eq!(sys_futex_wake(addr, 1, 1, 2 | 128), Ok(0));
+            // Private non-comparing FUTEX_REQUEUE also avoids reading *uaddr / *uaddr2.
+            assert_eq!(sys_futex(addr, 3 | PRIVATE, 1, 1, addr2, 0), Ok(0));
+            assert_eq!(wake(0), Err(SyscallError::EFAULT));
+            assert_eq!(wake(addr + 1), Err(SyscallError::EINVAL));
+            assert_eq!(wake(USER_SPACE_TOP), Err(SyscallError::EFAULT));
+
+            // FUTEX_WAIT_REQUEUE_PI (11) requires distinct words (EINVAL) and validates uaddr2.
+            let word1 = 0u32;
+            let word2 = 0u32;
+            let uaddr1 = (&word1 as *const u32) as usize;
+            let uaddr2 = (&word2 as *const u32) as usize;
+            assert_eq!(
+                sys_futex(uaddr1, 11 | PRIVATE, 0, 0, uaddr1, 0),
+                Err(SyscallError::EINVAL)
+            );
+            assert_eq!(
+                sys_futex(uaddr1, 11 | PRIVATE, 0, 0, 0, 0),
+                Err(SyscallError::EFAULT)
+            );
+            assert_eq!(
+                sys_futex(uaddr1, 11 | PRIVATE, 0, 0, uaddr2 + 1, 0),
+                Err(SyscallError::EINVAL)
+            );
+            assert_eq!(
+                sys_futex(uaddr1, 11 | PRIVATE, 0, 0, USER_SPACE_TOP, 0),
+                Err(SyscallError::EFAULT)
+            );
+        });
     }
 }
 
