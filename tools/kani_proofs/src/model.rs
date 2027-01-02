@@ -213,11 +213,12 @@ pub mod agreed {
         }
     }
 
-    type Call = (char, usize, u64, u64);
+    type Call = (u8, u64, u64);
 
     // Only under Kani, where each proof runs alone on one thread.
     // Each of two executions of a four-insn filter can use three arithmetic
     // instructions before RET. Remember non-adjacent calls across both runs.
+    // Unrolled without a loop so harnesses keep `#[kani::unwind(n + 1)]`.
     const SLOTS: usize = 6;
     static mut RESULTS: [Option<(Call, u64)>; SLOTS] = [None; SLOTS];
     static mut MEMO: bool = true;
@@ -229,38 +230,49 @@ pub mod agreed {
         unsafe { MEMO = false }
     }
 
-    fn result<W: Word>(op: char, a: W, b: W) -> W {
+    fn result<W: Word>(op: u8, a: W, b: W) -> W {
         // SAFETY: single-threaded proof, no reference escapes.
         if !unsafe { MEMO } {
             return W::cut(kani::any());
         }
-        let call = (op, core::mem::size_of::<W>(), a.widen(), b.widen());
-        for i in 0..SLOTS {
-            // SAFETY: single-threaded proof, no reference escapes.
-            match unsafe { RESULTS[i] } {
-                Some((key, value)) if key == call => return W::cut(value),
-                Some(_) => continue,
-                None => {
-                    let value = kani::any();
-                    unsafe { RESULTS[i] = Some((call, value)) }
-                    return W::cut(value);
+        let tag = op | ((core::mem::size_of::<W>() as u8) << 2);
+        let call = (tag, a.widen(), b.widen());
+        macro_rules! check_slot {
+            ($i:literal) => {
+                // SAFETY: single-threaded proof, no reference escapes.
+                match unsafe { RESULTS[$i] } {
+                    Some((key, value)) if key == call => return W::cut(value),
+                    Some(_) => {}
+                    None => {
+                        let value = kani::any();
+                        unsafe {
+                            RESULTS[$i] = Some((call, value));
+                        }
+                        return W::cut(value);
+                    }
                 }
-            }
+            };
         }
+        check_slot!(0);
+        check_slot!(1);
+        check_slot!(2);
+        check_slot!(3);
+        check_slot!(4);
+        check_slot!(5);
         panic!("arithmetic model capacity exceeded");
     }
 
     pub fn mul<W: Word>(a: W, b: W) -> W {
-        result('*', a, b)
+        result(0, a, b)
     }
 
     pub fn div<W: Word>(a: W, b: W) -> W {
         assert!(b.widen() != 0, "division by zero");
-        result('/', a, b)
+        result(1, a, b)
     }
 
     pub fn rem<W: Word>(a: W, b: W) -> W {
         assert!(b.widen() != 0, "remainder by zero");
-        result('%', a, b)
+        result(2, a, b)
     }
 }

@@ -169,8 +169,8 @@ case "$group" in
         # Proofs over production kernel source, then planted bugs that the
         # proofs must catch: a rule that cannot fail proves nothing. Separate
         # from tools, which the nightly fuzzing workflow runs without Kani.
-        check kani-proofs -- python3 tools/kani_proofs/run.py --output "$out/kani-proofs.json"
-        check kani-mutations -- python3 tools/kani_proofs/run.py --mutations --output "$out/kani-mutations.json"
+        check kani-proofs -- python3 tools/kani_proofs/run.py --jobs "${KANI_JOBS:-3}" --output "$out/kani-proofs.json"
+        check kani-mutations -- python3 tools/kani_proofs/run.py --mutations --jobs "${KANI_JOBS:-3}" --output "$out/kani-mutations.json"
         ;;
     build)
         gate build -- make build

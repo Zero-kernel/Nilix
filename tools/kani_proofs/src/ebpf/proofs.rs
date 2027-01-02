@@ -4,7 +4,7 @@
 //! as native code without further checks, so each claim must hold for every
 //! value the program can really compute. A claim that is too narrow is the
 //! classic eBPF verifier vulnerability.
-use super::call::{program, run_call, verify_call, BpfExecEnv, Map};
+use super::call::{program, run_call, verify_call, verify_call_with_callback, BpfExecEnv, Map};
 use super::jump::verify_jump;
 use super::*;
 
@@ -684,8 +684,7 @@ fn any_call_stack() -> VerifierState {
         frame.stack_init = kani::any();
     }
     VerifierState {
-        frames: Frames(frames, 2),
-        subprog_table: None,
+        frames: Frames(frames),
         acquired_refs: kani::any(),
     }
 }
@@ -1498,11 +1497,12 @@ fn loop_callback_is_bounded() {
         off: 0,
         imm: BPF_FUNC_LOOP,
     };
-    let accepted = verify_call(&mut state, insn, false, false).is_ok();
+    let result = verify_call_with_callback(&mut state, insn, false, false);
+    let accepted = result.is_ok();
     kani::cover!(accepted, "callback scheduled");
-    if accepted {
+    if let Ok((_, scheduled)) = result {
         assert!(subprog_idx > 1);
-        let cb = state.subprog_table.as_ref().unwrap();
+        let cb = scheduled.as_ref().unwrap();
         assert!(cb.pc == entry_pc && cb.subprog_idx == subprog_idx && cb.is_callback);
         assert!(cb.callback_entry_refs == state.acquired_refs);
         assert!(cb.regs[1] == RegState::scalar_range(0, nr.min(BPF_MAX_LOOPS).saturating_sub(1)));

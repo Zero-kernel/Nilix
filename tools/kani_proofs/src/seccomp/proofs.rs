@@ -127,8 +127,8 @@ fn any_fast_syscall() -> u64 {
 
 /// Prove `$rule::<n>()` separately for every listed program length `n`.
 ///
-/// Allow enough iterations for both the program and the arithmetic cache.
-/// A bound that is too low fails the proof.
+/// The loop bound must be `n + 1`: Kani explores every iteration up to it, and
+/// each costs more than the last. A bound that is too low fails the proof.
 macro_rules! prove_for_lengths {
     ($rule:ident: $($case:ident = $n:literal, unwind $bound:literal);+) => {
         mod $rule {
@@ -174,11 +174,11 @@ fn linux_fast_allow_agrees_with_the_filter<const N: usize>() {
         assert!(result == SeccompAction::Allow);
     }
 }
-prove_for_lengths!(linux_fast_allow_agrees_with_the_filter: len3 = 3, unwind 7);
+prove_for_lengths!(linux_fast_allow_agrees_with_the_filter: len3 = 3, unwind 4);
 
 /// Rule 4 again, for four instructions. Too slow for CI: see `slow` in rules.json.
 #[kani::proof]
-#[kani::unwind(7)]
+#[kani::unwind(5)]
 fn linux_fast_allow_agrees_for_four_instructions() {
     linux_fast_allow_agrees_with_the_filter::<4>();
 }

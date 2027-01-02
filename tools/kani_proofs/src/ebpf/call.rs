@@ -301,6 +301,9 @@ pub struct BpfExecEnv<'a> {
     pending_tail_target: Option<Program>,
     pending_tail_ctx: [u8; BPF_STATIC_CTX_SIZE],
     irq_scratch: *mut BpfIrqScratch,
+    /// Logical value length of the pre-existing `LookupSlot` seeded by `start()`,
+    /// whose 1-byte sentinel avoids allocating two 4096-byte symbolic vectors.
+    preexisting_val_len: Option<usize>,
 }
 
 static mut IRQ_SCRATCH: BpfIrqScratch = BpfIrqScratch::empty();
@@ -312,6 +315,7 @@ impl<'a> BpfExecEnv<'a> {
     pub fn start(maps: &'a [Map], irq: bool, helper: i32) -> Self {
         let cpu_id = kani::any();
         let mut slots = Vec::new();
+        let mut preexisting_val_len = None;
         if !irq
             && matches!(
                 helper,
@@ -324,17 +328,18 @@ impl<'a> BpfExecEnv<'a> {
             if let Some(byte) = key.first_mut() {
                 *byte = kani::any();
             }
-            let mut val = vec![0; map.value_size as usize];
-            if let Some(byte) = val.first_mut() {
-                *byte = 1; // a previous in-place modification
-            }
+            // Reuse, update, and delete never inspect existing slot value bytes,
+            // and `flush_lookup_writebacks` is a no-op here; a 1-byte sentinel
+            // plus `preexisting_val_len` gives a unique non-null heap pointer and
+            // exact logical length without two 4096-byte symbolic vectors.
+            preexisting_val_len = Some(map.value_size as usize);
             slots.push(LookupSlot {
                 map_idx: 1,
                 map_id: map.map_id(),
                 cpu_id: if kani::any() { cpu_id } else { kani::any() },
                 key: mm::AdmittedVec(key),
-                val: mm::AdmittedVec(val),
-                orig: mm::AdmittedVec(vec![0; map.value_size as usize]),
+                val: mm::AdmittedVec(vec![1u8; 1]),
+                orig: mm::AdmittedVec(vec![0u8; 1]),
                 active: true,
             });
         }
@@ -358,6 +363,7 @@ impl<'a> BpfExecEnv<'a> {
             } else {
                 core::ptr::null_mut()
             },
+            preexisting_val_len,
         }
     }
 
@@ -448,8 +454,14 @@ impl<'a> BpfExecEnv<'a> {
                 .active
                 .then(|| (slot.val.as_ptr() as u64, usize::from(slot.val_len)));
         }
-        let slot = self.lookup_slots.as_slice().last()?;
-        Some((slot.val.0.as_ptr() as u64, slot.val.len()))
+        let slots = self.lookup_slots.as_slice();
+        let slot = slots.last()?;
+        let len = if slots.len() == 1 {
+            self.preexisting_val_len.unwrap_or_else(|| slot.val.len())
+        } else {
+            slot.val.len()
+        };
+        Some((slot.val.0.as_ptr() as u64, len))
     }
 
     /// The buffer that the last reservation returned: its address and size.

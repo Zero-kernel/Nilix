@@ -401,6 +401,23 @@ fn ebpf_call(source: &str) -> String {
         "{slots}
 impl BpfExecEnv<'_> {{
 {helpers}
+/// Returns whether the program was marked as making tail calls and any
+/// callback frame scheduled by `bpf_loop`.
+pub fn verify_call_with_callback(
+    state: &mut VerifierState,
+    insn: BpfInsn,
+    allow_probe_read: bool,
+    allow_xdp_redirect: bool,
+) -> Result<(bool, Option<CallFrame>), SyscallError> {{
+    let mut log = ();
+    let mut has_tail_call = false;
+    let mut dfs_stack = DfsStack(None);
+    for _ in 0..1 {{
+        {{
+{verify_call}
+    }}
+    Ok((has_tail_call, dfs_stack.0))
+}}
 /// Returns whether the program was marked as making tail calls.
 pub fn verify_call(
     state: &mut VerifierState,
@@ -408,17 +425,8 @@ pub fn verify_call(
     allow_probe_read: bool,
     allow_xdp_redirect: bool,
 ) -> Result<bool, SyscallError> {{
-    let mut log = ();
-    let mut has_tail_call = false;
-    let mut dfs_stack = mm::AdmittedVec(Vec::new());
-    for _ in 0..1 {{
-        {{
-{verify_call}
-    }}
-    if let Some(DfsEntry::Enter(callback)) = dfs_stack.0.pop() {{
-        state.subprog_table = Some(callback.frames.last().unwrap().clone());
-    }}
-    Ok(has_tail_call)
+    verify_call_with_callback(state, insn, allow_probe_read, allow_xdp_redirect)
+        .map(|(has_tail_call, _)| has_tail_call)
 }}
 /// The value that the interpreter puts into R0.
 pub fn run_call(regs: &[u64; 11], insn: BpfInsn, env: &mut BpfExecEnv<'_>) -> u64 {{

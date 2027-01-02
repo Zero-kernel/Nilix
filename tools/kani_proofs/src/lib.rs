@@ -50,45 +50,73 @@ mod ebpf {
     }
 
     /// The call stack of the verifier, for a program inside one call.
-    #[derive(Clone)]
     struct VerifierState {
         frames: Frames,
         acquired_refs: u32,
-        // One helper instruction can schedule at most one callback for DFS.
-        subprog_table: Option<CallFrame>,
     }
 
-    impl VerifierState {
-        fn try_clone(&self) -> Result<Self, SyscallError> {
-            Ok(self.clone())
+    /// Lightweight clone used only by `BPF_FUNC_LOOP` to capture the scheduled
+    /// callback frame without expanding `VerifierState` across all proofs.
+    struct CallbackFrames {
+        len: usize,
+        pushed: Option<CallFrame>,
+    }
+
+    impl CallbackFrames {
+        fn len(&self) -> usize {
+            self.len
         }
-    }
 
-    enum DfsEntry {
-        Enter(VerifierState),
-    }
-
-    #[derive(Clone)]
-    struct Frames([CallFrame; 3], usize);
-
-    impl Frames {
         fn try_push(&mut self, frame: CallFrame) -> Result<(), ()> {
-            self.0[self.1] = frame;
-            self.1 += 1;
+            self.pushed = Some(frame);
+            self.len += 1;
             Ok(())
         }
     }
 
+    struct CallbackState {
+        frames: CallbackFrames,
+        acquired_refs: u32,
+    }
+
+    impl VerifierState {
+        fn try_clone(&self) -> Result<CallbackState, SyscallError> {
+            Ok(CallbackState {
+                frames: CallbackFrames {
+                    len: self.frames.len(),
+                    pushed: None,
+                },
+                acquired_refs: self.acquired_refs,
+            })
+        }
+    }
+
+    enum DfsEntry {
+        Enter(CallbackState),
+    }
+
+    struct DfsStack(Option<CallFrame>);
+
+    impl DfsStack {
+        fn try_push(&mut self, entry: DfsEntry) -> Result<(), ()> {
+            let DfsEntry::Enter(cb) = entry;
+            self.0 = cb.frames.pushed;
+            Ok(())
+        }
+    }
+
+    struct Frames([CallFrame; 2]);
+
     impl core::ops::Deref for Frames {
         type Target = [CallFrame];
         fn deref(&self) -> &[CallFrame] {
-            &self.0[..self.1]
+            &self.0
         }
     }
 
     impl core::ops::DerefMut for Frames {
         fn deref_mut(&mut self) -> &mut [CallFrame] {
-            &mut self.0[..self.1]
+            &mut self.0
         }
     }
 
@@ -96,7 +124,7 @@ mod ebpf {
         type Item = &'a mut CallFrame;
         type IntoIter = core::slice::IterMut<'a, CallFrame>;
         fn into_iter(self) -> Self::IntoIter {
-            self.0[..self.1].iter_mut()
+            self.0.iter_mut()
         }
     }
 
