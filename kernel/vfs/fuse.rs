@@ -2351,7 +2351,7 @@ impl FuseInode {
         let _append_guard = self.append_lock.lock();
         let st = self.stat()?;
         let n = self.write_at_with_fh(fh, open_id, st.size, data)?;
-        let new_end = st.size.checked_add(n as u64).ok_or(FsError::Invalid)?;
+        let new_end = crate::traits::advance_file_offset(st.size, n)?;
         Ok((n, new_end))
     }
 

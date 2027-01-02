@@ -5420,7 +5420,10 @@ impl BlockDevInode {
                     flag.store(true, Ordering::Release);
                 }
             }
-            return res.map_err(block_io_error);
+            return res.map_err(|error| match error {
+                block::BlockError::TooLarge => FsError::NoSpace,
+                other => block_io_error(other),
+            });
         }
         self.transfer_sectors(offset, BlockTransfer::Write(data, dirty_flag))
     }
@@ -5930,6 +5933,41 @@ pub(crate) mod block_geometry_tests {
         ] {
             assert_eq!(block_io_error(error), expected);
         }
+    }
+
+    #[test]
+    fn issue_910_block_write_bytes_at_eof_preserves_enospc() {
+        struct DirectEofDevice;
+        impl block::BlockDevice for DirectEofDevice {
+            fn name(&self) -> &str {
+                "direct-eof"
+            }
+            fn capacity_sectors(&self) -> u64 {
+                1
+            }
+            fn geometry(&self) -> Result<block::BlockGeometry, block::BlockError> {
+                block::BlockGeometry::from_logical(512, 1)
+            }
+            fn submit_bio(&self, _bio: block::Bio) -> Result<(), block::BlockError> {
+                Err(block::BlockError::NotSupported)
+            }
+            fn write_bytes_at(
+                &self,
+                offset: u64,
+                data: &[u8],
+            ) -> Option<Result<usize, block::BlockError>> {
+                if offset >= 512 && !data.is_empty() {
+                    Some(Err(block::BlockError::TooLarge))
+                } else {
+                    Some(Ok(data.len()))
+                }
+            }
+        }
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let file = inode(Arc::new(DirectEofDevice));
+        assert_eq!(file.write_at(512, &[1]), Err(FsError::NoSpace));
+        assert_eq!(file.write_at(0, &[1, 2]), Ok(2));
     }
 
     #[test]

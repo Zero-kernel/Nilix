@@ -71,6 +71,7 @@ struct ExternalPtmxLeafState {
     leaf: Option<crate::traits::PinnedLeafName>,
     generation: u64,
     invalidated: bool,
+    moved: bool,
     /// When `true` (mount-placement / `O_PATH` entry trackers), cross-directory
     /// renames and `RENAME_EXCHANGE` update `(parent_ino, leaf)` in place
     /// instead of invalidating the tracker. External `devpts` `ptmx` trackers
@@ -113,6 +114,15 @@ impl ExternalPtmxLeafTrack {
             .state
             .as_ref()
             .is_none_or(|s| s.lock().invalidated)
+    }
+
+    /// Return `true` only while the tracked link has neither been invalidated
+    /// (unlinked/overwritten) nor moved/exchanged away since registration.
+    pub(crate) fn is_unmoved_original(&self) -> bool {
+        self.inner.state.as_ref().is_some_and(|s| {
+            let st = s.lock();
+            !st.invalidated && !st.moved
+        })
     }
 }
 
@@ -223,6 +233,7 @@ fn register_leaf_tracker_inner(
         leaf,
         generation: 0,
         invalidated: leaf.is_none(),
+        moved: false,
         follow_cross_dir,
     }))
     .map_err(|_| FsError::NoMem)?;
@@ -342,11 +353,13 @@ pub(crate) fn notify_external_ptmx_rename(
                     st.parent_ino = new_parent_ino;
                     st.leaf = crate::traits::PinnedLeafName::from_path(new_name);
                     st.generation = st.generation.wrapping_add(1);
+                    st.moved = true;
                     if st.leaf.is_none() {
                         st.invalidated = true;
                     }
                 } else {
                     st.invalidated = true;
+                    st.moved = true;
                     st.leaf = None;
                 }
             }
@@ -390,11 +403,13 @@ pub(crate) fn notify_external_ptmx_rename_exchange(
                     st.parent_ino = parent_b;
                     st.leaf = crate::traits::PinnedLeafName::from_path(name_b);
                     st.generation = st.generation.wrapping_add(1);
+                    st.moved = true;
                     if st.leaf.is_none() {
                         st.invalidated = true;
                     }
                 } else {
                     st.invalidated = true;
+                    st.moved = true;
                     st.leaf = None;
                 }
             } else if st.parent_ino == parent_b
@@ -409,11 +424,13 @@ pub(crate) fn notify_external_ptmx_rename_exchange(
                     st.parent_ino = parent_a;
                     st.leaf = crate::traits::PinnedLeafName::from_path(name_a);
                     st.generation = st.generation.wrapping_add(1);
+                    st.moved = true;
                     if st.leaf.is_none() {
                         st.invalidated = true;
                     }
                 } else {
                     st.invalidated = true;
+                    st.moved = true;
                     st.leaf = None;
                 }
             }
