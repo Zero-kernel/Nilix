@@ -429,6 +429,18 @@ impl<T> AdmittedVec<T> {
         })
     }
 
+    /// Adopt an existing `Vec<T>` under unowned whole-heap/class admission
+    /// (for permanent global/root kernel tables that must not pin `current_owner()`).
+    pub fn try_adopt_unowned(values: Vec<T>, class: HeapClass) -> Result<Self, AdmittedAllocError> {
+        let reservation = reserve_vec_unowned::<T>(class, values.capacity())?;
+        let charge = reservation.commit()?;
+        Ok(Self {
+            values,
+            charge: Some(charge),
+            class,
+        })
+    }
+
     fn prepare_target(
         &self,
         target: usize,

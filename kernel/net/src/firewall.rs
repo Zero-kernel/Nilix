@@ -501,10 +501,15 @@ impl FirewallRules {
     fn adopt(
         rules: Vec<FirewallRule>,
         budget: Option<&Arc<NsByteBudget>>,
+        unowned: bool,
     ) -> Result<Self, FirewallError> {
         FirewallTable::check_rule_count(&rules)?;
-        let mut entries = AdmittedVec::try_adopt(rules, HeapClass::NetnsConfig)
-            .map_err(|_| FirewallError::OutOfMemory)?;
+        let mut entries = if unowned {
+            AdmittedVec::try_adopt_unowned(rules, HeapClass::NetnsConfig)
+        } else {
+            AdmittedVec::try_adopt(rules, HeapClass::NetnsConfig)
+        }
+        .map_err(|_| FirewallError::OutOfMemory)?;
         let lease = Self::lease_for(budget, entries.capacity())?;
         FirewallTable::sort_rules(&mut entries);
         Ok(Self { entries, lease })
@@ -514,12 +519,15 @@ impl FirewallRules {
         &mut self,
         rule: FirewallRule,
         budget: Option<&Arc<NsByteBudget>>,
+        unowned: bool,
     ) -> Result<(), FirewallControlError> {
-        if let Some(prepared) = self
-            .entries
-            .prepare_capacity_for(1)
-            .map_err(|_| FirewallControlError::OutOfMemory)?
-        {
+        let prepared = if unowned {
+            self.entries.prepare_capacity_unowned(1)
+        } else {
+            self.entries.prepare_capacity_for(1)
+        }
+        .map_err(|_| FirewallControlError::OutOfMemory)?;
+        if let Some(prepared) = prepared {
             // Charge the actual new capacity while the old one is still live.
             // A refused lease drops the detached reservation without publication.
             let lease = Self::lease_for(budget, prepared.capacity())
@@ -550,6 +558,10 @@ pub struct FirewallTable {
     // Standalone tables have no namespace. Registered tables always share
     // their namespace's config budget with its ARP cache.
     budget: Option<Arc<NsByteBudget>>,
+    /// Permanent root-namespace (`ns_id == 0`) tables keep all initial and
+    /// subsequent rule allocations unowned so admin updates never pin a
+    /// caller's personal `HeapOwner` / UID quota forever.
+    unowned: bool,
     default_action: FirewallAction,
     stats: FirewallStats,
 }
@@ -561,8 +573,9 @@ impl FirewallTable {
         rules: Vec<FirewallRule>,
     ) -> Result<Self, FirewallError> {
         Ok(Self {
-            rules: RwLock::new(FirewallRules::adopt(rules, None)?),
+            rules: RwLock::new(FirewallRules::adopt(rules, None, false)?),
             budget: None,
+            unowned: false,
             default_action,
             stats: FirewallStats::new(),
         })
@@ -584,6 +597,7 @@ impl FirewallTable {
         Some(Self {
             rules: RwLock::new(FirewallRules { entries, lease }),
             budget: Some(budget),
+            unowned,
             default_action: FirewallAction::Drop,
             stats: FirewallStats::new(),
         })
@@ -592,7 +606,7 @@ impl FirewallTable {
     /// Admit and sort the replacement before taking the write lock. Any
     /// failure leaves the current policy and both of its charges intact.
     pub fn replace_rules(&self, rules: Vec<FirewallRule>) -> Result<(), FirewallError> {
-        let replacement = FirewallRules::adopt(rules, self.budget.as_ref())?;
+        let replacement = FirewallRules::adopt(rules, self.budget.as_ref(), self.unowned)?;
         let retired = core::mem::replace(&mut *self.rules.write(), replacement);
         drop(retired);
         Ok(())
@@ -747,7 +761,7 @@ impl FirewallTable {
             builder = builder.dst_port(PortRange::single(port));
         }
 
-        rules.try_push(builder.build(), self.budget.as_ref())
+        rules.try_push(builder.build(), self.budget.as_ref(), self.unowned)
     }
 
     /// Format the current rule table for `/proc/net/firewall` (fallible & bounded).
@@ -1518,6 +1532,18 @@ mod tests {
         owner.assert_bytes(0);
         assert_eq!(arc_table.rule_count(), 3);
         assert!(budget.snapshot().used_bytes > 0);
+        // Growing via `apply_control_command` (3 -> 8) and replacing via
+        // `replace_rules` on an unowned root table must keep caller owner at 0.
+        arc_table
+            .apply_control_command("allow icmp")
+            .expect("unowned grow via try_push");
+        owner.assert_bytes(0);
+        assert_eq!(arc_table.rule_count(), 4);
+        arc_table
+            .replace_rules(firewall_default_rules())
+            .expect("unowned replace_rules");
+        owner.assert_bytes(0);
+        assert_eq!(arc_table.rule_count(), 3);
         drop(arc_table);
         assert_eq!(budget.snapshot().used_bytes, 0);
 
