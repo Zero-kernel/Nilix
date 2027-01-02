@@ -193,10 +193,12 @@ class MegatestGuestTests(unittest.TestCase):
             self.assertEqual(result.returncode == 0, ok, result)
         missing = re.sub(r"export PATH=.*", "export PATH=/nonexistent", script)
         self.assertIn("GATE_CHECK FAIL", self.guest(missing).stdout)
-        # Early progress followed by permanent stall must fail even if SIGTERM handler exits 0 and prints shutdown text.
+        # Early progress followed by repeated non-progress noise must fail even if SIGTERM exits 0.
         stalled = self.guest(
             script,
-            'trinity() { trap "echo shutdown; exit 0" TERM; echo "Ran 10 syscalls."; /bin/sleep 5 & wait $!; }\nsleep() { /bin/sleep 0.03; }',
+            'trinity() { trap "echo shutdown; exit 0" TERM; echo "Ran 10 syscalls."; '
+            'while :; do echo "still stuck"; /bin/sleep 0.02 & wait $!; done; }\n'
+            'sleep() { /bin/sleep 0.03; }',
         )
         self.assertIn("stalled_window", stalled.stdout)
         self.assertNotEqual(stalled.returncode, 0)

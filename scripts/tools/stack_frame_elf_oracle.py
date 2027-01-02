@@ -376,15 +376,19 @@ def _frame_usage(insns: list[Instruction], name: str) -> tuple[int, int, int, in
     """
     offsets = {addr: i for i, (addr, _, _) in enumerate(insns)}
     probes = _probe_loops(insns, offsets)
-    incoming = [-1] * len(insns)
+    rbp_regs = frozenset(("rbp", "ebp", "bp", "bpl"))
+    rbp_readonly_ops = frozenset(
+        ("cmp", "cmpq", "cmpl", "cmpw", "cmpb", "test", "testq", "testl", "testw", "testb", "push", "pushq")
+    )
+    incoming: list[dict[int | None, int]] = [{} for _ in insns]
     pending: list[tuple[int, int, int, int, int | None]] = [(0, 0, 0, 0, None)]
     peak = peak_pushes = largest_sub = 0
     while pending:
         i, depth, pushes, length, fp_depth = pending.pop()
-        while i < len(insns) and depth > incoming[i]:
+        while i < len(insns) and depth > incoming[i].get(fp_depth, -1):
             if length >= len(insns):
                 raise OracleError(f"unbounded stack growth in {name} at {insns[i][0]:#x}")
-            incoming[i] = depth
+            incoming[i][fp_depth] = depth
             _, op, args = insns[i]
             length += 1
             delta = 0
@@ -394,7 +398,7 @@ def _frame_usage(insns: list[Instruction], name: str) -> tuple[int, int, int, in
             elif op in ("pop", "popq", "popfq"):
                 pushes = max(0, pushes - 1)
                 delta = -8
-                if args == "rbp":
+                if args in rbp_regs:
                     fp_depth = None
             elif op == "mov" and args == "rbp, rsp":
                 fp_depth = depth
@@ -430,7 +434,12 @@ def _frame_usage(insns: list[Instruction], name: str) -> tuple[int, int, int, in
                 fp_depth = depth + 8
                 delta = int(m[1], 0) + 8
             elif op == "leave":
-                depth = pushes = 0
+                if fp_depth is None:
+                    raise OracleError(
+                        f"unknown RSP adjustment in {name} at {insns[i][0]:#x}: {op} {args}"
+                    )
+                depth = max(0, fp_depth - 8)
+                pushes = min(pushes, depth // 8)
                 fp_depth = None
             elif i in probes:
                 delta = probes[i]
@@ -442,6 +451,13 @@ def _frame_usage(insns: list[Instruction], name: str) -> tuple[int, int, int, in
                     break
             elif op in ("ret", "retq", "iretq", "sysretq", "ud2"):
                 break
+            elif fp_depth is not None and args:
+                # Any other write to RBP invalidates the saved frame-pointer depth.
+                parts = [p.strip() for p in args.split(",")]
+                if (op not in rbp_readonly_ops and parts[0] in rbp_regs) or (
+                    op.startswith("xchg") and any(p in rbp_regs for p in parts)
+                ):
+                    fp_depth = None
             depth = max(0, depth + delta)
             if depth > peak:
                 peak, peak_pushes = depth, min(pushes, depth // 8)

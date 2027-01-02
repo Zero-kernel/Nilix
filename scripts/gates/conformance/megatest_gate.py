@@ -1248,9 +1248,29 @@ command -v trinity >/dev/null 2>&1 || trinity_failed missing
 mkdir -p /var/tmp/ci_d7 && chmod 1777 /var/tmp/ci_d7 && cd /var/tmp/ci_d7 || trinity_failed setup
 chmod 000 /dev/watchdog 2>/dev/null || true
 
+trinity_syscalls() {{
+    awk '
+        BEGIN {{ max = 0 }}
+        {{
+            line = tolower($0)
+            if (match(line, /(ran|executed|completed)[[:space:]]+[0-9,]+[[:space:]]+syscalls?/)) {{
+                s = substr(line, RSTART, RLENGTH)
+                gsub(/[^0-9]/, "", s)
+                if (s + 0 > max) max = s + 0
+            }}
+            if (match(line, /syscalls[[:space:]]+(executed|completed|done):[[:space:]]*[0-9,]+/)) {{
+                s = substr(line, RSTART, RLENGTH)
+                gsub(/[^0-9]/, "", s)
+                if (s + 0 > max) max = s + 0
+            }}
+        }}
+        END {{ print max }}
+    ' trinity.log 2>/dev/null || echo 0
+}}
+
 trinity --dangerous --dropprivs -C 4 -N {ops} -x reboot -x kexec_load -x kexec_file_load -l off >trinity.log 2>&1 &
 TPID=$!
-mid_bytes=0
+mid_syscalls=0
 mid_step=$(( ({loops} + 1) / 2 ))
 for i in $(seq 1 {loops}); do
     sleep 10
@@ -1259,15 +1279,15 @@ for i in $(seq 1 {loops}); do
         break
     fi
     if [ "$i" -eq "$mid_step" ]; then
-        mid_bytes=$(wc -c < trinity.log 2>/dev/null || echo 0)
+        mid_syscalls=$(trinity_syscalls)
     fi
     echo "TRINITY_ALIVE t=${{i}}0s uptime=$(cat /proc/uptime 2>/dev/null)"
 done
 term=0
 killed=0
-pre_term_bytes=0
+pre_term_syscalls=0
 if kill -0 "$TPID" 2>/dev/null; then
-    pre_term_bytes=$(wc -c < trinity.log 2>/dev/null || echo 0)
+    pre_term_syscalls=$(trinity_syscalls)
     kill -TERM "$TPID" 2>/dev/null && term=1
     sleep 2
     if kill -0 "$TPID" 2>/dev/null; then
@@ -1285,11 +1305,12 @@ case "$rc" in
     143) [ "$term" = 1 ] || trinity_failed unexpected_TERM ;;
     *) trinity_failed "exit=$rc" ;;
 esac
-if [ "$term" = 1 ] && [ "$pre_term_bytes" -le "$mid_bytes" ]; then
+if [ "$term" = 1 ] && [ "$pre_term_syscalls" -le "$mid_syscalls" ]; then
     trinity_failed stalled_window
 fi
 # Require a positive executed count, never the configured limit or just uptime.
-grep -Eiq '(ran|executed|completed)[[:space:]]+[1-9][0-9,]*[[:space:]]+syscalls?|syscalls (executed|completed|done):[[:space:]]*[1-9][0-9,]*' trinity.log || trinity_failed no_progress
+final_syscalls=$(trinity_syscalls)
+[ "$final_syscalls" -gt 0 ] || trinity_failed no_progress
 uname -a
 echo "GATE_CHECK PASS trinity_zero_panic_zero_deadlock"
 echo "MEGATEST_SUITE_DONE"

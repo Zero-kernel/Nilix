@@ -541,6 +541,40 @@ ffffffff80100a07: ret
         self.assertEqual(fp_alloc[0x10, "fp_alloc"].frame_bytes, 8 + 8 + 0x4000)
         with self.assertRaisesRegex(oracle.OracleError, "unknown RSP"):
             oracle.parse_disassembly("10 <no_fp>:\n10: lea rsp, [rbp - 0x28]\n11: ret\n")
+        # Unrecognized RBP write must invalidate fp_depth.
+        with self.assertRaisesRegex(oracle.OracleError, "unknown RSP"):
+            oracle.parse_disassembly(
+                "10 <rbp_clobber>:\n10: push rbp\n11: mov rbp, rsp\n"
+                "12: sub rbp, 0x4000\n13: lea rsp, [rbp]\n14: ret\n"
+            )
+        # CFG join at equal depth with distinct fp_depth must explore both paths.
+        fp_join = oracle.parse_disassembly(
+            "10 <fp_join>:\n"
+            "10: je 20\n"
+            "11: push rbp\n"
+            "12: mov rbp, rsp\n"
+            "13: sub rsp, 0x18\n"
+            "14: jmp 30\n"
+            "20: sub rsp, 0x18\n"
+            "21: push rbp\n"
+            "22: mov rbp, rsp\n"
+            "30: lea rsp, [rbp - 0x4000]\n"
+            "31: ret\n"
+        )
+        self.assertEqual(fp_join[0x10, "fp_join"].frame_bytes, 8 + 0x20 + 0x4000)
+        # `leave` restores fp_depth - 8, preserving prior stack allocations.
+        pre_alloc_leave = oracle.parse_disassembly(
+            "10 <pre_alloc_leave>:\n"
+            "10: sub rsp, 0x100\n"
+            "11: push rbp\n"
+            "12: mov rbp, rsp\n"
+            "13: sub rsp, 0x20\n"
+            "14: leave\n"
+            "15: sub rsp, 0x80\n"
+            "16: add rsp, 0x180\n"
+            "17: ret\n"
+        )
+        self.assertEqual(pre_alloc_leave[0x10, "pre_alloc_leave"].frame_bytes, 8 + 0x100 + 0x80)
 
     def test_signed_hex_adjustment_and_compact_probe_operands(self):
         records = oracle.parse_disassembly(
