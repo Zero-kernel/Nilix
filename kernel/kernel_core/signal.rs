@@ -5392,11 +5392,13 @@ fn tty_attach_pin_rejects_stale_sigtstp_after_hangup_and_same_session_reattach()
     let master = crate::pty::allocate_pty(0, 0).expect("allocate pty");
     let pty_idx = master.index() as usize;
     let pair = crate::pty::get_pty_by_generation(master.generation()).expect("pty pair");
-    pair.attach_session(job, true, true).expect("pty attach 1");
+    let ep = master.endpoint_ref();
+    pair.attach_session(ep, job, true, true)
+        .expect("pty attach 1");
     let pty_epoch1 = crate::pty::pty_session_attach_epoch(pty_idx);
     assert_ne!(pty_epoch1, 0);
-    let _ = pair.detach_session(job);
-    pair.attach_session(job, true, true)
+    let _ = pair.detach_session(ep, job);
+    pair.attach_session(ep, job, true, true)
         .expect("pty reattach 2");
     let pty_epoch2 = crate::pty::pty_session_attach_epoch(pty_idx);
     assert_ne!(pty_epoch2, 0);
@@ -5434,7 +5436,7 @@ fn tty_attach_pin_rejects_stale_sigtstp_after_hangup_and_same_session_reattach()
     );
     assert_ne!(pcb.lock().pending_bits() & Signal::SIGTSTP.bit(), 0);
 
-    let _ = pair.detach_session(job);
+    let _ = pair.detach_session(ep, job);
     drop(pair);
     drop(master);
 }

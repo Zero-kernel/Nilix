@@ -258,6 +258,16 @@ fn classify_epoll_target_from_files(
         crate::poll::PollArm::Pty(ep) => {
             Ok((owner_tgid, ep.wait_key(), EpollTarget::Pty(ep), None))
         }
+        crate::poll::PollArm::PosixMq {
+            probe,
+            mq_id,
+            open_id,
+        } => Ok((
+            owner_tgid,
+            WaitKey::PosixMq(mq_id),
+            EpollTarget::PosixMq { probe, open_id },
+            None,
+        )),
         crate::poll::PollArm::FuseDev { conn_id } => Ok((
             owner_tgid,
             WaitKey::FuseDev(conn_id),
@@ -668,6 +678,16 @@ fn classify_epoll_target_locked(
         crate::poll::PollArm::Pty(ep) => {
             Ok((owner_tgid, ep.wait_key(), EpollTarget::Pty(ep), None))
         }
+        crate::poll::PollArm::PosixMq {
+            probe,
+            mq_id,
+            open_id,
+        } => Ok((
+            owner_tgid,
+            WaitKey::PosixMq(mq_id),
+            EpollTarget::PosixMq { probe, open_id },
+            None,
+        )),
         crate::poll::PollArm::FuseDev { conn_id } => Ok((
             owner_tgid,
             WaitKey::FuseDev(conn_id),

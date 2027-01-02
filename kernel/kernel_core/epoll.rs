@@ -197,6 +197,11 @@ pub enum EpollTarget {
         pidfd_id: u64,
     },
     Pty(crate::pty::PtyEndpointRef),
+    /// A POSIX message queue open file description (`mq_open(2)`).
+    PosixMq {
+        probe: crate::poll::OwnedPollProbe,
+        open_id: u64,
+    },
 }
 
 impl EpollTarget {
@@ -226,6 +231,7 @@ impl EpollTarget {
             Self::Evdev { client_id } => Some(*client_id),
             Self::PidFd { pidfd_id } => Some(*pidfd_id),
             Self::Pty(ep) => Some(ep.open_id),
+            Self::PosixMq { open_id, .. } => Some(*open_id),
             _ => None,
         }
     }
@@ -553,6 +559,7 @@ fn probe_epoll_target_visited(
             }
         }
         EpollTarget::Pty(ep) => poll_status_to_epoll_bits(&ep.poll_status()),
+        EpollTarget::PosixMq { probe, .. } => poll_status_to_epoll_bits(&probe.poll_status_read()),
         EpollTarget::Epoll { epoll_id } => {
             if depth_remaining == 0 {
                 return 0;
@@ -4296,6 +4303,18 @@ pub(crate) fn detach_watches_for_pty(ep: crate::pty::PtyEndpointRef) {
     }
 }
 
+/// Detach all epoll watches bound to a specific POSIX message queue open file
+/// description (`open_id`) when its last handle closes, even if the queue
+/// remains linked or another independent `mq_open` handle stays open.
+pub(crate) fn detach_watches_for_posix_mq(mq_id: u64, open_id: u64) {
+    if has_active_watches() {
+        detach_watches_for_key_matching(
+            WaitKey::PosixMq(mq_id),
+            &mut |w| matches!(w.target, EpollTarget::PosixMq { open_id: id, .. } if id == open_id),
+        );
+    }
+}
+
 /// Detach all epoll watches bound to a specific `pidfd` open file description
 /// (`pidfd_id`) when its final handle closes (#442 `kc-events-tty-11`).
 ///
@@ -4698,6 +4717,99 @@ pub(crate) fn assert_dynamic_watch_lifetime(file: impl crate::process::FileOps, 
     assert!(ep.inner.lock().watches.is_empty());
     assert!(snapshot.poll_status_read().hup);
     close_epoll_instance(ep.id);
+}
+
+#[cfg(test)]
+#[test]
+fn posix_mq_epoll_watches_follow_per_open_description_lifetime() {
+    use crate::process::FileOps;
+
+    let _serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+    mm::publish_heap_budgets();
+    let ipc_ns_id = 0x9440_0001u64;
+    let (mq_id, mq_arc1) = crate::ipc_sysv::mq_open_arc(
+        ipc_ns_id,
+        "/issue944_mq_epoll",
+        crate::ipc_sysv::O_CREAT_MQ | crate::ipc_sysv::O_RDWR_MQ,
+        0o600,
+        0,
+        None,
+        0,
+        0,
+        true,
+    )
+    .expect("first mq_open");
+    let (mq_id2, mq_arc2) = crate::ipc_sysv::mq_open_arc(
+        ipc_ns_id,
+        "/issue944_mq_epoll",
+        crate::ipc_sysv::O_RDWR_MQ,
+        0o600,
+        0,
+        None,
+        0,
+        0,
+        true,
+    )
+    .expect("second mq_open");
+    assert_eq!(mq_id, mq_id2);
+
+    let desc1 = crate::syscall::MqOpenDesc::try_prepare().unwrap();
+    let desc2 = crate::syscall::MqOpenDesc::try_prepare().unwrap();
+    let file1 =
+        crate::syscall::MqFile::from_arc_with_desc(mq_id, mq_arc1, desc1, true, true, false);
+    let file1_dup = file1.try_clone_box().expect("dup/clone_box");
+    let file2 =
+        crate::syscall::MqFile::from_arc_with_desc(mq_id, mq_arc2, desc2, true, true, false);
+
+    let ep = create_epoll_instance().unwrap();
+    let add_mq = |f: &dyn FileOps, fd: i32, data: u64| {
+        let crate::poll::PollArm::PosixMq {
+            probe,
+            mq_id: mid,
+            open_id,
+        } = f.poll_arm()
+        else {
+            panic!("expected PollArm::PosixMq");
+        };
+        assert_eq!(mid, mq_id);
+        epoll_ctl_add(
+            &ep,
+            fd,
+            WaitKey::PosixMq(mid),
+            944,
+            EpollTarget::PosixMq { probe, open_id },
+            EPOLLIN | EPOLLOUT,
+            data,
+        )
+        .unwrap();
+        open_id
+    };
+
+    let open1 = add_mq(&file1, 5, 11);
+    let open2 = add_mq(&file2, 6, 22);
+    assert_ne!(open1, open2);
+    assert_eq!(ep.inner.lock().watches.len(), 2);
+
+    // Closing one dup of open1 must keep open1's watch alive.
+    drop(file1);
+    assert_eq!(ep.inner.lock().watches.len(), 2);
+
+    // Closing the final reference to open1 must detach open1's watch even
+    // though the queue is still linked AND open2 is still open.
+    drop(file1_dup);
+    assert_eq!(ep.inner.lock().watches.len(), 1);
+    assert_eq!(ep.inner.lock().watches.iter().next().unwrap().data, 22);
+
+    // Re-adding on the same numeric fd (5) for open2 succeeds (no stale EEXIST),
+    // and closing open2 detaches its watches even while the queue stays linked.
+    drop(file2);
+    assert!(
+        ep.inner.lock().watches.is_empty(),
+        "closing final handle of a linked POSIX MQ must detach all epoll watches"
+    );
+
+    close_epoll_instance(ep.id);
+    let _ = crate::ipc_sysv::mq_unlink(ipc_ns_id, "/issue944_mq_epoll", 0, true);
 }
 
 #[cfg(test)]

@@ -1471,6 +1471,13 @@ pub enum PollArm {
     },
     /// A PTY master or slave fd; resolved to `Arc<PtyPair>` in the probe pass.
     Pty(crate::pty::PtyEndpointRef),
+    /// A POSIX message queue open file description (`mq_open(2)`), carrying a
+    /// per-open-description `open_id` shared across `dup`/`fork`/`clone_box`.
+    PosixMq {
+        probe: OwnedPollProbe,
+        mq_id: u64,
+        open_id: u64,
+    },
     /// A `/dev/fuse` descriptor (Copy-only connection ID).
     FuseDev { conn_id: u64 },
     /// A `/dev/input/event0` descriptor (Copy-only client ID).
@@ -1508,6 +1515,7 @@ impl PollArm {
             Self::SignalFd { signalfd_id, .. } => Some(WaitKey::SignalFd(*signalfd_id)),
             Self::PidFd { target_tgid, .. } => Some(WaitKey::PidFd(*target_tgid as u64)),
             Self::Pty(ep) => Some(ep.wait_key()),
+            Self::PosixMq { mq_id, .. } => Some(WaitKey::PosixMq(*mq_id)),
             Self::FuseDev { conn_id } => Some(WaitKey::FuseDev(*conn_id)),
             Self::Evdev { .. } => Some(WaitKey::Evdev(0)),
             Self::CgroupPsi { trigger_id, .. } => {

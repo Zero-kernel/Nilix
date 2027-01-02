@@ -263,6 +263,11 @@ pub(super) fn poll_classify_ops(
             trigger_id,
         },
         crate::poll::PollArm::Pty(ep) => FdKind::Pty(ep),
+        crate::poll::PollArm::PosixMq { probe, mq_id, .. } => FdKind::Dyn {
+            probe,
+            write_end: false,
+            wait_key: Some(crate::wait_key::WaitKey::PosixMq(mq_id)),
+        },
         crate::poll::PollArm::Epoll { cap_id, epoll_id } => {
             match process.capability_lookup(cap_id) {
                 Ok(entry) => match entry.object {

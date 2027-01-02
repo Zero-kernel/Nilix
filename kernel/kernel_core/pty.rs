@@ -2633,6 +2633,12 @@ pub(crate) fn vhangup_session_ctty(owner: JobGroup) -> bool {
                         set_pty_session_attach_epoch(pair.slot, 0);
                         st.discipline.flush_input();
                         st.discipline.flush_output();
+                        // Clear the revoked slave generation's software flow-control
+                        // stops so a reopened slave does not inherit stale `TCOOFF`/
+                        // `TCIOFF`. Preserve `master_output_stopped` while the
+                        // master FD stays open.
+                        st.discipline.output_stopped = false;
+                        st.discipline.input_stopped = false;
                         let _ = ACTIVE_PTY_SESSIONS.fetch_update(
                             Ordering::AcqRel,
                             Ordering::Acquire,
@@ -3281,6 +3287,39 @@ mod tests {
         assert_eq!(read_to_vec(&master, 16, true), Err(SyscallError::EAGAIN));
         assert!(live.poll_status().hup);
         assert!(tty.endpoint_ref().poll_status().hup);
+
+        // `TCOOFF` / `TCIOFF` from a revoked slave must NOT block a reopened
+        // slave's output to master after `vhangup`, while master's own
+        // `master_output_stopped` stays intact across slave vhangup.
+        let flow_slave = open_slave(master.index(), gen).unwrap();
+        let flow_owner = JobGroup::new_session(90_803);
+        pair.attach_session(flow_slave.endpoint_ref(), flow_owner, false, false)
+            .unwrap();
+        pair.flow_control(flow_slave.endpoint_ref(), TCOOFF)
+            .unwrap();
+        pair.flow_control(flow_slave.endpoint_ref(), TCIOFF)
+            .unwrap();
+        pair.flow_control(master.endpoint_ref(), TCOOFF).unwrap();
+        assert_eq!(pair.flow_state(), (true, true));
+        assert!(vhangup_session_ctty(flow_owner));
+        assert_eq!(
+            pair.flow_state(),
+            (false, false),
+            "vhangup must clear revoked slave output_stopped and input_stopped"
+        );
+        let reopened = open_slave(master.index(), gen).unwrap();
+        reopened.write(b"resumed", true).unwrap();
+        assert!(
+            master.endpoint_ref().poll_status().readable,
+            "master must see reopened slave output without stale TCOOFF"
+        );
+        assert_eq!(read_to_vec(&master, 16, true).unwrap(), b"resumed");
+        // Master's own TCOOFF still gates slave reads until master sends TCOON.
+        master.write(b"held\n", true).unwrap();
+        assert!(!reopened.endpoint_ref().poll_status().readable);
+        pair.flow_control(master.endpoint_ref(), TCOON).unwrap();
+        assert!(reopened.endpoint_ref().poll_status().readable);
+        assert_eq!(read_to_vec(&reopened, 16, true).unwrap(), b"held\n");
         epoll::close_epoll_instance(ep.id);
     }
 
