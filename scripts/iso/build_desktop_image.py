@@ -559,22 +559,44 @@ def _prepare_apk_indexes(
     if substrate.components != ("main", "community"):
         raise ValueError("Alpine requires the main and community indexes")
     verified.mkdir(parents=True, exist_ok=True)
+    freshly_downloaded: list[tuple[Path, Path]] = []
     for repo in substrate.components:
         name = f"APKINDEX-{repo}.tar.gz"
         cached = cache_dir / name
-        if not cached.exists():
+        staged = verified / name
+        if cached.exists():
+            raw = cached.read_bytes()
+            if not raw:
+                raise RuntimeError(f"empty Alpine index {cached}")
+            staged.write_bytes(raw)
+        else:
             url = f"{substrate.mirror}/{substrate.suite}/{repo}/{substrate.arch}/APKINDEX.tar.gz"
-            fetch_alpine_sysroot.download_cached(url, cached)
-        raw = cached.read_bytes()
-        if not raw:
-            raise RuntimeError(f"empty Alpine index {cached}")
-        (verified / name).write_bytes(raw)
+            fetch_alpine_sysroot.download_cached(url, staged)
+            raw = staged.read_bytes()
+            if not raw:
+                raise RuntimeError(f"empty Alpine index {staged}")
+            freshly_downloaded.append((staged, cached))
 
     snapshot = _compute_apk_index_snapshot(verified, substrate)
+    verified_payloads: dict[str, bytes] = {}
     if substrate.index_sha256 is None:
         for repo in substrate.components:
             index = verified / f"APKINDEX-{repo}.tar.gz"
-            index.write_bytes(alpine_index_payload(index.read_bytes(), substrate))
+            verified_payloads[repo] = alpine_index_payload(index.read_bytes(), substrate)
+    # Persist newly downloaded indexes into `cache_dir` strictly AFTER signature
+    # or digest verification succeeds so a corrupt response cannot poison cache.
+    for staged, cached in freshly_downloaded:
+        cached.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{cached.name}.", suffix=".tmp", dir=cached.parent)
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "wb") as out:
+                out.write(staged.read_bytes())
+            os.replace(tmp_path, cached)
+        finally:
+            tmp_path.unlink(missing_ok=True)
+    for repo, payload in verified_payloads.items():
+        (verified / f"APKINDEX-{repo}.tar.gz").write_bytes(payload)
     return snapshot
 
 
@@ -594,13 +616,33 @@ def _prepare_apk_packages(
         if Path(filename).name != filename or repo not in sub.components:
             raise RuntimeError(f"invalid APKINDEX package path: {repo}/{filename}")
         cached = cache / repo / filename
-        if not cached.exists():
+        (verified / repo).mkdir(exist_ok=True)
+        if cached.exists():
+            raw = cached.read_bytes()
+            (verified / repo / filename).write_bytes(verified_apk_payload(raw, meta))
+        else:
             if not download:
                 continue
             url = f"{sub.mirror}/{sub.suite}/{repo}/{sub.arch}/{filename}"
-            fetch_alpine_sysroot.download_cached(url, cached)
-        (verified / repo).mkdir(exist_ok=True)
-        (verified / repo / filename).write_bytes(verified_apk_payload(cached.read_bytes(), meta))
+            staged_dl = verified / repo / f".{filename}.dl"
+            try:
+                fetch_alpine_sysroot.download_cached(url, staged_dl)
+                raw = staged_dl.read_bytes()
+                verified_bytes = verified_apk_payload(raw, meta)
+                (verified / repo / filename).write_bytes(verified_bytes)
+                cached.parent.mkdir(parents=True, exist_ok=True)
+                fd, tmp_name = tempfile.mkstemp(
+                    prefix=f".{filename}.", suffix=".tmp", dir=cached.parent
+                )
+                tmp_path = Path(tmp_name)
+                try:
+                    with os.fdopen(fd, "wb") as out:
+                        out.write(raw)
+                    os.replace(tmp_path, cached)
+                finally:
+                    tmp_path.unlink(missing_ok=True)
+            finally:
+                staged_dl.unlink(missing_ok=True)
     return resolved, snapshot
 
 

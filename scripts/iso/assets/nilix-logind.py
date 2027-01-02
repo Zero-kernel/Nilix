@@ -35,6 +35,23 @@ SEAT_ID = "seat0"
 SEAT_PATH = "/org/freedesktop/login1/seat/seat0"
 USER_UID = 0
 USER_NAME = "root"
+MAX_INHIBITORS_TOTAL = 64
+MAX_INHIBITORS_PER_UID = 16
+MAX_INHIBIT_TEXT_LEN = 256
+VALID_INHIBIT_MODES = frozenset(("block", "delay"))
+VALID_INHIBIT_WHATS = frozenset((
+    "shutdown",
+    "sleep",
+    "idle",
+    "handle-power-key",
+    "handle-suspend-key",
+    "handle-hibernate-key",
+    "handle-lid-switch",
+))
+
+
+class _InhibitLimitError(Exception):
+    pass
 USER_PATH = "/org/freedesktop/login1/user/_30"
 VT_NR = 1
 CONTROLLER_METHODS = {"TakeDevice", "ReleaseDevice", "PauseDeviceComplete", "SetBrightness", "SetType"}
@@ -459,7 +476,21 @@ class NilixLogind:
     def _inhibit(self, sender, params, inv):
         uid = self._connection_credential(sender, "GetConnectionUnixUser")
         pid = self._connection_credential(sender, "GetConnectionUnixProcessID")
-        record = (*params.unpack(), uid, pid)
+        what, who, why, mode = params.unpack()
+        if mode not in VALID_INHIBIT_MODES:
+            raise ValueError(f"invalid inhibit mode {mode!r}")
+        tokens = what.split(":") if what else []
+        if not tokens or any(tok not in VALID_INHIBIT_WHATS for tok in tokens):
+            raise ValueError(f"invalid inhibit what {what!r}")
+        if len(who) > MAX_INHIBIT_TEXT_LEN or len(why) > MAX_INHIBIT_TEXT_LEN:
+            raise ValueError("inhibit metadata exceeds maximum length")
+        if len(self.inhibitors) >= MAX_INHIBITORS_TOTAL:
+            raise _InhibitLimitError("global inhibitor limit reached")
+        uid_count = sum(1 for _, rec in self.inhibitors.values() if rec[4] == uid)
+        if uid_count >= MAX_INHIBITORS_PER_UID:
+            raise _InhibitLimitError("per-user inhibitor limit reached")
+        normalized_what = ":".join(dict.fromkeys(tokens))
+        record = (normalized_what, who, why, mode, uid, pid)
         r_fd, w_fd = os.pipe2(os.O_CLOEXEC)
         source = None
         try:
@@ -526,7 +557,11 @@ class NilixLogind:
         elif method == "Inhibit":
             try:
                 self._inhibit(sender, params, inv)
-            except (GLib.Error, OSError, ValueError) as exc:
+            except _InhibitLimitError as exc:
+                inv.return_dbus_error("org.freedesktop.DBus.Error.LimitsExceeded", f"Cannot inhibit: {exc}")
+            except ValueError as exc:
+                inv.return_dbus_error("org.freedesktop.DBus.Error.InvalidArgs", f"Cannot inhibit: {exc}")
+            except (GLib.Error, OSError) as exc:
                 inv.return_dbus_error("org.freedesktop.DBus.Error.Failed", f"Cannot inhibit: {exc}")
         elif method == "ListInhibitors":
             records = [record for _, record in self.inhibitors.values()]
@@ -664,11 +699,18 @@ class NilixLogind:
             inv.return_value(None)
         elif method == "PauseDeviceComplete":
             inv.return_value(None)
-        elif method == "SetIdleHint":
-            self.idle_hint = bool(params.unpack()[0])
-            inv.return_value(None)
-        elif method == "SetLockedHint":
-            self.locked_hint = bool(params.unpack()[0])
+        elif method in ("SetIdleHint", "SetLockedHint"):
+            try:
+                uid = self._connection_credential(sender, "GetConnectionUnixUser")
+            except (GLib.Error, OSError, ValueError):
+                uid = None
+            if uid not in (0, USER_UID):
+                inv.return_dbus_error("org.freedesktop.DBus.Error.AccessDenied", "Not the session user")
+                return
+            if method == "SetIdleHint":
+                self.idle_hint = bool(params.unpack()[0])
+            else:
+                self.locked_hint = bool(params.unpack()[0])
             inv.return_value(None)
         elif method == "SetType":
             self.session_type = str(params.unpack()[0])

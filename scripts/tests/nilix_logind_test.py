@@ -295,6 +295,45 @@ class LogindTests(unittest.TestCase):
             self.assertFalse(self.sources)
             self.assertEqual(self.records(), [])
 
+    def test_inhibit_validates_fields_and_enforces_per_uid_limit(self):
+        for bad in (
+            ("", "test", "busy", "block"),
+            ("sleep:unknown", "test", "busy", "block"),
+            ("sleep", "test", "busy", "invalid"),
+            ("sleep", "x" * 300, "busy", "block"),
+        ):
+            inv = mock.Mock()
+            self.call("Inhibit", *bad, inv=inv, manager=True)
+            inv.return_dbus_error.assert_called_once_with(
+                "org.freedesktop.DBus.Error.InvalidArgs", mock.ANY
+            )
+
+        self.uid = 2000
+        for _ in range(self.module.MAX_INHIBITORS_PER_UID):
+            self.addCleanup(os.close, self.inhibit())
+        inv = mock.Mock()
+        self.call("Inhibit", "sleep", "test", "busy", "block", inv=inv, manager=True)
+        inv.return_dbus_error.assert_called_once_with(
+            "org.freedesktop.DBus.Error.LimitsExceeded", mock.ANY
+        )
+
+    def test_set_idle_and_locked_hint_require_session_user(self):
+        self.uid = 2000
+        for method in ("SetIdleHint", "SetLockedHint"):
+            inv = mock.Mock()
+            self.call(method, True, inv=inv)
+            inv.return_dbus_error.assert_called_once_with(
+                "org.freedesktop.DBus.Error.AccessDenied", mock.ANY
+            )
+        self.assertFalse(self.service.idle_hint)
+        self.assertFalse(self.service.locked_hint)
+
+        self.uid = 1000
+        self.call("SetIdleHint", True)
+        self.call("SetLockedHint", True)
+        self.assertTrue(self.service.idle_hint)
+        self.assertTrue(self.service.locked_hint)
+
 
 if __name__ == "__main__":
     unittest.main()

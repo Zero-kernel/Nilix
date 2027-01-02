@@ -204,11 +204,25 @@ def _load_debian_index_with_snapshot(
     base = f"{mirror.rstrip('/')}/dists/{suite}"
     if expected is None:
         signed = cache_dir / f"InRelease-{suite}"
-        if not signed.exists():
-            _download_atomic(f"{base}/InRelease", signed)
-        expected, expected_size = debian_packages_digest(
-            signed.read_bytes(), _GLIBC_SUBSTRATE, suite, arch
-        )
+        if signed.exists():
+            expected, expected_size = debian_packages_digest(
+                signed.read_bytes(), _GLIBC_SUBSTRATE, suite, arch
+            )
+        else:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=f".InRelease-{suite}.", suffix=".tmp", dir=cache_dir
+            )
+            os.close(fd)
+            tmp_signed = Path(tmp_name)
+            try:
+                _download_atomic(f"{base}/InRelease", tmp_signed)
+                expected, expected_size = debian_packages_digest(
+                    tmp_signed.read_bytes(), _GLIBC_SUBSTRATE, suite, arch
+                )
+                os.replace(tmp_signed, signed)
+            finally:
+                tmp_signed.unlink(missing_ok=True)
     idx_path = cache_dir / f"Packages-{suite}-{arch}.xz"
     if not idx_path.exists():
         url = f"{base}/main/binary-{arch}/Packages.xz"
