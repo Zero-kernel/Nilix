@@ -352,6 +352,50 @@ mod clone_contract_tests {
     use super::*;
 
     #[test]
+    fn clone_seccomp_error_releases_parent_before_fd_snapshot() {
+        use crate::process::{FileOps, Process, ProcessNameSnapshot};
+        use core::sync::atomic::{AtomicBool, Ordering};
+
+        struct CheckDrop(ProcessArc, Arc<AtomicBool>);
+        impl FileOps for CheckDrop {
+            fn clone_box(&self) -> Result<FileDescriptor, ()> {
+                Err(())
+            }
+            fn as_any(&self) -> &dyn core::any::Any {
+                self
+            }
+            fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
+                self
+            }
+            fn type_name(&self) -> &'static str {
+                "clone-drop-probe"
+            }
+        }
+        impl Drop for CheckDrop {
+            fn drop(&mut self) {
+                let _parent = self.0.try_lock().expect("parent locked during fd drop");
+                self.1.store(true, Ordering::Release);
+            }
+        }
+
+        mm::publish_heap_budgets();
+        let parent =
+            Process::try_new_pcb(123, 1, ProcessNameSnapshot::from_parts("clone", ""), 120)
+                .unwrap();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let fd = FileDescriptor::try_new(
+            CheckDrop(Arc::clone(&parent), Arc::clone(&dropped)),
+            mm::HeapClass::CoreProcess,
+        )
+        .unwrap();
+        let fds = alloc::vec![(3, fd, false)];
+        // try_clone is currently allocation-free. Inject its fallible result.
+        let result = finish_clone_snapshot(parent.lock(), fds, Err(()));
+        assert!(matches!(result, Err(SyscallError::ENOMEM)));
+        assert!(dropped.load(Ordering::Acquire));
+    }
+
+    #[test]
     fn clone_checks_effective_user_return_before_publication() {
         let top = USER_SPACE_TOP as u64;
         assert_eq!(clone_user_return(top - 1, top - 1, 0), Ok(top - 1));
@@ -1233,6 +1277,18 @@ pub(super) fn sys_clone(
     )
 }
 
+/// A cloned descriptor can take PROCESS_TABLE in Drop. Keep ownership of
+/// the complete snapshot until the parent guard is gone, even on ENOMEM.
+#[inline]
+fn finish_clone_snapshot<T>(
+    parent: crate::owner_lock::OwnerCpuMutexGuard<'_, crate::process::Process>,
+    snapshot: T,
+    seccomp: Result<seccomp::SeccompState, ()>,
+) -> Result<(T, seccomp::SeccompState), SyscallError> {
+    drop(parent);
+    Ok((snapshot, seccomp.map_err(|_| SyscallError::ENOMEM)?))
+}
+
 fn sys_clone_with_extra(
     flags: u64,
     stack: *mut u8,
@@ -1971,53 +2027,9 @@ fn sys_clone_with_extra(
         crate::signal_frame::SignalFrameTracker::new()
     };
 
-    // 从父进程收集必要信息 (single consolidated parent PCB lock)
-    let (
-        parent_space,
-        parent_user_memory_space, // KPTI: user CR3 root for CLONE_VM sharing
-        parent_mm_snapshot, // Pre-shared mm for CLONE_THREAD (revalidated under parent lock below)
-        parent_tgid,
-        parent_thread_group,     // shared thread-group state
-        parent_exec_in_progress, // mid-exec gate for CLONE_VM (authoritative recheck below)
-        parent_name,
-        parent_priority,
-        parent_cgroup_id,    // for cgroup attachment after create_process
-        parent_cpuset_id,    // for cpuset inheritance
-        parent_allowed_cpus, // for cpuset CPU mask inheritance
-        parent_user_stack,
-        parent_fs_base,
-        parent_gs_base,
-        parent_credentials_arc, // 共享凭证 Arc
-        parent_fs,              // root/cwd/umask handle (shared or copied below)
-        parent_rlimits,         // Inherit rlimits on the CLONE_VM/THREAD manual path
-        parent_sigactions,      // parent's disposition handle (shared or copied below)
-        parent_blocked,         // M0 item 5: inherit blocked mask
-        parent_sigaltstack,     // N4: inherit sigaltstack on CLONE_VM | CLONE_VFORK
-        parent_seccomp_state,
-        parent_seccomp_generation,
-        parent_pledge_state,
-        parent_seccomp_installing,
-        parent_pid_ns_for_children,   // PID namespace for children
-        parent_mount_ns,              // Mount namespace
-        parent_mount_ns_for_children, // Mount namespace for children
-        parent_ipc_ns,                // IPC namespace
-        parent_ipc_ns_for_children,   // IPC namespace for children
-        parent_net_ns,                // Network namespace
-        parent_net_ns_for_children,   // Network namespace for children
-        parent_user_ns,               // User namespace
-        parent_user_ns_for_children,  // User namespace for children
-        parent_uts_ns,                // UTS namespace
-        parent_cgroup_ns,             // Cgroup namespace
-        parent_time_ns,               // Time namespace
-        parent_time_ns_for_children,  // Time namespace for children
-        parent_fd_table_snapshot,     // fd_table snapshot under parent lock
-        parent_cloexec_snapshot,      // cloexec_fds snapshot under parent lock
-        parent_cap_table_clone,       // cap_table clone under parent lock
-        mut thread_clone_cap_refs, // RAII rollback guard for CLONE_THREAD && !CLONE_FILES cap bumps
-        parent_files_table,        // Shared under CLONE_FILES
-        parent_environ_snapshot,   // /proc/<pid>/environ snapshot under parent lock
-        parent_cmdline_snapshot,   // /proc/<pid>/cmdline snapshot under parent lock
-    ) = {
+    // Both non-CLONE_VM paths returned above. Snapshot the shared-VM
+    // parent's state in one PCB critical section.
+    let (snapshot, parent_seccomp_state) = {
         let mut parent = parent_arc.lock();
         if creating_user_ns && parent.fs.is_chrooted() {
             return Err(SyscallError::EPERM);
@@ -2258,7 +2270,8 @@ fn sys_clone_with_extra(
             mm::AdmittedVec::new(mm::HeapClass::CoreProcess)
         };
 
-        (
+        let seccomp = parent.seccomp_state.try_clone();
+        let snapshot = (
             parent.memory_space,
             parent.user_memory_space, // KPTI
             (flags & CLONE_THREAD != 0).then(|| Arc::clone(&parent.mm)),
@@ -2286,10 +2299,6 @@ fn sys_clone_with_extra(
             Arc::clone(&parent.sigactions), // Handle; shared under CLONE_SIGHAND
             parent.blocked,             // M0 item 5: u64 mask
             parent.sigaltstack,         // N4: inherit sigaltstack on CLONE_VM | CLONE_VFORK
-            parent
-                .seccomp_state
-                .try_clone()
-                .map_err(|_| SyscallError::ENOMEM)?,
             parent.seccomp_generation,
             parent.pledge_state.clone(),
             parent.seccomp_installing || parent.thread_group.is_seccomp_installing(),
@@ -2313,71 +2322,62 @@ fn sys_clone_with_extra(
             Arc::clone(&parent.files),            // fd table handle
             environ_snapshot,                     // /proc/<pid>/environ snapshot
             cmdline_snapshot,                     // /proc/<pid>/cmdline snapshot
-        )
+        );
+        finish_clone_snapshot(parent, snapshot, seccomp)?
     };
+    let (
+        parent_space,
+        parent_user_memory_space, // KPTI: user CR3 root for CLONE_VM sharing
+        parent_mm_snapshot, // Pre-shared mm for CLONE_THREAD (revalidated under parent lock below)
+        parent_tgid,
+        parent_thread_group,     // shared thread-group state
+        parent_exec_in_progress, // mid-exec gate for CLONE_VM (authoritative recheck below)
+        parent_name,
+        parent_priority,
+        parent_cgroup_id,    // for cgroup attachment after create_process
+        parent_cpuset_id,    // for cpuset inheritance
+        parent_allowed_cpus, // for cpuset CPU mask inheritance
+        parent_user_stack,
+        parent_fs_base,
+        parent_gs_base,
+        parent_credentials_arc, // 共享凭证 Arc
+        parent_fs,              // root/cwd/umask handle (shared or copied below)
+        parent_rlimits,         // Inherit rlimits on the CLONE_VM/THREAD manual path
+        parent_sigactions,      // parent's disposition handle (shared or copied below)
+        parent_blocked,         // M0 item 5: inherit blocked mask
+        parent_sigaltstack,     // N4: inherit sigaltstack on CLONE_VM | CLONE_VFORK
+        parent_seccomp_generation,
+        parent_pledge_state,
+        parent_seccomp_installing,
+        parent_pid_ns_for_children,   // PID namespace for children
+        parent_mount_ns,              // Mount namespace
+        parent_mount_ns_for_children, // Mount namespace for children
+        parent_ipc_ns,                // IPC namespace
+        parent_ipc_ns_for_children,   // IPC namespace for children
+        parent_net_ns,                // Network namespace
+        parent_net_ns_for_children,   // Network namespace for children
+        parent_user_ns,               // User namespace
+        parent_user_ns_for_children,  // User namespace for children
+        parent_uts_ns,                // UTS namespace
+        parent_cgroup_ns,             // Cgroup namespace
+        parent_time_ns,               // Time namespace
+        parent_time_ns_for_children,  // Time namespace for children
+        parent_fd_table_snapshot,     // fd_table snapshot under parent lock
+        parent_cloexec_snapshot,      // cloexec_fds snapshot under parent lock
+        parent_cap_table_clone,       // cap_table clone under parent lock
+        mut thread_clone_cap_refs, // RAII rollback guard for CLONE_THREAD && !CLONE_FILES cap bumps
+        parent_files_table,        // Shared under CLONE_FILES
+        parent_environ_snapshot,   // /proc/<pid>/environ snapshot under parent lock
+        parent_cmdline_snapshot,   // /proc/<pid>/cmdline snapshot under parent lock
+    ) = snapshot;
 
-    // Fail-closed validation for non-CLONE_VM + incompatible flags.
-    // Fork (non-CLONE_VM path below at line 4618) creates an independent child with
-    // inherited namespaces and cannot honor isolation/sharing/pointer-setup flags.
-    // Reject the combination here (after capability checks and namespace snapshots
-    // have passed, before any child creation) to prevent silent semantic bypass.
-    // This makes the isolation bypass structurally impossible by blocking delegation
-    // to sys_fork when incompatible flags are present.
-    if flags & CLONE_VM == 0 && (flags & NON_VM_INCOMPATIBLE != 0 || !stack.is_null()) {
+    // Recheck at install too, since exec rewrites the shared MmState in place.
+    if parent_exec_in_progress {
+        return Err(SyscallError::EBUSY);
+    }
+    if flags & CLONE_THREAD == 0 && !Arc::ptr_eq(&parent_time_ns, &parent_time_ns_for_children) {
         return Err(SyscallError::EINVAL);
     }
-
-    // 决定使用的地址空间
-    let (child_space, is_shared_space) = if flags & CLONE_VM != 0 {
-        // CLONE_VM: 共享父进程的地址空间
-        //
-        // fail-closed if the parent is mid-exec. exec_from_bytes
-        // rewrites the live MmState Arc in place after its share_count gate
-        // (with Process lock dropped for load_elf). Attaching a sibling to
-        // that mid-exec AS yields stale-mm bookkeeping and can free the old
-        // CR3 while the child still maps it. Early reject avoids create_process
-        // work; the install site re-checks under the parent lock.
-        if parent_exec_in_progress {
-            return Err(SyscallError::EBUSY);
-        }
-        // Linux copy_process: a CLONE_VM child (non-thread) cannot enter a
-        // different time namespace while sharing the parent's mm/vDSO.
-        if flags & CLONE_THREAD == 0 && !Arc::ptr_eq(&parent_time_ns, &parent_time_ns_for_children)
-        {
-            return Err(SyscallError::EINVAL);
-        }
-        (parent_space, true)
-    } else {
-        // 不共享地址空间：使用 COW fork
-        match crate::fork::sys_fork() {
-            Ok((_child_pid, parent_view_pid)) => {
-                // Policy and PID translation were prepared before COW
-                // commit, and fork::sys_fork already published the child.
-                return Ok(parent_view_pid);
-            }
-            Err(e) => {
-                // Map MmapTransientState to EAGAIN (retriable)
-                // to keep behavior consistent with the sys_fork() path.
-                use crate::fork::ForkError;
-                return Err(match e {
-                    ForkError::ParentKilled => SyscallError::EINTR,
-                    ForkError::CgroupPidsLimitExceeded
-                    | ForkError::NprocLimitExceeded
-                    | ForkError::CgroupFilesLimitExceeded
-                    | ForkError::CgroupKilled
-                    | ForkError::MmapTransientState
-                    | ForkError::CredentialBusy
-                    | ForkError::SchedulerAdmissionFailed => SyscallError::EAGAIN,
-                    ForkError::SecurityDenied => SyscallError::EPERM,
-                    ForkError::NamespaceTranslationFailed
-                    | ForkError::InvalidUserFrame
-                    | ForkError::InvalidChildTid => SyscallError::EFAULT,
-                    ForkError::InvalidCloneParent => SyscallError::EINVAL,
-                    _ => SyscallError::ENOMEM,
-                });
-            }
-        }
-    };
 
     // Truncate child name to prevent unbounded growth from
     // deeply nested clone chains. The old infallible format!() could
@@ -2713,7 +2713,7 @@ fn sys_clone_with_extra(
         nproc_admission,
         mut deferred_thread_nproc,
         thread_admission_limit_epoch,
-        prepared_private_credentials,
+        child_credentials,
         private_child_host_uid,
     ) = if flags & CLONE_THREAD != 0 {
         // Hold the short-lived credential read across `try_acquire_for_group`
@@ -2746,7 +2746,7 @@ fn sys_clone_with_extra(
                 crate::process::NprocAdmission::Reserved(res, admission_epoch),
                 None,
                 admission_limit_epoch,
-                None,
+                crate::process::ChildCredentials::Shared(Arc::clone(&parent_credentials_arc)),
                 None,
             )
         } else {
@@ -2754,7 +2754,7 @@ fn sys_clone_with_extra(
                 crate::process::NprocAdmission::DeferredPendingThread,
                 Some((res, admission_epoch)),
                 admission_limit_epoch,
-                None,
+                crate::process::ChildCredentials::Shared(Arc::clone(&parent_credentials_arc)),
                 None,
             )
         }
@@ -2811,26 +2811,18 @@ fn sys_clone_with_extra(
         parent_arc
             .lock()
             .clear_nproc_exceeded_if_epoch_matches_locked(parent_admission_epoch);
-        let reservation = mm::try_reserve_heap(
-            mm::HeapClass::CoreProcess,
-            mm::arc_charge_bytes::<crate::process::SharedCredentials>()
-                .map_err(|_| SyscallError::ENOMEM)?,
-        )
-        .map_err(|_| SyscallError::ENOMEM)?;
-        let shared_creds = Arc::try_new(crate::process::SharedCredentials::new(credentials))
-            .map_err(|_| SyscallError::ENOMEM)?;
         (
             crate::process::NprocAdmission::Reserved(nproc_res, 0),
             None,
             0,
-            Some((shared_creds, reservation)),
+            crate::process::ChildCredentials::Private(credentials),
             Some(host_uid),
         )
     };
 
     // Handle CLONE_NEWPID - create child in new PID namespace
     let mut parent_cap_table_clone = Some(parent_cap_table_clone);
-    let (child_pid, child_arc, new_pid_ns) = if flags & CLONE_NEWPID != 0 {
+    let new_pid_ns = if flags & CLONE_NEWPID != 0 {
         // Create a new child PID namespace
         let new_ns = crate::pid_namespace::PidNamespace::new_child_in_user_ns(
             Arc::clone(&parent_pid_ns_for_children),
@@ -2858,79 +2850,42 @@ fn sys_clone_with_extra(
             new_ns.id().raw(),
             new_ns.level()
         );
-        // Create process in the new namespace (honoring `clone3(set_tid)`).
-        let (child_pid, child_arc) = crate::process::create_process_for_clone_with_set_tid(
-            child_name,
-            parent_pid,
-            parent_priority,
-            &parent_arc,
-            (
-                Arc::clone(&new_ns),
-                Arc::clone(&parent_mount_ns_for_children),
-            ),
-            &extra.set_tid[..extra.set_tid_len],
-            nproc_admission,
-        )
-        .map_err(|e| match e {
-            crate::process::ProcessCreateError::PidAlreadyExists => SyscallError::EEXIST,
-            crate::process::ProcessCreateError::InvalidPid => SyscallError::EINVAL,
-            _ => SyscallError::ENOMEM,
-        })?;
-        (child_pid, child_arc, Some(new_ns))
-    } else if thread_shared_preinstalled {
-        // Thread creation (`pthread_create`): install shared `cap_table`, `files`,
-        // `sigactions`, and `fs` directly on PCB construction (skipping 4 discarded
-        // heap Arc alloc/free/admission cycles including the 2 KiB `SignalTable`).
-        let (child_pid, child_arc) = crate::process::create_process_arc_for_thread_with_set_tid(
-            child_name,
-            parent_pid,
-            parent_priority,
-            &parent_arc,
-            (
-                Arc::clone(&parent_pid_ns_for_children),
-                Arc::clone(&parent_mount_ns_for_children),
-            ),
-            crate::process::ThreadSharedSubArcs {
-                mm: parent_mm_snapshot.expect("CLONE_THREAD mm present"),
-                thread_group: Arc::clone(&parent_thread_group),
-                cap_table: parent_cap_table_clone
-                    .take()
-                    .expect("CLONE_THREAD cap_table inheritance present"),
-                files: Arc::clone(&parent_files_table),
-                sigactions: Arc::clone(&parent_sigactions),
-                fs: Arc::clone(&parent_fs),
-            },
-            &extra.set_tid[..extra.set_tid_len],
-            nproc_admission,
-        )
-        .map_err(|e| match e {
-            crate::process::ProcessCreateError::PidAlreadyExists => SyscallError::EEXIST,
-            crate::process::ProcessCreateError::InvalidPid => SyscallError::EINVAL,
-            _ => SyscallError::ENOMEM,
-        })?;
-        (child_pid, child_arc, None)
+        Some(new_ns)
     } else {
-        // Regular process/thread creation: pass parent_arc + snapshotted namespaces
-        // directly to skip 3 redundant PROCESS_TABLE + parent PCB lock acquisitions.
-        let (child_pid, child_arc) = crate::process::create_process_arc_for_fork_with_set_tid(
-            child_name,
-            parent_pid,
-            parent_priority,
-            &parent_arc,
-            (
-                Arc::clone(&parent_pid_ns_for_children),
-                Arc::clone(&parent_mount_ns_for_children),
-            ),
-            &extra.set_tid[..extra.set_tid_len],
-            nproc_admission,
-        )
-        .map_err(|e| match e {
-            crate::process::ProcessCreateError::PidAlreadyExists => SyscallError::EEXIST,
-            crate::process::ProcessCreateError::InvalidPid => SyscallError::EINVAL,
-            _ => SyscallError::ENOMEM,
-        })?;
-        (child_pid, child_arc, None)
+        None
     };
+    let shared = thread_shared_preinstalled.then(|| crate::process::ThreadSharedSubArcs {
+        mm: parent_mm_snapshot.expect("CLONE_THREAD mm present"),
+        thread_group: Arc::clone(&parent_thread_group),
+        cap_table: parent_cap_table_clone
+            .take()
+            .expect("CLONE_THREAD cap_table inheritance present"),
+        files: Arc::clone(&parent_files_table),
+        sigactions: Arc::clone(&parent_sigactions),
+        fs: Arc::clone(&parent_fs),
+    });
+    let (child_pid, child_arc) = crate::process::create_child_process(
+        child_name,
+        parent_pid,
+        parent_priority,
+        &parent_arc,
+        (
+            Arc::clone(new_pid_ns.as_ref().unwrap_or(&parent_pid_ns_for_children)),
+            Arc::clone(&parent_mount_ns_for_children),
+        ),
+        crate::process::ChildIdentity {
+            credentials: child_credentials,
+            user_ns: Arc::clone(new_user_ns.as_ref().unwrap_or(&parent_user_ns_for_children)),
+        },
+        shared,
+        &extra.set_tid[..extra.set_tid_len],
+        nproc_admission,
+    )
+    .map_err(|e| match e {
+        crate::process::ProcessCreateError::PidAlreadyExists => SyscallError::EEXIST,
+        crate::process::ProcessCreateError::InvalidPid => SyscallError::EINVAL,
+        _ => SyscallError::ENOMEM,
+    })?;
 
     // NEVER re-enter PROCESS_TABLE via get_process while
     // holding a published child's PCB lock — live scanners take PROCESS_TABLE then
@@ -2954,9 +2909,7 @@ fn sys_clone_with_extra(
     // leader exec: a group draining for exec is closed like an exiting one.
     let live_group_exiting = parent_thread_group.closed();
 
-    if (is_shared_space && (parent_seccomp_installing || live_seccomp_installing))
-        || ((flags & CLONE_THREAD) != 0 && (parent_seccomp_installing || live_seccomp_installing))
-    {
+    if parent_seccomp_installing || live_seccomp_installing {
         // Never scheduled — drop Arc then cleanup (unlinks + wakes parent).
         drop(child_arc);
         cleanup_unscheduled_process(child_pid);
@@ -3058,7 +3011,7 @@ fn sys_clone_with_extra(
         // for CLONE_VM, acquire `parent -> child` in canonical order
         // directly (avoiding an extra parent lock for `ptrace_irq_rip_rflags`
         // and an extra child lock/unlock before `parent -> child`).
-        let (parent_overlay, parent_forced_tf, mut child) = if is_shared_space {
+        let (parent_overlay, parent_forced_tf, mut child) = {
             let parent = parent_arc.lock();
             let overlay = parent.ptrace_irq_rip_rflags.rip_rflags();
             let forced_tf = parent.ptrace_forced_tf;
@@ -3108,31 +3061,6 @@ fn sys_clone_with_extra(
                 (flags & CLONE_THREAD) == 0,
             );
             drop(parent);
-            (overlay, forced_tf, child)
-        } else {
-            let (overlay, forced_tf) = {
-                let p = parent_arc.lock();
-                (p.ptrace_irq_rip_rflags.rip_rflags(), p.ptrace_forced_tf)
-            };
-            let mut child = child_arc.lock();
-            child.tid = child_pid;
-            if flags & CLONE_THREAD != 0 {
-                if parent_thread_group.closed() {
-                    child.state = ProcessState::Terminated;
-                    drop(child);
-                    drop(child_arc);
-                    cleanup_unscheduled_process(child_pid);
-                    return Err(SyscallError::EINTR);
-                }
-            } else {
-                child.tgid = child_pid;
-                child.is_thread = false;
-                child.exit_signal = (flags & CLONE_CSIGNAL_MASK) as u8;
-                // POSIX/Linux clone(2) without CLONE_THREAD inherits parent's
-                // process group, session, and controlling terminal (same as fork).
-                child.thread_group.inherit_job_control(&parent_thread_group);
-            }
-            child.memory_space = child_space;
             (overlay, forced_tf, child)
         };
 
@@ -3234,8 +3162,6 @@ fn sys_clone_with_extra(
             child.clear_child_tid = child_tid as u64;
         }
 
-        // Credential identity stays prepared until scheduler admission below
-        // establishes Provisioning; the LSM check uses that same prepared Arc.
         // CLONE_FS shares the root/cwd/umask handle; otherwise the
         // child's own admitted handle receives either namespace-rebound root/cwd
         // bindings (CLONE_NEWNS) or a copy of the parent's handle. Displaced handles
@@ -3524,18 +3450,6 @@ fn sys_clone_with_extra(
             }
         }
 
-        // User Namespace: Assign user namespace to child
-        if let Some(ref ns) = new_user_ns {
-            child.user_ns = Arc::clone(ns);
-            child.user_ns_for_children = Arc::clone(ns);
-        } else {
-            if !Arc::ptr_eq(&child.user_ns, &parent_user_ns_for_children) {
-                child.user_ns = Arc::clone(&parent_user_ns_for_children);
-            }
-            if !Arc::ptr_eq(&child.user_ns_for_children, &parent_user_ns_for_children) {
-                child.user_ns_for_children = Arc::clone(&parent_user_ns_for_children);
-            }
-        }
         // UTS Namespace: Assign UTS namespace to child
         if let Some(ref ns) = new_uts_ns {
             child.uts_ns = Arc::clone(ns);
@@ -3561,9 +3475,6 @@ fn sys_clone_with_extra(
         child.allowed_cpus = parent_allowed_cpus;
         // This CLONE_VM path keeps the parent's mm.user_ns. Non-CLONE_VM
         // creation returns through sys_fork above, which copies the mm owner.
-
-        // 设置进程状态为就绪
-        child.enter_ready_at(crate::get_ticks());
     }
 
     // reconcile_clone_vm_mmap_regions is no longer needed.
@@ -3622,14 +3533,9 @@ fn sys_clone_with_extra(
     //
     // LSM hook: check if policy allows this fork/clone
     // Must be BEFORE user memory writes and scheduler notification
-    // Keep the prepared (Arc, reservation) owner intact across every fallible
-    // step. Tuple fields drop in order: the allocation must be released before
-    // its temporary credit on error. A separately bound reservation would drop
-    // before the earlier Arc local. Installation consumes only this Arc clone.
-    let child_credentials = prepared_private_credentials
-        .as_ref()
-        .map(|(credentials, _reservation)| Arc::clone(credentials))
-        .unwrap_or_else(|| Arc::clone(&parent_credentials_arc));
+    // Use the identity already installed before PID publication. Release
+    // the PCB guard before the LSM helper locks the child again.
+    let child_credentials = child_arc.lock().shared_credentials();
     enforce_lsm_task_fork_arcs(
         &parent_arc,
         &child_arc,
@@ -3637,6 +3543,7 @@ fn sys_clone_with_extra(
         child_pid,
         &child_credentials,
     )?;
+    drop(child_credentials);
 
     // Propagate cgroup + cpuset membership for sys_clone tasks.
     //
@@ -3655,7 +3562,7 @@ fn sys_clone_with_extra(
     // point, child.memory_space is set (line ~3195), making share_count > 1,
     // which blocks further migration via R148-5.  Re-read the parent's
     // cgroup_id now to get the stable, post-migration value.
-    let live_parent_cgroup_id = if is_shared_space {
+    let live_parent_cgroup_id = {
         let live_cg = parent_arc.lock().cgroup_id;
         if let Some(target_cg) = resolved_into_cgroup_id {
             if target_cg != live_cg {
@@ -3664,8 +3571,6 @@ fn sys_clone_with_extra(
             }
         }
         live_cg
-    } else {
-        resolved_into_cgroup_id.unwrap_or(parent_cgroup_id)
     };
     if !crate::cgroup::check_fork_allowed(live_parent_cgroup_id) {
         cleanup_unscheduled_process(child_pid);
@@ -3730,19 +3635,14 @@ fn sys_clone_with_extra(
     // Reserve scheduler storage before user-visible TID writes and
     // before the final FD charge. The child remains Provisioning in the queue;
     // all later failures cancel the exact slot before tearing the PCB down.
-    let scheduler_permit = match crate::process::prepare_clone_scheduler_add_process(
-        Arc::clone(&child_arc),
-        child_credentials,
-    ) {
-        Ok(permit) => permit,
-        Err(_) => {
-            cleanup_clone_child_and_wake(true, false, None);
-            return Err(SyscallError::EAGAIN);
-        }
-    };
-    // The PCB's admitted fixed charge now owns the installed credential Arc;
-    // its temporary preparation reservation can be returned after installation.
-    drop(prepared_private_credentials);
+    let scheduler_permit =
+        match crate::process::prepare_scheduler_add_process(Arc::clone(&child_arc)) {
+            Ok(permit) => permit,
+            Err(_) => {
+                cleanup_clone_child_and_wake(true, false, None);
+                return Err(SyscallError::EAGAIN);
+            }
+        };
 
     // Cpuset: update task count after successful cgroup attach.
     crate::process::notify_cpuset_task_joined(parent_cpuset_id);
@@ -4845,6 +4745,7 @@ pub(in crate::syscall) mod selective_wait_tests {
         .unwrap();
         {
             let mut proc = process.lock();
+            proc.state = ProcessState::Ready;
             proc.pid_ns_chain.try_reserve(1).unwrap();
             proc.pid_ns_chain
                 .push_reserved(PidNamespaceMembership {

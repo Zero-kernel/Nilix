@@ -780,6 +780,7 @@ fn sys_kill_group_or_broadcast(pid: i32, sig: i32) -> SyscallResult {
                     };
                     let p = arc.lock();
                     if p.tgid != slot_pid
+                        || p.is_unpublished()
                         || matches!(p.state, ProcessState::Zombie | ProcessState::Terminated)
                     {
                         continue;
@@ -834,6 +835,7 @@ fn sys_kill_group_or_broadcast(pid: i32, sig: i32) -> SyscallResult {
                     };
                     let p = arc.lock();
                     if p.tgid != slot_pid
+                        || p.is_unpublished()
                         || matches!(p.state, ProcessState::Zombie | ProcessState::Terminated)
                     {
                         continue;
@@ -1107,6 +1109,10 @@ pub(super) fn kill_global_target(
     let target_arc = get_process(target_global_pid).ok_or(SyscallError::ESRCH)?;
     let target_is_kthread = {
         let t = target_arc.lock();
+        // Includes kill(pid, 0), which never reaches signal queueing.
+        if t.is_unpublished() {
+            return Err(SyscallError::ESRCH);
+        }
         if let Some(exp_group) = expected_group {
             if !Arc::ptr_eq(&t.thread_group, exp_group) {
                 return Err(SyscallError::ESRCH);
@@ -4177,6 +4183,25 @@ pub enum IrqSignalDeliveryError {
     RseqResidencyRetry,
 }
 
+/// Borrow the PCB for one IRQ signal transaction. Release both guards
+/// before touching user memory since a fault can consult PROCESS_TABLE.
+fn with_irq_signal_process<R>(
+    pid: ProcessId,
+    f: impl FnOnce(&mut crate::process::Process) -> Option<R>,
+) -> Option<R> {
+    match crate::process::try_with_process_ref_irq(pid, |arc| {
+        let mut proc = arc.try_lock()?;
+        Some(f(&mut proc))
+    }) {
+        Some(Some(Some(result))) => result,
+        Some(None) => None,
+        _ => {
+            crate::request_resched_from_irq();
+            None
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn try_deliver_signal_on_irq_return_inner(
     pid: u64,
@@ -4202,28 +4227,7 @@ fn try_deliver_signal_on_irq_return_inner(
     forced_trap: Option<(crate::signal::Signal, crate::signal::SigInfo)>,
     pending_rseq_commit: &mut Option<(ProcessId, u32, u16)>,
 ) -> Result<Option<IrqSignalRedirect>, IrqSignalDeliveryError> {
-    // FIX A: try_get_process instead of blocking get_process.
-    let proc_arc = match crate::process::try_get_process(pid as usize) {
-        Some(Some(arc)) => arc,
-        Some(None) => return Ok(None), // Process exists but is being cleaned up
-        None => {
-            // PROCESS_TABLE lock contended — defer.
-            crate::request_resched_from_irq();
-            return Ok(None);
-        }
-    };
-
-    // FIX A: try_lock instead of blocking .lock().
-    let mut proc_guard = match proc_arc.try_lock() {
-        Some(g) => g,
-        None => {
-            // Process lock contended — defer.
-            crate::request_resched_from_irq();
-            return Ok(None);
-        }
-    };
-
-    let (
+    let Some((
         sig,
         siginfo,
         altstack,
@@ -4237,41 +4241,41 @@ fn try_deliver_signal_on_irq_return_inner(
         mm,
         rseq_info,
         from_ptrace_inject,
-    ) = {
+    )) = with_irq_signal_process(pid as ProcessId, |proc_guard| {
         if proc_guard
             .pending_kill
             .load(core::sync::atomic::Ordering::Acquire)
         {
-            return Ok(None);
+            return None;
         }
         if proc_guard.pid as u64 != pid {
-            return Ok(None); // Stale table/PCB identity — fail closed.
+            return None; // Stale table/PCB identity — fail closed.
         }
         if matches!(
             proc_guard.state,
             ProcessState::Zombie | ProcessState::Terminated
         ) {
-            return Ok(None); // Lifecycle teardown wins over signal-frame construction.
+            return None; // Lifecycle teardown wins over signal-frame construction.
         }
         if proc_guard.exec_in_progress {
-            return Ok(None); // Exec in flight — defer.
+            return None; // Exec in flight — defer.
         }
 
         // IRQ context never spins on the (possibly shared) disposition
         // table; a sibling holding it in process context defers delivery.
         let Some(actions) = proc_guard.sigactions.try_snapshot() else {
             crate::request_resched_from_irq();
-            return Ok(None);
+            return None;
         };
         let (sig, siginfo, from_ptrace_inject) = if let Some((trap_sig, trap_si)) = forced_trap {
             // Untraced synchronous Ring-3 trap (`#BP`): dispatch only if a user
             // handler is installed and the signal is not blocked.
             if (proc_guard.blocked & !crate::signal::uncatchable_mask()) & trap_sig.bit() != 0 {
-                return Ok(None);
+                return None;
             }
             let idx = (trap_sig.as_u8() - 1) as usize;
             if !actions[idx].is_handler() {
-                return Ok(None);
+                return None;
             }
             (trap_sig, trap_si, false)
         } else if let Some(approved) = proc_guard
@@ -4283,7 +4287,7 @@ fn try_deliver_signal_on_irq_return_inner(
             // queued RT instances are never double-consumed.
             let idx = (approved.as_u8() - 1) as usize;
             if !actions[idx].is_handler() {
-                return Ok(None);
+                return None;
             }
             let si = proc_guard
                 .ptrace_injected_siginfo
@@ -4294,7 +4298,7 @@ fn try_deliver_signal_on_irq_return_inner(
             // user handler before `handle_ptrace_irq_stop` lets the debugger
             // observe, edit, or suppress it.
             if proc_guard.tracer_pid.is_some() {
-                return Ok(None);
+                return None;
             }
             let sig = match crate::signal::select_for_delivery(
                 proc_guard.pending_bits() & !crate::signal::uncatchable_mask(),
@@ -4303,14 +4307,14 @@ fn try_deliver_signal_on_irq_return_inner(
                 crate::signal::DeliveryMode::HandlerOnly,
             ) {
                 Some(signal) => signal,
-                None => return Ok(None),
+                None => return None,
             };
             let idx = (sig.as_u8() - 1) as usize;
             if !actions[idx].is_handler() {
-                return Ok(None);
+                return None;
             }
             if !proc_guard.try_claim_pending_irq(sig) {
-                return Ok(None);
+                return None;
             }
             let si = proc_guard.peek_own_siginfo(sig);
             (sig, si, false)
@@ -4325,7 +4329,7 @@ fn try_deliver_signal_on_irq_return_inner(
                 (
                     interrupted_rsp,
                     true,
-                    resolve_sigframe_stack_irq(interrupted_rsp, &proc_guard),
+                    resolve_sigframe_stack_irq(interrupted_rsp, proc_guard),
                 )
             };
         let mm = Arc::clone(&proc_guard.mm);
@@ -4334,7 +4338,7 @@ fn try_deliver_signal_on_irq_return_inner(
             proc_guard.rseq_sig,
             proc_guard.rseq_preempt_seq,
         ));
-        (
+        Some((
             sig,
             siginfo,
             altstack,
@@ -4348,9 +4352,11 @@ fn try_deliver_signal_on_irq_return_inner(
             mm,
             rseq_info,
             from_ptrace_inject,
-        )
+        ))
+    })
+    else {
+        return Ok(None);
     };
-    drop(proc_guard);
     // Linux `rseq_signal_deliver()` on IRQ-return signal delivery.
     // Updates `*interrupted_rip` in place so any computed abort RIP survives
     // even if subsequent signal-frame commit encounters contention and defers
@@ -4376,10 +4382,9 @@ fn try_deliver_signal_on_irq_return_inner(
                 )));
             }
         }
-        if let Some(mut g) = proc_arc.try_lock() {
-            g.rseq_last_cpu = cur_cpu;
-            g.rseq_handled_preempt_seq = snap_preempt_seq;
-        } else {
+        if super::modern::try_commit_rseq_last_cpu(pid as ProcessId, cur_cpu, snap_preempt_seq)
+            .is_err()
+        {
             *pending_rseq_commit = Some((pid as ProcessId, cur_cpu, snap_preempt_seq));
         }
     }
@@ -4494,111 +4499,98 @@ fn try_deliver_signal_on_irq_return_inner(
         return Ok(None); // Fault on write — defer.
     }
 
-    // Commit the delivery under a fresh lock.  The frame was built and copied
-    // with no PCB guard held, so this lock is a short metadata transaction only.
-    // FIX A: Use try_lock to avoid deadlock if another CPU holds the Process lock.
-    let mut proc = match proc_arc.try_lock() {
-        Some(g) => g,
-        None => {
-            // Commit contended — defer entire delivery.
-            // The signal frame was written to user memory, but we haven't committed
-            // the delivery state yet. On the next timer tick, we'll retry delivery
-            // of the same signal (idempotent: same signal → same frame at same RSP).
-            // The user-visible frame write is safe: if the process doesn't enter the
-            // handler this tick, it will on the next tick when we successfully commit.
+    // Reacquire and revalidate the generation before consuming the signal.
+    // A contended commit leaves the pending signal intact for the next tick.
+    Ok(with_irq_signal_process(pid as ProcessId, |proc| {
+        let index = (sig.as_u8() - 1) as usize;
+        let stack_still_matches = if let Some((_, _, alt_s)) =
+            choose_altstack_target(interrupted_rsp, sa_flags, proc.sigaltstack)
+        {
+            proc.sigaltstack == altstack && alt_s == stack
+        } else {
+            proc.sigaltstack == altstack
+                && resolve_sigframe_stack_irq(interrupted_rsp, proc) == stack
+        };
+        // Hold the table (try-locked; IRQ context) across the recheck and
+        // the SA_RESETHAND commit so a sibling's rt_sigaction cannot interleave.
+        let sigactions = Arc::clone(&proc.sigactions);
+        let Some(mut actions) = sigactions.try_lock() else {
             crate::request_resched_from_irq();
-            return Ok(None);
+            return None;
+        };
+        let pending_valid = if forced_trap.is_some() {
+            true
+        } else if from_ptrace_inject {
+            proc.ptrace_injected_sig == Some(sig)
+        } else {
+            proc.pending_signals.is_pending(sig) && proc.tracer_pid.is_none()
+        };
+        let snapshot_still_valid = proc.pid as u64 == pid
+            && proc.generation == generation
+            && !matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
+            && !proc
+                .pending_kill
+                .load(core::sync::atomic::Ordering::Acquire)
+            && proc.signal_frames.depth() == start_depth
+            && !proc.exec_in_progress
+            && pending_valid
+            && proc.blocked == old_blocked
+            && actions[index] == sa
+            && stack_still_matches;
+        if !snapshot_still_valid {
+            drop(actions);
+            crate::request_resched_from_irq();
+            return None;
         }
-    };
-    let index = (sig.as_u8() - 1) as usize;
-    let stack_still_matches = if let Some((_, _, alt_s)) =
-        choose_altstack_target(interrupted_rsp, sa_flags, proc.sigaltstack)
-    {
-        proc.sigaltstack == altstack && alt_s == stack
-    } else {
-        proc.sigaltstack == altstack && resolve_sigframe_stack_irq(interrupted_rsp, &proc) == stack
-    };
-    // Hold the table (try-locked; IRQ context) across the recheck and
-    // the SA_RESETHAND commit so a sibling's rt_sigaction cannot interleave.
-    let sigactions = Arc::clone(&proc.sigactions);
-    let Some(mut actions) = sigactions.try_lock() else {
-        drop(proc);
-        crate::request_resched_from_irq();
-        return Ok(None);
-    };
-    let pending_valid = if forced_trap.is_some() {
-        true
-    } else if from_ptrace_inject {
-        proc.ptrace_injected_sig == Some(sig)
-    } else {
-        proc.pending_signals.is_pending(sig) && proc.tracer_pid.is_none()
-    };
-    let snapshot_still_valid = proc.pid as u64 == pid
-        && proc.generation == generation
-        && !matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
-        && !proc
-            .pending_kill
-            .load(core::sync::atomic::Ordering::Acquire)
-        && proc.signal_frames.depth() == start_depth
-        && !proc.exec_in_progress
-        && pending_valid
-        && proc.blocked == old_blocked
-        && actions[index] == sa
-        && stack_still_matches;
-    if !snapshot_still_valid {
+        if forced_trap.is_some() {
+            // Forced synchronous trap signal (e.g. untraced Ring-3 #BP) is not
+            // queued in `pending_signals`.
+        } else if from_ptrace_inject {
+            proc.consume_ptrace_injected();
+        } else {
+            proc.consume_own_pending(sig);
+        }
+        let mut newmask = old_blocked | sa_mask;
+        if sa_flags & crate::signal::SA_NODEFER == 0 {
+            newmask |= sig.bit();
+        }
+        proc.blocked = newmask & !crate::signal::uncatchable_mask();
+        if proc.sigaltstack.is_autodisarm() {
+            proc.sigaltstack = crate::signal::SigAltStack::disabled();
+        }
+        proc.bump_task_slow_event_seq();
+        if sa_flags & crate::signal::SA_RESETHAND != 0 {
+            sigactions.clear_action_locked(&mut actions, index);
+        }
         drop(actions);
-        drop(proc);
-        crate::request_resched_from_irq();
-        return Ok(None);
-    }
-    if forced_trap.is_some() {
-        // Forced synchronous trap signal (e.g. untraced Ring-3 #BP) is not
-        // queued in `pending_signals`.
-    } else if from_ptrace_inject {
-        proc.consume_ptrace_injected();
-    } else {
-        proc.consume_own_pending(sig);
-    }
-    let mut newmask = old_blocked | sa_mask;
-    if sa_flags & crate::signal::SA_NODEFER == 0 {
-        newmask |= sig.bit();
-    }
-    proc.blocked = newmask & !crate::signal::uncatchable_mask();
-    if proc.sigaltstack.is_autodisarm() {
-        proc.sigaltstack = crate::signal::SigAltStack::disabled();
-    }
-    proc.bump_task_slow_event_seq();
-    if sa_flags & crate::signal::SA_RESETHAND != 0 {
-        sigactions.clear_action_locked(&mut actions, index);
-    }
-    drop(actions);
-    let frame_rec = build_signal_frame_record_locked(
-        interrupted_rsp,
-        frame_base,
-        target_rsp,
-        skip_red_zone,
-        stack,
-        &proc,
-        true,
-    );
-    reset_handler_fpu_locked(&mut proc);
-    let promote_frame = (!proc.signal_frames.has_heap_state()).then_some(frame_rec);
-    let (sig_depth_before, sig_depth_after) = proc.signal_frames.push(interrupted_rsp, frame_rec);
-    crate::probes::on_signal_frame_push(proc.pid, sig_depth_before, sig_depth_after);
-    let retarget_shared = proc.thread_group.members() > 1;
-    drop(proc);
-    // The PCB still owns a reference, so this is never the final drop.
-    drop(sigactions);
+        let frame_rec = build_signal_frame_record_locked(
+            interrupted_rsp,
+            frame_base,
+            target_rsp,
+            skip_red_zone,
+            stack,
+            proc,
+            true,
+        );
+        reset_handler_fpu_locked(proc);
+        let promote_frame = (!proc.signal_frames.has_heap_state()).then_some(frame_rec);
+        let (sig_depth_before, sig_depth_after) =
+            proc.signal_frames.push(interrupted_rsp, frame_rec);
+        crate::probes::on_signal_frame_push(proc.pid, sig_depth_before, sig_depth_after);
+        let retarget_shared = proc.thread_group.members() > 1;
+        // The PCB still owns a reference, so this is never the final drop.
+        drop(sigactions);
 
-    Ok(Some(IrqSignalRedirect {
-        handler_rip: handler,
-        handler_rsp: frame_base,
-        new_rflags,
-        rdi: sig.as_u8() as u64,
-        rsi: layout.siginfo_va,
-        rdx: layout.uc_va,
-        retarget_shared,
-        promote_frame,
+        Some(IrqSignalRedirect {
+            handler_rip: handler,
+            handler_rsp: frame_base,
+            new_rflags,
+            rdi: sig.as_u8() as u64,
+            rsi: layout.siginfo_va,
+            rdx: layout.uc_va,
+            retarget_shared,
+            promote_frame,
+        })
     }))
 }
 
@@ -4661,38 +4653,35 @@ pub fn finish_irq_signal_delivery(
 /// - `None`: `PROCESS_TABLE` or the PCB lock was contended (caller should
 ///   defer delivery and request reschedule rather than fabricating state).
 pub fn try_has_deliverable_irq_signal(pid: u64) -> Option<bool> {
-    let Some(proc_opt) = try_get_process(pid as ProcessId) else {
-        return None;
-    };
-    let Some(proc_arc) = proc_opt else {
-        return Some(false);
-    };
-    let Some(proc_guard) = proc_arc.try_lock() else {
-        return None;
-    };
-    if proc_guard
-        .pending_kill
-        .load(core::sync::atomic::Ordering::Acquire)
-        || proc_guard.pid as u64 != pid
-        || matches!(
-            proc_guard.state,
-            ProcessState::Zombie | ProcessState::Terminated
-        )
-        || proc_guard.exec_in_progress
-    {
-        return Some(false);
-    }
-    let blocked = proc_guard.blocked & !crate::signal::uncatchable_mask();
-    if let Some(approved) = proc_guard.ptrace_injected_sig {
-        if blocked & approved.bit() == 0 {
-            return Some(true);
+    crate::process::try_with_process_ref_irq(pid as ProcessId, |proc_arc| {
+        let Some(proc_guard) = proc_arc.try_lock() else {
+            return None;
+        };
+        if proc_guard
+            .pending_kill
+            .load(core::sync::atomic::Ordering::Acquire)
+            || proc_guard.pid as u64 != pid
+            || matches!(
+                proc_guard.state,
+                ProcessState::Zombie | ProcessState::Terminated
+            )
+            || proc_guard.exec_in_progress
+        {
+            return Some(false);
         }
-    }
-    if proc_guard.tracer_pid.is_some() {
-        return Some(false);
-    }
-    let pending = proc_guard.pending_bits() & !crate::signal::uncatchable_mask();
-    Some((pending & !blocked) != 0)
+        let blocked = proc_guard.blocked & !crate::signal::uncatchable_mask();
+        if let Some(approved) = proc_guard.ptrace_injected_sig {
+            if blocked & approved.bit() == 0 {
+                return Some(true);
+            }
+        }
+        if proc_guard.tracer_pid.is_some() {
+            return Some(false);
+        }
+        let pending = proc_guard.pending_bits() & !crate::signal::uncatchable_mask();
+        Some((pending & !blocked) != 0)
+    })?
+    .unwrap_or(Some(false))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6547,11 +6536,13 @@ mod signal_tests {
                 let mut f = foreign.lock();
                 f.pid = f_pid;
                 f.tgid = f_pid;
+                f.state = ProcessState::Ready;
             }
             {
                 let mut c = caller.lock();
                 c.pid = c_pid;
                 c.tgid = c_pid;
+                c.state = ProcessState::Ready;
                 c.thread_group.set_pgid(c_pid);
                 c.blocked = crate::signal::Signal::SIGUSR1.bit();
             }
@@ -6559,6 +6550,7 @@ mod signal_tests {
                 let mut p = peer.lock();
                 p.pid = p_pid;
                 p.tgid = p_pid;
+                p.procfs_unpublished = true;
                 p.thread_group.set_pgid(c_pid);
                 p.blocked = crate::signal::Signal::SIGUSR1.bit();
             }
@@ -6642,6 +6634,18 @@ mod signal_tests {
         }
         let _cleanup = Cleanup(foreign_pid, caller_pid, peer_pid);
         crate::process::set_current_pid(Some(caller_pid));
+
+        // The PID namespace already resolves this child. Even a signal-zero
+        // probe must see ESRCH until the scheduler publishes it.
+        let local = peer_ns_pid as i32;
+        assert_eq!(sys_kill(local, 0, None), Err(SyscallError::ESRCH));
+        assert_eq!(
+            sys_tgkill(local, local, crate::signal::Signal::SIGUSR1.as_i32()),
+            Err(SyscallError::ESRCH)
+        );
+        assert_eq!(peer.lock().pending_bits(), 0);
+        peer.lock().publish_ready_at(1);
+        assert_eq!(sys_kill(local, 0, None), Ok(0));
 
         // Hold an out-of-namespace PCB lock across `sys_kill(0, SIGUSR1)`:
         // any full-table PCB scan would deadlock.

@@ -156,8 +156,16 @@ enum ProcessArcReleaseError {
     DoubleRelease,
 }
 
-static PROCESS_ARC_CHARGES: Mutex<ProcessArcChargeTable<PROCESS_ARC_CHARGE_SLOTS>> =
-    Mutex::new(ProcessArcChargeTable::new());
+/// Keep the lock private so allocation, rollback and final release all
+/// mask local IRQs. Never drain PCBs or call Global under this lock.
+#[inline]
+fn with_process_arc_charges<R>(
+    f: impl FnOnce(&mut ProcessArcChargeTable<PROCESS_ARC_CHARGE_SLOTS>) -> R,
+) -> R {
+    static PROCESS_ARC_CHARGES: Mutex<ProcessArcChargeTable<PROCESS_ARC_CHARGE_SLOTS>> =
+        Mutex::new(ProcessArcChargeTable::new());
+    with_irq_safe_lock(&PROCESS_ARC_CHARGES, f)
+}
 static NEXT_PROCESS_ARC_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 /// Allocator carried by every process `Arc` and `Weak` handle.
@@ -187,25 +195,17 @@ impl ProcessArcAllocator {
             Err(_) => return Err(charge),
         };
 
-        let mut table = PROCESS_ARC_CHARGES.lock();
-        match table.install(generation, charge) {
-            Ok(slot) => Ok(Self { slot, generation }),
-            Err(returned_charge) => {
-                drop(table);
-                if drain_all_recycled_pcbs() > 0 {
-                    let mut table = PROCESS_ARC_CHARGES.lock();
-                    let slot = table.install(generation, returned_charge)?;
-                    Ok(Self { slot, generation })
-                } else {
-                    Err(returned_charge)
-                }
-            }
-        }
+        let install = |charge| with_process_arc_charges(|table| table.install(generation, charge));
+        let slot = match install(charge) {
+            Ok(slot) => slot,
+            Err(charge) if drain_all_recycled_pcbs() > 0 => install(charge)?,
+            Err(charge) => return Err(charge),
+        };
+        Ok(Self { slot, generation })
     }
 
     fn take_charge(self) -> HeapCharge {
-        let mut table = PROCESS_ARC_CHARGES.lock();
-        match table.try_take_charge(self.slot, self.generation) {
+        match with_process_arc_charges(|table| table.try_take_charge(self.slot, self.generation)) {
             Ok(charge) => charge,
             Err(ProcessArcReleaseError::OutOfRange) => {
                 panic!("RF180-40 process Arc allocator slot out of range")
@@ -226,8 +226,7 @@ impl ProcessArcAllocator {
 
 unsafe impl Allocator for ProcessArcAllocator {
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
-        {
-            let mut table = PROCESS_ARC_CHARGES.lock();
+        with_process_arc_charges(|table| {
             let Some(entry) = table.slot_mut(self.slot) else {
                 return Err(AllocError);
             };
@@ -235,17 +234,19 @@ unsafe impl Allocator for ProcessArcAllocator {
                 return Err(AllocError);
             }
             entry.set_allocated(true);
-        }
+            Ok(())
+        })?;
 
         match Global.allocate(layout) {
             Ok(allocation) => Ok(allocation),
             Err(error) => {
-                let mut table = PROCESS_ARC_CHARGES.lock();
-                if let Some(entry) = table.slot_mut(self.slot) {
-                    if entry.generation() == Some(self.generation) {
-                        entry.set_allocated(false);
+                with_process_arc_charges(|table| {
+                    if let Some(entry) = table.slot_mut(self.slot) {
+                        if entry.generation() == Some(self.generation) {
+                            entry.set_allocated(false);
+                        }
                     }
-                }
+                });
                 Err(error)
             }
         }
@@ -14639,7 +14640,7 @@ impl Process {
         name: ProcessNameSnapshot,
         priority: Priority,
     ) -> Result<ProcessArc, ProcessCreateError> {
-        Self::try_new_pcb_inner(pid, ppid, name, priority, true, None)
+        Self::try_new_pcb_inner(pid, ppid, name, priority, true, None, None)
     }
 
     /// Internal constructor allowing child-creation paths (`ppid != 0`, whose
@@ -14654,7 +14655,17 @@ impl Process {
         priority: Priority,
         prealloc_cap_slots: bool,
         shared: Option<ThreadSharedSubArcs>,
+        identity: Option<ChildIdentity>,
     ) -> Result<ProcessArc, ProcessCreateError> {
+        if !prealloc_cap_slots && shared.is_none() {
+            if let Some(recycled) = try_pop_recycled_pcb_for_fork(pid, ppid, &name, priority) {
+                if let Some(identity) = identity {
+                    let displaced = recycled.lock().install_recycled_child_identity(identity);
+                    drop(displaced);
+                }
+                return Ok(recycled);
+            }
+        }
         let process_arc_bytes = arc_charge_bytes::<OwnerCpuMutex<Process>>()
             .map_err(|_| ProcessCreateError::OutOfMemory)?;
         let mut fixed_total = 0usize;
@@ -14764,10 +14775,21 @@ impl Process {
                 (mm, thread_group, cap_table, files, sigactions, fs)
             }
         };
-        let credentials = Arc::try_new(SharedCredentials::new(Credentials::with_ids(
-            65534, 65534, 65534, 65534,
-        )))
-        .map_err(|_| ProcessCreateError::OutOfMemory)?;
+        // Fork/clone already bound this identity to the NPROC reservation.
+        // Initialize it before the PID can be looked up, including CLONE_THREAD
+        // paths which do not share every other sub-Arc.
+        let (credentials, child_user_ns) = match identity {
+            Some(child) => (child.credentials, Some(child.user_ns)),
+            None => (
+                ChildCredentials::Private(Credentials::with_ids(65534, 65534, 65534, 65534)),
+                None,
+            ),
+        };
+        let credentials = match credentials {
+            ChildCredentials::Private(creds) => Arc::try_new(SharedCredentials::new(creds))
+                .map_err(|_| ProcessCreateError::OutOfMemory)?,
+            ChildCredentials::Shared(creds) => creds,
+        };
         let payload_charge = reservation
             .commit()
             .map_err(|_| ProcessCreateError::OutOfMemory)?;
@@ -14813,6 +14835,7 @@ impl Process {
                     sigactions,
                     fs,
                     credentials,
+                    child_user_ns,
                     exec_ext_slot,
                     Some(payload_charge),
                 );
@@ -15101,6 +15124,7 @@ impl Process {
                 sigactions,
                 fs,
                 credentials,
+                None,
                 exec_ext_slot,
                 heap_charge,
             );
@@ -15128,6 +15152,7 @@ impl Process {
         sigactions: Arc<crate::signal::SignalTable>,
         fs: Arc<crate::fs_context::FsContextHandle>,
         credentials: Arc<SharedCredentials>,
+        child_user_ns: Option<Arc<crate::UserNamespace>>,
         exec_ext_slot: ExecAcctSlot,
         heap_charge: Option<HeapCharge>,
     ) {
@@ -15351,7 +15376,7 @@ impl Process {
         addr_of_mut!((*dst).is_thread).write(false);
         addr_of_mut!((*dst).name).write(name);
         addr_of_mut!((*dst).exe_path).write(None);
-        addr_of_mut!((*dst).state).write(ProcessState::Ready);
+        addr_of_mut!((*dst).state).write(ProcessState::Provisioning);
         addr_of_mut!((*dst).stopped).write(false); // Job-control stop flag starts cleared
         addr_of_mut!((*dst).waitq_addr).write(0);
         addr_of_mut!((*dst).pending_signals).write(PendingSignals::new());
@@ -15490,7 +15515,7 @@ impl Process {
                                                  // birth timestamp in `ThreadGroup::try_new_for_uid`, `reset_for_recycle`,
                                                  // and non-shared `inherit_job_control`.
         addr_of_mut!((*dst).created_at).write(time::current_timestamp_ms());
-        // Default to unprivileged nobody (uid=65534) credentials.
+        // Children already carry their admitted private or shared credentials.
         addr_of_mut!((*dst).credentials).write(credentials);
         addr_of_mut!((*dst).fs).write(fs);
         // OOM killer 支持 - 默认中立设置
@@ -15551,10 +15576,11 @@ impl Process {
         addr_of_mut!((*dst).net_ns).write(crate::net_namespace::ROOT_NET_NAMESPACE.clone());
         addr_of_mut!((*dst).net_ns_for_children)
             .write(crate::net_namespace::ROOT_NET_NAMESPACE.clone());
-        // User namespace - default to root user namespace
-        addr_of_mut!((*dst).user_ns).write(crate::user_namespace::ROOT_USER_NAMESPACE.clone());
-        addr_of_mut!((*dst).user_ns_for_children)
-            .write(crate::user_namespace::ROOT_USER_NAMESPACE.clone());
+        let unpublished = child_user_ns.is_some();
+        let user_ns =
+            child_user_ns.unwrap_or_else(|| crate::user_namespace::ROOT_USER_NAMESPACE.clone());
+        addr_of_mut!((*dst).user_ns).write(Arc::clone(&user_ns));
+        addr_of_mut!((*dst).user_ns_for_children).write(user_ns);
         // UTS & Cgroup namespaces - default to root namespaces
         addr_of_mut!((*dst).uts_ns).write(crate::uts_namespace::ROOT_UTS_NAMESPACE.clone());
         addr_of_mut!((*dst).cgroup_ns)
@@ -15566,7 +15592,7 @@ impl Process {
         addr_of_mut!((*dst).cgroup_id).write(0);
         // Not mid-exec at construction.
         addr_of_mut!((*dst).exec_in_progress).write(false);
-        addr_of_mut!((*dst).procfs_unpublished).write(false);
+        addr_of_mut!((*dst).procfs_unpublished).write(unpublished);
         // Seccomp/Pledge 沙箱 (默认无限制)
         addr_of_mut!((*dst).seccomp_state).write(SeccompState::new());
         addr_of_mut!((*dst).pledge_state).write(None);
@@ -17709,42 +17735,31 @@ impl Process {
         authorization.matches(&self.credentials)
     }
 
-    /// Install the exact credential identity selected by clone/fork preparation
-    /// before the child is schedulable.
-    #[inline]
-    pub(crate) fn install_shared_credentials_for_clone(
+    /// A recycled PCB is still private and owns its scrubbed credentials.
+    /// Reuse that allocation for fork or return it for drop outside the lock.
+    fn install_recycled_child_identity(
         &mut self,
-        credentials: Arc<SharedCredentials>,
-    ) {
-        assert_eq!(
-            self.state,
-            ProcessState::Provisioning,
-            "credential identity may only be installed on a provisioning child"
-        );
-        assert_eq!(
-            self.credentials.generation(),
-            0,
-            "provisioning child credential identity was already mutated"
-        );
-        self.credentials = credentials;
+        child: ChildIdentity,
+    ) -> Option<Arc<SharedCredentials>> {
+        assert_eq!(self.state, ProcessState::Provisioning);
+        assert_eq!(Arc::strong_count(&self.credentials), 1);
+        self.procfs_unpublished = true;
+        self.user_ns = Arc::clone(&child.user_ns);
+        self.user_ns_for_children = child.user_ns;
+        match child.credentials {
+            ChildCredentials::Private(creds) => {
+                self.credentials.replace_unpublished(creds);
+                None
+            }
+            ChildCredentials::Shared(creds) => {
+                Some(core::mem::replace(&mut self.credentials, creds))
+            }
+        }
     }
 
-    /// Install a freshly cloned `Credentials` value in place on a provisioning
-    /// `fork()` child whose `SharedCredentials` wrapper is exclusively owned,
-    /// avoiding a redundant `Arc<SharedCredentials>` allocation and drop.
-    #[inline]
-    pub(crate) fn install_credentials_for_fork(&mut self, credentials: Credentials) {
-        assert_eq!(
-            self.state,
-            ProcessState::Provisioning,
-            "fork credentials may only be installed on a provisioning child"
-        );
-        assert_eq!(
-            Arc::strong_count(&self.credentials),
-            1,
-            "fork child must exclusively own its SharedCredentials wrapper"
-        );
-        self.credentials.replace_unpublished(credentials);
+    /// Until scheduler commit, a PID is available only to kernel lifecycle operations.
+    pub(crate) fn is_unpublished(&self) -> bool {
+        self.procfs_unpublished || self.state == ProcessState::Provisioning
     }
 
     /// Read-only capability-table observability for boot diagnostics.
@@ -20264,7 +20279,7 @@ fn try_pop_recycled_pcb_for_fork(
         proc.name.clear();
         proc.name.push_str(name.as_str());
         proc.exe_path = None;
-        proc.state = ProcessState::Ready;
+        proc.state = ProcessState::Provisioning;
         proc.stopped = false;
         proc.waitq_addr = 0;
         proc.pending_signals = PendingSignals::new();
@@ -20748,8 +20763,17 @@ pub fn create_process<N: IntoProcessNameSnapshot>(
     create_process_arc(name, ppid, priority).map(|(pid, _)| pid)
 }
 
-/// Internal counterpart to [`create_process`] that also returns the published
-/// `ProcessArc` so `sys_fork` avoids an extra `PROCESS_TABLE` lookup.
+/// The same identity snapshot used for child admission and the LSM check.
+pub(crate) enum ChildCredentials {
+    Private(Credentials),
+    Shared(Arc<SharedCredentials>),
+}
+
+pub(crate) struct ChildIdentity {
+    pub credentials: ChildCredentials,
+    pub user_ns: Arc<crate::UserNamespace>,
+}
+
 /// Pre-shared parent sub-Arcs for `CLONE_THREAD | CLONE_FS | CLONE_FILES | CLONE_SIGHAND`
 /// threads, eliminating 7 discarded heap allocations (`MmState`, `ThreadGroup`, `HeapOwner`,
 /// `CapTable`, `FilesTable`, 2 KiB `SignalTable`, `FsContextHandle`), admission charges,
@@ -20784,7 +20808,7 @@ pub(crate) fn create_kthread_process_arc<N: IntoProcessNameSnapshot>(
         priority,
         None,
         None,
-        false,
+        None,
         None,
         &[],
         Some(setup),
@@ -20803,7 +20827,7 @@ pub(crate) fn create_process_arc<N: IntoProcessNameSnapshot>(
         priority,
         None,
         None,
-        false,
+        None,
         None,
         &[],
         None,
@@ -20811,32 +20835,9 @@ pub(crate) fn create_process_arc<N: IntoProcessNameSnapshot>(
     )
 }
 
-/// N4: Counterpart to [`create_process`] for `sys_clone` that marks the child
-/// `procfs_unpublished = true` BEFORE `PROCESS_TABLE` insertion so procfs hides
-/// the PID until inherited credentials and `exe_path` are installed and
-/// `publish_ready_at()` commits it.
-pub(crate) fn create_process_for_clone<N: IntoProcessNameSnapshot>(
-    name: N,
-    ppid: ProcessId,
-    priority: Priority,
-) -> Result<ProcessId, ProcessCreateError> {
-    create_process_arc_inner(
-        name,
-        ppid,
-        priority,
-        None,
-        None,
-        true,
-        None,
-        &[],
-        None,
-        NprocAdmission::BootstrapUser,
-    )
-    .map(|(pid, _)| pid)
-}
-
-/// `clone3(set_tid)`-aware counterpart to [`create_process_for_clone`].
-pub(crate) fn create_process_for_clone_with_set_tid<N: IntoProcessNameSnapshot>(
+/// Fork and clone must supply the child's identity before PID publication.
+/// Thread creation can also preinstall the remaining shared handles.
+pub(crate) fn create_child_process<N: IntoProcessNameSnapshot>(
     name: N,
     ppid: ProcessId,
     priority: Priority,
@@ -20845,6 +20846,8 @@ pub(crate) fn create_process_for_clone_with_set_tid<N: IntoProcessNameSnapshot>(
         crate::pid_namespace::PidNamespaceArc,
         Arc<crate::mount_namespace::MountNamespace>,
     ),
+    identity: ChildIdentity,
+    shared: Option<ThreadSharedSubArcs>,
     set_tid: &[ProcessId],
     nproc_admission: NprocAdmission,
 ) -> Result<(ProcessId, ProcessArc), ProcessCreateError> {
@@ -20854,93 +20857,8 @@ pub(crate) fn create_process_for_clone_with_set_tid<N: IntoProcessNameSnapshot>(
         priority,
         Some(parent_process),
         Some(parent_ns),
-        true,
-        None,
-        set_tid,
-        None,
-        nproc_admission,
-    )
-}
-
-/// Fast path for `sys_fork_with_parent` which already holds `parent_process`
-/// and snapshotted `(pid_ns_for_children, mount_ns_for_children)`, avoiding two
-/// redundant `PROCESS_TABLE` + parent PCB lock acquisitions.
-pub(crate) fn create_process_arc_for_fork<N: IntoProcessNameSnapshot>(
-    name: N,
-    ppid: ProcessId,
-    priority: Priority,
-    parent_process: &ProcessArc,
-    parent_ns: (
-        crate::pid_namespace::PidNamespaceArc,
-        Arc<crate::mount_namespace::MountNamespace>,
-    ),
-) -> Result<(ProcessId, ProcessArc), ProcessCreateError> {
-    create_process_arc_inner(
-        name,
-        ppid,
-        priority,
-        Some(parent_process),
-        Some(parent_ns),
-        true,
-        None,
-        &[],
-        None,
-        NprocAdmission::BootstrapUser,
-    )
-}
-
-/// `clone3(set_tid)`-aware counterpart to [`create_process_arc_for_fork`].
-pub(crate) fn create_process_arc_for_fork_with_set_tid<N: IntoProcessNameSnapshot>(
-    name: N,
-    ppid: ProcessId,
-    priority: Priority,
-    parent_process: &ProcessArc,
-    parent_ns: (
-        crate::pid_namespace::PidNamespaceArc,
-        Arc<crate::mount_namespace::MountNamespace>,
-    ),
-    set_tid: &[ProcessId],
-    nproc_admission: NprocAdmission,
-) -> Result<(ProcessId, ProcessArc), ProcessCreateError> {
-    create_process_arc_inner(
-        name,
-        ppid,
-        priority,
-        Some(parent_process),
-        Some(parent_ns),
-        true,
-        None,
-        set_tid,
-        None,
-        nproc_admission,
-    )
-}
-
-/// Fast path for `sys_clone(CLONE_THREAD | CLONE_FS | CLONE_FILES | CLONE_SIGHAND)`
-/// (with `clone3(set_tid)` support): installs shared `cap_table`, `files`,
-/// `sigactions`, and `fs` directly on PCB creation (and atomically pairs
-/// `files.add_owner()` with `PROCESS_TABLE` publication).
-pub(crate) fn create_process_arc_for_thread_with_set_tid<N: IntoProcessNameSnapshot>(
-    name: N,
-    ppid: ProcessId,
-    priority: Priority,
-    parent_process: &ProcessArc,
-    parent_ns: (
-        crate::pid_namespace::PidNamespaceArc,
-        Arc<crate::mount_namespace::MountNamespace>,
-    ),
-    shared: ThreadSharedSubArcs,
-    set_tid: &[ProcessId],
-    nproc_admission: NprocAdmission,
-) -> Result<(ProcessId, ProcessArc), ProcessCreateError> {
-    create_process_arc_inner(
-        name,
-        ppid,
-        priority,
-        Some(parent_process),
-        Some(parent_ns),
-        true,
-        Some(shared),
+        Some(identity),
+        shared,
         set_tid,
         None,
         nproc_admission,
@@ -20956,7 +20874,7 @@ fn create_process_arc_inner<N: IntoProcessNameSnapshot>(
         crate::pid_namespace::PidNamespaceArc,
         Arc<crate::mount_namespace::MountNamespace>,
     )>,
-    procfs_unpublished: bool,
+    identity: Option<ChildIdentity>,
     shared_thread_arcs: Option<ThreadSharedSubArcs>,
     set_tid: &[ProcessId],
     kthread_setup: Option<KthreadPcbSetup>,
@@ -21099,33 +21017,19 @@ fn create_process_arc_inner<N: IntoProcessNameSnapshot>(
     let shared_tg_for_join = shared_thread_arcs
         .as_ref()
         .map(|s| Arc::clone(&s.thread_group));
-    let process = if shared_thread_arcs.is_some() {
-        match Process::try_new_pcb_inner(pid, ppid, name, priority, false, shared_thread_arcs) {
-            Ok(process) => process,
-            Err(error) => {
-                free_kernel_stack(pid, stack_base, stack_phys, stack_rcu);
-                return Err(error);
-            }
-        }
-    } else if ppid != 0 {
-        if let Some(recycled) = try_pop_recycled_pcb_for_fork(pid, ppid, &name, priority) {
-            recycled
-        } else {
-            match Process::try_new_pcb_inner(pid, ppid, name, priority, false, None) {
-                Ok(process) => process,
-                Err(error) => {
-                    free_kernel_stack(pid, stack_base, stack_phys, stack_rcu);
-                    return Err(error);
-                }
-            }
-        }
-    } else {
-        match Process::try_new_pcb_inner(pid, ppid, name, priority, true, None) {
-            Ok(process) => process,
-            Err(error) => {
-                free_kernel_stack(pid, stack_base, stack_phys, stack_rcu);
-                return Err(error);
-            }
+    let process = match Process::try_new_pcb_inner(
+        pid,
+        ppid,
+        name,
+        priority,
+        ppid == 0,
+        shared_thread_arcs,
+        identity,
+    ) {
+        Ok(process) => process,
+        Err(error) => {
+            free_kernel_stack(pid, stack_base, stack_phys, stack_rcu);
+            return Err(error);
         }
     };
     if ppid == 0 && kthread_setup.is_none() {
@@ -21186,7 +21090,7 @@ fn create_process_arc_inner<N: IntoProcessNameSnapshot>(
                     .replace_unpublished(Credentials::with_ids(0, 0, 0, 0));
             }
             proc.pid_ns_chain = chain;
-            if !procfs_unpublished {
+            if !proc.procfs_unpublished {
                 if let Err(error) = proc.seed_standalone_job_ids() {
                     drop(proc);
                     cleanup_unpublished_process_resources(&process, pid, stack_base, stack_phys);
@@ -21203,12 +21107,10 @@ fn create_process_arc_inner<N: IntoProcessNameSnapshot>(
             if !Arc::ptr_eq(&proc.mount_ns_for_children, &target_mnt_ns) {
                 proc.mount_ns_for_children = target_mnt_ns;
             }
-            proc.procfs_unpublished = procfs_unpublished;
             if let Some(setup) = kthread_setup {
                 proc.is_kthread = true;
                 proc.memory_space = 0;
                 proc.user_memory_space = 0;
-                proc.state = ProcessState::Ready;
                 proc.nice = setup.nice as i32;
                 proc.refresh_eevdf_weight();
                 if let Some(cpu_id) = setup.pinned_cpu {
@@ -21226,6 +21128,10 @@ fn create_process_arc_inner<N: IntoProcessNameSnapshot>(
                 proc.context = ctx;
             }
             let nproc_install_res = nproc_admission.install_unpublished_locked(&mut proc);
+            if nproc_install_res.is_ok() && !proc.procfs_unpublished {
+                // Standalone bootstrap tasks are published directly.
+                proc.state = ProcessState::Ready;
+            }
             drop(proc);
             match nproc_install_res {
                 Ok(disarmed_group) => {
@@ -21334,27 +21240,6 @@ pub fn create_process_in_namespace<N: IntoProcessNameSnapshot>(
     priority: Priority,
     target_ns: crate::pid_namespace::PidNamespaceArc,
 ) -> Result<ProcessId, ProcessCreateError> {
-    create_process_in_namespace_inner(name, ppid, priority, target_ns, false)
-}
-
-/// N4: Counterpart to [`create_process_in_namespace`] for `sys_clone` that
-/// marks the child `procfs_unpublished = true` before `PROCESS_TABLE` insertion.
-pub(crate) fn create_process_in_namespace_for_clone<N: IntoProcessNameSnapshot>(
-    name: N,
-    ppid: ProcessId,
-    priority: Priority,
-    target_ns: crate::pid_namespace::PidNamespaceArc,
-) -> Result<ProcessId, ProcessCreateError> {
-    create_process_in_namespace_inner(name, ppid, priority, target_ns, true)
-}
-
-fn create_process_in_namespace_inner<N: IntoProcessNameSnapshot>(
-    name: N,
-    ppid: ProcessId,
-    priority: Priority,
-    target_ns: crate::pid_namespace::PidNamespaceArc,
-    procfs_unpublished: bool,
-) -> Result<ProcessId, ProcessCreateError> {
     let name = name.into_process_name_snapshot();
     // Reserve parent child slot BEFORE allocating any resources.
     reserve_child_slot(ppid)?;
@@ -21416,25 +21301,12 @@ fn create_process_in_namespace_inner<N: IntoProcessNameSnapshot>(
         }
     };
 
-    let process = if ppid != 0 {
-        if let Some(recycled) = try_pop_recycled_pcb_for_fork(pid, ppid, &name, priority) {
-            recycled
-        } else {
-            match Process::try_new_pcb_inner(pid, ppid, name, priority, false, None) {
-                Ok(process) => process,
-                Err(error) => {
-                    free_kernel_stack(pid, stack_base, stack_phys, stack_rcu);
-                    return Err(error);
-                }
-            }
-        }
-    } else {
-        match Process::try_new_pcb_inner(pid, ppid, name, priority, true, None) {
-            Ok(process) => process,
-            Err(error) => {
-                free_kernel_stack(pid, stack_base, stack_phys, stack_rcu);
-                return Err(error);
-            }
+    let process = match Process::try_new_pcb_inner(pid, ppid, name, priority, ppid == 0, None, None)
+    {
+        Ok(process) => process,
+        Err(error) => {
+            free_kernel_stack(pid, stack_base, stack_phys, stack_rcu);
+            return Err(error);
         }
     };
     if ppid == 0 {
@@ -21476,14 +21348,10 @@ fn create_process_in_namespace_inner<N: IntoProcessNameSnapshot>(
                 };
                 let mut proc = process.lock();
                 proc.pid_ns_chain = chain;
-                if !procfs_unpublished {
-                    if let Err(error) = proc.seed_standalone_job_ids() {
-                        drop(proc);
-                        cleanup_unpublished_process_resources(
-                            &process, pid, stack_base, stack_phys,
-                        );
-                        return Err(error);
-                    }
+                if let Err(error) = proc.seed_standalone_job_ids() {
+                    drop(proc);
+                    cleanup_unpublished_process_resources(&process, pid, stack_base, stack_phys);
+                    return Err(error);
                 }
                 proc.pid_ns_for_children = target_ns;
                 publication_sources
@@ -21515,8 +21383,10 @@ fn create_process_in_namespace_inner<N: IntoProcessNameSnapshot>(
         let mut proc = process.lock();
         proc.mount_ns = target_mnt_ns.clone();
         proc.mount_ns_for_children = target_mnt_ns;
-        proc.procfs_unpublished = procfs_unpublished;
         let nproc_install_res = NprocAdmission::BootstrapUser.install_unpublished_locked(&mut proc);
+        if nproc_install_res.is_ok() {
+            proc.state = ProcessState::Ready;
+        }
         drop(proc);
         match nproc_install_res {
             Ok(disarmed_group) => drop(disarmed_group),
@@ -23432,6 +23302,7 @@ pub struct PendingAppraisedScript {
 pub struct ExecHandoff {
     pub(crate) elf_data: crate::elf_loader::ExecImage,
     pub(crate) interp_data: Option<crate::elf_loader::ExecImage>,
+    pub(crate) load_plan: crate::elf_loader::ElfLoadPlan,
     pub(crate) argv: Vec<Vec<u8>>,
     pub(crate) envp: Vec<Vec<u8>>,
     pub(crate) execfn: Vec<u8>,
@@ -23534,6 +23405,7 @@ impl ExecHandoff {
         Self::try_new(
             crate::elf_loader::ExecImage::new(),
             None,
+            crate::elf_loader::test_exec_plan(),
             Vec::new(),
             Vec::new(),
             Vec::new(),
@@ -23570,6 +23442,7 @@ impl ExecHandoff {
     pub(crate) fn try_new(
         elf_data: crate::elf_loader::ExecImage,
         interp_data: Option<crate::elf_loader::ExecImage>,
+        load_plan: crate::elf_loader::ElfLoadPlan,
         argv: Vec<Vec<u8>>,
         envp: Vec<Vec<u8>>,
         execfn: Vec<u8>,
@@ -23582,6 +23455,7 @@ impl ExecHandoff {
         Box::try_new(Self {
             elf_data,
             interp_data,
+            load_plan,
             argv,
             envp,
             execfn,
@@ -23902,6 +23776,7 @@ pub fn poll_exec_handoff(leader: &ProcessArc) -> HandoffPoll {
 pub struct TakenExecHandoff {
     pub elf_data: crate::elf_loader::ExecImage,
     pub interp_data: Option<crate::elf_loader::ExecImage>,
+    pub(crate) load_plan: crate::elf_loader::ElfLoadPlan,
     pub argv: Vec<Vec<u8>>,
     pub envp: Vec<Vec<u8>>,
     pub execfn: Vec<u8>,
@@ -23942,6 +23817,7 @@ pub fn take_exec_handoff(process: &ProcessArc) -> Option<TakenExecHandoff> {
         let ExecHandoff {
             elf_data,
             interp_data,
+            load_plan,
             argv,
             envp,
             execfn,
@@ -24017,6 +23893,7 @@ pub fn take_exec_handoff(process: &ProcessArc) -> Option<TakenExecHandoff> {
             TakenExecHandoff {
                 elf_data,
                 interp_data,
+                load_plan,
                 argv,
                 envp,
                 execfn,
@@ -26733,17 +26610,16 @@ pub fn try_exec_handoff_stub(pid: ProcessId) -> Option<u64> {
     if EXEC_HANDOFFS_PENDING.load(Ordering::Acquire) == 0 {
         return None;
     }
-    let Some(Some(proc_arc)) = try_get_process(pid) else {
-        return None;
-    };
-    let proc = proc_arc.try_lock()?;
-    if proc.pending_kill.load(Ordering::Acquire) {
-        return None;
-    }
-    proc.exec_handoff
-        .as_ref()
-        .map(|handoff| handoff.stub_va)
-        .filter(|&stub_va| stub_va != 0)
+    try_with_process_ref_irq(pid, |arc| {
+        let proc = arc.try_lock()?;
+        if proc.pending_kill.load(Ordering::Acquire) {
+            return None;
+        }
+        proc.exec_handoff
+            .as_ref()
+            .map(|handoff| handoff.stub_va)
+            .filter(|&stub_va| stub_va != 0)
+    })??
 }
 
 /// Process-context (IF=1) version of [`try_exec_handoff_stub`] that acquires
@@ -28015,11 +27891,14 @@ pub enum IrqExitDefer {
 /// Consume on the task stack after hard IRQ exit. Only a caller still in IRQ
 /// context needs the deferred queue. Contention never consumes the request.
 pub fn try_defer_pending_process_exit(pid: ProcessId) -> IrqExitDefer {
-    let proc_arc = match try_get_process(pid) {
-        None => return IrqExitDefer::Retry,
-        Some(None) => return IrqExitDefer::NoRequest,
-        Some(Some(proc_arc)) => proc_arc,
-    };
+    match try_with_process_ref_irq(pid, |arc| try_defer_exit_locked(pid, arc)) {
+        None => IrqExitDefer::Retry,
+        Some(None) => IrqExitDefer::NoRequest,
+        Some(Some(result)) => result,
+    }
+}
+
+fn try_defer_exit_locked(pid: ProcessId, proc_arc: &ProcessArc) -> IrqExitDefer {
     let mut proc = match proc_arc.try_lock() {
         Some(proc) => proc,
         None => return IrqExitDefer::Retry,
@@ -28948,15 +28827,15 @@ pub fn current_task_can_sleep_for_io() -> bool {
 /// if `PROCESS_TABLE` / PCB lock was contended (caller should restore IRQs and retry).
 pub fn try_current_io_fatal_pending() -> Option<bool> {
     let pid = current_pid()?;
-    let Some(Some(arc)) = try_get_process(pid) else {
-        return None;
-    };
-    let proc = arc.try_lock()?;
-    let wake_ptrace = proc.sleep_mode_kind() == 1 && proc.has_pending_ptrace_wakeup();
-    let fatal = wait_abort_locked(&proc)
-        || (proc.wait_pending_bits() & crate::signal::Signal::SIGKILL.bit()) != 0
-        || wake_ptrace;
-    Some(fatal)
+    try_with_process_ref_irq(pid, |arc| {
+        let proc = arc.try_lock()?;
+        let wake_ptrace = proc.sleep_mode_kind() == 1 && proc.has_pending_ptrace_wakeup();
+        let fatal = wait_abort_locked(&proc)
+            || (proc.wait_pending_bits() & crate::signal::Signal::SIGKILL.bit()) != 0
+            || wake_ptrace;
+        Some(fatal)
+    })?
+    .flatten()
 }
 
 /// Nestable task-local RAII guard overriding the current task's I/O cgroup ID
@@ -34185,23 +34064,10 @@ pub fn with_process_ref<R>(pid: ProcessId, f: impl FnOnce(&ProcessArc) -> R) -> 
     Some(f(proc_ref))
 }
 
-/// non-blocking `PROCESS_TABLE` lookup for IRQ / timer-tick context.
-///
-/// Mirrors [`get_process`] but acquires `PROCESS_TABLE` with `try_lock`, so a
-/// caller running in IRQ context (the socket-timeout tick scan in
-/// `SocketWaiters::check_timeouts`, the timed-wait timer scan in
-/// `wq_timeout_wake_by_seq`) never blocks on the table lock — closing the same
-/// self-deadlock class as R169-2 / R170-1 (a writer holding `PROCESS_TABLE`
-/// while the timer IRQ fires on the same CPU and re-enters the table).
-///
-/// Tri-state result (the contended case is DISTINCT from "process gone"):
-/// - `None`            — the table was contended; the caller MUST defer (retry on
-///                       a later tick) and MUST NOT treat this as "process gone".
-/// - `Some(None)`      — the lock was taken and there is no live PCB for `pid`.
-/// - `Some(Some(arc))` — the lock was taken and the live PCB was cloned out.
-///
-/// Only clones an `Arc` under the (briefly held) lock — no allocation — so it is
-/// safe on the IRQ tick path.
+/// Try to acquire an owned process handle in task context. The outer
+/// `None` denotes contention and `Some(None)` an absent process. In IRQ
+/// context use [`try_with_process_ref_irq`], since the last owned handle
+/// can run destructors and free the control block.
 pub fn try_get_process(pid: ProcessId) -> Option<Option<ProcessArc>> {
     let table = PROCESS_TABLE.try_read()?;
     Some(table.get(pid).and_then(|slot| slot.clone()))
@@ -34260,14 +34126,34 @@ pub(crate) fn try_lock_process_bounded<'a>(
 ///
 /// Returns `None` if `PROCESS_TABLE` is write-contended, `Some(None)` if `pid`
 /// is absent, or `Some(Some(result))` after invoking `f`.
+///
+/// IRQ callers must only try-lock the PCB, must not clone the handle, and
+/// must not re-enter PROCESS_TABLE or perform faultable work inside `f`.
 #[inline]
-pub fn try_with_process_ref<R>(
+pub fn try_with_process_ref_irq<R>(
     pid: ProcessId,
     f: impl FnOnce(&ProcessArc) -> R,
 ) -> Option<Option<R>> {
     let table = PROCESS_TABLE.try_read()?;
     Some(table.get(pid).and_then(|slot| slot.as_ref()).map(f))
 }
+
+/// Borrow up to two `ProcessArc` entries under a single non-blocking
+/// `PROCESS_TABLE.try_read()` guard for HARDIRQ / `IF=0` cross-PCB handoffs
+/// without cloning or dropping any `ProcessArc`.
+pub fn try_with_two_process_refs_irq<R>(
+    pid_a: ProcessId,
+    pid_b: ProcessId,
+    f: impl FnOnce(Option<&ProcessArc>, Option<&ProcessArc>) -> R,
+) -> Option<R> {
+    let table = PROCESS_TABLE.try_read()?;
+    let a = table.get(pid_a).and_then(|slot| slot.as_ref());
+    let b = table.get(pid_b).and_then(|slot| slot.as_ref());
+    Some(f(a, b))
+}
+
+// Keep the existing name for non-IRQ callers of the same borrowed lookup.
+pub use try_with_process_ref_irq as try_with_process_ref;
 
 #[cfg(test)]
 pub(crate) fn insert_test_pcb_slot(process: ProcessArc) -> ProcessId {
@@ -34284,6 +34170,10 @@ pub(crate) fn insert_test_pcb_slot(process: ProcessArc) -> ProcessId {
         p.pid = idx;
         p.tid = idx;
         p.tgid = idx;
+        // Installing a standalone test task models its scheduler admission.
+        if p.state == ProcessState::Provisioning && !p.procfs_unpublished {
+            p.state = ProcessState::Ready;
+        }
     }
     table[idx] = Some(process);
     idx
@@ -34298,6 +34188,9 @@ pub(crate) fn replace_test_pcb_slot(pid: ProcessId, process: Option<ProcessArc>)
             p.pid = pid;
             p.tid = pid;
             p.tgid = pid;
+            if p.state == ProcessState::Provisioning && !p.procfs_unpublished {
+                p.state = ProcessState::Ready;
+            }
         }
         *slot = process;
     }
@@ -34387,12 +34280,18 @@ pub fn find_live_tid_for_mm_root(tgid: ProcessId, mm_root_phys: u64) -> Option<P
 /// `PROCESS_TABLE` is held (as on a timer IRQ interrupting a table writer on
 /// the same CPU) and distinguishes contended (`None`) from absent (`Some(None)`).
 pub fn run_non_blocking_get_process_irq_self_test() -> Result<(), &'static str> {
+    if with_process_arc_charges(|_| x86_64::instructions::interrupts::are_enabled()) {
+        return Err("process Arc charge lock acquired with interrupts enabled");
+    }
     x86_64::instructions::interrupts::without_interrupts(|| {
         // 1. Contended path: hold PROCESS_TABLE on this CPU and call
         //    try_get_process without releasing the lock. A blocking lookup
         //    would self-deadlock immediately; try_get_process must return None.
         {
             let _held = PROCESS_TABLE.lock();
+            if try_with_process_ref_irq(0, |_| ()).is_some() {
+                return Err("borrowed IRQ lookup did not defer to writer");
+            }
             if try_get_process(0).is_some() {
                 return Err(
                     "try_get_process(0) did not return None while PROCESS_TABLE was locked",
@@ -34552,33 +34451,6 @@ fn prepare_scheduler_add_process_with(
     })
 }
 
-/// clone selects its prospective credentials before its LSM check, but
-/// may install that identity only after scheduler reservation makes the child
-/// Provisioning. Keep this ordering in one production helper; the returned
-/// permit still owns cancellation through every later usercopy/charge failure.
-pub(crate) fn prepare_clone_scheduler_add_process(
-    process: ProcessArc,
-    credentials: Arc<SharedCredentials>,
-) -> Result<SchedulerAddPermit, SchedulerAddError> {
-    let callbacks = SCHEDULER_ADMISSION
-        .get()
-        .copied()
-        .ok_or(SchedulerAddError::Unavailable)?;
-    prepare_clone_scheduler_add_process_with(process, credentials, callbacks)
-}
-
-fn prepare_clone_scheduler_add_process_with(
-    process: ProcessArc,
-    credentials: Arc<SharedCredentials>,
-    callbacks: SchedulerAdmissionCallbacks,
-) -> Result<SchedulerAddPermit, SchedulerAddError> {
-    let permit = prepare_scheduler_add_process_with(Arc::clone(&process), callbacks)?;
-    process
-        .lock()
-        .install_shared_credentials_for_clone(credentials);
-    Ok(permit)
-}
-
 #[cfg(test)]
 mod pid_window_tests {
     use super::*;
@@ -34668,13 +34540,15 @@ mod thread_group_tests {
     }
 
     fn pcb(pid: ProcessId, ppid: ProcessId) -> ProcessArc {
-        Process::try_new_pcb(
+        let pcb = Process::try_new_pcb(
             pid,
             ppid,
             ProcessNameSnapshot::from_parts("g1-group", ""),
             120,
         )
-        .expect("G1 fixture pcb")
+        .expect("G1 fixture pcb");
+        pcb.lock().state = ProcessState::Ready;
+        pcb
     }
 
     #[test]
@@ -35491,7 +35365,7 @@ mod thread_group_tests {
             assert_eq!(proc.priority, 120);
             assert_eq!(proc.dynamic_priority, 120);
             assert_eq!(proc.base_dynamic_priority, 120);
-            assert_eq!(proc.state, ProcessState::Ready);
+            assert_eq!(proc.state, ProcessState::Provisioning);
             assert!(!proc.stopped);
             assert!(!proc.fpu_used);
             assert!(!proc.has_seccomp_or_pledge.load(Ordering::Acquire));
@@ -35791,6 +35665,7 @@ mod thread_group_tests {
                 ExecHandoff::try_new(
                     crate::elf_loader::ExecImage::new(),
                     None,
+                    crate::elf_loader::test_exec_plan(),
                     Vec::new(),
                     Vec::new(),
                     b"/usr/bin/script".to_vec(),
@@ -35922,6 +35797,7 @@ mod thread_group_tests {
                 ExecHandoff::try_new(
                     crate::elf_loader::ExecImage::new(),
                     None,
+                    crate::elf_loader::test_exec_plan(),
                     Vec::new(),
                     Vec::new(),
                     b"/exec".to_vec(),
@@ -36089,31 +35965,34 @@ mod thread_group_tests {
 
 #[cfg(all(test, feature = "host_harness", not(target_os = "none")))]
 mod clone_credential_admission_tests {
-    extern crate std;
     use super::*;
 
-    fn identity() -> Arc<SharedCredentials> {
-        Arc::new(SharedCredentials::new(Credentials::with_ids(
-            70001, 70002, 70001, 70002,
-        )))
+    fn credentials() -> Credentials {
+        Credentials::with_ids(70001, 70002, 70001, 70002)
     }
 
-    fn child() -> ProcessArc {
-        Process::try_new_pcb(
+    fn child(credentials: ChildCredentials) -> ProcessArc {
+        Process::try_new_pcb_inner(
             0x4101,
             1,
             ProcessNameSnapshot::from_parts("clone-admission", ""),
             120,
+            false,
+            None,
+            Some(ChildIdentity {
+                credentials,
+                user_ns: crate::user_namespace::ROOT_USER_NAMESPACE.clone(),
+            }),
         )
         .expect("clone admission fixture")
     }
 
     fn reserve(process: ProcessArc) -> Result<SchedulerAddToken, SchedulerAddError> {
         let (pid, generation, priority) = {
-            let mut child = process.lock();
-            assert_eq!(child.state, ProcessState::Ready);
-            assert_eq!(child.try_credentials_read().unwrap().uid, 65534);
-            child.state = ProcessState::Provisioning;
+            let child = process.lock();
+            assert_eq!(child.state, ProcessState::Provisioning);
+            assert!(child.procfs_unpublished);
+            assert_eq!(child.try_credentials_read().unwrap().uid, 70001);
             (child.pid, child.generation, child.dynamic_priority)
         };
         Ok(SchedulerAddToken {
@@ -36151,62 +36030,56 @@ mod clone_credential_admission_tests {
 
     #[test]
     fn credential_lifecycle_reserves_before_private_or_shared_install() {
-        let parent_identity = identity();
+        // NPROC admission precedes identity installation. The scheduler now
+        // reserves its queue slot only after the PID has its final identity.
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let parent_identity = Arc::new(SharedCredentials::new(credentials()));
         for shared in [false, true] {
-            let child = child();
-            let selected = if shared {
-                Arc::clone(&parent_identity)
+            let child = child(if shared {
+                ChildCredentials::Shared(Arc::clone(&parent_identity))
             } else {
-                identity()
-            };
-            assert_eq!(Arc::ptr_eq(&selected, &parent_identity), shared);
-            assert!(
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    child
-                        .lock()
-                        .install_shared_credentials_for_clone(Arc::clone(&selected));
-                }))
-                .is_err(),
-                "Ready children must reject early installation"
-            );
-            let permit = prepare_clone_scheduler_add_process_with(
-                Arc::clone(&child),
-                Arc::clone(&selected),
-                callbacks(),
-            )
-            .expect("actual reserve-then-install helper");
-            assert_eq!(child.lock().state, ProcessState::Provisioning);
-            assert!(Arc::ptr_eq(&child.lock().shared_credentials(), &selected));
+                ChildCredentials::Private(credentials())
+            });
+            let pid = insert_test_pcb_slot(Arc::clone(&child));
+            with_process_ref(pid, |pcb| {
+                let p = pcb.lock();
+                assert_eq!(p.state, ProcessState::Provisioning);
+                assert!(p.procfs_unpublished);
+                let creds = p.try_credentials_read().unwrap();
+                assert_eq!((creds.uid, creds.gid), (70001, 70002));
+                assert_eq!(
+                    Arc::ptr_eq(&p.shared_credentials(), &parent_identity),
+                    shared
+                );
+            })
+            .expect("child reachable by kernel lifecycle code");
+            replace_test_pcb_slot(pid, None);
+
+            let permit =
+                prepare_scheduler_add_process_with(Arc::clone(&child), callbacks()).unwrap();
+            assert!(child.lock().is_unpublished());
             assert_eq!(child.lock().exit_code, None);
             permit.commit();
             assert_eq!(child.lock().state, ProcessState::Ready);
+            assert!(!child.lock().procfs_unpublished);
             assert_eq!(child.lock().exit_code, Some(-10));
-            assert!(
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    child
-                        .lock()
-                        .install_shared_credentials_for_clone(identity());
-                }))
-                .is_err(),
-                "committed children must reject identity replacement"
-            );
         }
     }
 
     #[test]
     fn credential_lifecycle_refusal_and_cancel_keep_child_unrunnable() {
         fn refuse(process: ProcessArc) -> Result<SchedulerAddToken, SchedulerAddError> {
-            // A real queue allocation can fail after Ready -> Provisioning.
+            // A real queue allocation can fail before publication.
             let token = reserve(process)?;
             drop(token);
             Err(SchedulerAddError::NoMemory)
         }
-        let child = child();
+        let child = child(ChildCredentials::Private(credentials()));
         let original = child.lock().shared_credentials();
         let mut denied = callbacks();
         denied.reserve = refuse;
         assert!(matches!(
-            prepare_clone_scheduler_add_process_with(Arc::clone(&child), identity(), denied,),
+            prepare_scheduler_add_process_with(Arc::clone(&child), denied),
             Err(SchedulerAddError::NoMemory)
         ));
         assert!(Arc::ptr_eq(&child.lock().shared_credentials(), &original));
@@ -36214,14 +36087,9 @@ mod clone_credential_admission_tests {
         assert_eq!(child.lock().exit_code, None);
         drop(child);
 
-        let child = self::child();
-        let selected = identity();
-        let permit = prepare_clone_scheduler_add_process_with(
-            Arc::clone(&child),
-            Arc::clone(&selected),
-            callbacks(),
-        )
-        .unwrap();
+        let selected = Arc::new(SharedCredentials::new(credentials()));
+        let child = self::child(ChildCredentials::Shared(Arc::clone(&selected)));
+        let permit = prepare_scheduler_add_process_with(Arc::clone(&child), callbacks()).unwrap();
         drop(permit);
         assert_eq!(child.lock().state, ProcessState::Provisioning);
         assert_eq!(child.lock().exit_code, Some(-11));
@@ -36244,6 +36112,12 @@ pub(crate) mod child_creation_test_support {
 
     impl Fixture {
         pub fn new() -> Self {
+            Self::with_child_credentials(ChildCredentials::Private(Credentials::with_ids(
+                65534, 65534, 65534, 65534,
+            )))
+        }
+
+        pub fn with_child_credentials(credentials: ChildCredentials) -> Self {
             let serial = SERIAL.lock();
             struct ReservedPidsGuard {
                 pids: [ProcessId; 2],
@@ -36277,15 +36151,22 @@ pub(crate) mod child_creation_test_support {
                 120,
             )
             .unwrap();
-            let child = Process::try_new_pcb(
+            let child = Process::try_new_pcb_inner(
                 child_pid,
                 parent_pid,
                 ProcessNameSnapshot::from_parts("creation-child", ""),
                 120,
+                false,
+                None,
+                Some(ChildIdentity {
+                    credentials,
+                    user_ns: crate::user_namespace::ROOT_USER_NAMESPACE.clone(),
+                }),
             )
             .unwrap();
             {
                 let mut parent = parent.lock();
+                parent.state = ProcessState::Ready;
                 parent.children.try_reserve_exact(1).unwrap();
                 parent.children.push_reserved(child_pid).unwrap();
             }
@@ -36773,32 +36654,30 @@ pub fn decide_wq_timeout(active_seq: u64, timer_seq: u64, blocked: bool) -> bool
 /// copy idempotent: the first copy clears `active_wait_seq`, the second sees the
 /// mismatch and drops as a no-op.
 pub fn wq_timeout_wake_by_seq(pid: ProcessId, seq: u64, marker_gen: u64) -> bool {
-    match try_get_process(pid) {
-        // PROCESS_TABLE contended — defer, do NOT drop the timer.
-        None => false,
-        // PCB gone (killed / reaped) — drop the stale timer.
-        Some(None) => true,
-        Some(Some(proc_arc)) => {
-            if let Some(mut proc) = proc_arc.try_lock() {
-                if decide_wq_timeout(
-                    proc.active_wait_seq.load(Ordering::Relaxed),
-                    seq,
-                    proc.state == ProcessState::Blocked,
-                ) {
-                    proc.wq_timeout_marker
-                        .store(pack_timeout_marker(marker_gen), Ordering::Release);
-                    proc.enter_ready_at(crate::get_ticks());
-                    proc.active_wait_seq.store(0, Ordering::Relaxed);
-                }
-                // Lock acquired: an exact hit woke the wait; a mismatch means the
-                // timer is stale / already-woken (a duplicate cross-CPU copy, or a
-                // normal wake beat us). Either way the entry is complete — drop it.
-                true
-            } else {
-                // Proc lock held (e.g. a concurrent wake) — defer to the next tick.
-                false
+    match try_with_process_ref_irq(pid, |proc_arc| {
+        if let Some(mut proc) = proc_arc.try_lock() {
+            if decide_wq_timeout(
+                proc.active_wait_seq.load(Ordering::Relaxed),
+                seq,
+                proc.state == ProcessState::Blocked,
+            ) {
+                proc.wq_timeout_marker
+                    .store(pack_timeout_marker(marker_gen), Ordering::Release);
+                proc.enter_ready_at(crate::get_ticks());
+                proc.active_wait_seq.store(0, Ordering::Relaxed);
             }
+            // Lock acquired: an exact hit woke the wait; a mismatch means the
+            // timer is stale / already-woken (a duplicate cross-CPU copy, or a
+            // normal wake beat us). Either way the entry is complete — drop it.
+            true
+        } else {
+            // Proc lock held (e.g. a concurrent wake) — defer to the next tick.
+            false
         }
+    }) {
+        None => false,      // Table contended. Retry next tick.
+        Some(None) => true, // Stale timer.
+        Some(Some(done)) => done,
     }
 }
 
@@ -40739,7 +40618,9 @@ pub fn select_process_directed_target(pid: ProcessId, bit: u64) -> ProcessId {
     };
     let group = {
         let proc = process.lock();
-        if proc.thread_group.members() <= 1 {
+        // Never redirect a user signal naming a hidden TID to a live sibling.
+        // The delivery gate checks visibility on the named PCB.
+        if proc.is_unpublished() || proc.thread_group.members() <= 1 {
             return pid;
         }
         Arc::clone(&proc.thread_group)
@@ -40770,10 +40651,8 @@ fn select_process_directed_target_locked(
     group.for_each_member_in_table(table, |member, arc| {
         let proc = arc.lock();
         if !Arc::ptr_eq(&proc.thread_group, group)
-            || matches!(
-                proc.state,
-                ProcessState::Provisioning | ProcessState::Zombie | ProcessState::Terminated
-            )
+            || proc.is_unpublished()
+            || matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
             || (draining && proc.tgid != member)
             || proc.needs_exit_progress()
         {
@@ -42406,8 +42285,7 @@ pub fn cleanup_unscheduled_process(pid: ProcessId) {
                     let _ = proc.thread_group.leave_live();
                 }
                 // If `oom_kill()` targeted this unscheduled `CLONE_THREAD` child
-                // while it briefly sat `Ready` before scheduler/cgroup admission
-                // failed, undo the group-wide OOM mark atomically under
+                // before admission failed, undo the group-wide OOM mark under
                 // `OOM_EXIT_GRACE` so the surviving parent group is never
                 // permanently exempted from OOM selection.
                 if remaining >= 1
@@ -43199,6 +43077,12 @@ fn test_pid_placeholder() -> &'static ProcessArc {
 
 #[cfg(any(test, feature = "host_harness", not(target_os = "none")))]
 pub fn insert_process_for_test(pid: ProcessId, proc_arc: ProcessArc) {
+    {
+        let mut p = proc_arc.lock();
+        if p.state == ProcessState::Provisioning && !p.procfs_unpublished {
+            p.state = ProcessState::Ready;
+        }
+    }
     let placeholder = test_pid_placeholder();
     let displaced = {
         let mut table = PROCESS_TABLE.lock();
@@ -45372,6 +45256,49 @@ mod process_arc_freelist_tests {
             .expect("reserve test CoreProcess charge")
             .commit()
             .expect("commit test CoreProcess charge")
+    }
+
+    #[test]
+    fn irq_process_lookup_borrows_table_reference_and_preserves_charge() {
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let pcb =
+            Process::try_new_pcb(0, 1, ProcessNameSnapshot::from_parts("irq", ""), 120).unwrap();
+        let alloc = *Arc::allocator(&pcb);
+        let weak = Arc::downgrade(&pcb);
+        let pid = insert_test_pcb_slot(pcb);
+        {
+            let _writer = PROCESS_TABLE.lock();
+            assert!(try_with_process_ref_irq(pid, |_| panic!("contended")).is_none());
+        }
+        // Other hosted tests can transiently hold the table writer.
+        let observed = loop {
+            if let Some(result) = try_with_process_ref_irq(pid, |arc| {
+                assert!(PROCESS_TABLE.try_write().is_none());
+                assert_eq!(Arc::as_ptr(arc), weak.as_ptr());
+                Arc::strong_count(arc)
+            }) {
+                break result;
+            }
+            core::hint::spin_loop();
+        };
+        assert_eq!(
+            observed,
+            Some(1),
+            "the table must remain the sole strong owner"
+        );
+        replace_test_pcb_slot(pid, None);
+        assert!(weak.upgrade().is_none());
+        let charged = || {
+            with_process_arc_charges(|table| {
+                table.slot_mut(alloc.slot).is_some_and(|entry| {
+                    entry.generation() == Some(alloc.generation) && entry.is_allocated()
+                })
+            })
+        };
+        assert!(charged(), "weak handle retains the control block charge");
+        drop(weak);
+        assert!(!charged(), "final release retires this generation");
     }
 
     #[test]
@@ -51408,11 +51335,19 @@ mod cap_clone_reconcile_tests {
             kcov_owner_cov_before,
             "C55-m2: try_recycle_reaped_pcb must clear out-of-line KCOV slot and release its Coverage charge"
         );
-        let popped = try_pop_recycled_pcb_for_fork(
+        let popped = Process::try_new_pcb_inner(
             9975,
             1,
-            &ProcessNameSnapshot::from_parts("nproc-recycle-dst", ""),
+            ProcessNameSnapshot::from_parts("nproc-recycle-dst", ""),
             120,
+            false,
+            None,
+            Some(ChildIdentity {
+                credentials: ChildCredentials::Private(Credentials::with_ids(
+                    454_003, 42, 454_003, 42,
+                )),
+                user_ns: Arc::clone(&iso_ns),
+            }),
         )
         .expect("recycled PCB popped");
         assert_eq!(
@@ -51422,6 +51357,10 @@ mod cap_clone_reconcile_tests {
         );
         {
             let p = popped.lock();
+            assert_eq!(p.state, ProcessState::Provisioning);
+            assert!(p.procfs_unpublished);
+            assert_eq!(p.try_credentials_read().unwrap().uid, 454_003);
+            assert!(Arc::ptr_eq(&p.user_ns, &iso_ns));
             #[cfg(feature = "kcov")]
             {
                 assert!(
@@ -51469,7 +51408,6 @@ mod cap_clone_reconcile_tests {
         .expect("fresh admission on recycled pcb");
         {
             let mut p = popped.lock();
-            p.user_ns = Arc::clone(&iso_ns);
             let disarmed = r_fresh.attach_to_pcb_locked(&mut p, 0);
             drop(disarmed);
             p.commit_pending_nproc_locked();
@@ -51635,8 +51573,8 @@ mod cap_clone_reconcile_tests {
         let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         mm::publish_heap_budgets();
 
-        // Reserve guaranteed-unique PIDs atomically so concurrent `process::`
-        // tests never collide on shared slot numbers.
+        // Reserve guaranteed-unique PIDs atomically (including late-inserted
+        // noise PIDs) so concurrent `process::` tests never collide.
         let all_pids = reserve_test_pids::<43>();
         let parent_pid = all_pids[0];
         let leader_pid = all_pids[1];
@@ -51665,9 +51603,14 @@ mod cap_clone_reconcile_tests {
 
         let parent_job = JobGroup::new_session(parent_pid);
         let child_job = parent_job.new_group(leader_pid);
-        parent.lock().thread_group.set_job(parent_job);
+        {
+            let mut p = parent.lock();
+            p.state = ProcessState::Ready;
+            p.thread_group.set_job(parent_job);
+        }
         let group = {
             let mut l = leader.lock();
+            l.state = ProcessState::Ready;
             l.memory_space = 0x5100_0000;
             l.thread_group.set_job(child_job);
             l.thread_group.note_child_waiter(true);
@@ -51675,6 +51618,7 @@ mod cap_clone_reconcile_tests {
         };
         {
             let mut w = worker.lock();
+            w.state = ProcessState::Ready;
             w.tgid = leader_pid;
             w.is_thread = true;
             w.memory_space = 0x5100_0000;
@@ -51721,6 +51665,7 @@ mod cap_clone_reconcile_tests {
                     10,
                 )
                 .expect("unrelated PCB");
+                u.lock().state = ProcessState::Ready;
                 insert_process_for_test(upid, u);
             }
         };
@@ -51948,6 +51893,7 @@ mod cap_clone_reconcile_tests {
         .expect("root proc");
         {
             let mut p = root_proc.lock();
+            p.state = ProcessState::Ready;
             p.user_ns = crate::user_namespace::root_user_namespace();
             p.shared_credentials().hosted_mutate_credentials(|c| {
                 c.uid = 0;
@@ -51986,6 +51932,7 @@ mod cap_clone_reconcile_tests {
         .expect("child proc");
         {
             let mut p = child_proc.lock();
+            p.state = ProcessState::Ready;
             p.user_ns = Arc::clone(&child_ns);
             p.shared_credentials().hosted_mutate_credentials(|c| {
                 c.uid = 0;
@@ -52020,6 +51967,8 @@ mod cap_clone_reconcile_tests {
         // verifying sibling lookup happens ONCE across all 3 bursts and every
         // orphan is adopted without quadratic contains scans.
         const ORPHAN_COUNT: usize = 48;
+        // Reserve atomically. A parallel fixture can claim a scanned empty
+        // slot while these 50 PCBs are being allocated.
         let free_pids = reserve_test_pids::<{ ORPHAN_COUNT + 2 }>();
         struct OrphanTableCleanup {
             pids: [ProcessId; ORPHAN_COUNT + 2],
@@ -52060,6 +52009,7 @@ mod cap_clone_reconcile_tests {
         let group = Arc::clone(&dying.lock().thread_group);
         {
             let mut s = sibling.lock();
+            s.state = ProcessState::Ready;
             s.tgid = dying_pid;
             s.is_thread = true;
             s.thread_group = Arc::clone(&group);
@@ -52074,15 +52024,12 @@ mod cap_clone_reconcile_tests {
         dying.lock().state = ProcessState::Zombie;
         let _ = group.leave_live();
 
-        let mut orphan_pids = alloc::vec::Vec::new();
+        let orphan_pids = &free_pids[2..];
         let mut orphan_arcs = alloc::vec::Vec::new();
-        orphan_pids
-            .try_reserve_exact(ORPHAN_COUNT)
-            .expect("reserve orphan pids");
         orphan_arcs
             .try_reserve_exact(ORPHAN_COUNT)
             .expect("reserve orphan arcs");
-        for &opid in &free_pids[2..] {
+        for &opid in orphan_pids {
             let o = Process::try_new_pcb(
                 opid,
                 dying_pid,
@@ -52091,18 +52038,17 @@ mod cap_clone_reconcile_tests {
             )
             .expect("orphan PCB");
             insert_process_for_test(opid, Arc::clone(&o));
-            orphan_pids.push(opid);
             orphan_arcs.push(o);
         }
 
         TEST_LIVE_SIBLING_LOOKUPS.store(0, Ordering::Relaxed);
         TEST_GROUP_MEMBER_VISITS.store(0, Ordering::Relaxed);
-        reparent_orphans(&orphan_pids, dying_pid, &group);
+        reparent_orphans(orphan_pids, dying_pid, &group);
 
         assert_eq!(
             TEST_LIVE_SIBLING_LOOKUPS.load(Ordering::Relaxed),
             1,
-            "kc-process-11: reparent_orphans must resolve live sibling ONCE across all 5 bursts"
+            "kc-process-11: reparent_orphans must resolve live sibling ONCE across all 3 bursts"
         );
         assert!(
             TEST_GROUP_MEMBER_VISITS.load(Ordering::Relaxed) <= 2,
@@ -52219,6 +52165,7 @@ mod cap_clone_reconcile_tests {
                 10,
             )
             .expect("impostor");
+            impostor.lock().state = ProcessState::Ready;
             let real_sib = Process::try_new_pcb(
                 real_sib_pid,
                 0,
@@ -52237,6 +52184,7 @@ mod cap_clone_reconcile_tests {
             let dying_group = Arc::clone(&dying.lock().thread_group);
             {
                 let mut s = real_sib.lock();
+                s.state = ProcessState::Ready;
                 s.tgid = dying_pid;
                 s.is_thread = true;
                 s.thread_group = Arc::clone(&dying_group);
@@ -52329,10 +52277,12 @@ mod cap_clone_reconcile_tests {
             10,
         )
         .expect("impostor2");
+        impostor.lock().state = ProcessState::Ready;
 
         let dying_group = Arc::clone(&dying.lock().thread_group);
         for sib in [&sib1, &sib2] {
             let mut s = sib.lock();
+            s.state = ProcessState::Ready;
             s.tgid = dying_pid;
             s.is_thread = true;
             s.thread_group = Arc::clone(&dying_group);

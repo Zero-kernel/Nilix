@@ -39528,6 +39528,7 @@ mod uring_wave4_tests {
             120,
         )
         .expect("owner");
+        proc.lock().state = crate::process::ProcessState::Ready;
         let owner = IoUringOwnerCtx::from_process(717, &proc);
         let id = crate::fs_notify::create_inotify(0).unwrap();
         let inst = crate::fs_notify::get_inotify(id).unwrap();
@@ -39689,6 +39690,7 @@ mod uring_wave4_tests {
             120,
         )
         .expect("poll owner");
+        proc.lock().state = crate::process::ProcessState::Ready;
         let owner = IoUringOwnerCtx::from_process(4308, &proc);
         let ring = make_test_io_uring_state(763_080, 32, 32);
         let ready = make_test_io_uring_state(763_081, 4, 4);
@@ -40737,6 +40739,7 @@ mod uring_wave4_tests {
             120,
         )
         .expect("proc_a");
+        proc_a.lock().state = crate::process::ProcessState::Ready;
         let proc_b = crate::process::Process::try_new_pcb(
             701,
             0,
@@ -40744,6 +40747,7 @@ mod uring_wave4_tests {
             120,
         )
         .expect("proc_b");
+        proc_b.lock().state = crate::process::ProcessState::Ready;
         proc_a.lock().memory_space = 0x2000;
         proc_b.lock().memory_space = 0x3000;
         let mm_a_ptr = Arc::as_ptr(&proc_a.lock().mm) as usize;
@@ -41265,6 +41269,7 @@ mod uring_wave4_tests {
                 120,
             )
             .expect("proc_arc");
+            proc_arc.lock().state = crate::process::ProcessState::Ready;
             proc_arc.lock().memory_space = 0x4000;
             let sm_state = SecretMemState::try_new().expect("secretmem state");
             let sm_desc = FileDescriptor::try_prepare(mm::HeapClass::CoreProcess)
@@ -61582,6 +61587,7 @@ mod uring_wave4_tests {
             120,
         )
         .expect("proc_a");
+        proc_a.lock().state = crate::process::ProcessState::Ready;
         proc_a.lock().cgroup_id = cg_throttled.id();
         let owner_a = {
             let p = proc_a.lock();
@@ -61607,6 +61613,7 @@ mod uring_wave4_tests {
             120,
         )
         .expect("proc_b");
+        proc_b.lock().state = crate::process::ProcessState::Ready;
         proc_b.lock().cgroup_id = cg_unrestricted.id();
         let owner_b = {
             let p = proc_b.lock();
@@ -61836,6 +61843,7 @@ mod uring_wave4_tests {
                 120,
             )
             .expect("proc");
+            proc_arc.lock().state = crate::process::ProcessState::Ready;
             proc_arc.lock().cgroup_id = cgid;
             let owner = {
                 let p = proc_arc.lock();
@@ -62177,6 +62185,7 @@ mod uring_wave4_tests {
             120,
         )
         .expect("proc");
+        proc_arc.lock().state = crate::process::ProcessState::Ready;
         proc_arc.lock().cgroup_id = cg.id();
         let owner = {
             let p = proc_arc.lock();
@@ -62701,6 +62710,7 @@ mod uring_wave4_tests {
                 120,
             )
             .expect("proc");
+            proc_arc.lock().state = crate::process::ProcessState::Ready;
             proc_arc.lock().cgroup_id = cgid;
             let owner = {
                 let p = proc_arc.lock();
@@ -63480,6 +63490,7 @@ mod uring_wave4_tests {
             120,
         )
         .expect("pcb");
+        proc_arc.lock().state = crate::process::ProcessState::Ready;
         proc_arc.lock().cgroup_id = cg.id();
         let owner = {
             let p = proc_arc.lock();
@@ -63836,6 +63847,7 @@ mod uring_wave4_tests {
                 120,
             )
             .expect("owner pcb");
+            owner_proc.lock().state = crate::process::ProcessState::Ready;
             owner_proc.lock().cgroup_id = cg.id();
             let prev_pid = crate::process::current_pid();
             crate::process::insert_process_for_test(owner_pid, Arc::clone(&owner_proc));
@@ -64699,6 +64711,7 @@ mod uring_wave4_tests {
             120,
         )
         .expect("owner_proc");
+        owner_proc.lock().state = crate::process::ProcessState::Ready;
         let owner_ctx = IoUringOwnerCtx::from_process(99_441, &owner_proc);
         // Saturated CQ: production submission must park async (not drop CQE),
         // preserve gen3, AND leave `RING_OFF_CQ_OVERFLOW` (dropped-CQE counter) unchanged!

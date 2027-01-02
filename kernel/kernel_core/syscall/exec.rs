@@ -460,6 +460,7 @@ pub(super) enum ExecEntry {
     /// The group leader running an exec a non-leader handed it.
     Handoff {
         interp_data: Option<crate::elf_loader::ExecImage>,
+        load_plan: crate::elf_loader::ElfLoadPlan,
         former_tid: ProcessId,
         former_tid_in_tracer_ns: Option<ProcessId>,
     },
@@ -478,6 +479,7 @@ pub(super) fn begin_exec_handoff(
     pid: ProcessId,
     elf_data: crate::elf_loader::ExecImage,
     interp_data: Option<crate::elf_loader::ExecImage>,
+    load_plan: crate::elf_loader::ElfLoadPlan,
     argv_vec: Vec<Vec<u8>>,
     envp_vec: Vec<Vec<u8>>,
     execfn: Vec<u8>,
@@ -636,6 +638,7 @@ pub(super) fn begin_exec_handoff(
     let mut handoff = match ExecHandoff::try_new(
         elf_data,
         interp_data,
+        load_plan,
         argv_vec,
         envp_vec,
         execfn,
@@ -748,6 +751,7 @@ pub(super) fn run_exec_handoff() -> SyscallResult {
         taken.pending_scripts,
         ExecEntry::Handoff {
             interp_data: taken.interp_data,
+            load_plan: taken.load_plan,
             former_tid: taken.exec_former_tid,
             former_tid_in_tracer_ns: taken.exec_former_tid_in_tracer_ns,
         },
@@ -1010,7 +1014,6 @@ pub(super) fn exec_from_bytes(
     pending_scripts: Vec<crate::process::PendingAppraisedScript>,
     entry: ExecEntry,
 ) -> SyscallResult {
-    use crate::elf_loader::load_elf_image_with_interp_and_stack_bytes;
     use crate::fork::create_fresh_address_space;
     use crate::process::{address_space_share_count, current_pid, thread_group_size, ProcessState};
 
@@ -1055,10 +1058,8 @@ pub(super) fn exec_from_bytes(
     // Now we hash the actual binary content to ensure policy is checked against
     // what will actually be executed.
     //
-    // leader exec: this and the two checks below run before the thread
-    // group drain, so an LSM denial, a name allocation failure or a header
-    // pre-flight failure ends no sibling. Segment checks (range, filesz/memsz,
-    // stack overlap) run in load_elf, after the drain.
+    // Authorization, name preparation and the entire ELF layout check
+    // precede both handoff and the sibling drain.
     let bin_hash = elf_data.cached_prefix_hash().unwrap_or_else(|| {
         audit::hash_binary_prefix(elf_data.prefix_slice(EXEC_HASH_WINDOW), EXEC_HASH_WINDOW)
     });
@@ -1095,9 +1096,6 @@ pub(super) fn exec_from_bytes(
     let comm_name = crate::process::PreparedProcessName::try_new(exec_comm_name(&execfn))
         .map_err(|_| SyscallError::ENOMEM)?;
 
-    // The loader's pure header and program-header pre-flight (load_elf_image repeats it).
-    crate::elf_loader::validate_exec_image(&elf_data).map_err(|_| SyscallError::ENOEXEC)?;
-
     // N4: Enforce the combined `MAX_ARG_TOTAL` (256 KiB) budget across final
     // `argv` + `envp` (including NUL terminators) after any shebang expansion,
     // and compute the minimum eager initial stack size before PONR.
@@ -1105,33 +1103,29 @@ pub(super) fn exec_from_bytes(
     let min_initial_stack_bytes =
         crate::user_stack::required_initial_stack_bytes(&argv_vec, &envp_vec, &execfn)?;
 
-    // Resolve optional `PT_INTERP` dynamic linker BEFORE draining threads
-    // or mutating the address space so missing/unreadable/invalid interpreters
-    // return ENOENT/EACCES/ENOEXEC with the caller's image intact.
-    // On handoff, reuse the exact pre-measured interpreter image carried from
-    // the exec'ing thread so the leader cannot load different bytes (zero TOCTOU).
-    let (interp_data, entry_rest) = match entry {
+    // The original caller validates both images, including their combined
+    // page ranges at the chosen ASLR biases. A leader consumes the exact
+    // snapshot taken before handoff, without re-reading either header table.
+    let (load_plan, interp_data, _peak, handoff_former_tid) = match entry {
         ExecEntry::Handoff {
-            interp_data: carried_interp,
+            interp_data,
+            load_plan,
             former_tid,
             former_tid_in_tracer_ns,
         } => (
-            carried_interp,
-            ExecEntry::Handoff {
-                interp_data: None,
-                former_tid,
-                former_tid_in_tracer_ns,
-            },
+            load_plan,
+            interp_data,
+            None,
+            Some((former_tid, former_tid_in_tracer_ns)),
         ),
-        caller_entry => {
-            let resolved_interp = match crate::elf_loader::parse_elf_interp(&elf_data) {
-                Ok(None) => None,
-                Ok(Some(interp_path)) => {
+        ExecEntry::Caller(peak) => {
+            let (load_plan, interp_data) =
+                crate::elf_loader::prepare_exec_source(&elf_data, |interp_path| {
                     let ExecReadResult {
                         image: interp_img,
                         canonical_path: interp_canonical,
                         ..
-                    } = exec_read_file(&interp_path)?;
+                    } = exec_read_file(interp_path)?;
                     let interp_hash = interp_img.cached_prefix_hash().unwrap_or_else(|| {
                         audit::hash_binary_prefix(
                             interp_img.prefix_slice(EXEC_HASH_WINDOW),
@@ -1142,7 +1136,7 @@ pub(super) fn exec_from_bytes(
                     let interp_ima_path = interp_canonical
                         .as_deref()
                         .filter(|p| !p.is_empty())
-                        .unwrap_or(interp_path.as_str());
+                        .unwrap_or(interp_path);
                     appraise_exec_image_ima(&interp_img, interp_ima_path)?;
                     let interp_exec_hash = if lsm::ima_mode() != lsm::ImaMode::Disabled {
                         lsm::hash_ima_path(interp_ima_path)
@@ -1152,45 +1146,26 @@ pub(super) fn exec_from_bytes(
                     if let Err(err) = lsm::hook_task_exec(&exec_ctx, interp_exec_hash) {
                         return Err(lsm_error_to_syscall(err));
                     }
-                    crate::elf_loader::validate_exec_image(&interp_img)
-                        .map_err(|_| SyscallError::ENOEXEC)?;
-                    // Reject nested PT_INTERP inside the interpreter itself (Linux fs/binfmt_elf.c).
-                    match crate::elf_loader::parse_elf_interp(&interp_img) {
-                        Ok(None) => {}
-                        Ok(Some(_)) | Err(_) => return Err(SyscallError::ENOEXEC),
-                    }
-                    Some(interp_img)
-                }
-                Err(_) => return Err(SyscallError::ENOEXEC),
-            };
-            (resolved_interp, caller_entry)
+                    Ok(interp_img)
+                })?;
+            if process.lock().tgid != process_pid {
+                drop(comm_name);
+                return begin_exec_handoff(
+                    &process,
+                    process_pid,
+                    elf_data,
+                    interp_data,
+                    load_plan,
+                    argv_vec,
+                    envp_vec,
+                    execfn,
+                    prepared_exe_path,
+                    pending_scripts,
+                    peak,
+                );
+            }
+            (load_plan, interp_data, Some(peak), None)
         }
-    };
-
-    // exec step 2: a non-leader hands the exec to its group leader, which
-    // runs it under the group's PID (`ExecEntry::Handoff`).
-    let (_peak, handoff_former_tid) = match entry_rest {
-        ExecEntry::Caller(peak) if process.lock().tgid != process_pid => {
-            drop(comm_name);
-            return begin_exec_handoff(
-                &process,
-                process_pid,
-                elf_data,
-                interp_data,
-                argv_vec,
-                envp_vec,
-                execfn,
-                prepared_exe_path,
-                pending_scripts,
-                peak,
-            );
-        }
-        ExecEntry::Caller(peak) => (Some(peak), None),
-        ExecEntry::Handoff {
-            former_tid,
-            former_tid_in_tracer_ns,
-            ..
-        } => (None, Some((former_tid, former_tid_in_tracer_ns))),
     };
 
     // (exec step 1): a group leader ends every other member first,
@@ -1463,9 +1438,10 @@ pub(super) fn exec_from_bytes(
     // leaf ELF interpreter, so `#!` scripts never carry setuid/setgid bits).
     let exec_setid = elf_data.setid();
 
-    let load_result = load_elf_image_with_interp_and_stack_bytes(
+    let load_result = crate::elf_loader::load_prepared_exec(
         &elf_data,
         interp_data.as_ref(),
+        load_plan,
         exec_cgroup_id,
         min_initial_stack_bytes,
     )
@@ -3841,6 +3817,7 @@ mod exec_exe_path_tests {
             Vec::new(),
             ExecEntry::Handoff {
                 interp_data: None,
+                load_plan: crate::elf_loader::ElfLoadPlan::empty_for_test(),
                 former_tid: pid,
                 former_tid_in_tracer_ns: None,
             },

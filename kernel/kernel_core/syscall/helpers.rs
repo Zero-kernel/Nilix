@@ -442,34 +442,25 @@ pub fn drain_deferred_stdin_wakes() {
 
     // 清理已退出的进程并唤醒第一个有效等待者
     while let Some((pid, wait_gen)) = waiters.pop_front() {
-        // Use try_get_process to avoid blocking on PROCESS_TABLE
-        match crate::process::try_get_process(pid) {
-            Some(Some(proc_arc)) => {
-                // Use try_lock on PCB to avoid deadlock
-                if let Some(mut proc) = proc_arc.try_lock() {
-                    if proc.state == ProcessState::Blocked
-                        && proc.active_stdin_wait_gen.load(AtomicOrdering::Relaxed) == wait_gen
-                    {
-                        proc.active_stdin_wait_gen.store(0, AtomicOrdering::Release);
-                        proc.enter_ready_at(crate::get_ticks());
-                        return; // 只唤醒一个
-                    }
-                } else {
-                    // PCB contended - re-queue and defer ONLY the waiters bit
-                    waiters.push_front((pid, wait_gen));
-                    STDIN_WAKE_PENDING_BITS
-                        .fetch_or(STDIN_WAKE_WAITERS_BIT, AtomicOrdering::Release);
-                    crate::scheduler_hook::notify_deferred_work(
-                        crate::scheduler_hook::DEFERRED_BIT_STDIN_WAKES,
-                    );
-                    return;
-                }
+        // Borrow from PROCESS_TABLE without cloning/dropping ProcessArc.
+        match crate::process::try_with_process_ref_irq(pid, |proc_arc| {
+            let mut proc = proc_arc.try_lock()?;
+            if proc.state == ProcessState::Blocked
+                && proc.active_stdin_wait_gen.load(AtomicOrdering::Relaxed) == wait_gen
+            {
+                proc.active_stdin_wait_gen.store(0, AtomicOrdering::Release);
+                proc.enter_ready_at(crate::get_ticks());
+                Some(true)
+            } else {
+                Some(false)
             }
-            Some(None) => {
-                // Process gone - continue to next waiter
+        }) {
+            Some(Some(Some(true))) => return, // 只唤醒一个
+            Some(Some(Some(false))) | Some(None) => {
+                // Stale waiter or process gone - continue to next waiter
             }
-            None => {
-                // PROCESS_TABLE contended - re-queue this PID and defer ONLY the waiters bit
+            Some(Some(None)) | None => {
+                // PROCESS_TABLE or PCB contended - re-queue and defer ONLY the waiters bit
                 waiters.push_front((pid, wait_gen));
                 STDIN_WAKE_PENDING_BITS.fetch_or(STDIN_WAKE_WAITERS_BIT, AtomicOrdering::Release);
                 crate::scheduler_hook::notify_deferred_work(
@@ -3814,9 +3805,7 @@ pub(super) fn enforce_lsm_task_fork_with(
     child_credentials: &Arc<crate::process::SharedCredentials>,
     hook: impl FnOnce(&lsm::ProcessCtx, &lsm::ProcessCtx) -> Result<(), SyscallError>,
 ) -> Result<(), SyscallError> {
-    // The prepared Arc is the exact identity installed after scheduler
-    // reservation. Before that boundary the child's default credentials must
-    // neither authorize the clone nor be replaced while its state is Ready.
+    // Use the same identity already installed on the provisioning child.
     // Every lookup/read/hook error shares the same post-lock cleanup envelope.
     let result = (|| {
         let parent_arc = get_process(parent_pid).ok_or(SyscallError::ESRCH)?;
@@ -3860,16 +3849,18 @@ mod clone_credential_lsm_tests {
 
     #[test]
     fn credential_lifecycle_lsm_checks_prospective_identity() {
-        let fixture = Fixture::new();
-        let (parent_pid, child_pid) = fixture.pids();
         let selected = prospective();
+        let fixture = Fixture::with_child_credentials(crate::process::ChildCredentials::Shared(
+            Arc::clone(&selected),
+        ));
+        let (parent_pid, child_pid) = fixture.pids();
         let called = core::cell::Cell::new(false);
         enforce_lsm_task_fork_with(parent_pid, child_pid, &selected, |parent, child| {
             assert_eq!((parent.pid, parent.uid), (parent_pid, 65534));
             assert_eq!((child.pid, child.uid, child.gid), (child_pid, 70001, 70002));
             assert_eq!(
                 fixture.child.lock().try_credentials_read().unwrap().uid,
-                65534
+                70001
             );
             called.set(true);
             Ok(())
@@ -3878,15 +3869,18 @@ mod clone_credential_lsm_tests {
         assert!(called.get());
         assert!(get_process(child_pid).is_some());
         assert!(fixture.parent.lock().children.contains(&child_pid));
-        assert_eq!(fixture.child.lock().state, ProcessState::Ready);
+        assert_eq!(fixture.child.lock().state, ProcessState::Provisioning);
+        assert!(fixture.child.lock().procfs_unpublished);
     }
 
     #[test]
     fn credential_lifecycle_lsm_denial_and_contention_cleanup() {
         for busy in 0..3 {
-            let fixture = Fixture::new();
-            let (parent_pid, child_pid) = fixture.pids();
             let selected = prospective();
+            let fixture = Fixture::with_child_credentials(
+                crate::process::ChildCredentials::Shared(Arc::clone(&selected)),
+            );
+            let (parent_pid, child_pid) = fixture.pids();
             let parent_identity = fixture.parent.lock().shared_credentials();
             let called = core::cell::Cell::new(false);
             let check = || {

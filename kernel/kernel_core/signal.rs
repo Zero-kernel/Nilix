@@ -3026,6 +3026,9 @@ pub(crate) fn authorize_user_signal(
     let sender = process::get_process(sender_pid).ok_or(SignalError::NoSuchProcess)?;
     let (target_ns, target_tgid, target_uid, init_ns, owning_ns) = {
         let proc = target.lock();
+        if proc.is_unpublished() {
+            return Err(SignalError::NoSuchProcess);
+        }
         let creds = proc
             .try_credentials_read()
             .ok_or(SignalError::CredentialBusy)?;
@@ -3336,8 +3339,11 @@ fn send_signal_inner_with_arc(
     // Kernel-internal paths (namespace cascade, OOM killer) use send_signal_kernel()
     // which sets enforce_permissions=false to bypass these checks.
     if enforce_permissions && !is_self_signal {
-        if let Some(exp_group) = expected_group {
-            if !Arc::ptr_eq(&process_arc.lock().thread_group, exp_group) {
+        {
+            let target = process_arc.lock();
+            if target.is_unpublished()
+                || expected_group.is_some_and(|group| !Arc::ptr_eq(&target.thread_group, group))
+            {
                 return Err(SignalError::NoSuchProcess);
             }
         }
@@ -3366,6 +3372,11 @@ fn send_signal_inner_with_arc(
 
     {
         let mut proc = process_arc.lock();
+        // Check again at queueing, including self/fast paths. Kernel-originated
+        // teardown (namespace cascade, OOM) must still reach an in-flight child.
+        if enforce_permissions && proc.is_unpublished() {
+            return Err(SignalError::NoSuchProcess);
+        }
         // Linux PF_KTHREAD (SIGNAL_UNKILLABLE): kernel threads ignore signals
         // so userspace kill/pgid/broadcast signals can never terminate them.
         if proc.is_kthread {
@@ -4134,6 +4145,58 @@ fn sigurg_default_ignore_and_fault_siginfo() {
 
 #[cfg(all(test, feature = "host_harness"))]
 #[test]
+fn provisioning_children_reject_user_signals_but_accept_kernel_delivery() {
+    mm::publish_heap_budgets();
+    let child = process::Process::try_new_pcb(
+        88_111,
+        1,
+        process::ProcessNameSnapshot::from_parts("unpublished", ""),
+        120,
+    )
+    .unwrap();
+    let sig = Signal::SIGUSR1;
+    child.lock().blocked = sig.bit();
+    for (state, hidden) in [
+        (ProcessState::Provisioning, true),
+        (ProcessState::Provisioning, false),
+        (ProcessState::Ready, true),
+    ] {
+        {
+            let mut p = child.lock();
+            p.state = state;
+            p.procfs_unpublished = hidden;
+        }
+        assert_eq!(
+            send_signal_inner_with_arc(
+                88_111,
+                Arc::clone(&child),
+                sig,
+                true,
+                false,
+                SignalScope::Process,
+                None,
+                false,
+                None,
+                None,
+                false,
+            ),
+            Err(SignalError::NoSuchProcess),
+        );
+        assert_eq!(
+            send_signal_full_for_test_arc(&child, sig, true, SignalScope::Thread, None, false),
+            Err(SignalError::NoSuchProcess),
+        );
+        assert!(!child.lock().pending_signals.is_pending(sig));
+    }
+    child.lock().state = ProcessState::Provisioning;
+    send_signal_full_for_test_arc(&child, sig, false, SignalScope::Thread, None, false).unwrap();
+    assert!(child.lock().pending_signals.is_pending(sig));
+    child.lock().publish_ready_at(1);
+    send_signal_full_for_test_arc(&child, sig, true, SignalScope::Thread, None, false).unwrap();
+}
+
+#[cfg(all(test, feature = "host_harness"))]
+#[test]
 fn signal_target_pin_rejects_recycled_group_generation_and_post_exec_mm() {
     mm::publish_heap_budgets();
 
@@ -4518,6 +4581,7 @@ fn rt_signal_send_rlimit_policy_standard_coalescing_kill_fallback_and_sig_ign_di
         10,
     )
     .expect("rlimit-sig pcb");
+    proc_arc.lock().state = ProcessState::Ready;
     let sig34 = Signal::from_raw(34).unwrap();
     let sig35 = Signal::from_raw(35).unwrap();
     let sig36 = Signal::from_raw(36).unwrap();
@@ -5128,6 +5192,7 @@ fn si_uid_translates_across_user_namespaces_and_rejects_cred_contention() {
             let mut s = sender.lock();
             s.pid = s_pid;
             s.tgid = s_pid;
+            s.state = ProcessState::Ready;
             s.user_ns = Arc::clone(&child_ns);
             s.shared_credentials()
         };
@@ -5135,6 +5200,7 @@ fn si_uid_translates_across_user_namespaces_and_rejects_cred_contention() {
             let mut t = target.lock();
             t.pid = t_pid;
             t.tgid = t_pid;
+            t.state = ProcessState::Ready;
             t.user_ns = Arc::clone(&root_ns);
             t.blocked = Signal::SIGUSR1.bit();
             t.shared_credentials()

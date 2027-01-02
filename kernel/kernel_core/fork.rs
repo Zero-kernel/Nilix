@@ -3,8 +3,8 @@
 //! 实现完整的进程复制功能，包含写时复制(COW)机制
 
 use crate::process::{
-    create_process_arc_for_fork, current_pid, free_address_space, free_kernel_stack, get_process,
-    FileDescriptor, ProcessArc, ProcessId,
+    current_pid, free_address_space, free_kernel_stack, get_process, FileDescriptor, ProcessArc,
+    ProcessId,
 };
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -547,6 +547,19 @@ pub(crate) fn sys_fork_with_parent_and_tid_ex(
     )
 }
 
+/// Apply `CLONE_NEWUSER` DAC inheritance and full child-namespace capability
+/// grants to `child_credentials` before `create_child_process` publishes them.
+fn prepare_fork_child_credentials_for_user_ns(
+    child_credentials: &mut crate::process::Credentials,
+    parent_user_ns: &Arc<crate::user_namespace::UserNamespace>,
+    creating_new_user_ns: bool,
+) {
+    if creating_new_user_ns {
+        child_credentials.inherit_dac_ids(parent_user_ns);
+        child_credentials.grant_new_user_ns_caps();
+    }
+}
+
 /// Fork with optional namespace creation (`CLONE_NEW*`), alternate user stack,
 /// and child TID publication for non-`CLONE_VM` `clone(2)` / `clone3(2)`.
 pub(crate) fn sys_fork_with_parent_and_clone_config(
@@ -574,7 +587,7 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
     crate::syscall::materialize_current_syscall_fpu();
 
     // Check cgroup pids.max limit and capture parent metadata + namespaces in ONE lock
-    // acquisition before creating any resources, then release before create_process_arc_for_fork.
+    // acquisition before creating any resources, then release before create_child_process.
     let (
         parent_root,
         parent_pid,
@@ -661,7 +674,7 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
         .map(Arc::clone)
         .unwrap_or_else(|| Arc::clone(&parent_user_ns));
     let PreparedForkIdentity {
-        child_credentials,
+        mut child_credentials,
         child_host_uid,
         parent_ctx_ids,
         nproc_reservation,
@@ -671,7 +684,7 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
         &parent_creds_arc,
         &parent_thread_group,
         &parent_user_ns,
-        child_nproc_user_ns,
+        Arc::clone(&child_nproc_user_ns),
         clone_config.new_user_ns_cred_gen,
         clone_config.new_user_ns_limit_epoch,
     )?;
@@ -684,12 +697,22 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
 
     // 创建子进程（此时未持有父进程锁，避免死锁），复用父进程 Arc 与命名空间快照
     let set_tid_slice = &clone_config.set_tid[..clone_config.set_tid_len];
-    let (child_pid, child_process) = crate::process::create_process_arc_for_fork_with_set_tid(
+    prepare_fork_child_credentials_for_user_ns(
+        &mut child_credentials,
+        &parent_user_ns,
+        clone_config.new_user_ns.is_some(),
+    );
+    let (child_pid, child_process) = crate::process::create_child_process(
         child_name,
         parent_pid,
         parent_prio,
         &parent_process,
         parent_ns,
+        crate::process::ChildIdentity {
+            credentials: crate::process::ChildCredentials::Private(child_credentials),
+            user_ns: child_nproc_user_ns,
+        },
+        None,
         set_tid_slice,
         crate::process::NprocAdmission::Reserved(nproc_reservation, 0),
     )
@@ -760,10 +783,11 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
     let child_ctx = lsm::ProcessCtx::new(
         child_pid,
         child_pid,
-        child_credentials.uid,
-        child_credentials.gid,
-        child_credentials.euid,
-        child_credentials.egid,
+        // Both contexts come from the same locked credential snapshot.
+        parent_ctx_ids.0,
+        parent_ctx_ids.1,
+        parent_ctx_ids.2,
+        parent_ctx_ids.3,
     );
     let parent_view_pid = {
         let parent = parent_process.lock();
@@ -959,7 +983,6 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
         &mut parent,
         &child_process,
         parent_root,
-        child_credentials,
         inherited_rlimit_nproc,
         child_signal_frames,
         &mut clone_config,
@@ -2548,26 +2571,43 @@ impl PreparedUserWordWrites {
                             }
                         }
                         SharedFaultResult::NotShared => {
-                            match crate::syscall::try_demand_grow_user_stack_outcome(pid, page_base)
-                            {
-                                crate::syscall::DemandStackGrowOutcome::Handled => {
-                                    SwPageResolve::Progressed
-                                }
-                                crate::syscall::DemandStackGrowOutcome::Retry => {
+                            let (_, usable, eager, _) = crate::elf_loader::user_stack_layout();
+                            if !(usable..eager).contains(&page_base) {
+                                return SwPageResolve::Failed(crate::syscall::SyscallError::EFAULT);
+                            }
+                            let Some(proc_arc) = crate::process::get_process(pid) else {
+                                return SwPageResolve::Failed(crate::syscall::SyscallError::EFAULT);
+                            };
+                            let below_rlimit = {
+                                let proc = proc_arc.lock();
+                                let rlim_cur =
+                                    proc.effective_rlimit(crate::process::RLIMIT_STACK).rlim_cur;
+                                let stack_top = proc.mm.lock().stack_top;
+                                page_base
+                                    < crate::elf_loader::stack_grow_floor_from(stack_top, rlim_cur)
+                            };
+                            if below_rlimit {
+                                return SwPageResolve::Failed(crate::syscall::SyscallError::EFAULT);
+                            }
+                            match crate::syscall::try_grow_user_stack(&proc_arc, page_base) {
+                                Ok(()) => SwPageResolve::Progressed,
+                                Err(crate::syscall::SyscallError::EAGAIN) => {
                                     crate::scheduler_hook::force_reschedule();
                                     SwPageResolve::Retry
                                 }
-                                crate::syscall::DemandStackGrowOutcome::NeedsReclaim => {
+                                Err(crate::syscall::SyscallError::ENOMEM) => {
                                     if reclaim_for_page_fault_bounded(pid, page_base) {
                                         SwPageResolve::Retry
                                     } else {
                                         SwPageResolve::Failed(crate::syscall::SyscallError::ENOMEM)
                                     }
                                 }
-                                crate::syscall::DemandStackGrowOutcome::Fatal(
-                                    crate::syscall::SyscallError::ENOMEM,
-                                ) => SwPageResolve::Failed(crate::syscall::SyscallError::ENOMEM),
-                                crate::syscall::DemandStackGrowOutcome::Fatal(_) => {
+                                Err(crate::syscall::SyscallError::EINVAL)
+                                    if mm.lock().stack_floor_committed <= page_base =>
+                                {
+                                    SwPageResolve::Progressed
+                                }
+                                Err(_) => {
                                     SwPageResolve::Failed(crate::syscall::SyscallError::EFAULT)
                                 }
                             }
@@ -3018,7 +3058,7 @@ struct PreparedForkState {
     child_set_tid_plan: ChildSetTidPlan,
 }
 
-/// Phase 1 of `fork_inner`: copy context, FDs, capabilities, credentials, VFS,
+/// Phase 1 of `fork_inner`: copy context, FDs, capabilities, VFS,
 /// MmState, and reserve cgroup charges. Marked `#[inline(never)]` so its large
 /// debug stack frame (including the 4 KiB shared-capability histogram) unwinds
 /// completely before `copy_page_table_cow_with_shared` descends into page-table
@@ -3028,7 +3068,6 @@ fn fork_prepare_child_state(
     parent: &mut crate::process::Process,
     child_process: &ProcessArc,
     parent_root: usize,
-    child_credentials: crate::process::Credentials,
     inherited_rlimit_nproc: crate::process::RLimit,
     child_signal_frames: crate::signal_frame::SignalFrameTracker,
     clone_config: &mut ForkCloneConfig,
@@ -3358,17 +3397,6 @@ fn fork_prepare_child_state(
         }
     }
 
-    // 继承父进程的凭证（fork 创建独立副本）
-    //
-    // `child` is unpublished and owns a freshly admitted, unshared
-    // `Arc<SharedCredentials>` from `try_new_pcb`; overwrite it in place
-    // instead of allocating and dropping a second `Arc`.
-    let mut child_credentials = child_credentials;
-    if clone_config.new_user_ns.is_some() {
-        child_credentials.inherit_dac_ids(&parent.user_ns);
-        child_credentials.grant_new_user_ns_caps();
-    }
-    child.install_credentials_for_fork(child_credentials);
     // Re-check `CLONE_NEWUSER` chroot restriction under `parent` lock BEFORE
     // mutating `child.fs` so `displaced_fs_state` is never dropped under PCB locks.
     if clone_config.new_user_ns.is_some() && parent.fs.is_chrooted() {
@@ -4020,16 +4048,11 @@ fn fork_prepare_child_state(
             child.net_ns_for_children = parent.net_ns_for_children.clone();
         }
     }
-    if let Some(ref ns) = clone_config.new_user_ns {
-        child.user_ns = Arc::clone(ns);
-        child.user_ns_for_children = Arc::clone(ns);
-    } else {
-        if !Arc::ptr_eq(&child.user_ns, &parent.user_ns) {
-            child.user_ns = parent.user_ns.clone();
-        }
-        if !Arc::ptr_eq(&child.user_ns_for_children, &parent.user_ns_for_children) {
-            child.user_ns_for_children = parent.user_ns_for_children.clone();
-        }
+    // The active user namespace was installed with the credential snapshot.
+    if clone_config.new_user_ns.is_none()
+        && !Arc::ptr_eq(&child.user_ns_for_children, &parent.user_ns_for_children)
+    {
+        child.user_ns_for_children = parent.user_ns_for_children.clone();
     }
     if let Some(ref ns) = clone_config.new_uts_ns {
         child.uts_ns = Arc::clone(ns);
@@ -4177,7 +4200,6 @@ fn fork_inner(
     parent: &mut crate::process::Process,
     child_process: &ProcessArc,
     parent_root: usize,
-    child_credentials: crate::process::Credentials,
     inherited_rlimit_nproc: crate::process::RLimit,
     child_signal_frames: crate::signal_frame::SignalFrameTracker,
     clone_config: &mut ForkCloneConfig,
@@ -4222,7 +4244,6 @@ fn fork_inner(
         parent,
         child_process,
         parent_root,
-        child_credentials,
         inherited_rlimit_nproc,
         child_signal_frames,
         clone_config,
@@ -5153,17 +5174,11 @@ pub(crate) unsafe fn free_prezeroed_2m_huge_span(base_frame: PhysFrame<Size4KiB>
 /// Split a present user 2 MiB CoW huge page into 512 4 KiB PTEs while preserving
 /// strict `Process -> MmState -> PT_LOCK` lock ordering and cgroup PT accounting
 /// without blocking any lock inside `#PF` (`IF=0`).
-unsafe fn split_huge_cow_page_for_fault(pid: ProcessId, virt: VirtAddr) -> CowFaultResult {
+unsafe fn split_huge_cow_page_for_fault(proc_arc: &ProcessArc, virt: VirtAddr) -> CowFaultResult {
     use crate::cgroup::FaultMemoryCharge;
     use mm::buddy_allocator::{try_alloc_zeroed_order0_nonblocking, AllocError};
     use mm::page_table::try_with_current_manager;
 
-    let Some(proc_opt) = crate::process::try_get_process(pid) else {
-        return CowFaultResult::Busy;
-    };
-    let Some(proc_arc) = proc_opt else {
-        return CowFaultResult::NotCow;
-    };
     let Some(proc) = proc_arc.try_lock() else {
         return CowFaultResult::Busy;
     };
@@ -5439,7 +5454,16 @@ pub unsafe fn handle_cow_page_fault(pid: ProcessId, fault_addr: usize) -> CowFau
         let _ = mm::reclaim::lru_mark_accessed(phys);
     }
     if need_huge_split {
-        return split_huge_cow_page_for_fault(pid, virt);
+        // A signal-frame usercopy can nest this fault inside an IRQ return.
+        // Keep the table as the owner through the try-only split.
+        return match crate::process::try_with_process_ref_irq(pid, |arc| {
+            // SAFETY: the same current address space and faulting VA are still active.
+            unsafe { split_huge_cow_page_for_fault(arc, virt) }
+        }) {
+            Some(Some(result)) => result,
+            Some(None) => CowFaultResult::NotCow,
+            None => CowFaultResult::Busy,
+        };
     }
 
     // `None` is PT_LOCK contention only — transient, and a property
@@ -5820,6 +5844,16 @@ unsafe impl x86_64::structures::paging::FrameAllocator<Size4KiB> for SharedFault
     }
 }
 
+/// A deferred exit or a remote copy may have temporarily switched CR3.
+/// Never populate that root using the current task's VM metadata or charges.
+#[inline]
+pub(crate) fn owns_active_user_root(proc: &crate::process::Process) -> bool {
+    let active = Cr3::read().0.start_address().as_u64() as usize;
+    proc.memory_space != 0
+        && (active == proc.memory_space
+            || (proc.user_memory_space != 0 && active == proc.user_memory_space))
+}
+
 /// Resolve one demand fault in a shared-anonymous region.  The Process and
 /// MmState guards remain held while the region slot and page table transaction
 /// complete; every lower lock is try-only so contention returns `Busy` and the
@@ -5845,14 +5879,7 @@ pub unsafe fn handle_demand_page_fault(
                 if proc.pid != pid {
                     return SharedFaultResult::NotShared;
                 }
-                let active_root = x86_64::registers::control::Cr3::read()
-                    .0
-                    .start_address()
-                    .as_u64() as usize;
-                let own_root = proc.memory_space != 0
-                    && (active_root == proc.memory_space
-                        || (proc.user_memory_space != 0 && active_root == proc.user_memory_space));
-                if !own_root {
+                if !owns_active_user_root(proc) {
                     return SharedFaultResult::NotShared;
                 }
                 if allow_private_demand {
@@ -5923,14 +5950,7 @@ pub unsafe fn handle_demand_page_fault(
         if proc.pid != pid {
             return SharedFaultResult::NotShared;
         }
-        let active_root = x86_64::registers::control::Cr3::read()
-            .0
-            .start_address()
-            .as_u64() as usize;
-        let own_root = proc.memory_space != 0
-            && (active_root == proc.memory_space
-                || (proc.user_memory_space != 0 && active_root == proc.user_memory_space));
-        if !own_root {
+        if !owns_active_user_root(&proc) {
             return SharedFaultResult::NotShared;
         }
         if allow_private_demand {
@@ -7768,44 +7788,42 @@ pub fn is_file_mmap_sigbus_fault(
     is_write: bool,
     is_exec: bool,
 ) -> Option<bool> {
-    let Some(maybe_proc) = crate::process::try_get_process(pid) else {
-        return None;
-    };
-    let Some(process_arc) = maybe_proc else {
-        return Some(false);
-    };
-    let proc = process_arc.try_lock()?;
-    if proc.pid != pid {
-        return Some(false);
-    }
-    let mm_state = proc.mm.try_lock()?;
-    let page_base = fault_addr & !0xfff;
-    let Some((&region_base, &entry)) = mm_state.mmap_regions.range(..=page_base).next_back() else {
-        return Some(false);
-    };
-    let region_len = entry.len();
-    if region_len == 0 || page_base >= region_base.saturating_add(region_len) {
-        return Some(false);
-    }
-    if !entry.is_file()
-        || entry.is_prot_none()
-        || entry.has_transient()
-        || (is_write && !entry.prot_write())
-        || (is_exec && !entry.prot_exec())
-        || (!entry.prot_read() && !entry.prot_write() && !entry.prot_exec())
-    {
-        return Some(false);
-    }
-    let Some(file_region) = mm_state.file_regions.get(&region_base) else {
-        return Some(false);
-    };
-    let page_in_vma = (page_base - region_base) as u64;
-    let page_file_off = file_region.file_offset.saturating_add(page_in_vma);
-    let eof = file_region
-        .backing
-        .try_file_size()
-        .unwrap_or(file_region.mapped_eof);
-    Some(page_file_off >= eof)
+    crate::process::try_with_process_ref_irq(pid, |process_arc| {
+        let proc = process_arc.try_lock()?;
+        if proc.pid != pid {
+            return Some(false);
+        }
+        let mm_state = proc.mm.try_lock()?;
+        let page_base = fault_addr & !0xfff;
+        let Some((&region_base, &entry)) = mm_state.mmap_regions.range(..=page_base).next_back()
+        else {
+            return Some(false);
+        };
+        let region_len = entry.len();
+        if region_len == 0 || page_base >= region_base.saturating_add(region_len) {
+            return Some(false);
+        }
+        if !entry.is_file()
+            || entry.is_prot_none()
+            || entry.has_transient()
+            || (is_write && !entry.prot_write())
+            || (is_exec && !entry.prot_exec())
+            || (!entry.prot_read() && !entry.prot_write() && !entry.prot_exec())
+        {
+            return Some(false);
+        }
+        let Some(file_region) = mm_state.file_regions.get(&region_base) else {
+            return Some(false);
+        };
+        let page_in_vma = (page_base - region_base) as u64;
+        let page_file_off = file_region.file_offset.saturating_add(page_in_vma);
+        let eof = file_region
+            .backing
+            .try_file_size()
+            .unwrap_or(file_region.mapped_eof);
+        Some(page_file_off >= eof)
+    })?
+    .unwrap_or(Some(false))
 }
 
 pub unsafe fn handle_private_anon_page_fault(
@@ -7822,14 +7840,7 @@ pub unsafe fn handle_private_anon_page_fault(
                 if proc.pid != pid {
                     return SharedFaultResult::NotShared;
                 }
-                let active_root = x86_64::registers::control::Cr3::read()
-                    .0
-                    .start_address()
-                    .as_u64() as usize;
-                let own_root = proc.memory_space != 0
-                    && (active_root == proc.memory_space
-                        || (proc.user_memory_space != 0 && active_root == proc.user_memory_space));
-                if !own_root {
+                if !owns_active_user_root(proc) {
                     return SharedFaultResult::NotShared;
                 }
                 if let Some(res) =
@@ -7852,41 +7863,33 @@ pub unsafe fn handle_private_anon_page_fault(
             return res;
         }
     }
-    let Some(process_arc) = crate::process::try_get_process(pid) else {
+    let Some(res) = crate::process::try_with_process_ref_irq(pid, |process_arc| {
+        let Some(proc) = process_arc.try_lock() else {
+            return shared_fault_contended(&**process_arc, SharedFaultLock::Pcb);
+        };
+        if proc.pid != pid {
+            return SharedFaultResult::NotShared;
+        }
+        if !owns_active_user_root(&proc) {
+            return SharedFaultResult::NotShared;
+        }
+        if let Some(res) =
+            handle_private_anon_page_fault_vma_locked(&proc, fault_addr, is_write, is_exec)
+        {
+            return res;
+        }
+        let Some(mut mm_state) = proc.mm.try_lock_mut_for_fault() else {
+            return shared_fault_contended(&*proc.mm, SharedFaultLock::MmState);
+        };
+
+        handle_private_anon_page_fault_locked(&proc, &mut mm_state, fault_addr, is_write, is_exec)
+    }) else {
         return shared_fault_contended(
             &*crate::process::PROCESS_TABLE,
             SharedFaultLock::ProcessTable,
         );
     };
-    let Some(process_arc) = process_arc else {
-        return SharedFaultResult::NotShared;
-    };
-    let Some(proc) = process_arc.try_lock() else {
-        return shared_fault_contended(&*process_arc, SharedFaultLock::Pcb);
-    };
-    if proc.pid != pid {
-        return SharedFaultResult::NotShared;
-    }
-    let active_root = x86_64::registers::control::Cr3::read()
-        .0
-        .start_address()
-        .as_u64() as usize;
-    let own_root = proc.memory_space != 0
-        && (active_root == proc.memory_space
-            || (proc.user_memory_space != 0 && active_root == proc.user_memory_space));
-    if !own_root {
-        return SharedFaultResult::NotShared;
-    }
-    if let Some(res) =
-        handle_private_anon_page_fault_vma_locked(&proc, fault_addr, is_write, is_exec)
-    {
-        return res;
-    }
-    let Some(mut mm_state) = proc.mm.try_lock_mut_for_fault() else {
-        return shared_fault_contended(&*proc.mm, SharedFaultLock::MmState);
-    };
-
-    handle_private_anon_page_fault_locked(&proc, &mut mm_state, fault_addr, is_write, is_exec)
+    res.unwrap_or(SharedFaultResult::NotShared)
 }
 
 /// Lockless per-VMA demand-fault fast path for already-faulted private-anonymous
@@ -13750,6 +13753,12 @@ mod tests {
         {
             let mut parent = parent_arc.lock();
             let rlimit_nproc = parent.effective_rlimits()[crate::process::RLIMIT_NPROC];
+            let mut child_creds = make_unpriv_creds();
+            prepare_fork_child_credentials_for_user_ns(&mut child_creds, &parent.user_ns, true);
+            child_newns_arc
+                .lock()
+                .shared_credentials()
+                .hosted_mutate_credentials(|c| *c = child_creds);
             parent.mm.lock().fork_in_progress = true;
             let mut cfg = ForkCloneConfig::default();
             cfg.new_user_ns = Some(Arc::clone(&child_user_ns));
@@ -13757,7 +13766,6 @@ mod tests {
                 &mut parent,
                 &child_newns_arc,
                 0x1000,
-                make_unpriv_creds(),
                 rlimit_nproc,
                 crate::signal_frame::SignalFrameTracker::new(),
                 &mut cfg,
@@ -13785,13 +13793,18 @@ mod tests {
         {
             let mut parent = parent_arc.lock();
             let rlimit_nproc = parent.effective_rlimits()[crate::process::RLIMIT_NPROC];
+            let mut child_creds = make_unpriv_creds();
+            prepare_fork_child_credentials_for_user_ns(&mut child_creds, &parent.user_ns, false);
+            child_same_arc
+                .lock()
+                .shared_credentials()
+                .hosted_mutate_credentials(|c| *c = child_creds);
             parent.mm.lock().fork_in_progress = true;
             let mut cfg = ForkCloneConfig::default();
             let res = fork_prepare_child_state(
                 &mut parent,
                 &child_same_arc,
                 0x1000,
-                make_unpriv_creds(),
                 rlimit_nproc,
                 crate::signal_frame::SignalFrameTracker::new(),
                 &mut cfg,

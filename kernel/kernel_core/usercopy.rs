@@ -879,6 +879,10 @@ struct UserCopyState {
     /// (`NeedsReclaim`) so the retry slow path runs synchronous direct reclaim
     /// outside `UserCopyScope` with `IF=1`.
     oom_reclaim_needed: AtomicBool,
+    /// Set by `#PF` when nonblocking lazy main-stack growth contended across
+    /// its bounded try-lock budget so preemptible task context can finish the
+    /// stack expansion outside `UserCopyScope`.
+    stack_grow_needed: AtomicBool,
 }
 
 impl UserCopyState {
@@ -893,6 +897,7 @@ impl UserCopyState {
             smap_depth: AtomicUsize::new(0),
             last_fault_addr: AtomicUsize::new(0),
             oom_reclaim_needed: AtomicBool::new(false),
+            stack_grow_needed: AtomicBool::new(false),
         }
     }
 }
@@ -1024,6 +1029,7 @@ impl UserCopyScope {
             .store(buffer_start.saturating_add(len), Ordering::Relaxed);
         slot.last_fault_addr.store(0, Ordering::Relaxed);
         slot.oom_reclaim_needed.store(false, Ordering::Relaxed);
+        slot.stack_grow_needed.store(false, Ordering::Relaxed);
         if nofault {
             slot.nofault.store(true, Ordering::Relaxed);
         }
@@ -1076,6 +1082,7 @@ impl UserCopyScope {
             .store(buffer_start.saturating_add(len), Ordering::Relaxed);
         slot.last_fault_addr.store(0, Ordering::Relaxed);
         slot.oom_reclaim_needed.store(false, Ordering::Relaxed);
+        slot.stack_grow_needed.store(false, Ordering::Relaxed);
         if nofault {
             slot.nofault.store(true, Ordering::Relaxed);
         }
@@ -1411,6 +1418,7 @@ impl UserCopyGuard {
                 .store(buffer_start.saturating_add(len), Ordering::Relaxed);
             s.last_fault_addr.store(0, Ordering::Relaxed);
             s.oom_reclaim_needed.store(false, Ordering::Relaxed);
+            s.stack_grow_needed.store(false, Ordering::Relaxed);
             // PI review D2-1: faults resolve unless the helper opts out.
             s.nofault.store(nofault, Ordering::Relaxed);
             s.active.store(true, Ordering::Release);
@@ -1725,6 +1733,7 @@ fn fault_in_usercopy_slot(pid: usize) -> Option<&'static UserCopyState> {
     let slot = percpu_usercopy_slot(current_cpu_id());
     if pid == 0
         || (!slot.oom_reclaim_needed.load(Ordering::Acquire)
+            && !slot.stack_grow_needed.load(Ordering::Acquire)
             && !crate::swap::has_active_swap()
             && !mm::thp::has_thp_collapse_wp_started()
             && !crate::elf_loader::has_active_demand_elf()
@@ -1757,13 +1766,102 @@ pub fn mark_usercopy_needs_reclaim() {
 }
 
 #[inline]
+fn mark_usercopy_needs_stack_grow() {
+    let slot = percpu_usercopy_slot(current_cpu_id());
+    if slot.active.load(Ordering::Acquire) {
+        slot.stack_grow_needed.store(true, Ordering::Release);
+    }
+}
+
+#[inline]
+fn stack_floor_within_rlimit(stack_top: usize, floor: usize, rlim_cur: u64) -> bool {
+    floor >= crate::elf_loader::stack_grow_floor_from(stack_top, rlim_cur)
+}
+
+#[inline]
+fn try_grow_lazy_stack_range_task_ctx(
+    pid: usize,
+    base: usize,
+    len: usize,
+    fault_va: usize,
+) -> usize {
+    if len == 0 || !cpu_local::current_cpu_is_preemptible_task_context() {
+        return 0;
+    }
+    let (_, usable, eager, _) = crate::elf_loader::user_stack_layout();
+    let target_va = if fault_va != 0 {
+        if !(usable..eager).contains(&fault_va) {
+            return 0;
+        }
+        fault_va
+    } else {
+        if !(usable..eager).contains(&base) {
+            return 0;
+        }
+        base
+    };
+    let floor = target_va & !0xfff;
+    #[cfg(target_os = "none")]
+    if crate::process::PROCESS_TABLE.writer_held_by_current_cpu() {
+        return 0;
+    }
+    let Some(process) = crate::process::get_process(pid) else {
+        return 0;
+    };
+    #[cfg(target_os = "none")]
+    if process.held_by_current_cpu()
+        || process
+            .try_lock()
+            .is_some_and(|p| p.mm.held_by_current_cpu())
+    {
+        return 0;
+    }
+    match crate::syscall::try_grow_user_stack(&process, floor) {
+        Ok(()) => 1,
+        Err(crate::syscall::SyscallError::EAGAIN) => {
+            crate::scheduler_hook::force_reschedule();
+            1
+        }
+        Err(crate::syscall::SyscallError::ENOMEM) => {
+            let within_rlimit = {
+                let p = process.lock();
+                let rlim = p.effective_rlimit(crate::process::RLIMIT_STACK).rlim_cur;
+                let stack_top = p.mm.lock().stack_top;
+                stack_floor_within_rlimit(stack_top, floor, rlim)
+            };
+            usize::from(within_rlimit && crate::fork::reclaim_for_page_fault())
+        }
+        Err(crate::syscall::SyscallError::EINVAL) => {
+            usize::from(process.lock().mm.lock().stack_floor_committed <= floor)
+        }
+        Err(_) => 0,
+    }
+}
+
+#[inline]
 fn try_fault_in_user_range(pid: usize, base: usize, len: usize, is_write: bool) -> usize {
-    if percpu_usercopy_slot(current_cpu_id())
-        .oom_reclaim_needed
-        .swap(false, Ordering::AcqRel)
+    try_fault_in_user_range_with_fault_va(pid, base, len, 0, is_write)
+}
+
+#[inline]
+fn try_fault_in_user_range_with_fault_va(
+    pid: usize,
+    base: usize,
+    len: usize,
+    fault_va: usize,
+    is_write: bool,
+) -> usize {
+    let slot = percpu_usercopy_slot(current_cpu_id());
+    if slot.oom_reclaim_needed.swap(false, Ordering::AcqRel)
         && crate::fork::reclaim_for_page_fault()
     {
         return 1;
+    }
+    if slot.stack_grow_needed.swap(false, Ordering::AcqRel) {
+        let grown = try_grow_lazy_stack_range_task_ctx(pid, base, len, fault_va);
+        if grown > 0 {
+            return grown;
+        }
     }
     let mut count = 0usize;
     if crate::swap::has_active_swap() || mm::thp::has_thp_collapse_wp_started() {
@@ -1820,7 +1918,7 @@ fn try_fault_in_user_range_with_last_fault(
         if crate::cgroup::has_deferred_nonblocking_io_throttle() {
             return 0;
         }
-        try_fault_in_user_range(pid, scan_base, scan_len, is_write)
+        try_fault_in_user_range_with_fault_va(pid, scan_base, scan_len, fault_va, is_write)
     });
     if swapped == 0 && crate::cgroup::has_deferred_nonblocking_io_throttle() {
         let target_base = if fault_va >= MMAP_MIN_ADDR && fault_va < USER_SPACE_TOP {
@@ -2062,6 +2160,65 @@ pub fn write_user_u32_atomic(dst: UserAddr, value: u32) -> Result<(), ()> {
     Err(())
 }
 
+#[inline]
+fn in_lazy_stack_window(addr: usize) -> bool {
+    let (_, usable, eager, _) = crate::elf_loader::user_stack_layout();
+    (usable..eager).contains(&addr)
+}
+
+/// Called only for an unmatched, non-present supervisor data fault with
+/// an exception-table fixup. The interrupted code can hold locks, so use
+/// the try-only grower and never wait indefinitely for a reservation here.
+/// A successful prefix is progress. IRET retries the actual access (and
+/// may fault again if the target was more than one batch below the floor).
+pub fn try_grow_usercopy_stack(pid: usize, addr: usize) -> bool {
+    use crate::syscall::DemandStackGrowOutcome;
+    if !in_lazy_stack_window(addr) || !try_handle_usercopy_fault(addr) {
+        return false;
+    }
+    let mut saw_retry = false;
+    for _ in 0..8 {
+        match crate::syscall::try_demand_grow_user_stack_outcome(pid, addr) {
+            DemandStackGrowOutcome::Handled => return true,
+            DemandStackGrowOutcome::Retry => {
+                saw_retry = true;
+                mm::tlb_shootdown::drain_from_fault();
+            }
+            DemandStackGrowOutcome::NeedsReclaim => {
+                saw_retry = false;
+                mark_usercopy_needs_reclaim();
+                break;
+            }
+            DemandStackGrowOutcome::Fatal(_) => {
+                saw_retry = false;
+                break;
+            }
+        }
+    }
+    if saw_retry {
+        mark_usercopy_needs_stack_grow();
+    }
+    false
+}
+
+/// Keep resident stack pages on the single-probe fast path. For a missing
+/// page, grow outside the SMAP scope, then check the translation again.
+/// A failed grow may mean a sibling already grew it, or a present PTE
+/// needs COW or swap handling. Only the ordinary access decides success.
+fn fault_in_user_page_with(
+    page: usize,
+    mut probe: impl FnMut(bool) -> Result<(), ()>,
+    grow: impl FnOnce(usize),
+) -> Result<(), ()> {
+    if in_lazy_stack_window(page) && cpu_local::current_cpu_is_preemptible_task_context() {
+        if probe(true).is_ok() {
+            return Ok(());
+        }
+        grow(page);
+    }
+    probe(false)
+}
+
 /// Make the user page holding `addr` present for a later read or,
 /// with `write`, write access, without changing its contents.
 ///
@@ -2081,11 +2238,23 @@ pub fn write_user_u32_atomic(dst: UserAddr, value: u32) -> Result<(), ()> {
 pub fn fault_in_user_page(addr: UserAddr, write: bool) -> Result<(), ()> {
     debug_assert_ne!(mm::pt_lock_owner_cpu(), Some(current_cpu_id()));
     let page = UserAddr::new(addr.as_usize() & !0xfff);
-    if write {
-        compare_exchange_user_u32(page, 0, 0).map(|_| ())
-    } else {
-        read_user_u32_atomic(page).map(|_| ())
-    }
+    fault_in_user_page_with(
+        page.as_usize(),
+        |nofault| {
+            if write {
+                compare_exchange_user_u32_inner(page, 0, 0, nofault).map(|_| ())
+            } else {
+                read_user_u32_atomic_inner(page, nofault).map(|_| ())
+            }
+        },
+        |floor| {
+            if let Some(process) =
+                crate::process::current_pid().and_then(crate::process::get_process)
+            {
+                let _ = crate::syscall::try_grow_user_stack(&process, floor);
+            }
+        },
+    )
 }
 
 /// Fault-tolerant copy from user space to kernel buffer
@@ -3535,6 +3704,7 @@ struct NoFaultProbeScope {
     prev_end: usize,
     prev_last_fault_addr: usize,
     prev_oom_reclaim_needed: bool,
+    prev_stack_grow_needed: bool,
     did_stac: bool,
     restore_interrupts: bool,
 }
@@ -3578,6 +3748,7 @@ impl NoFaultProbeScope {
         let prev_end = slot.end.load(Ordering::Relaxed);
         let prev_last_fault_addr = slot.last_fault_addr.load(Ordering::Relaxed);
         let prev_oom_reclaim_needed = slot.oom_reclaim_needed.load(Ordering::Relaxed);
+        let prev_stack_grow_needed = slot.stack_grow_needed.load(Ordering::Relaxed);
 
         slot.pid.store(pid, Ordering::Relaxed);
         slot.start.store(src_base, Ordering::Relaxed);
@@ -3585,6 +3756,7 @@ impl NoFaultProbeScope {
             .store(src_base.saturating_add(len), Ordering::Relaxed);
         slot.last_fault_addr.store(0, Ordering::Relaxed);
         slot.oom_reclaim_needed.store(false, Ordering::Relaxed);
+        slot.stack_grow_needed.store(false, Ordering::Relaxed);
         slot.nofault.store(true, Ordering::Relaxed);
         slot.active.store(true, Ordering::Release);
         compiler_fence(Ordering::SeqCst);
@@ -3606,6 +3778,7 @@ impl NoFaultProbeScope {
             prev_end,
             prev_last_fault_addr,
             prev_oom_reclaim_needed,
+            prev_stack_grow_needed,
             did_stac,
             restore_interrupts,
         })
@@ -3632,6 +3805,9 @@ impl Drop for NoFaultProbeScope {
         self.slot
             .oom_reclaim_needed
             .store(self.prev_oom_reclaim_needed, Ordering::Relaxed);
+        self.slot
+            .stack_grow_needed
+            .store(self.prev_stack_grow_needed, Ordering::Relaxed);
         self.slot
             .nofault
             .store(self.prev_nofault, Ordering::Relaxed);
@@ -4034,7 +4210,7 @@ pub struct UsercopyError;
 /// - Non-null pointer
 /// - Address within user space bounds
 /// - Proper alignment for type T
-/// - T must be Copy (safe to bitwise copy)
+/// - Typed copies additionally require the appropriate directional safety trait.
 ///
 /// # Example
 ///
@@ -4282,6 +4458,48 @@ impl<T: Copy> UserSlice<T> {
 // Generic Copy Functions
 // ============================================================================
 
+/// Types that may be overwritten with arbitrary user bytes.
+///
+/// # Safety
+/// Every bit pattern must be valid for `Self`, including a partial overwrite
+/// on a fault. No value may require pointer provenance or other invariants.
+///
+/// ```compile_fail
+/// use kernel_core::usercopy::{copy_from_user, UserPtr};
+/// fn read_bool(ptr: UserPtr<bool>) { let _ = copy_from_user(&mut false, ptr); }
+/// ```
+pub unsafe trait UserCopyFrom: Copy {}
+
+/// Types whose entire representation can be exposed to userspace.
+///
+/// # Safety
+/// All bytes of every value must be initialized and safe to disclose, even
+/// after a typed move. In particular, implicit padding is forbidden.
+///
+/// ```compile_fail
+/// use kernel_core::usercopy::{copy_to_user, UserPtr};
+/// #[derive(Clone, Copy)]
+/// #[repr(C)]
+/// struct Padded(u8, u32);
+/// fn leak(ptr: UserPtr<Padded>) { let _ = copy_to_user(ptr, &Padded(0, 0)); }
+/// ```
+pub unsafe trait UserCopyTo: Copy {}
+
+macro_rules! usercopy_integers {
+    ($($ty:ty),* $(,)?) => {$(
+        // SAFETY: every bit pattern represents an integer.
+        unsafe impl UserCopyFrom for $ty {}
+        // SAFETY: integers have no padding or uninitialized bytes.
+        unsafe impl UserCopyTo for $ty {}
+    )*};
+}
+usercopy_integers!(u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize);
+
+// SAFETY: an array is valid for every combination of valid element values.
+unsafe impl<T: UserCopyFrom, const N: usize> UserCopyFrom for [T; N] {}
+// SAFETY: arrays introduce no padding between or after elements.
+unsafe impl<T: UserCopyTo, const N: usize> UserCopyTo for [T; N] {}
+
 /// Copy a single typed value from user space
 ///
 /// # Type Safety
@@ -4300,18 +4518,18 @@ impl<T: Copy> UserSlice<T> {
 /// Returns `UsercopyError` if:
 /// - A page fault occurs during the copy
 /// - The user memory is not mapped or readable
-pub fn copy_from_user<T: Copy>(dst: &mut T, src: UserPtr<T>) -> Result<(), UsercopyError> {
+pub fn copy_from_user<T: UserCopyFrom>(dst: &mut T, src: UserPtr<T>) -> Result<(), UsercopyError> {
     let size = size_of::<T>();
     if size == 0 {
         // ZST: nothing to copy
         return Ok(());
     }
 
-    // SAFETY: dst is a valid kernel reference, size matches T
-    // lint-repr-c-copy: allow (generic typed usercopy; user→kernel direction, no kernel info leak)
-    let dst_bytes = unsafe { core::slice::from_raw_parts_mut(dst as *mut T as *mut u8, size) };
-
-    copy_from_user_safe(dst_bytes, src.as_ptr() as *const u8).map_err(|_| UsercopyError)
+    // SAFETY: UserCopyFrom permits even a partial overwrite. MaybeUninit
+    // avoids assuming that any padding in the original destination is initialized.
+    // lint-repr-c-copy: allow (write-only, arbitrary input is valid for T)
+    let dst_bytes = unsafe { core::slice::from_raw_parts_mut((dst as *mut T).cast(), size) };
+    copy_from_user_uninit(dst_bytes, src.as_ptr().cast()).map_err(|_| UsercopyError)
 }
 
 /// Copy a single typed value to user space
@@ -4333,15 +4551,15 @@ pub fn copy_from_user<T: Copy>(dst: &mut T, src: UserPtr<T>) -> Result<(), Userc
 /// - A page fault occurs during the copy
 /// - The user memory is not mapped or writable
 /// - COW page could not be resolved
-pub fn copy_to_user<T: Copy>(dst: UserPtr<T>, src: &T) -> Result<(), UsercopyError> {
+pub fn copy_to_user<T: UserCopyTo>(dst: UserPtr<T>, src: &T) -> Result<(), UsercopyError> {
     let size = size_of::<T>();
     if size == 0 {
         // ZST: nothing to copy
         return Ok(());
     }
 
-    // SAFETY: src is a valid kernel reference, size matches T
-    // lint-repr-c-copy: allow (generic typed usercopy; callers must ensure T has no uninitialized padding for kernel→user)
+    // SAFETY: UserCopyTo guarantees every byte in this shared borrow is initialized.
+    // lint-repr-c-copy: allow (UserCopyTo forbids implicit padding)
     let src_bytes = unsafe { core::slice::from_raw_parts(src as *const T as *const u8, size) };
 
     copy_to_user_safe(dst.as_mut_ptr() as *mut u8, src_bytes).map_err(|_| UsercopyError)
@@ -4487,6 +4705,74 @@ pub fn strncpy_from_user(dst: &mut [u8], src: UserPtr<u8>) -> Result<usize, User
 #[cfg(test)]
 mod robust_usercopy_tests {
     use super::*;
+
+    #[test]
+    fn fault_in_user_page_reprobes_only_lazy_main_stack_after_growth() {
+        let (guard, usable, eager, _) = crate::elf_loader::user_stack_layout();
+        for page in [usable, eager - 4096] {
+            let grew = core::cell::Cell::new(false);
+            let result = fault_in_user_page_with(
+                page,
+                |nofault| {
+                    assert_eq!(nofault, !grew.get());
+                    grew.get().then_some(()).ok_or(())
+                },
+                |floor| {
+                    assert_eq!(floor, page);
+                    assert!(!grew.replace(true));
+                },
+            );
+            assert_eq!(result, Ok(()));
+            assert!(grew.get());
+            assert!(fault_in_user_page_with(page, |_| Err(()), |_| {}).is_err());
+            assert!(fault_in_user_page_with(page, |_| Ok(()), |_| panic!("resident")).is_ok());
+        }
+        for page in [0, guard, eager, USER_SPACE_TOP] {
+            assert!(fault_in_user_page_with(
+                page,
+                |nofault| {
+                    assert!(!nofault);
+                    Err(())
+                },
+                |_| panic!("outside lazy stack")
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn typed_usercopy_requires_directional_byte_validity() {
+        fn round_trip<T: UserCopyFrom + UserCopyTo>() {
+            let _ = copy_from_user::<T>;
+            let _ = copy_to_user::<T>;
+        }
+        round_trip::<[u32; 2]>();
+        round_trip::<[[i128; 0]; 4]>();
+        round_trip::<usize>();
+
+        // A second applicable impl makes the inferred marker ambiguous if
+        // a blanket impl ever admits these types.
+        macro_rules! assert_excluded {
+            ($ty:ty, $bound:ident) => {{
+                trait Check<Marker> {
+                    fn check() {}
+                }
+                impl<T> Check<()> for T {}
+                impl<T: $bound> Check<u8> for T {}
+                let _ = <$ty as Check<_>>::check;
+            }};
+        }
+        #[derive(Clone, Copy)]
+        #[repr(C)]
+        struct Padded(u8, u32);
+        assert_excluded!(bool, UserCopyFrom);
+        assert_excluded!(char, UserCopyFrom);
+        assert_excluded!(core::num::NonZeroU32, UserCopyFrom);
+        assert_excluded!(&'static u8, UserCopyFrom);
+        assert_excluded!([bool; 2], UserCopyFrom);
+        assert_excluded!(Padded, UserCopyTo);
+        assert_excluded!([Padded; 2], UserCopyTo);
+    }
 
     #[test]
     #[cfg(target_os = "linux")]
@@ -4782,5 +5068,59 @@ mod robust_usercopy_tests {
             Err(())
         );
         assert_eq!(write_retries, 4);
+    }
+
+    #[test]
+    fn lazy_stack_rlimit_check_and_nofault_probe_preserve_stack_grow_flag() {
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let (_, usable, eager, _) = crate::elf_loader::user_stack_layout();
+        // Randomized stack_top below static USER_STACK_TOP by 64 KiB.
+        let aslr_top = (crate::elf_loader::USER_STACK_TOP as usize) - 0x1_0000;
+        let rlim = 0x2_0000u64; // 128 KiB
+        let limit_floor = crate::elf_loader::stack_grow_floor_from(aslr_top, rlim);
+        assert!(limit_floor >= usable && limit_floor < eager);
+        // Must never underflow and must match `stack_grow_floor_from(stack_top, rlim)`.
+        assert!(stack_floor_within_rlimit(aslr_top, limit_floor, rlim));
+        assert!(!stack_floor_within_rlimit(
+            aslr_top,
+            limit_floor - 0x1000,
+            rlim
+        ));
+        assert!(!stack_floor_within_rlimit(aslr_top, usable, rlim));
+
+        // Nested NoFaultProbeScope must clear `stack_grow_needed` while active
+        // and restore the outer CPU slot's flag on drop.
+        struct Cr3Guard {
+            prev_boot: u64,
+            prev_cr3: u64,
+        }
+        impl Drop for Cr3Guard {
+            fn drop(&mut self) {
+                mm::tlb_shootdown::track_cr3_switch(self.prev_cr3);
+                crate::process::swap_boot_cr3_phys_for_test(self.prev_boot);
+            }
+        }
+        let prev_boot = crate::process::swap_boot_cr3_phys_for_test(0x1000_0000);
+        let prev_cr3 = mm::tlb_shootdown::current_cpu_cr3();
+        let _cr3_guard = Cr3Guard {
+            prev_boot,
+            prev_cr3,
+        };
+        mm::tlb_shootdown::track_cr3_switch(0x2000_0000);
+
+        let cpu = current_cpu_id();
+        let slot = percpu_usercopy_slot(cpu);
+        let saved_grow = slot.stack_grow_needed.swap(true, Ordering::AcqRel);
+        let scope = NoFaultProbeScope::enter(usable, 64).expect("enter NoFaultProbeScope");
+        assert!(
+            !slot.stack_grow_needed.load(Ordering::Acquire),
+            "NoFaultProbeScope must clear stack_grow_needed while active"
+        );
+        drop(scope);
+        assert!(
+            slot.stack_grow_needed.load(Ordering::Acquire),
+            "NoFaultProbeScope::drop must restore outer stack_grow_needed"
+        );
+        slot.stack_grow_needed.store(saved_grow, Ordering::Release);
     }
 }

@@ -157,6 +157,9 @@ pub(super) struct OpenHow {
 
 // Compile-time ABI size assertion.
 const _: [(); 24] = [(); core::mem::size_of::<OpenHow>()];
+// SAFETY: three u64 fields occupy all 24 bytes. openat2 validates their
+// semantic constraints separately after the copy.
+unsafe impl crate::usercopy::UserCopyFrom for OpenHow {}
 
 /// struct timeval (Linux ABI)
 #[repr(C)]

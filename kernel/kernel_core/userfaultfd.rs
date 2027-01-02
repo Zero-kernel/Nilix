@@ -878,25 +878,27 @@ pub enum UffdWpProbe {
 pub unsafe fn probe_uffd_wp_fault(pid: ProcessId, fault_addr: usize) -> UffdWpProbe {
     let page_base = fault_addr & !0xfff;
     let virt = VirtAddr::new(page_base as u64);
-    let process = match crate::process::try_get_process(pid) {
-        Some(Some(p)) => p,
+    let uffd = match crate::process::try_with_process_ref_irq(pid, |process| {
+        let Some(proc) = process.try_lock() else {
+            return Err(UffdWpProbe::Busy);
+        };
+        if proc.pid != pid || proc.memory_space == 0 {
+            return Err(UffdWpProbe::NotWp);
+        }
+        let Some(mm_state) = proc.mm.try_lock() else {
+            return Err(UffdWpProbe::Busy);
+        };
+        if mm_state.uffd_ranges.is_empty() {
+            return Err(UffdWpProbe::NotWp);
+        }
+        mm_state
+            .lookup_uffd_for_fault(page_base, UFFDIO_REGISTER_MODE_WP)
+            .ok_or(UffdWpProbe::NotWp)
+    }) {
+        Some(Some(Ok(uffd))) => uffd,
+        Some(Some(Err(probe))) => return probe,
         Some(None) => return UffdWpProbe::NotWp,
         None => return UffdWpProbe::Busy,
-    };
-    let Some(proc) = process.try_lock() else {
-        return UffdWpProbe::Busy;
-    };
-    if proc.pid != pid || proc.memory_space == 0 {
-        return UffdWpProbe::NotWp;
-    }
-    let Some(mm_state) = proc.mm.try_lock() else {
-        return UffdWpProbe::Busy;
-    };
-    if mm_state.uffd_ranges.is_empty() {
-        return UffdWpProbe::NotWp;
-    }
-    let Some(uffd) = mm_state.lookup_uffd_for_fault(page_base, UFFDIO_REGISTER_MODE_WP) else {
-        return UffdWpProbe::NotWp;
     };
     let cpu = cpu_local::current_cpu_id();
     if mm::pt_lock_owner_cpu() == Some(cpu) {

@@ -2422,8 +2422,8 @@ impl RuntimeTest for ProcessCreationTest {
             return TestResult::Fail(String::from("PPID not set correctly"));
         }
 
-        if process.state != ProcessState::Ready {
-            return TestResult::Fail(String::from("Initial state should be Ready"));
+        if process.state != ProcessState::Provisioning {
+            return TestResult::Fail(String::from("Initial state should be Provisioning"));
         }
 
         if process.priority != 50 {

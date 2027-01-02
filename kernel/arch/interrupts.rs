@@ -27,7 +27,7 @@ use crate::ipi;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use cpu_local::{current_cpu, CpuLocal, NO_FPU_OWNER};
 use kernel_core::on_scheduler_tick_with_mode_and_delta;
-use kernel_core::process::{current_pid, get_process, try_get_process, ExceptionExit};
+use kernel_core::process::{current_pid, try_with_process_ref_irq, ExceptionExit};
 use mm::tlb_shootdown;
 use x86_64::instructions::interrupts as x86_interrupts;
 use x86_64::registers::control::{Cr0, Cr0Flags};
@@ -2889,26 +2889,26 @@ extern "C" fn device_not_available_handler(
         // already holding a Process lock.
         // If ANY try_lock fails, abort the transfer and restore
         // CR0.TS below so the faulting instruction retries #NM later.
-        // IRQ-SAFETY FIX: Use try_get_process to avoid blocking on PROCESS_TABLE.
+        // Borrow each owner separately so no ProcessArc can be freed in #NM.
         //
         // IMPORTANT: We must not fxrstor current without first fxsave previous,
         // because that would destroy the previous owner's unsaved live FPU state.
 
         // Step 1: Save previous owner's FPU state if needed
         let prev_saved = if prev_owner != NO_FPU_OWNER {
-            match try_get_process(prev_owner) {
-                Some(Some(prev_proc)) => {
-                    if let Some(mut pcb) = prev_proc.try_lock() {
-                        let fx_ptr = pcb.context.fx.data.as_mut_ptr();
-                        unsafe {
-                            kernel_core::fpu::save_fpu_state(fx_ptr);
-                        }
-                        pcb.fpu_used = true;
-                        true
-                    } else {
-                        false // PCB contended - retry
+            match try_with_process_ref_irq(prev_owner, |prev_proc| {
+                if let Some(mut pcb) = prev_proc.try_lock() {
+                    let fx_ptr = pcb.context.fx.data.as_mut_ptr();
+                    unsafe {
+                        kernel_core::fpu::save_fpu_state(fx_ptr);
                     }
+                    pcb.fpu_used = true;
+                    true
+                } else {
+                    false // PCB contended - retry
                 }
+            }) {
+                Some(Some(done)) => done,
                 Some(None) => {
                     // Process gone
                     per_cpu.clear_fpu_owner_if(prev_owner);
@@ -2925,20 +2925,20 @@ extern "C" fn device_not_available_handler(
 
         // Step 2: Only restore current if we successfully saved previous
         let transfer_complete = if prev_saved {
-            match try_get_process(current) {
-                Some(Some(cur_proc)) => {
-                    if let Some(mut pcb) = cur_proc.try_lock() {
-                        let fx_ptr = pcb.context.fx.data.as_ptr();
-                        unsafe {
-                            kernel_core::fpu::restore_fpu_state(fx_ptr);
-                        }
-                        pcb.fpu_used = true;
-                        per_cpu.set_fpu_owner(current);
-                        true
-                    } else {
-                        false // PCB contended - retry
+            match try_with_process_ref_irq(current, |cur_proc| {
+                if let Some(mut pcb) = cur_proc.try_lock() {
+                    let fx_ptr = pcb.context.fx.data.as_ptr();
+                    unsafe {
+                        kernel_core::fpu::restore_fpu_state(fx_ptr);
                     }
+                    pcb.fpu_used = true;
+                    per_cpu.set_fpu_owner(current);
+                    true
+                } else {
+                    false // PCB contended - retry
                 }
+            }) {
+                Some(Some(done)) => done,
                 Some(None) => {
                     // Process gone
                     per_cpu.set_fpu_owner(NO_FPU_OWNER);
@@ -3901,7 +3901,19 @@ extern "C" fn page_fault_handler(
                         pid
                     );
                 }
-                kernel_core::fork::SharedFaultResult::NotShared => {}
+                kernel_core::fork::SharedFaultResult::NotShared => {
+                    // No-fault helpers took their fixup above. Only an annotated,
+                    // active Ring-0 usercopy may grow a missing stack page here.
+                    if !error_code.intersects(
+                        PageFaultErrorCode::USER_MODE | PageFaultErrorCode::INSTRUCTION_FETCH,
+                    ) && usercopy::is_in_usercopy()
+                        && exception_table::lookup(fault_ip).is_some()
+                        && usercopy::try_grow_usercopy_stack(pid, fault_addr)
+                    {
+                        kernel_core::fork::clear_pf_reclaim_streak(pid, fault_addr);
+                        return;
+                    }
+                }
                 kernel_core::fork::SharedFaultResult::NeedsReclaim => {
                     if error_code.contains(PageFaultErrorCode::USER_MODE)
                         && stack_frame
@@ -4905,13 +4917,15 @@ unsafe fn try_capture_irq_sigframe_fpu(pid: usize, out: &mut AlignedFpuBuf) -> b
                 kernel_core::fpu::save_fpu_state_syscall(buf.as_mut_ptr());
             },
             |buf| {
-                if let Some(Some(arc)) = kernel_core::process::try_get_process(pid) {
-                    if let Some(proc) = arc.try_lock() {
-                        buf.copy_from_slice(&proc.context.fx.data);
-                        return true;
-                    }
-                }
-                false
+                try_with_process_ref_irq(pid, |arc| {
+                    let Some(proc) = arc.try_lock() else {
+                        return false;
+                    };
+                    buf.copy_from_slice(&proc.context.fx.data);
+                    true
+                })
+                .flatten()
+                .unwrap_or(false)
             },
         ),
         SigframeFpuCaptureOutcome::Contended
@@ -4935,10 +4949,11 @@ unsafe fn capture_exception_sigframe_fpu_and_enable_irqs(pid: usize, out: &mut A
     // FPU state is parked in the PCB (not live on this CPU) and try-lock
     // contended. Enable interrupts before taking blocking locks.
     x86_64::instructions::interrupts::enable();
-    if let Some(arc) = kernel_core::process::get_process(pid) {
-        let proc = arc.lock();
-        out.0.copy_from_slice(&proc.context.fx.data);
-    } else {
+    if kernel_core::process::with_process_ref(pid, |arc| {
+        out.0.copy_from_slice(&arc.lock().context.fx.data);
+    })
+    .is_none()
+    {
         out.0
             .copy_from_slice(&kernel_core::syscall::default_fxsave_area());
     }

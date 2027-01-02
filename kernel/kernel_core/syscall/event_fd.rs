@@ -741,7 +741,7 @@ pub(super) fn sys_pidfd_open(pid: i32, flags: u32) -> SyscallResult {
     let (target_tgid, target_generation, target_group) = {
         let target_arc = get_process(target_global_pid).ok_or(SyscallError::ESRCH)?;
         let t = target_arc.lock();
-        if t.state == crate::process::ProcessState::Terminated {
+        if t.is_unpublished() || t.state == crate::process::ProcessState::Terminated {
             return Err(SyscallError::ESRCH);
         }
         // Linux pidfd_open(2): target must be a thread-group leader.
@@ -931,6 +931,7 @@ pub(super) fn sys_pidfd_send_signal(
         let target_arc = get_process(target_tgid).ok_or(SyscallError::ESRCH)?;
         let t = target_arc.lock();
         if !pfd.matches_target(&t)
+            || t.is_unpublished()
             || t.thread_group.live() == 0
             || t.state == crate::process::ProcessState::Terminated
         {
@@ -1034,6 +1035,7 @@ pub(super) fn sys_pidfd_getfd(pidfd: i32, targetfd: i32, flags: u32) -> SyscallR
         SyscallError,
     > {
         if !pfd.matches_target(&t)
+            || t.is_unpublished()
             || t.thread_group.live() == 0
             || t.state == crate::process::ProcessState::Terminated
         {
