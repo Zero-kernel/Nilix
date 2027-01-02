@@ -534,6 +534,13 @@ ffffffff80100a07: ret
             "13: lea rsp, [rbp - 0x28]\n14: pop rbp\n15: ret\n"
         )
         self.assertEqual(fp_epilogue[0x10, "fp_fn"].frame_bytes, 8 + 8 + 0x40)
+        fp_alloc = oracle.parse_disassembly(
+            "10 <fp_alloc>:\n10: push rbp\n11: mov rbp, rsp\n"
+            "12: lea rsp, [rbp - 0x4000]\n13: pop rbp\n14: ret\n"
+        )
+        self.assertEqual(fp_alloc[0x10, "fp_alloc"].frame_bytes, 8 + 8 + 0x4000)
+        with self.assertRaisesRegex(oracle.OracleError, "unknown RSP"):
+            oracle.parse_disassembly("10 <no_fp>:\n10: lea rsp, [rbp - 0x28]\n11: ret\n")
 
     def test_signed_hex_adjustment_and_compact_probe_operands(self):
         records = oracle.parse_disassembly(

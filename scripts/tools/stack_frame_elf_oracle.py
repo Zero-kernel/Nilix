@@ -377,10 +377,10 @@ def _frame_usage(insns: list[Instruction], name: str) -> tuple[int, int, int, in
     offsets = {addr: i for i, (addr, _, _) in enumerate(insns)}
     probes = _probe_loops(insns, offsets)
     incoming = [-1] * len(insns)
-    pending = [(0, 0, 0, 0)]
+    pending: list[tuple[int, int, int, int, int | None]] = [(0, 0, 0, 0, None)]
     peak = peak_pushes = largest_sub = 0
     while pending:
-        i, depth, pushes, length = pending.pop()
+        i, depth, pushes, length, fp_depth = pending.pop()
         while i < len(insns) and depth > incoming[i]:
             if length >= len(insns):
                 raise OracleError(f"unbounded stack growth in {name} at {insns[i][0]:#x}")
@@ -394,6 +394,10 @@ def _frame_usage(insns: list[Instruction], name: str) -> tuple[int, int, int, in
             elif op in ("pop", "popq", "popfq"):
                 pushes = max(0, pushes - 1)
                 delta = -8
+                if args == "rbp":
+                    fp_depth = None
+            elif op == "mov" and args == "rbp, rsp":
+                fp_depth = depth
             elif op in ("sub", "add", "and") and args.startswith("rsp,"):
                 if m := RSP_IMM_RE.fullmatch(args):
                     val = _signed_imm(m[1])
@@ -410,23 +414,30 @@ def _frame_usage(insns: list[Instruction], name: str) -> tuple[int, int, int, in
                     delta = int(m[2], 0)
                 elif m := re.fullmatch(r"rsp,\s*\[rsp\s*\+\s*(0x[\da-f]+|\d+)\]", args):
                     delta = -int(m[1], 0)
-                elif re.fullmatch(r"rsp,\s*\[rbp(?:\s*[+-]\s*(?:0x[\da-f]+|\d+))?\]", args):
-                    # Standard frame-pointer epilogue restore before callee-saved pops.
-                    delta = 0
+                elif fp_depth is not None and (
+                    m := re.fullmatch(
+                        r"rsp,\s*\[rbp(?:\s*([+-])\s*(0x[\da-f]+|\d+))?\]", args
+                    )
+                ):
+                    off = int(m[2], 0) if m[2] is not None else 0
+                    target_depth = fp_depth + off if m[1] == "-" else max(0, fp_depth - off)
+                    delta = target_depth - depth
                 else:
                     raise OracleError(
                         f"unknown RSP adjustment in {name} at {insns[i][0]:#x}: {op} {args}"
                     )
             elif op == "enter" and (m := ENTER_RE.match(args)):
+                fp_depth = depth + 8
                 delta = int(m[1], 0) + 8
             elif op == "leave":
                 depth = pushes = 0
+                fp_depth = None
             elif i in probes:
                 delta = probes[i]
             elif op.startswith("j") or op.startswith("loop"):
                 target = offsets.get(_direct_addr(args))
                 if target is not None:
-                    pending.append((target, depth, pushes, length))
+                    pending.append((target, depth, pushes, length, fp_depth))
                 if op in ("jmp", "jmpq"):
                     break
             elif op in ("ret", "retq", "iretq", "sysretq", "ud2"):

@@ -612,16 +612,21 @@ int main(void) {
     /* 8. Namespaces isolation + setns */
     int ns_ok = 1;
     pid_t np = fork();
-    if (np == 0) {
+    if (np < 0) {
+        ns_ok = 0;
+    } else if (np == 0) {
         if (unshare(CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWNS | CLONE_NEWNET | CLONE_NEWPID) < 0) _exit(2);
         if (sethostname("nilix-ci-ns", 11) < 0) _exit(3);
         pid_t c = fork();
+        if (c < 0) _exit(6);
         if (c == 0) _exit(getpid() == 1 ? 0 : 4);
-        int st = 0; waitpid(c, &st, 0);
+        int st = 0;
+        if (waitpid(c, &st, 0) != c) _exit(7);
         _exit((WIFEXITED(st) && WEXITSTATUS(st) == 0) ? 0 : 5);
+    } else {
+        int nst = 0;
+        if (waitpid(np, &nst, 0) != np || !WIFEXITED(nst) || WEXITSTATUS(nst) != 0) ns_ok = 0;
     }
-    int nst = 0; waitpid(np, &nst, 0);
-    if (!WIFEXITED(nst) || WEXITSTATUS(nst) != 0) ns_ok = 0;
     int nsfd = open("/proc/self/ns/uts", O_RDONLY);
     if (nsfd < 0 || setns(nsfd, CLONE_NEWUTS) != 0) ns_ok = 0;
     if (nsfd >= 0) close(nsfd);
@@ -776,7 +781,7 @@ run_fio() {
     if [ "$rc" -eq 0 ] && awk '
         /err=/ {
             seen = 1
-            if (!gsub(/err=[[:space:]]*0([^0-9]|$)/, "") || /err=/) bad = 1
+            if (!gsub(/err=[[:space:]]*0([,:;)]|[[:space:]]|$)/, "") || /err=/) bad = 1
         }
         END { exit (!seen || bad) }
     ' "$log"; then
@@ -896,9 +901,17 @@ static void worker(int id) {
 int main(void) {
     mkdir("/var/tmp/ci_d5/fsst", 0755);
     pid_t pids[4];
-    for (int i = 0; i < 4; i++) { pids[i] = fork(); if (pids[i] == 0) worker(i); }
     int bad = 0;
-    for (int i = 0; i < 4; i++) { int st = 0; waitpid(pids[i], &st, 0); if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) bad++; }
+    for (int i = 0; i < 4; i++) {
+        pids[i] = fork();
+        if (pids[i] == 0) worker(i);
+        if (pids[i] < 0) bad++;
+    }
+    for (int i = 0; i < 4; i++) {
+        if (pids[i] < 0) continue;
+        int st = 0;
+        if (waitpid(pids[i], &st, 0) != pids[i] || !WIFEXITED(st) || WEXITSTATUS(st) != 0) bad++;
+    }
     return bad ? 1 : 0;
 }
 EOF
@@ -1179,7 +1192,13 @@ int main(void) {
         int acc = accept(srv, NULL, NULL);
         if (acc < 0) _exit(2);
         size_t got = 0;
-        while (got < TOTAL) { ssize_t r = recv(acc, buf, CHUNK, 0); if (r <= 0) break; got += (size_t)r; }
+        while (got < TOTAL) {
+            size_t want = TOTAL - got;
+            if (want > CHUNK) want = CHUNK;
+            ssize_t r = recv(acc, buf, want, 0);
+            if (r <= 0) break;
+            got += (size_t)r;
+        }
         close(acc);
         _exit(got == TOTAL ? 0 : 3);
     }
@@ -1187,7 +1206,13 @@ int main(void) {
     if (cli < 0 || connect(cli, (struct sockaddr *)&a, sizeof(a)) != 0) return 26;
     t0 = now_ns();
     size_t sent = 0;
-    while (sent < TOTAL) { ssize_t w = send(cli, buf, CHUNK, 0); if (w <= 0) break; sent += (size_t)w; }
+    while (sent < TOTAL) {
+        size_t want = TOTAL - sent;
+        if (want > CHUNK) want = CHUNK;
+        ssize_t w = send(cli, buf, want, 0);
+        if (w <= 0) break;
+        sent += (size_t)w;
+    }
     uint64_t dt_ns = now_ns() - t0;
     close(cli);
     int tst = 0;
@@ -1240,7 +1265,9 @@ for i in $(seq 1 {loops}); do
 done
 term=0
 killed=0
+pre_term_bytes=0
 if kill -0 "$TPID" 2>/dev/null; then
+    pre_term_bytes=$(wc -c < trinity.log 2>/dev/null || echo 0)
     kill -TERM "$TPID" 2>/dev/null && term=1
     sleep 2
     if kill -0 "$TPID" 2>/dev/null; then
@@ -1255,13 +1282,12 @@ if [ "$killed" = 1 ]; then
 fi
 case "$rc" in
     0) ;;
-    143)
-        [ "$term" = 1 ] || trinity_failed unexpected_TERM
-        end_bytes=$(wc -c < trinity.log 2>/dev/null || echo 0)
-        [ "$end_bytes" -gt "$mid_bytes" ] || trinity_failed stalled_window
-        ;;
+    143) [ "$term" = 1 ] || trinity_failed unexpected_TERM ;;
     *) trinity_failed "exit=$rc" ;;
 esac
+if [ "$term" = 1 ] && [ "$pre_term_bytes" -le "$mid_bytes" ]; then
+    trinity_failed stalled_window
+fi
 # Require a positive executed count, never the configured limit or just uptime.
 grep -Eiq '(ran|executed|completed)[[:space:]]+[1-9][0-9,]*[[:space:]]+syscalls?|syscalls (executed|completed|done):[[:space:]]*[1-9][0-9,]*' trinity.log || trinity_failed no_progress
 uname -a

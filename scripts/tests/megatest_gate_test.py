@@ -164,6 +164,8 @@ class MegatestGuestTests(unittest.TestCase):
             ("0", "seqw: (groupid=0, jobs=1): err= 5: pid=123:", "FAIL"),
             ("0", "err= 0,\nerr= 1,", "FAIL"),
             ("0", "err= 01,", "FAIL"),
+            ("0", "err= 0oops", "FAIL"),
+            ("0", "err= 0.5", "FAIL"),
         ]:
             result = self.guest(script, 'fio() { echo "$FIO_LOG"; return "$FIO_RC"; }',
                                 FIO_LOG=log, FIO_RC=rc)
@@ -191,12 +193,12 @@ class MegatestGuestTests(unittest.TestCase):
             self.assertEqual(result.returncode == 0, ok, result)
         missing = re.sub(r"export PATH=.*", "export PATH=/nonexistent", script)
         self.assertIn("GATE_CHECK FAIL", self.guest(missing).stdout)
-        # Early progress followed by permanent stall must fail on SIGTERM.
+        # Early progress followed by permanent stall must fail even if SIGTERM handler exits 0 and prints shutdown text.
         stalled = self.guest(
             script,
-            'trinity() { echo "Ran 10 syscalls."; /bin/sleep 5; }\nsleep() { /bin/sleep 0.03; }',
+            'trinity() { trap "echo shutdown; exit 0" TERM; echo "Ran 10 syscalls."; /bin/sleep 5 & wait $!; }\nsleep() { /bin/sleep 0.03; }',
         )
-        self.assertIn("GATE_CHECK FAIL", stalled.stdout)
+        self.assertIn("stalled_window", stalled.stdout)
         self.assertNotEqual(stalled.returncode, 0)
         # Process ignoring SIGTERM and requiring SIGKILL must fail.
         hung = self.guest(
