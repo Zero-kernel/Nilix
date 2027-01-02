@@ -13,29 +13,26 @@
 //! The default rule set implements a stateful firewall:
 //! 1. DROP packets with Invalid conntrack state (priority 1000)
 //! 2. ACCEPT packets with Established/Related state (priority 900)
-//! 3. ACCEPT all other traffic (priority -1, can be overridden)
+//! 3. ACCEPT loopback traffic (priority 850), then DROP by default
 //!
 //! # Security Design
 //!
 //! - Rules are evaluated in priority order (descending), first match wins
 //! - Rule table replacement is atomic via RwLock
-//! - No dynamic rule addition - table must be replaced atomically
+//! - Control-plane updates reserve capacity before publishing a new rule
 //!
 //! # References
 //! - Linux netfilter/iptables conceptual model
 //! - RFC 5765: Security threats and solutions for connections states
 
 use alloc::sync::Arc;
-use alloc::vec;
 use alloc::vec::Vec;
-use core::cmp::Ordering;
 use core::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use spin::RwLock;
 
-use crate::admitted::AdmittedMap;
 use crate::conntrack::CtDecision;
 use crate::ipv4::{Ipv4Addr, Ipv4Proto};
-use mm::HeapClass;
+use mm::{AdmittedMap, AdmittedVec, HeapClass, NsBudgetLease, NsByteBudget};
 
 // ============================================================================
 // Firewall Statistics
@@ -439,8 +436,8 @@ pub struct FirewallVerdict {
 ///
 /// [`FirewallTable::evaluate`] walks the rule vector linearly for every packet
 /// on the RX path, under the table's read lock, so the rule count bounds
-/// per-packet work. Tables are admin-written today; the cap is enforced now so
-/// any future netlink/ioctl-style exposure cannot install an unbounded vector.
+/// per-packet work. The shared class and namespace budgets can reject growth
+/// before this logical limit.
 pub const MAX_FIREWALL_RULES: usize = 4096;
 
 /// Firewall table administration errors.
@@ -448,6 +445,8 @@ pub const MAX_FIREWALL_RULES: usize = 4096;
 pub enum FirewallError {
     /// The rule vector exceeds [`MAX_FIREWALL_RULES`].
     TooManyRules,
+    /// Heap admission or the namespace configuration budget rejected the backing.
+    OutOfMemory,
 }
 
 /// Errors returned by the userspace firewall control plane (`/proc/net/firewall`).
@@ -476,41 +475,140 @@ const USER_FIREWALL_RULE_PRIORITY: i32 = 800;
 /// Maximum byte length rendered by [`FirewallTable::format_rules`].
 const MAX_FIREWALL_FORMAT_BYTES: usize = 16 * 1024;
 
-/// The firewall rule table.
-///
+/// Keep the namespace lease and admitted backing under one lock. Field order
+/// releases the backing before its lease, including on atomic replacement.
+struct FirewallRules {
+    entries: AdmittedVec<FirewallRule>,
+    lease: Option<NsBudgetLease>,
+}
+
+impl FirewallRules {
+    fn lease_for(
+        budget: Option<&Arc<NsByteBudget>>,
+        capacity: usize,
+    ) -> Result<Option<NsBudgetLease>, FirewallError> {
+        let Some(budget) = budget else {
+            return Ok(None);
+        };
+        let bytes = mm::vec_charge_bytes::<FirewallRule>(capacity)
+            .map_err(|_| FirewallError::OutOfMemory)?;
+        budget
+            .try_lease(bytes)
+            .map(Some)
+            .map_err(|_| FirewallError::OutOfMemory)
+    }
+
+    fn adopt(
+        rules: Vec<FirewallRule>,
+        budget: Option<&Arc<NsByteBudget>>,
+        unowned: bool,
+    ) -> Result<Self, FirewallError> {
+        FirewallTable::check_rule_count(&rules)?;
+        let mut entries = if unowned {
+            AdmittedVec::try_adopt_unowned(rules, HeapClass::NetnsConfig)
+        } else {
+            AdmittedVec::try_adopt(rules, HeapClass::NetnsConfig)
+        }
+        .map_err(|_| FirewallError::OutOfMemory)?;
+        let lease = Self::lease_for(budget, entries.capacity())?;
+        FirewallTable::sort_rules(&mut entries);
+        Ok(Self { entries, lease })
+    }
+
+    fn try_push(
+        &mut self,
+        rule: FirewallRule,
+        budget: Option<&Arc<NsByteBudget>>,
+        unowned: bool,
+    ) -> Result<(), FirewallControlError> {
+        let prepared = if unowned {
+            self.entries.prepare_capacity_unowned(1)
+        } else {
+            self.entries.prepare_capacity_for(1)
+        }
+        .map_err(|_| FirewallControlError::OutOfMemory)?;
+        if let Some(prepared) = prepared {
+            // Charge the actual new capacity while the old one is still live.
+            // A refused lease drops the detached reservation without publication.
+            let lease = Self::lease_for(budget, prepared.capacity())
+                .map_err(|_| FirewallControlError::OutOfMemory)?;
+            self.entries
+                .install_prepared(prepared)
+                .map_err(|_| FirewallControlError::OutOfMemory)?;
+            self.lease = lease;
+        }
+        self.entries
+            .push_reserved(rule)
+            .map_err(|_| FirewallControlError::OutOfMemory)?;
+        FirewallTable::sort_rules(&mut self.entries);
+        Ok(())
+    }
+
+    fn retain(&mut self, keep: impl FnMut(&FirewallRule) -> bool) {
+        self.entries.retain(keep);
+        if self.entries.is_empty() {
+            self.lease = None;
+        }
+    }
+}
+
 /// Thread-safe container for firewall rules with atomic replacement support.
 pub struct FirewallTable {
-    rules: RwLock<Vec<FirewallRule>>,
+    rules: RwLock<FirewallRules>,
+    // Standalone tables have no namespace. Registered tables always share
+    // their namespace's config budget with its ARP cache.
+    budget: Option<Arc<NsByteBudget>>,
+    /// Permanent root-namespace (`ns_id == 0`) tables keep all initial and
+    /// subsequent rule allocations unowned so admin updates never pin a
+    /// caller's personal `HeapOwner` / UID quota forever.
+    unowned: bool,
     default_action: FirewallAction,
     stats: FirewallStats,
 }
 
 impl FirewallTable {
-    /// Create a new firewall table with default action and initial rules.
-    ///
-    /// Fails with [`FirewallError::TooManyRules`] above [`MAX_FIREWALL_RULES`].
+    /// Admit the backing of a standalone table before publishing its rules.
     pub fn new_with_rules(
         default_action: FirewallAction,
-        mut rules: Vec<FirewallRule>,
+        rules: Vec<FirewallRule>,
     ) -> Result<Self, FirewallError> {
-        Self::check_rule_count(&rules)?;
-        Self::sort_rules(&mut rules);
         Ok(Self {
-            rules: RwLock::new(rules),
+            rules: RwLock::new(FirewallRules::adopt(rules, None, false)?),
+            budget: None,
+            unowned: false,
             default_action,
             stats: FirewallStats::new(),
         })
     }
 
-    /// Atomically replace all rules.
-    ///
-    /// An oversized vector is rejected before sorting or taking
-    /// the write lock, so the previous rule set stays in force.
-    pub fn replace_rules(&self, mut rules: Vec<FirewallRule>) -> Result<(), FirewallError> {
-        Self::check_rule_count(&rules)?;
-        Self::sort_rules(&mut rules);
-        let mut guard = self.rules.write();
-        *guard = rules;
+    fn for_namespace(budget: Arc<NsByteBudget>, unowned: bool) -> Option<Self> {
+        let defaults = default_rules();
+        let entries = if unowned {
+            let mut v = AdmittedVec::new(HeapClass::NetnsConfig);
+            v.try_reserve_exact_unowned(defaults.len()).ok()?;
+            for rule in defaults {
+                v.push_reserved(rule).ok()?;
+            }
+            v
+        } else {
+            AdmittedVec::try_copy_from_slice(HeapClass::NetnsConfig, &defaults).ok()?
+        };
+        let lease = FirewallRules::lease_for(Some(&budget), entries.capacity()).ok()?;
+        Some(Self {
+            rules: RwLock::new(FirewallRules { entries, lease }),
+            budget: Some(budget),
+            unowned,
+            default_action: FirewallAction::Drop,
+            stats: FirewallStats::new(),
+        })
+    }
+
+    /// Admit and sort the replacement before taking the write lock. Any
+    /// failure leaves the current policy and both of its charges intact.
+    pub fn replace_rules(&self, rules: Vec<FirewallRule>) -> Result<(), FirewallError> {
+        let replacement = FirewallRules::adopt(rules, self.budget.as_ref(), self.unowned)?;
+        let retired = core::mem::replace(&mut *self.rules.write(), replacement);
+        drop(retired);
         Ok(())
     }
 
@@ -525,12 +623,20 @@ impl FirewallTable {
 
     /// Get the number of rules.
     pub fn rule_count(&self) -> usize {
-        self.rules.read().len()
+        self.rules.read().entries.len()
     }
 
     /// Get firewall statistics.
     pub fn stats(&self) -> FirewallStatsSnapshot {
         self.stats.snapshot()
+    }
+
+    /// Remove administrator-installed rules in place. This also works when
+    /// there is no budget left for a replacement buffer.
+    pub fn reset_user_rules(&self) {
+        self.rules
+            .write()
+            .retain(|r| r.id < USER_FIREWALL_RULE_ID_BASE);
     }
 
     /// Apply a single bounded control-plane command from `/proc/net/firewall`.
@@ -552,8 +658,7 @@ impl FirewallTable {
             if parts.next().is_some() {
                 return Err(FirewallControlError::InvalidCommand);
             }
-            let mut rules = self.rules.write();
-            rules.retain(|r| r.id < USER_FIREWALL_RULE_ID_BASE);
+            self.reset_user_rules();
             return Ok(());
         }
 
@@ -629,15 +734,16 @@ impl FirewallTable {
         };
 
         // Update in-place if a user rule for this exact (proto, dport) already exists.
-        if let Some(existing) = rules.iter_mut().find(|r| matches_target(r)) {
+        if let Some(existing) = rules.entries.iter_mut().find(|r| matches_target(r)) {
             existing.action = action;
             return Ok(());
         }
 
-        if rules.len() >= MAX_FIREWALL_RULES {
+        if rules.entries.len() >= MAX_FIREWALL_RULES {
             return Err(FirewallControlError::TooManyRules);
         }
         let next_id = rules
+            .entries
             .iter()
             .map(|r| r.id)
             .max()
@@ -655,18 +761,13 @@ impl FirewallTable {
             builder = builder.dst_port(PortRange::single(port));
         }
 
-        rules
-            .try_reserve(1)
-            .map_err(|_| FirewallControlError::OutOfMemory)?;
-        rules.push(builder.build());
-        Self::sort_rules(&mut rules);
-        Ok(())
+        rules.try_push(builder.build(), self.budget.as_ref(), self.unowned)
     }
 
     /// Format the current rule table for `/proc/net/firewall` (fallible & bounded).
     pub fn format_rules(&self) -> Result<alloc::string::String, FirewallControlError> {
         use core::fmt::Write;
-        let rules = self.rules.read();
+        let rules = &self.rules.read().entries;
         let mut out = alloc::string::String::new();
         let reserve =
             (rules.len().saturating_mul(64).saturating_add(64)).min(MAX_FIREWALL_FORMAT_BYTES);
@@ -726,7 +827,7 @@ impl FirewallTable {
 
     /// Evaluate a packet against the rule table.
     pub fn evaluate(&self, packet: &FirewallPacket) -> FirewallVerdict {
-        let rules = self.rules.read();
+        let rules = &self.rules.read().entries;
         // Batch rule evaluation counter to reduce atomic operations
         // Instead of one atomic per rule, we count locally and do one atomic per packet
         let mut evals: u64 = 0;
@@ -798,11 +899,8 @@ impl FirewallTable {
     }
 
     /// Sort rules by priority (descending), then by ID (ascending).
-    fn sort_rules(rules: &mut Vec<FirewallRule>) {
-        rules.sort_by(|a, b| match b.priority.cmp(&a.priority) {
-            Ordering::Equal => a.id.cmp(&b.id),
-            other => other,
-        });
+    fn sort_rules(rules: &mut [FirewallRule]) {
+        rules.sort_unstable_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.id.cmp(&b.id)));
     }
 }
 
@@ -864,8 +962,8 @@ fn ipv4_to_u32(addr: Ipv4Addr) -> u32 {
 /// - All other external traffic is dropped by default
 ///
 /// Administrators may replace the rule table atomically (including denying `lo`).
-fn default_rules() -> Vec<FirewallRule> {
-    vec![
+fn default_rules() -> [FirewallRule; 3] {
+    [
         // Rule 1: Drop INVALID packets (high priority)
         FirewallRule::builder(1)
             .priority(1000)
@@ -892,64 +990,19 @@ fn default_rules() -> Vec<FirewallRule> {
     ]
 }
 
-/// Fallible counterpart used on packet ingress.  The default policy is DROP,
-/// so an allocation failure must result in a dropped packet rather than an
-/// allocator panic from an IRQ/receive path.
-fn default_rules_try() -> Option<Vec<FirewallRule>> {
-    let mut rules = Vec::new();
-    rules.try_reserve_exact(3).ok()?;
-    rules.push(
-        FirewallRule::builder(1)
-            .priority(1000)
-            .ct_state(CtStateMask::INVALID)
-            .action(FirewallAction::Drop)
-            .log(true)
-            .build(),
-    );
-    rules.push(
-        FirewallRule::builder(2)
-            .priority(900)
-            .ct_state(CtStateMask::ESTABLISHED.or(CtStateMask::RELATED))
-            .action(FirewallAction::Accept)
-            .log(false)
-            .build(),
-    );
-    rules.push(
-        FirewallRule::builder(3)
-            .priority(850)
-            .loopback(true)
-            .action(FirewallAction::Accept)
-            .log(false)
-            .build(),
-    );
-    Some(rules)
-}
-
 // ============================================================================
 // Per-Namespace Instances
 // ============================================================================
 
-/// Per-namespace firewall tables replace the former global singleton.
-///
-/// The map is bounded by live namespace count (max `MAX_NET_NS_COUNT` = 1024
-/// concurrent namespaces). Entries are removed by `firewall_remove_ns()` when
-/// a `NetNamespace` is dropped, so the map size tracks live namespaces, not
-/// cumulative namespace IDs. Each namespace gets its own rule set, ensuring
-/// that DROP/ALLOW rules in one namespace do not affect other namespaces.
-static FIREWALL_TABLES: RwLock<AdmittedMap<u64, Arc<FirewallTable>>> =
-    RwLock::new(AdmittedMap::new(HeapClass::SocketObject));
+/// The registry and each table's Arc allocation are configuration memory.
+pub type FirewallTableRef = Arc<FirewallTable, mm::AdmittedArcAllocator>;
 
-/// Get (and lazily initialize) the firewall table for a specific network namespace.
-///
-/// # R121-1 FIX: Per-namespace firewall isolation
-///
-/// Each network namespace gets its own `FirewallTable` instance, initialized
-/// with the default deny policy and `default_rules()`. Rules in namespace A
-/// do not affect packet filtering in namespace B.
-///
-/// Explicitly allocate and register the default-deny firewall table for `ns_id`
-/// during network namespace creation (or test setup).
-pub fn firewall_create_ns(ns_id: u64) -> Option<Arc<FirewallTable>> {
+static FIREWALL_TABLES: RwLock<AdmittedMap<u64, FirewallTableRef>> =
+    RwLock::new(AdmittedMap::new(HeapClass::NetnsConfig));
+
+/// Register a default-deny firewall with the namespace's shared config budget
+/// before making that namespace visible to the packet path.
+pub fn firewall_create_ns(ns_id: u64, budget: Arc<NsByteBudget>) -> Option<FirewallTableRef> {
     {
         let guard = FIREWALL_TABLES.read();
         if let Some(table) = guard.get(&ns_id) {
@@ -962,10 +1015,20 @@ pub fn firewall_create_ns(ns_id: u64) -> Option<Arc<FirewallTable>> {
         return Some(Arc::clone(table));
     }
 
-    let rules = default_rules_try()?;
-    let table = FirewallTable::new_with_rules(FirewallAction::Drop, rules).ok()?;
-    let table = Arc::try_new(table).ok()?;
-    guard.try_insert(ns_id, Arc::clone(&table)).ok()?;
+    // The root namespace (ns_id == 0) is permanent kernel state and may be
+    // initialized lazily on the first packet from an arbitrary unprivileged
+    // user task. Allocate its table and default rules unowned so it never
+    // permanently pins the first caller's per-owner quota or fails closed when
+    // that caller's personal quota is exhausted.
+    let unowned = ns_id == 0;
+    let table = FirewallTable::for_namespace(budget, unowned)?;
+    let alloc = if unowned {
+        mm::AdmittedArcAllocator::new_unowned(HeapClass::NetnsConfig)
+    } else {
+        mm::AdmittedArcAllocator::new(HeapClass::NetnsConfig)
+    };
+    let table = Arc::try_new_in(table, alloc).ok()?;
+    guard.try_insert_unowned(ns_id, Arc::clone(&table)).ok()?;
     Some(table)
 }
 
@@ -979,7 +1042,7 @@ pub fn firewall_create_ns(ns_id: u64) -> Option<Arc<FirewallTable>> {
 ///
 /// The Arc is cloned so callers can evaluate rules without holding the global
 /// map lock, avoiding contention in the packet processing hot path.
-pub fn try_firewall_table_for_ns(ns_id: u64) -> Option<Arc<FirewallTable>> {
+pub fn try_firewall_table_for_ns(ns_id: u64) -> Option<FirewallTableRef> {
     // Fast path: read lock for existing entry
     {
         let guard = FIREWALL_TABLES.read();
@@ -992,26 +1055,17 @@ pub fn try_firewall_table_for_ns(ns_id: u64) -> Option<Arc<FirewallTable>> {
         return None;
     }
 
-    firewall_create_ns(0)
+    firewall_create_ns(0, crate::try_root_netns_config_budget()?)
 }
 
-/// Infallible compatibility wrapper for administrative/test callers.  Packet
-/// ingress uses [`try_firewall_table_for_ns`] and drops on `None`; this wrapper
-/// eagerly ensures a table exists for `ns_id` for callers/tests that own the
-/// namespace lifecycle and can tolerate a boot/test allocation failure.
-pub fn firewall_table_for_ns(ns_id: u64) -> Arc<FirewallTable> {
-    firewall_create_ns(ns_id)
-        .unwrap_or_else(|| panic!("firewall table admission failed for namespace {ns_id}"))
-}
-
-/// Get the root-namespace (namespace 0) firewall table.
-///
-/// # R94-12 FIX: Default Deny Policy
-///
-/// Uses `FirewallAction::Drop` as the default policy. All traffic not matching
-/// an explicit ACCEPT rule will be dropped. This is fail-closed security design.
-pub fn firewall_table() -> Arc<FirewallTable> {
-    firewall_table_for_ns(0)
+/// Hosted fixtures use synthetic namespaces without a kernel-core owner.
+#[cfg(test)]
+pub fn firewall_table_for_ns(ns_id: u64) -> FirewallTableRef {
+    if ns_id == 0 {
+        return try_firewall_table_for_ns(0).expect("root firewall");
+    }
+    let budget = Arc::new(NsByteBudget::new(crate::runtime_netns_config_budget_bytes()));
+    firewall_create_ns(ns_id, budget).expect("test namespace firewall")
 }
 
 /// The pristine R94-12 default-deny rule set
@@ -1020,7 +1074,7 @@ pub fn firewall_table() -> Arc<FirewallTable> {
 /// rule change — pair every root-table `replace_rules` with a restore to this
 /// set.
 pub fn firewall_default_rules() -> Vec<FirewallRule> {
-    default_rules()
+    default_rules().into()
 }
 
 /// Remove the firewall table for a destroyed namespace.
@@ -1158,6 +1212,78 @@ mod tests {
     }
 
     #[test]
+    fn firewall_admission_and_priority_order_hold_at_namespace_limit() {
+        let ns = 916_101;
+        let owner = crate::TestHeapOwner::enter(ns as u32);
+        let initial = mm::vec_charge_bytes::<FirewallRule>(3).unwrap();
+        let full = mm::vec_charge_bytes::<FirewallRule>(256).unwrap();
+        let too_small = Arc::new(NsByteBudget::new(initial - 1));
+        assert!(firewall_create_ns(ns, too_small.clone()).is_none());
+        assert!(try_firewall_table_for_ns(ns).is_none());
+        assert_eq!(too_small.snapshot().used_bytes, 0);
+        owner.assert_bytes(0);
+
+        // Allow exactly the old and new buffers to coexist during replacement.
+        let budget = Arc::new(NsByteBudget::new(initial + full));
+        let table = firewall_create_ns(ns, budget.clone()).unwrap();
+        assert_eq!(FIREWALL_TABLES.read().class(), HeapClass::NetnsConfig);
+        assert_eq!(budget.snapshot().used_bytes, initial);
+        let original_charge = owner.0.class_used_bytes(HeapClass::NetnsConfig);
+        assert!(original_charge >= initial);
+        let mut input = Vec::with_capacity(256);
+        for id in (1..=255).rev() {
+            input.push(FirewallRule::builder(id).priority((id % 7) as i32).build());
+        }
+        table.replace_rules(input).unwrap();
+        let expected = original_charge - initial + full;
+        owner.assert_bytes(expected);
+        assert_eq!(owner.0.class_used_bytes(HeapClass::NetnsConfig), expected);
+        assert_eq!(budget.snapshot().used_bytes, full);
+
+        // No budget for any further allocation. Insertion into the last spare
+        // slot must still sort equal-priority groups deterministically in place.
+        let fill = budget.try_lease(initial).unwrap();
+        let ptr = table.rules.read().entries.as_ptr();
+        table.apply_control_command("allow udp dport 9016").unwrap();
+        {
+            let rules = table.rules.read();
+            assert_eq!(rules.entries.as_ptr(), ptr);
+            assert_eq!(rules.entries.len(), 256);
+            assert_eq!(rules.entries[0].id, 256);
+            assert!(rules.entries.windows(2).all(|pair| {
+                pair[0].priority > pair[1].priority
+                    || (pair[0].priority == pair[1].priority && pair[0].id < pair[1].id)
+            }));
+        }
+        assert_eq!(
+            table.apply_control_command("allow icmp"),
+            Err(FirewallControlError::OutOfMemory)
+        );
+        assert_eq!(
+            table.replace_rules(firewall_default_rules()),
+            Err(FirewallError::OutOfMemory)
+        );
+        assert_eq!(table.rule_count(), 256);
+        assert_eq!(table.rules.read().entries.as_ptr(), ptr);
+        owner.assert_bytes(expected);
+        table.reset_user_rules();
+        assert_eq!(
+            table.rule_count(),
+            (USER_FIREWALL_RULE_ID_BASE - 1) as usize
+        );
+        assert_eq!(table.rules.read().entries.as_ptr(), ptr);
+        owner.assert_bytes(expected);
+        drop(fill);
+        assert_eq!(budget.snapshot().used_bytes, full);
+        firewall_remove_ns(ns);
+        assert!(try_firewall_table_for_ns(ns).is_none());
+        assert_eq!(budget.snapshot().used_bytes, full);
+        drop(table);
+        assert_eq!(budget.snapshot().used_bytes, 0);
+        owner.assert_bytes(0);
+    }
+
+    #[test]
     fn replace_rules_is_bounded_and_atomic() {
         let rule = |id| {
             FirewallRule::builder(id)
@@ -1203,7 +1329,7 @@ mod tests {
 
     #[test]
     fn default_firewall_loopback_policy() {
-        let table = FirewallTable::new_with_rules(FirewallAction::Drop, default_rules())
+        let table = FirewallTable::new_with_rules(FirewallAction::Drop, firewall_default_rules())
             .expect("default rules fit");
         let lo_new = FirewallPacket {
             net_ns_id: 0,
@@ -1252,7 +1378,7 @@ mod tests {
 
     #[test]
     fn firewall_control_plane_commands_and_invariants() {
-        let table = FirewallTable::new_with_rules(FirewallAction::Drop, default_rules())
+        let table = FirewallTable::new_with_rules(FirewallAction::Drop, firewall_default_rules())
             .expect("default rules fit");
 
         let make_pkt = |proto, dport, ct_state| FirewallPacket {
@@ -1376,21 +1502,54 @@ mod tests {
         mm::publish_heap_budgets();
         let ns = 0x7e57_4571_2012u64;
         firewall_remove_ns(ns);
-        let len_before = FIREWALL_TABLES.read().len();
         assert!(
             try_firewall_table_for_ns(ns).is_none(),
             "unknown non-root namespace must fail closed without creating a table"
         );
-        assert_eq!(FIREWALL_TABLES.read().len(), len_before);
+        assert!(!FIREWALL_TABLES.read().contains_key(&ns));
 
-        assert!(firewall_create_ns(ns).is_some());
+        assert!(firewall_create_ns(ns, Arc::new(NsByteBudget::new(4096))).is_some());
         assert!(try_firewall_table_for_ns(ns).is_some());
         firewall_remove_ns(ns);
-        let len_after_remove = FIREWALL_TABLES.read().len();
         assert!(
             try_firewall_table_for_ns(ns).is_none(),
             "removed namespace must not be lazily recreated by try_firewall_table_for_ns"
         );
-        assert_eq!(FIREWALL_TABLES.read().len(), len_after_remove);
+        assert!(!FIREWALL_TABLES.read().contains_key(&ns));
+    }
+
+    #[test]
+    fn root_firewall_unowned_allocation_never_charges_caller_owner() {
+        mm::publish_heap_budgets();
+        let owner = crate::TestHeapOwner::enter(916_199);
+        let budget = Arc::new(NsByteBudget::new(crate::runtime_netns_config_budget_bytes()));
+        let table = FirewallTable::for_namespace(budget.clone(), true).expect("unowned root table");
+        let arc_table = Arc::try_new_in(
+            table,
+            mm::AdmittedArcAllocator::new_unowned(HeapClass::NetnsConfig),
+        )
+        .expect("unowned root arc");
+        owner.assert_bytes(0);
+        assert_eq!(arc_table.rule_count(), 3);
+        assert!(budget.snapshot().used_bytes > 0);
+        // Growing via `apply_control_command` (3 -> 8) and replacing via
+        // `replace_rules` on an unowned root table must keep caller owner at 0.
+        arc_table
+            .apply_control_command("allow icmp")
+            .expect("unowned grow via try_push");
+        owner.assert_bytes(0);
+        assert_eq!(arc_table.rule_count(), 4);
+        arc_table
+            .replace_rules(firewall_default_rules())
+            .expect("unowned replace_rules");
+        owner.assert_bytes(0);
+        assert_eq!(arc_table.rule_count(), 3);
+        drop(arc_table);
+        assert_eq!(budget.snapshot().used_bytes, 0);
+
+        // Also ensure lazy root lookup under a user owner charges 0 bytes to it.
+        let root_tbl = try_firewall_table_for_ns(0).expect("root firewall");
+        owner.assert_bytes(0);
+        drop(root_tbl);
     }
 }

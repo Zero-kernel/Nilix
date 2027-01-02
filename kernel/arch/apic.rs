@@ -1024,8 +1024,6 @@ const APIC_BASE_EN_BIT: u64 = 1 << 11;
 pub const X2APIC_MSR_BASE: u32 = 0x800;
 /// Maximum xAPIC register offset mapped into the x2APIC MSR range (`0x800..=0x83F`).
 const X2APIC_MAX_OFFSET: u32 = 0x3F0;
-/// Maximum LAPIC ID representable by `cpu_local`'s 256-entry reverse map.
-const MAX_SUPPORTED_LAPIC_ID: u32 = 255;
 
 /// Convert a 16-byte-aligned xAPIC MMIO register offset into its x2APIC MSR
 /// address (`0x800 + (offset >> 4)`).
@@ -1033,6 +1031,18 @@ const MAX_SUPPORTED_LAPIC_ID: u32 = 255;
 pub const fn x2apic_msr_for_offset(reg: u32) -> u32 {
     debug_assert!((reg & 0xF) == 0 && reg <= X2APIC_MAX_OFFSET);
     X2APIC_MSR_BASE + (reg >> 4)
+}
+
+/// Encode one physical xAPIC destination before touching the split ICR.
+/// Reject both broadcast and IDs that would be truncated by the shift.
+#[inline]
+fn encode_xapic_icr_high(dest_lapic_id: u32) -> u32 {
+    assert!(
+        cpu_local::is_unicast_lapic_id(dest_lapic_id, false),
+        "invalid xAPIC unicast ID {}",
+        dest_lapic_id
+    );
+    dest_lapic_id << 24
 }
 
 /// Encode a 64-bit `IA32_X2APIC_ICR` (`MSR 0x830`) value from the 32-bit
@@ -1104,6 +1114,11 @@ unsafe fn wrmsr(msr: u32, value: u64) {
 /// before the IPI reaches its target CPU.
 #[inline]
 unsafe fn x2apic_write_icr(dest_lapic_id: u32, icr_low: u32) {
+    assert!(
+        cpu_local::is_unicast_lapic_id(dest_lapic_id, true),
+        "invalid x2APIC unicast ID {}",
+        dest_lapic_id
+    );
     let msr = x2apic_msr_for_offset(lapic::ICR_LOW);
     let value = encode_x2apic_icr(dest_lapic_id, icr_low);
     core::arch::asm!(
@@ -1879,13 +1894,11 @@ pub unsafe fn init_lapic() {
     }
     let x2apic = cpu_local::x2apic_active();
 
-    // Store BSP LAPIC ID (fail closed if ID exceeds 8-bit reverse-map capacity)
     let id = lapic_id();
     assert!(
-        id <= MAX_SUPPORTED_LAPIC_ID,
-        "init_lapic: BSP LAPIC ID {} exceeds supported reverse-map capacity ({})",
-        id,
-        MAX_SUPPORTED_LAPIC_ID
+        cpu_local::is_unicast_lapic_id(id, x2apic),
+        "init_lapic: invalid BSP unicast ID {}",
+        id
     );
     BSP_LAPIC_ID.store(id, Ordering::Relaxed);
 
@@ -2062,11 +2075,11 @@ pub unsafe fn send_ipi_raw(dest_lapic_id: u32, vector: u8, delivery_mode: u32) {
 
     // Mask local interrupts across the split xAPIC ICR_HIGH + ICR_LOW writes so
     // an ISR sending an IPI on this CPU cannot clobber ICR_HIGH mid-sequence.
+    let icr_high = encode_xapic_icr_high(dest_lapic_id);
     x86_64::instructions::interrupts::without_interrupts(|| {
         wait_icr_idle();
 
-        // Write destination to ICR high (bits 56-63 of physical APIC ID)
-        lapic_write(lapic::ICR_HIGH, dest_lapic_id << 24);
+        lapic_write(lapic::ICR_HIGH, icr_high);
 
         // Write vector, delivery mode, and edge trigger to ICR low
         // This triggers the IPI
@@ -2092,10 +2105,11 @@ pub unsafe fn send_init_ipi(dest_lapic_id: u32) {
         return;
     }
 
+    let icr_high = encode_xapic_icr_high(dest_lapic_id);
     x86_64::instructions::interrupts::without_interrupts(|| {
         wait_icr_idle();
 
-        lapic_write(lapic::ICR_HIGH, dest_lapic_id << 24);
+        lapic_write(lapic::ICR_HIGH, icr_high);
         lapic_write(
             lapic::ICR_LOW,
             icr_delivery::INIT | icr_flags::LEVEL_ASSERT | icr_flags::TRIGGER_LEVEL,
@@ -2105,7 +2119,7 @@ pub unsafe fn send_init_ipi(dest_lapic_id: u32) {
         wait_icr_idle();
 
         // Send INIT de-assert (level-triggered, de-assert)
-        lapic_write(lapic::ICR_HIGH, dest_lapic_id << 24);
+        lapic_write(lapic::ICR_HIGH, icr_high);
         lapic_write(
             lapic::ICR_LOW,
             icr_delivery::INIT | icr_flags::LEVEL_DEASSERT | icr_flags::TRIGGER_LEVEL,
@@ -2133,10 +2147,11 @@ pub unsafe fn send_sipi(dest_lapic_id: u32, start_page: u8) {
         return;
     }
 
+    let icr_high = encode_xapic_icr_high(dest_lapic_id);
     x86_64::instructions::interrupts::without_interrupts(|| {
         wait_icr_idle();
 
-        lapic_write(lapic::ICR_HIGH, dest_lapic_id << 24);
+        lapic_write(lapic::ICR_HIGH, icr_high);
         lapic_write(lapic::ICR_LOW, icr_low);
     });
 }
@@ -2407,6 +2422,28 @@ pub fn print_status() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn physical_ipi_destination_width_depends_on_apic_mode() {
+        assert_eq!(encode_xapic_icr_high(0xfe), 0xfe00_0000);
+        assert_eq!(encode_x2apic_icr(0xff, 0x40fe), 0x0000_00ff_0000_40fe);
+        assert_eq!(
+            encode_x2apic_icr(0x1234_56ff, 0x40fe),
+            0x1234_56ff_0000_40fe
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid xAPIC unicast ID")]
+    fn xapic_rejects_physical_broadcast() {
+        encode_xapic_icr_high(0xff);
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid xAPIC unicast ID")]
+    fn xapic_rejects_destination_truncation() {
+        encode_xapic_icr_high(0x100);
+    }
 
     #[test]
     fn x2apic_msr_mapping_and_icr_encoding() {

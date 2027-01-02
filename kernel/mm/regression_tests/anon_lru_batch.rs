@@ -1288,7 +1288,7 @@ fn lru_untrack_page_blocks_concurrent_track_resurrection() {
         let mut active_guard: Option<BatchRemoveGuard> = None;
         lru_track_page_with_hook(PHYS, LruPageKind::File, || {
             hook_fired = true;
-            active_guard = Some(BatchRemoveGuard::for_frame(PHYS));
+            active_guard = Some(BatchRemoveGuard::try_shared(&[PHYS]).unwrap());
         });
         assert!(hook_fired);
     }
@@ -3340,7 +3340,455 @@ fn persistent_peer_contention_on_3_1_12_does_not_starve_uncontended_shard1() {
     );
 }
 
-/// Regression test: an active multi-frame `BatchRemoveGuard::for_remove_slice`
+/// Model descheduled tasks occupying every shared slot and every other
+/// CPU doing an IRQ-masked removal. The last CPU must still make progress.
+#[test]
+fn saturated_batch_removal_uses_reserved_cpu_slot_until_commit() {
+    let _serial = GLOBAL_LRU_TEST_LOCK.lock();
+    clear_all_lru_shards_for_test();
+    const TARGET: u64 = 0x7500_0000;
+    lru_track_page(TARGET, LruPageKind::File);
+
+    let shared: alloc::vec::Vec<_> = (0..64)
+        .map(|i| BatchRemoveGuard::try_shared(&[0x7600_0000 + i * 4096]).unwrap())
+        .collect();
+    assert!(BatchRemoveGuard::try_shared(&[TARGET]).is_none());
+    let cpu = current_lru_cpu_id();
+    let others: alloc::vec::Vec<_> = (0..cpu_local::MAX_CPUS)
+        .filter(|&c| c != cpu)
+        .map(|c| BatchRemoveGuard::for_cpu(c, &[0x7700_0000 + c as u64 * 4096]))
+        .collect();
+
+    assert!(lru_untrack_page_with_hook(TARGET, || {
+        assert_eq!(
+            BATCH_REMOVE_ACTIVE_MASK[CPU_REMOVE_WORD].load(Ordering::Acquire),
+            ALL_CPUS_MASK
+        );
+        assert!(has_inflight_remove_guard_for(
+            TARGET,
+            pagevec_bloom_bit(TARGET)
+        ));
+        lru_track_page(TARGET, LruPageKind::File);
+    }));
+    assert!(!has_inflight_remove_guard_for(
+        TARGET,
+        pagevec_bloom_bit(TARGET)
+    ));
+    drain_all_pagevecs();
+    assert!(
+        !lru_untrack_page(TARGET),
+        "racing insert resurrected a freed frame"
+    );
+
+    // Reuse that one available group for successive chunks and huge removal.
+    let pages: [u64; ANON_BATCH_ADD_MAX + 1] = core::array::from_fn(|i| TARGET + i as u64 * 4096);
+    lru_anon_account_batch_sync(&pages, &[], false);
+    assert_eq!(active_inactive_anon_counts(), (0, pages.len()));
+    lru_anon_account_batch_sync(&[], &pages, false);
+    assert_eq!(active_inactive_anon_counts(), (0, 0));
+    lru_anon_account_add_sync(TARGET, true, true, HUGE_2M_BASE_PAGES);
+    assert!(lru_demote_huge_head_sync(TARGET, false));
+    assert_eq!(active_inactive_anon_counts(), (0, 0));
+
+    assert_eq!(
+        BATCH_REMOVE_ACTIVE_MASK[SHARED_REMOVE_WORD].load(Ordering::Acquire),
+        u64::MAX
+    );
+    assert_eq!(
+        BATCH_REMOVE_ACTIVE_MASK[CPU_REMOVE_WORD].load(Ordering::Acquire),
+        ALL_CPUS_MASK & !(1u64 << cpu)
+    );
+    drop(others);
+    drop(shared);
+    for mask in BATCH_REMOVE_CLAIMED_MASK
+        .iter()
+        .chain(&BATCH_REMOVE_ACTIVE_MASK)
+    {
+        assert_eq!(mask.load(Ordering::Acquire), 0);
+    }
+}
+
+#[test]
+fn anon_batch_keeps_original_shards_across_topology_replacement() {
+    use crate::numa::{install_numa_topology, NumaMemRange, NumaTopology};
+
+    let _serial = GLOBAL_LRU_TEST_LOCK.lock();
+    clear_all_lru_shards_for_test();
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            clear_all_lru_shards_for_test();
+            install_numa_topology(NumaTopology::single_node_default());
+        }
+    }
+    let _restore = Restore;
+
+    const OLD: u64 = 0x8100_0000;
+    const NEW: u64 = 0x8200_0000;
+    let range = |base, node| {
+        Some(NumaMemRange {
+            base,
+            end: base + 0x10_0000,
+            node,
+            hotpluggable: false,
+        })
+    };
+    let mut topo = NumaTopology::single_node_default();
+    topo.online_nodes_mask = (1 << 2) | (1 << 15);
+    topo.mem_ranges[0] = range(OLD, 2);
+    topo.mem_ranges[1] = range(NEW, 15);
+    topo.mem_range_count = 2;
+    install_numa_topology(topo.clone());
+    lru_anon_account_batch_sync(&[OLD], &[], false);
+
+    let adds = [NEW, NEW + 4096];
+    let removes = [OLD];
+    with_batch_removal(&removes, || {
+        let batch = AnonBatch::snapshot(&adds, &removes);
+        assert_eq!(batch.shard_mask, (1 << 2) | (1 << 15));
+
+        // Re-resolving would send the removal to unlocked shard 0 and the
+        // insertions to unlocked shard 3. Neither is part of this commit.
+        let mut changed = NumaTopology::single_node_default();
+        changed.online_nodes_mask = 1 | (1 << 3);
+        changed.mem_ranges[0] = range(NEW, 3);
+        changed.mem_range_count = 1;
+        install_numa_topology(changed);
+        assert_eq!(shard_for_phys(OLD), 0);
+        assert_eq!(shard_for_phys(NEW), 3);
+        flush_anon_batch_multi_shard(&batch, true);
+    });
+
+    for (shard_id, expected) in [(0, 0), (2, 0), (3, 0), (15, 2)] {
+        with_lru_shard(shard_id, |shard, _, _| {
+            assert_eq!(shard.tracked_nodes(), expected);
+            assert_eq!(shard.resident_anon, expected);
+        });
+    }
+    // Both accounting paths must still include the populated offline shard.
+    assert_eq!(snapshot_all_lru_shard_counts(), (2, 0, 2, 0, 2, 0));
+    assert_eq!(snapshot_all_lru_shard_counts_exact(), (2, 0, 2, 0, 2));
+
+    // Add an unrelated anonymous page on new shard 3 so we also verify that
+    // subsequent removals of `NEW` / `NEW + 4096` never undercount shard 3.
+    const OTHER_ON_3: u64 = NEW + 0x2000;
+    lru_anon_account_batch_sync(&[OTHER_ON_3], &[], false);
+    with_lru_shard(3, |shard, _, _| {
+        assert_eq!(shard.tracked_nodes(), 1);
+        assert_eq!(shard.resident_anon, 1);
+    });
+
+    // Case 1: direct batch removal after topology replacement must remove both
+    // LRU nodes AND debit `resident_anon` from original shard 15 without
+    // touching `OTHER_ON_3` on shard 3.
+    lru_anon_account_batch_sync(&[], &[NEW, NEW + 4096], false);
+    for (shard_id, expected) in [(0, 0), (2, 0), (3, 1), (15, 0)] {
+        with_lru_shard(shard_id, |shard, _, _| {
+            assert_eq!(shard.tracked_nodes(), expected);
+            assert_eq!(shard.resident_anon, expected);
+        });
+    }
+    assert_eq!(snapshot_all_lru_shard_counts(), (0, 1, 0, 1, 1, 0));
+    assert_eq!(snapshot_all_lru_shard_counts_exact(), (0, 1, 0, 1, 1));
+
+    // Case 2: re-populate shard 15 under old topology, switch topology to
+    // shard 3, untrack FIRST via `lru_untrack_page`, then unmap via batch
+    // removal. Untrack must remove the nodes from shard 15 and transfer their
+    // `resident_anon` credit to shard 3; unmap then debits shard 3 cleanly,
+    // leaving `OTHER_ON_3` intact.
+    install_numa_topology(topo.clone());
+    lru_anon_account_batch_sync(&[NEW, NEW + 4096], &[], false);
+    let mut changed2 = NumaTopology::single_node_default();
+    changed2.online_nodes_mask = 1 | (1 << 3);
+    changed2.mem_ranges[0] = range(NEW, 3);
+    changed2.mem_range_count = 1;
+    install_numa_topology(changed2);
+    assert!(lru_untrack_page(NEW));
+    assert!(lru_untrack_page(NEW + 4096));
+    assert!(!lru_untrack_page(NEW));
+    with_lru_shard(15, |shard, _, _| {
+        assert_eq!(shard.tracked_nodes(), 0);
+        assert_eq!(shard.resident_anon, 0);
+    });
+    with_lru_shard(3, |shard, _, _| {
+        assert_eq!(shard.tracked_nodes(), 1);
+        assert_eq!(shard.resident_anon, 3);
+    });
+    assert_eq!(snapshot_all_lru_shard_counts_exact(), (0, 1, 0, 1, 3));
+
+    lru_anon_account_batch_sync(&[], &[NEW, NEW + 4096], false);
+    for (shard_id, expected) in [(0, 0), (2, 0), (3, 1), (15, 0)] {
+        with_lru_shard(shard_id, |shard, _, _| {
+            assert_eq!(shard.tracked_nodes(), expected);
+            assert_eq!(shard.resident_anon, expected);
+        });
+    }
+    assert_eq!(snapshot_all_lru_shard_counts_exact(), (0, 1, 0, 1, 1));
+
+    // Case 3: `lru_untrack_page(NEW)` runs *before* topology changes so shard
+    // 15 retains `resident_anon == 1` with 0 tracked nodes; then topology moves
+    // `NEW` to shard 3 (where `OTHER_ON_3` is tracked). Unmapping `NEW` must
+    // debit shard 15's excess untracked anon and leave `OTHER_ON_3` on shard 3
+    // completely intact.
+    install_numa_topology(topo.clone());
+    lru_anon_account_batch_sync(&[NEW], &[], false);
+    assert!(lru_untrack_page(NEW));
+    with_lru_shard(15, |shard, _, _| {
+        assert_eq!(shard.tracked_nodes(), 0);
+        assert_eq!(shard.resident_anon, 1);
+    });
+    let mut changed3 = NumaTopology::single_node_default();
+    changed3.online_nodes_mask = 1 | (1 << 3);
+    changed3.mem_ranges[0] = range(NEW, 3);
+    changed3.mem_range_count = 1;
+    install_numa_topology(changed3.clone());
+    lru_anon_account_batch_sync(&[], &[NEW], false);
+    for (shard_id, expected) in [(0, 0), (2, 0), (3, 1), (15, 0)] {
+        with_lru_shard(shard_id, |shard, _, _| {
+            assert_eq!(shard.tracked_nodes(), expected);
+            assert_eq!(shard.resident_anon, expected);
+        });
+    }
+    assert_eq!(snapshot_all_lru_shard_counts_exact(), (0, 1, 0, 1, 1));
+
+    // Case 4: nonblocking `try_drain_all_pagevecs` under contention on the
+    // original shard (shard 15) must keep the pending cross-shard Remove in
+    // its pagevec, reflect it accurately in `snapshot_all_lru_shard_counts_exact`,
+    // and converge cleanly once shard 15 is unlocked.
+    install_numa_topology(topo.clone());
+    lru_anon_account_batch_sync(&[NEW], &[], false);
+    install_numa_topology(changed3);
+    lru_anon_account_remove_sync(NEW, 1);
+    // Before draining, exact snapshot must see `NEW`'s pending cross-shard removal.
+    assert_eq!(snapshot_all_lru_shard_counts_exact(), (0, 1, 0, 1, 1));
+    {
+        let _hold_shard15 = GLOBAL_LRU_EXTRA_SHARDS[15 - 1].0.lock();
+        let outcome = try_drain_all_pagevecs_opts_for(false, None);
+        assert!(
+            (outcome.contended_shards & (1u32 << 15)) != 0,
+            "contended alt shard 15 must be reported without dropping the Remove op"
+        );
+    }
+    // After releasing shard 15, the preserved Remove op drains cleanly.
+    let outcome2 = try_drain_all_pagevecs_opts_for(false, None);
+    assert_eq!(outcome2.contended_shards, 0);
+    for (shard_id, expected) in [(0, 0), (2, 0), (3, 1), (15, 0)] {
+        with_lru_shard(shard_id, |shard, _, _| {
+            assert_eq!(shard.tracked_nodes(), expected);
+            assert_eq!(shard.resident_anon, expected);
+        });
+    }
+    assert_eq!(snapshot_all_lru_shard_counts_exact(), (0, 1, 0, 1, 1));
+
+    lru_anon_account_batch_sync(&[], &[OTHER_ON_3], false);
+    for shard_id in [0, 2, 3, 15] {
+        with_lru_shard(shard_id, |shard, _, _| {
+            assert_eq!(shard.tracked_nodes(), 0);
+            assert_eq!(shard.resident_anon, 0);
+        });
+    }
+    assert_eq!(snapshot_all_lru_shard_counts(), (0, 0, 0, 0, 0, 0));
+    assert_eq!(snapshot_all_lru_shard_counts_exact(), (0, 0, 0, 0, 0));
+
+    // Case 5: steady-state multi-node NUMA (topology installed on an empty LRU)
+    // must keep `numa_topology_replaced() == false` so an older missed Remove
+    // on one shard never probes other shards or supersedes a newer watcher.
+    clear_all_lru_shards_for_test();
+    install_numa_topology(topo.clone());
+    assert!(
+        !numa_topology_replaced(),
+        "installing topology on an empty LRU must not activate cross-shard fallback"
+    );
+    lru_anon_account_batch_sync(&[OLD], &[], false);
+    let newer_seq = next_pagevec_seq().wrapping_add(100);
+    let watch = TrackWatchGuard::new(NEW, 0).expect("track watch slot");
+    lru_anon_account_remove_sync(NEW, 0);
+    drain_all_pagevecs();
+    assert!(
+        !watch.was_superseded(newer_seq, LruPageKind::Anon),
+        "older missed Remove on normal multi-node NUMA must not supersede a newer watcher"
+    );
+    drop(watch);
+    lru_anon_account_batch_sync(&[], &[OLD], false);
+
+    // Case 6: an add-only `AnonBatch` snapshotted on EMPTY shards before a
+    // topology replacement must still activate `numa_topology_replaced()` when
+    // it commits onto the old shards so subsequent untrack finds shard 15.
+    clear_all_lru_shards_for_test();
+    install_numa_topology(topo.clone());
+    assert!(!numa_topology_replaced());
+    let empty_adds = [OLD, NEW];
+    let batch_on_empty = AnonBatch::snapshot(&empty_adds, &[]);
+    assert_eq!(batch_on_empty.shard_mask, (1 << 2) | (1 << 15));
+    let mut changed6 = NumaTopology::single_node_default();
+    changed6.online_nodes_mask = 1 | (1 << 3);
+    changed6.mem_ranges[0] = range(NEW, 3);
+    changed6.mem_range_count = 1;
+    install_numa_topology(changed6.clone());
+    flush_anon_batch_multi_shard(&batch_on_empty, false);
+    assert!(
+        numa_topology_replaced(),
+        "committing an in-flight batch after topology replacement must mark topology replaced"
+    );
+    assert!(lru_untrack_page(NEW));
+    with_lru_shard(15, |shard, _, _| {
+        assert_eq!(shard.tracked_nodes(), 0);
+        assert_eq!(shard.resident_anon, 0);
+    });
+    clear_all_lru_shards_for_test();
+
+    // Case 7: same-CPU Remove -> Insert coalescing after topology replacement
+    // must drain and reconcile the old-shard Remove before inserting onto the
+    // new shard so no duplicate node or credit remains on shard 15.
+    install_numa_topology(topo.clone());
+    lru_anon_account_batch_sync(&[NEW], &[], false);
+    install_numa_topology(changed6.clone());
+    lru_anon_account_remove_sync(NEW, 1);
+    lru_anon_account_add_sync(NEW, false, false, 1);
+    drain_all_pagevecs();
+    with_lru_shard(15, |shard, _, _| {
+        assert_eq!(shard.tracked_nodes(), 0);
+        assert_eq!(shard.resident_anon, 0);
+    });
+    with_lru_shard(3, |shard, _, _| {
+        assert_eq!(shard.tracked_nodes(), 1);
+        assert_eq!(shard.resident_anon, 1);
+    });
+    assert_eq!(snapshot_all_lru_shard_counts_exact(), (0, 1, 0, 1, 1));
+    clear_all_lru_shards_for_test();
+
+    // Case 8: 2 MiB anonymous huge head untracked BEFORE topology replacement,
+    // then demoted with `keep_page0_4k = true` while an unrelated tracked page
+    // resides on new shard 3. Demotion must debit all 512 untracked credits
+    // from shard 15 and credit +1 on shard 3 alongside the retained 4 KiB page.
+    const HUGE: u64 = 0x8200_0000; // 2 MiB aligned
+    let huge_range = |base, node| {
+        Some(NumaMemRange {
+            base,
+            end: base + 0x40_0000,
+            node,
+            hotpluggable: false,
+        })
+    };
+    let mut topo_huge = NumaTopology::single_node_default();
+    topo_huge.online_nodes_mask = (1 << 2) | (1 << 15);
+    topo_huge.mem_ranges[0] = range(OLD, 2);
+    topo_huge.mem_ranges[1] = huge_range(HUGE, 15);
+    topo_huge.mem_range_count = 2;
+    install_numa_topology(topo_huge);
+    lru_anon_account_add_sync(HUGE, true, false, HUGE_2M_BASE_PAGES);
+    drain_all_pagevecs();
+    assert!(lru_untrack_page(HUGE));
+    with_lru_shard(15, |shard, _, _| {
+        assert_eq!(shard.tracked_nodes(), 0);
+        assert_eq!(shard.resident_anon, HUGE_2M_BASE_PAGES);
+    });
+    let mut changed_huge = NumaTopology::single_node_default();
+    changed_huge.online_nodes_mask = 1 | (1 << 3);
+    changed_huge.mem_ranges[0] = huge_range(HUGE, 3);
+    changed_huge.mem_range_count = 1;
+    install_numa_topology(changed_huge);
+    const UNRELATED_3: u64 = HUGE + 0x20_0000;
+    lru_anon_account_batch_sync(&[UNRELATED_3], &[], false);
+    let _ = lru_demote_huge_head_sync(HUGE, true);
+    with_lru_shard(15, |shard, _, _| {
+        assert_eq!(shard.tracked_nodes(), 0);
+        assert_eq!(shard.resident_anon, 0);
+    });
+    with_lru_shard(3, |shard, _, _| {
+        assert_eq!(shard.tracked_nodes(), 2);
+        assert_eq!(shard.resident_anon, 2);
+    });
+    lru_anon_account_batch_sync(&[], &[HUGE], false);
+    with_lru_shard(15, |shard, _, _| {
+        assert_eq!(shard.tracked_nodes(), 0);
+        assert_eq!(shard.resident_anon, 0);
+    });
+    with_lru_shard(3, |shard, _, _| {
+        assert_eq!(shard.tracked_nodes(), 1);
+        assert_eq!(shard.resident_anon, 1);
+    });
+    assert_eq!(snapshot_all_lru_shard_counts_exact(), (0, 1, 0, 1, 1));
+    lru_anon_account_batch_sync(&[], &[UNRELATED_3], false);
+}
+
+#[test]
+fn hosted_concurrent_saturated_batch_removals_never_collide_on_cpu_fallback() {
+    let _serial = GLOBAL_LRU_TEST_LOCK.lock();
+
+    // Occupy all 64 shared slots so every concurrent worker must fall back to
+    // the CPU-local slot simultaneously across OS threads.
+    let shared_guards: Vec<_> = (0..64)
+        .map(|i| {
+            BatchRemoveGuard::try_shared(&[0x9900_0000 + (i as u64) * 4096])
+                .expect("claim shared slot")
+        })
+        .collect();
+    assert!(BatchRemoveGuard::try_shared(&[0x9990_0000]).is_none());
+
+    let completed = std::sync::Arc::new(core::sync::atomic::AtomicUsize::new(0));
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+    let mut handles = Vec::new();
+    for t in 0..8usize {
+        let completed = std::sync::Arc::clone(&completed);
+        let barrier = std::sync::Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            for iter in 0..16u64 {
+                let phys = 0x9A00_0000 + ((t as u64) * 32 + iter) * 4096;
+                with_batch_removal(&[phys], || {
+                    completed.fetch_add(1, Ordering::AcqRel);
+                });
+            }
+        }));
+    }
+    for h in handles {
+        h.join()
+            .expect("worker must not panic on CPU-local fallback");
+    }
+    assert_eq!(completed.load(Ordering::Acquire), 8 * 16);
+    drop(shared_guards);
+    assert_eq!(
+        BATCH_REMOVE_CLAIMED_MASK[SHARED_REMOVE_WORD].load(Ordering::Acquire),
+        0
+    );
+    assert_eq!(
+        BATCH_REMOVE_CLAIMED_MASK[CPU_REMOVE_WORD].load(Ordering::Acquire),
+        0
+    );
+}
+
+#[test]
+fn mask_guards_reject_unlocked_access_even_in_release() {
+    use std::panic::catch_unwind;
+
+    let _serial = GLOBAL_LRU_TEST_LOCK.lock();
+    assert!(catch_unwind(|| {
+        ExtraShardMaskGuard::lock_extra_mask(2).get(2);
+    })
+    .is_err());
+    assert!(catch_unwind(|| {
+        ExtraShardMaskGuard::lock_extra_mask(2).get_mut(2);
+    })
+    .is_err());
+    assert!(catch_unwind(|| {
+        PvMaskGuard::lock_mask(1).get(1);
+    })
+    .is_err());
+    assert!(catch_unwind(|| {
+        PvMaskGuard::lock_mask(1).get_mut(1);
+    })
+    .is_err());
+    assert!(catch_unwind(|| {
+        InflightMaskGuard::lock_mask(1).get(1);
+    })
+    .is_err());
+    assert!(GLOBAL_LRU_EXTRA_SHARDS[0].0.try_lock().is_some());
+    assert!(PER_CPU_PAGEVECS[0].pv.try_lock().is_some());
+    assert!(PER_CPU_PAGEVECS[0].inflight_buf.try_lock().is_some());
+}
+
+/// Regression test: an active multi-frame `BatchRemoveGuard::try_shared`
 /// on shard 0 must NOT suppress tracking an unrelated frame on shard 0.
 #[test]
 fn unrelated_multi_frame_batch_remove_guard_does_not_suppress_tracking() {
@@ -3352,7 +3800,7 @@ fn unrelated_multi_frame_batch_remove_guard_does_not_suppress_tracking() {
     const UNRELATED: u64 = 0x40_9000;
 
     let slice = [REMOVED_A, REMOVED_B];
-    let guard = BatchRemoveGuard::for_remove_slice(&slice);
+    let guard = BatchRemoveGuard::try_shared(&slice).unwrap();
     lru_track_page(UNRELATED, LruPageKind::File);
     drop(guard);
     drain_all_pagevecs();
@@ -3380,15 +3828,15 @@ fn overlapping_single_and_slice_batch_remove_guards_preserve_third_pfn() {
         r += 0x1000;
     }
 
-    let g_single = BatchRemoveGuard::for_frame(P);
+    let g_single = BatchRemoveGuard::try_shared(&[P]).unwrap();
     let slice = [P, Q];
-    let g_slice = BatchRemoveGuard::for_remove_slice(&slice);
+    let g_slice = BatchRemoveGuard::try_shared(&slice).unwrap();
 
     // Drop the slice guard first, then acquire a guard for `R` in the same
     // bucket (which may reuse the freed slot), then drop the single guard for
     // `P`: `R` must remain protected and all slots for `P` must be clean.
     drop(g_slice);
-    let g_r = BatchRemoveGuard::for_frame(r);
+    let g_r = BatchRemoveGuard::try_shared(&[r]).unwrap();
     drop(g_single);
 
     assert!(
@@ -3859,7 +4307,7 @@ fn unrelated_same_bucket_removal_burst_never_drops_lru_track_page() {
     );
 }
 
-/// Regression test: 20 overlapping 8-frame `BatchRemoveGuard::for_remove_slice`
+/// Regression test: 20 overlapping 8-frame `BatchRemoveGuard::try_shared`
 /// guards (160 frames in the same bucket) must never trigger an in-flight
 /// overflow or suppress tracking an unrelated frame.
 #[test]
@@ -3883,7 +4331,7 @@ fn twenty_overlapping_batch_remove_guards_never_suppress_unrelated_track() {
 
     let mut guards: alloc::vec::Vec<BatchRemoveGuard> = alloc::vec::Vec::new();
     for slice in &slices {
-        guards.push(BatchRemoveGuard::for_remove_slice(slice));
+        guards.push(BatchRemoveGuard::try_shared(slice).unwrap());
     }
 
     lru_track_page(TARGET_PHYS, LruPageKind::File);

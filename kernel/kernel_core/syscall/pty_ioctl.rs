@@ -37,6 +37,9 @@ fn dispatch_pty_ioctl(ep: pty::PtyEndpointRef, cmd: u64, arg: u64) -> SyscallRes
     // sign-extends `_IOR`/`_IOWR` commands (bit 31 set, e.g. `TIOCGPTN`).
     let cmd = (cmd as u32) as u64;
     let pair = pty::get_pty_by_generation(ep.generation).ok_or(SyscallError::EIO)?;
+    // Fail revoked slaves before job control or usercopy. Mutations recheck
+    // under the pair lock in case vhangup races the copy.
+    pair.check_endpoint(ep)?;
 
     match cmd {
         TIOCGPTN => {
@@ -91,7 +94,7 @@ fn dispatch_pty_ioctl(ep: pty::PtyEndpointRef, cmd: u64, arg: u64) -> SyscallRes
             }
             let mut termios_buf = [0u8; crate::tty::TERMIOS_SIZE];
             copy_from_user(&mut termios_buf, arg as *const u8)?;
-            pair.set_termios_bytes(&termios_buf, cmd == TCSETSF);
+            pair.set_termios_bytes(ep, &termios_buf, cmd == TCSETSF)?;
             Ok(0)
         }
         crate::pty::TCGETS2 => {
@@ -111,35 +114,35 @@ fn dispatch_pty_ioctl(ep: pty::PtyEndpointRef, cmd: u64, arg: u64) -> SyscallRes
             }
             let mut termios2_buf = [0u8; crate::tty::TERMIOS2_SIZE];
             copy_from_user(&mut termios2_buf, arg as *const u8)?;
-            pair.set_termios2_bytes(&termios2_buf, cmd == crate::pty::TCSETSF2);
+            pair.set_termios2_bytes(ep, &termios2_buf, cmd == crate::pty::TCSETSF2)?;
             Ok(0)
         }
         TCSBRK => {
             if !ep.is_master {
                 pair.check_slave_job_control(false)?;
             }
-            pair.drain_output(ep.is_master)?;
+            pair.drain_output(ep)?;
             Ok(0)
         }
         TCXONC => {
             if !ep.is_master {
                 pair.check_slave_job_control(false)?;
             }
-            pair.flow_control(arg, ep.is_master)?;
+            pair.flow_control(ep, arg)?;
             Ok(0)
         }
         TCFLSH => {
             if !ep.is_master {
                 pair.check_slave_job_control(false)?;
             }
-            pair.flush_queues(arg)?;
+            pair.flush_queues(ep, arg)?;
             Ok(0)
         }
         TIOCOUTQ => {
             if arg == 0 {
                 return Err(SyscallError::EFAULT);
             }
-            let queued = pair.output_queue_bytes(ep.is_master).min(i32::MAX as usize) as i32;
+            let queued = pair.output_queue_bytes(ep).min(i32::MAX as usize) as i32;
             copy_to_user(arg as *mut u8, &queued.to_ne_bytes())?;
             Ok(0)
         }
@@ -193,14 +196,14 @@ fn dispatch_pty_ioctl(ep: pty::PtyEndpointRef, cmd: u64, arg: u64) -> SyscallRes
             let mut ws_buf = [0u8; 8];
             copy_from_user(&mut ws_buf, arg as *const u8)?;
             let next = WinSize::from_bytes(&ws_buf);
-            pair.set_winsize(next);
+            pair.set_winsize(ep, next)?;
             Ok(0)
         }
         FIONREAD => {
             if arg == 0 {
                 return Err(SyscallError::EFAULT);
             }
-            let avail = pair.readable_bytes(ep.is_master).min(i32::MAX as usize) as i32;
+            let avail = pair.readable_bytes(ep).min(i32::MAX as usize) as i32;
             copy_to_user(arg as *mut u8, &avail.to_ne_bytes())?;
             Ok(0)
         }
@@ -230,7 +233,7 @@ fn dispatch_pty_ioctl(ep: pty::PtyEndpointRef, cmd: u64, arg: u64) -> SyscallRes
             }
             let steal = arg == 1;
             let privileged = super::ns::caller_has_root_ns_admin();
-            let displaced_sid = pair.attach_session(job, steal, privileged)?;
+            let displaced_sid = pair.attach_session(ep, job, steal, privileged)?;
             // Clear displaced session's ctty before checking our own CAS so a steal
             // rollback never leaves the displaced session wedged with stale ctty.
             if let Some(old_sid) = displaced_sid {
@@ -245,7 +248,7 @@ fn dispatch_pty_ioctl(ep: pty::PtyEndpointRef, cmd: u64, arg: u64) -> SyscallRes
                 Err(existing) if existing == ep.generation => Ok(0),
                 Err(_) => {
                     // Another thread in this session leader bound a DIFFERENT ctty concurrently.
-                    let _ = pair.detach_session(job);
+                    let _ = pair.detach_session(ep, job);
                     Err(SyscallError::EPERM)
                 }
             }
@@ -269,7 +272,7 @@ fn dispatch_pty_ioctl(ep: pty::PtyEndpointRef, cmd: u64, arg: u64) -> SyscallRes
                 .thread_group
                 .clear_ctty_if_matches(ep.generation);
             if tgid == sid {
-                let old_fg = pair.detach_session(job);
+                let old_fg = pair.detach_session(ep, job);
                 crate::process::clear_session_ctty(sid, ep.generation);
                 if let Some(old_fg) = old_fg {
                     crate::tty::deliver_signal_to_job(old_fg, crate::signal::Signal::SIGHUP);
@@ -345,7 +348,7 @@ fn dispatch_pty_ioctl(ep: pty::PtyEndpointRef, cmd: u64, arg: u64) -> SyscallRes
             };
             let target = crate::process::job_in_session(target_global_pgid, caller)
                 .ok_or(SyscallError::EPERM)?;
-            pair.set_fg_pgid(caller, target)?;
+            pair.set_fg_pgid(ep, caller, target)?;
             Ok(0)
         }
         TIOCGSID => {

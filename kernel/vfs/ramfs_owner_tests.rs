@@ -4,7 +4,19 @@ use mm::heap_admission::{set_current_owner, HeapOwner, OWNER_NON_EXEC_BYTES};
 
 fn file_charge(file: &RamFsInode) -> usize {
     match &file.kind {
-        NodeKind::File { state } => state.read().heap_charge.bytes(),
+        NodeKind::File { state } => {
+            let state = state.read();
+            let mut bytes = state.heap_charge.bytes();
+            for page in state.pages.values() {
+                bytes += page.charge.as_ref().map_or(0, HeapCharge::bytes);
+            }
+            let mut share = state.index_shares.0.as_deref();
+            while let Some(part) = share {
+                bytes += part.charge.as_ref().unwrap().bytes();
+                share = part.older.as_deref();
+            }
+            bytes
+        }
         _ => panic!("expected file"),
     }
 }
@@ -26,11 +38,12 @@ fn shared_file_growth_is_paid_by_writer_even_when_creator_is_full() {
         let inherited = file.clone();
         set_current_owner(Some(writer.clone()));
         inherited.append_write(&[0x52; 4096]).unwrap();
+        assert_eq!(creator.snapshot().used_bytes, OWNER_NON_EXEC_BYTES);
         assert_eq!(
-            creator.snapshot().used_bytes,
-            OWNER_NON_EXEC_BYTES - original
+            writer.snapshot().used_bytes,
+            string_buffer_charge(4096).unwrap()
         );
-        assert_eq!(writer.snapshot().used_bytes, file_charge(&file));
+        assert_eq!(writer.snapshot().used_bytes, file_charge(&file) - original);
         let mut data = [0; 2];
         file.read_at(4095, &mut data).unwrap();
         assert_eq!(data, [0x51, 0x52]);
@@ -42,6 +55,149 @@ fn shared_file_growth_is_paid_by_writer_even_when_creator_is_full() {
         assert_eq!(file.stat().unwrap().size, 8192);
         set_current_owner(None);
         drop((file, inherited, full));
+        assert_eq!(creator.snapshot().used_bytes, 0);
+        assert_eq!(writer.snapshot().used_bytes, 0);
+    }
+    assert_eq!(mm::heap_admission::snapshot(), baseline);
+}
+
+/// Fill the host UID budget across two owners. The calling owner still has
+/// ample local headroom, so the limit being exercised is the aggregate.
+fn restrict_root_uid(headroom: usize) -> (HeapReservation, HeapReservation) {
+    let peer = mm::heap_admission::try_reserve_owned(
+        HeapClass::Pipe,
+        OWNER_NON_EXEC_BYTES,
+        Some(HeapOwner::try_new_for_uid(0).unwrap()),
+    )
+    .unwrap();
+    let remaining = mm::heap_admission::UID_NON_EXEC_BYTES - OWNER_NON_EXEC_BYTES;
+    let pressure = mm::try_reserve_heap(HeapClass::Pipe, remaining - headroom).unwrap();
+    (peer, pressure)
+}
+
+#[test]
+fn shared_file_overwrite_and_append_keep_the_prefix_with_its_payer() {
+    let _serial = HEAP_TEST_LOCK.lock();
+    mm::publish_heap_budgets();
+    set_current_owner(None);
+    let baseline = mm::heap_admission::snapshot();
+    {
+        let creator = HeapOwner::try_new_for_uid(51011).unwrap();
+        let writer = HeapOwner::try_new_for_uid(0).unwrap();
+        set_current_owner(Some(creator.clone()));
+        let file = RamFsInode::new_file(0x515a, 1, 0o666, 0, 0).unwrap();
+        let prefix = (8 * RAMFS_PAGE_SIZE) as u64;
+        file.fallocate(0, 0, prefix).unwrap();
+        let original = creator.snapshot();
+        let page = string_buffer_charge(RAMFS_PAGE_SIZE).unwrap();
+        let index = vec_charge_bytes::<(u64, RamFsPage)>(16).unwrap()
+            - vec_charge_bytes::<(u64, RamFsPage)>(8).unwrap()
+            + index_share_bytes();
+        let peak = page + index + vec_charge_bytes::<(u64, PendingPage)>(1).unwrap();
+        assert!(peak < original.used_bytes);
+
+        set_current_owner(Some(writer.clone()));
+        let pressure = restrict_root_uid(peak);
+        let full = mm::try_reserve_heap(HeapClass::Pipe, peak).unwrap();
+        let live = mm::heap_admission::snapshot();
+        let used = writer.uid_snapshot().unwrap().used_bytes;
+        assert_eq!(file.write_at(0, b"x"), Ok(1));
+        assert_eq!(file.write_at(prefix, b"y"), Err(FsError::NoSpace));
+        assert_eq!(file.stat().unwrap().size, prefix);
+        assert_eq!(writer.uid_snapshot().unwrap().used_bytes, used);
+        assert_eq!(creator.snapshot(), original);
+        assert_eq!(mm::heap_admission::snapshot(), live);
+
+        drop(full);
+        assert_eq!(file.write_at(prefix, b"y"), Ok(1));
+        assert_eq!(creator.snapshot(), original);
+        drop(pressure);
+        assert_eq!(writer.snapshot().used_bytes, page + index);
+        assert_eq!(writer.uid_snapshot().unwrap().used_bytes, page + index);
+        // Punch only the new page. Its index capacity survives until compaction.
+        file.fallocate(0x03, prefix, RAMFS_PAGE_SIZE as u64)
+            .unwrap();
+        assert_eq!(writer.snapshot().used_bytes, index);
+        assert_eq!(creator.snapshot(), original);
+        // The creator grows the mixed index again (16 -> 32). Shrinking
+        // to 12 slots refunds that increment and half the writer's increment.
+        set_current_owner(Some(creator.clone()));
+        file.fallocate(0, prefix, 9 * RAMFS_PAGE_SIZE as u64)
+            .unwrap();
+        assert_eq!(writer.snapshot().used_bytes, index);
+        file.truncate(12 * RAMFS_PAGE_SIZE as u64).unwrap();
+        let remainder = vec_charge_bytes::<(u64, RamFsPage)>(12).unwrap()
+            - vec_charge_bytes::<(u64, RamFsPage)>(8).unwrap()
+            + index_share_bytes();
+        assert_eq!(writer.snapshot().used_bytes, remainder);
+        assert_eq!(
+            creator.snapshot().used_bytes + remainder,
+            file_charge(&file)
+        );
+        file.truncate(5 * RAMFS_PAGE_SIZE as u64).unwrap();
+        assert_eq!(writer.snapshot().used_bytes, 0);
+        assert_eq!(creator.snapshot().used_bytes, file_charge(&file));
+        set_current_owner(None);
+        drop(file);
+        assert_eq!(creator.snapshot().used_bytes, 0);
+    }
+    assert_eq!(mm::heap_admission::snapshot(), baseline);
+}
+
+#[test]
+fn shared_directory_create_charges_only_new_storage_to_root_uid() {
+    let _serial = HEAP_TEST_LOCK.lock();
+    mm::publish_heap_budgets();
+    set_current_owner(None);
+    let baseline = mm::heap_admission::snapshot();
+    {
+        let creator = HeapOwner::try_new_for_uid(51012).unwrap();
+        let writer = HeapOwner::try_new_for_uid(0).unwrap();
+        set_current_owner(Some(creator.clone()));
+        let fs = RamFs::try_new().unwrap();
+        let root = fs.root_inode();
+        let topo = crate::topology::write();
+        let ctx = topo.setup(0, 0);
+        for i in 0..64 {
+            fs.create(
+                &root,
+                &alloc::format!("f{i:02}"),
+                FileMode::regular(0o600),
+                &ctx,
+            )
+            .unwrap();
+        }
+        let entries = fs.downcast_inode(&root).unwrap().dir_entries().unwrap();
+        let original = creator.snapshot();
+        let before = entries.read().heap_charge.bytes();
+        let headroom = 2048;
+        assert!(before > headroom);
+
+        set_current_owner(Some(writer.clone()));
+        let pressure = restrict_root_uid(headroom);
+        let new = fs
+            .create(&root, "z", FileMode::regular(0o600), &ctx)
+            .unwrap();
+        assert_eq!(creator.snapshot(), original);
+        assert_eq!(entries.read().heap_charge.bytes(), before);
+        // Doubling would exceed the available quota. Exact fit needs one slot.
+        assert_eq!(entries.read().entries.capacity(), 65);
+        drop(pressure);
+        let added = writer.snapshot().used_bytes;
+        assert!(added > 0 && added <= headroom);
+        assert_eq!(writer.uid_snapshot().unwrap().used_bytes, added);
+        fs.unlink(&root, "z", new.ino(), Some(false), &ctx).unwrap();
+        drop(new);
+        // The topology guard defers the removed edge and inode until unlock.
+        drop(topo);
+        assert_eq!(creator.snapshot(), original);
+        assert_eq!(
+            writer.snapshot().used_bytes,
+            directory_backing_charge(65).unwrap() - directory_backing_charge(64).unwrap()
+                + index_share_bytes()
+        );
+        set_current_owner(None);
+        drop((root, fs));
         assert_eq!(creator.snapshot().used_bytes, 0);
         assert_eq!(writer.snapshot().used_bytes, 0);
     }
@@ -133,10 +289,32 @@ fn boot_directory_adopts_metadata_and_contents_then_changes_growth_owner() {
             &crate::topology::write().setup(0, 0),
         )
         .unwrap();
-        assert_eq!(a.snapshot().used_bytes, before_a - contents);
+        assert_eq!(a.snapshot().used_bytes, before_a);
         let state = inode.dir_entries().unwrap().read();
-        assert!(Arc::ptr_eq(&state.heap_charge.owner().unwrap(), &b));
-        assert!(b.snapshot().used_bytes >= state.heap_charge.bytes());
+        assert!(Arc::ptr_eq(&state.heap_charge.owner().unwrap(), &a));
+        assert_eq!(state.heap_charge.bytes(), contents);
+        let key = state
+            .entries
+            .get("second-user-entry")
+            .unwrap()
+            .key_charge
+            .0
+            .as_ref()
+            .unwrap()
+            .charge
+            .as_ref()
+            .unwrap();
+        let growth = state
+            .index_shares
+            .0
+            .as_ref()
+            .unwrap()
+            .charge
+            .as_ref()
+            .unwrap();
+        assert!(Arc::ptr_eq(&key.owner().unwrap(), &b));
+        assert!(Arc::ptr_eq(&growth.owner().unwrap(), &b));
+        assert!(b.snapshot().used_bytes >= key.bytes() + growth.bytes());
         drop(state);
         set_current_owner(None);
         drop((root, fs));
@@ -189,12 +367,13 @@ fn directory_growth_keeps_rename_transfer_ahead_of_optional_compaction() {
         let dst = fs.downcast_inode(&to).unwrap().dir_entries().unwrap();
         assert_eq!(src.read().entries.capacity(), 32);
         let ino = fs.lookup(&from, "f0").unwrap().ino();
-        // Enough for the key, destination adoption and growth but one byte
-        // short of also replacing the source's backing on this rename.
-        let required = string_buffer_charge(1).unwrap()
-            + dst.read().heap_charge.bytes()
-            + directory_backing_charge(16).unwrap()
-            + directory_backing_charge(15).unwrap();
+        // Enough for the key and destination growth but one byte short of
+        // also replacing the source's backing and cookie index on this rename.
+        let required = string_buffer_charge(1).unwrap() + directory_backing_charge(16).unwrap()
+            - directory_backing_charge(8).unwrap()
+            + 2 * index_share_bytes()
+            + directory_backing_charge(15).unwrap()
+            + cookie_order_charge(15).unwrap();
         let pressure = mm::try_reserve_heap(
             HeapClass::Pipe,
             OWNER_NON_EXEC_BYTES - writer.snapshot().used_bytes - required + 1,
@@ -277,7 +456,7 @@ fn cross_owner_rename_is_atomic_on_denial_and_keeps_unlink_available() {
             &crate::topology::write().setup(0, 0),
         )
         .unwrap();
-        // Same-parent rename also transfers storage before removing its source.
+        // Same-parent rename reserves its replacement key before removal.
         set_current_owner(Some(a.clone()));
         fs.rename(
             &dest,
@@ -380,11 +559,11 @@ fn multi_chunk_fallocate_failure_on_populated_prefix_preserves_prior_owner() {
         let charge_a = file_charge(&file);
         assert_eq!(owner_a.snapshot().used_bytes, charge_a);
 
-        // Give owner_b enough headroom to adopt the existing chunk 0, but NOT
-        // enough to also allocate chunk 1 (8 more pages = 32 KiB).
+        // The populated prefix costs nothing. Leave one byte less than the
+        // new data alone so partial preparation of the next chunk rolls back.
         let pin = mm::heap_admission::try_reserve_owned(
             HeapClass::Pipe,
-            OWNER_NON_EXEC_BYTES - charge_a - 4096,
+            OWNER_NON_EXEC_BYTES - first_chunk_bytes + 1,
             Some(owner_b.clone()),
         )
         .unwrap();

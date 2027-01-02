@@ -2137,21 +2137,26 @@ extern "C" fn debug_handler(
     if !returning_to_user {
         let mut rip = stack_frame.instruction_pointer.as_u64();
         let mut rflags = stack_frame.cpu_flags.bits();
-        if kernel_core::probes::handle_kprobe_singlestep(&mut rip, &mut rflags) {
+        // A watchpoint alone does not establish that the displaced instruction stepped.
+        if raw_dr6 & (1 << 14) != 0
+            && kernel_core::probes::handle_kprobe_singlestep(&mut rip, &mut rflags)
+        {
             stack_frame.instruction_pointer = x86_64::VirtAddr::new(rip);
             stack_frame.cpu_flags = x86_64::registers::rflags::RFlags::from_bits_retain(rflags);
         } else {
             // Non-kprobe Ring-0 `#DB`: covers both Ring-0 `usercopy` hitting a
             // task's Ring-3 data watchpoint (`raw_dr6 & 0x0f != 0`) and deferred
             // `MOV SS; SYSCALL` (CVE-2018-8897, which can deliver DR6.B0..B3
-            // together with `TF = 1`). Always clear `TF` and arm DR scrub if
+            // together with `TF = 1`). Clear non-kprobe `TF` and arm DR scrub if
             // clean (no-op when `dr_dirty == DR_STATE_USER_ACTIVE`), and set
             // `RF` whenever a hardware breakpoint bit fired so the interrupted
             // instruction completes cleanly without re-faulting.
             crate::syscall::mark_debug_regs_dirty();
-            stack_frame
-                .cpu_flags
-                .remove(x86_64::registers::rflags::RFlags::TRAP_FLAG);
+            if !kernel_core::probes::at_kprobe_xol_start(rip) {
+                stack_frame
+                    .cpu_flags
+                    .remove(x86_64::registers::rflags::RFlags::TRAP_FLAG);
+            }
             if (raw_dr6 & 0x0f) != 0 {
                 stack_frame
                     .cpu_flags

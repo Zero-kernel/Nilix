@@ -919,6 +919,9 @@ where
     let key = WaitKey::PacketSocket(sock.id);
 
     loop {
+        if sock.is_closed() {
+            return Err(SyscallError::EBADF);
+        }
         match net::packet_sock::recv_packet_socket_with_commit(
             sock.id,
             dst,
@@ -945,13 +948,22 @@ where
                 };
                 if let Some(wait_guard) = PollWaitGuard::try_acquire(&[key]) {
                     wait_guard.prepare_scan();
+                    // Recheck after registration: close may have notified
+                    // between WouldBlock and prepare_scan.
+                    if sock.is_closed() {
+                        return Err(SyscallError::EBADF);
+                    }
                     if net::packet_sock::packet_socket_has_rx(sock.id) {
                         continue;
                     }
                     if current_pid().is_some_and(crate::signal::has_pending_signals) {
                         return Err(SyscallError::EINTR);
                     }
-                    match wait_guard.wait_with_timeout(rem_ns) {
+                    let outcome = wait_guard.wait_with_timeout(rem_ns);
+                    if sock.is_closed() {
+                        return Err(SyscallError::EBADF);
+                    }
+                    match outcome {
                         net::WaitOutcome::Interrupted => return Err(SyscallError::EINTR),
                         net::WaitOutcome::TimedOut => return Err(SyscallError::EAGAIN),
                         net::WaitOutcome::Woken
@@ -1531,6 +1543,60 @@ pub(super) fn try_tuntap_ioctl(fd: i32, cmd: u64, arg: u64) -> Option<SyscallRes
 #[cfg(all(test, feature = "host_harness"))]
 mod dead_ifindex_abi_tests {
     use super::*;
+
+    #[test]
+    fn issue_908_packet_close_wakes_receiver_before_last_arc_drops() {
+        use crate::epoll::{self, EpollTarget, EPOLLIN};
+        let _serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let sock = packet_sock::create_packet_socket_state(
+            crate::net_namespace::root_net_namespace(),
+            AF_PACKET,
+            PKT_SOCK_RAW,
+            0,
+            net::packet_sock::PacketSockKind::PacketRaw,
+            net::packet_sock::ETH_P_ALL,
+            false,
+        )
+        .unwrap();
+        let id = sock.id;
+        let key = WaitKey::PacketSocket(id);
+        let ep = epoll::create_epoll_instance().unwrap();
+        epoll::epoll_ctl_add(
+            &ep,
+            9,
+            key,
+            908,
+            EpollTarget::PacketSocket {
+                packet_id: id,
+                caller_ns_id: sock.net_ns_id(),
+            },
+            EPOLLIN,
+            0,
+        )
+        .unwrap();
+        let guard = PollWaitGuard::try_acquire(&[key]).unwrap();
+        guard.prepare_scan();
+        assert!(!sock.is_closed());
+        assert!(net::packet_sock::get_packet_socket_info(id).is_some());
+        packet_sock::remove_packet_socket(id);
+        assert!(sock.is_closed());
+        assert!(guard.try_consume_wakeup_for_test());
+        assert!(net::packet_sock::get_packet_socket_info(id).is_none());
+        assert_eq!(
+            epoll::epoll_ctl_del(&ep, 9, key, false),
+            Err(SyscallError::ENOENT)
+        );
+        assert_eq!(
+            packet_recv_with_commit_blocking(&sock, &mut [0; 1], false, false, |_, _, _| Ok(())),
+            Err(SyscallError::EBADF)
+        );
+        guard.prepare_scan();
+        packet_sock::remove_packet_socket(id);
+        drop(sock);
+        assert!(!guard.try_consume_wakeup_for_test());
+        epoll::close_epoll_instance(ep.id);
+    }
 
     #[test]
     fn packet_sock_dead_ifindex_getsockname_matches_linux_abi() {

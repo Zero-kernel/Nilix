@@ -12,27 +12,16 @@
 //!
 //! # Heap ownership
 //!
-//! A file's mutable storage charge follows the last successful writer/grower,
-//! including the inode and ALL allocated buffer capacity. Directory key/backing
-//! storage similarly follows the successful inserter or rename destination.
-//! This is aggregate ownership, not per-byte provenance: a writer must be able
-//! to admit the whole affected aggregate. Inherited/duplicated descriptors and
-//! hard links therefore cannot spend the original creator's remaining quota.
+//! The first task to mutate boot-created storage adopts its full charge.
+//! Later writers keep existing allocations with their payers. New directory
+//! keys and hosted page buffers retain their own payer until removal. Physical
+//! file pages continue to use the buddy, cgroup and tmpfs accounting paths.
 //!
-//! A transfer first reserves the destination owner/UID for existing capacity,
-//! without adding it to the global ledger again. Detached growth is separately
-//! admitted for its full peak allocation. Only after every fallible preparation
-//! succeeds are ownership and contents committed; old allocations are freed
-//! before their charges are released. Failed adoption leaves contents, metadata,
-//! the previous owner, and every ledger unchanged.
-//!
-//! Boot-created capacity has no free baseline after adoption: an in-place write
-//! also claims the complete existing file charge. Directory adoption includes
-//! existing keys/backing and the inode/control-block charge retained by Weak
-//! parents. Untouched kernel objects stay kernel-owned. Pure deletion/shrink
-//! keeps the old owner, so reclaim is not conditional on a new owner's budget;
-//! non-empty directory compaction remains best-effort. No cgroup/DAC ownership
-//! or file access permissions are changed by an accounting transfer.
+//! When a shared index grows, the mutator pays for the added capacity. A
+//! temporary reservation covers the copied prefix until the old allocation
+//! is freed. Shrinking releases the newest growth first, without requiring
+//! admission for deletion. Weak parents still pin directory metadata.
+//! Accounting does not change credentials, permissions or cgroup ownership.
 
 // ramfs directory entries use the allocation-fallible `FallibleOrderedMap`
 // (mm/fallible_map.rs) instead of `BTreeMap` — stable no_std `BTreeMap::insert` allocates a
@@ -716,10 +705,12 @@ struct DirectoryEntry {
     child: Edge<RamFsInode>,
     /// Monotonic Linux `simple_offset` cookie (`>= 2`), never reused after unlink.
     cookie: u32,
+    /// Separate receipt only when another owner paid for this key.
+    key_charge: IndexShares,
 }
 
-type DirectoryMap = FallibleOrderedMap<String, DirectoryEntry>;
-type DirectoryBacking = PreparedOrderedMapBacking<String, DirectoryEntry>;
+type DirectoryMap = FallibleOrderedMap<Box<str>, DirectoryEntry>;
+type DirectoryBacking = PreparedOrderedMapBacking<Box<str>, DirectoryEntry>;
 
 /// Page chunk size for `RamFs` regular-file backing (mirrors Linux `mm/shmem.c`
 /// 4 KiB page granularity).
@@ -916,24 +907,52 @@ impl Drop for TempSwapFrame {
     }
 }
 
+/// Hosted buffers stand in for physical pages. Drop the buffer before
+/// releasing a separate contributor's charge.
+#[cfg(any(test, feature = "host_harness"))]
+struct RamFsPage {
+    data: Vec<u8>,
+    charge: Option<HeapCharge>,
+}
+
+#[cfg(any(test, feature = "host_harness"))]
+impl core::ops::Deref for RamFsPage {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+#[cfg(any(test, feature = "host_harness"))]
+impl core::ops::DerefMut for RamFsPage {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.data
+    }
+}
+
+#[cfg(any(test, feature = "host_harness"))]
+type PendingPage = (Vec<u8>, HeapReservation);
+#[cfg(not(any(test, feature = "host_harness")))]
+type PendingPage = RamFsPage;
+
 /// Linux `mm/shmem.c`-style sparse 4 KiB page-indexed regular-file storage
 /// backed by `FallibleOrderedMap<u64, RamFsPage>` (never panicking on OOM).
 /// Holes consume zero physical frames, zero tmpfs quota, and zero cgroup
 /// memory until written or explicitly preallocated via `fallocate(2)`.
-#[cfg(not(any(test, feature = "host_harness")))]
 struct FileState {
     pages: FallibleOrderedMap<u64, RamFsPage>,
     len: u64,
     heap_charge: HeapCharge,
+    index_shares: IndexShares,
 }
 
-#[cfg(not(any(test, feature = "host_harness")))]
 impl FileState {
     fn new(heap_charge: HeapCharge) -> Self {
         Self {
             pages: FallibleOrderedMap::new(),
             len: 0,
             heap_charge,
+            index_shares: IndexShares::default(),
         }
     }
 
@@ -956,7 +975,10 @@ impl FileState {
     fn has_page(&self, page_idx: u64) -> bool {
         self.pages.contains_key(&page_idx)
     }
+}
 
+#[cfg(not(any(test, feature = "host_harness")))]
+impl FileState {
     #[inline]
     fn page_target_len(page_idx: u64, total_len: u64) -> usize {
         let start = page_idx.saturating_mul(RAMFS_PAGE_SIZE as u64);
@@ -1076,7 +1098,9 @@ impl FileState {
         }
         mutated
     }
+}
 
+impl FileState {
     /// Ensure every page index in `[start_page, end_page)` has an allocated
     /// backing page, enforcing `runtime_max_file_size()` on allocated bytes,
     /// `TmpfsQuota`/`TOTAL_BYTES_USED`, `HeapOwner` map admission, and cgroup
@@ -1116,7 +1140,10 @@ impl FileState {
         let growth_quota = QuotaGuard::try_new(added_bytes, mount_quota)?;
 
         let owner = self.heap_charge.growth_owner();
-        let transfer = heap_no_space(self.heap_charge.prepare_owner_transfer(owner.clone()))?;
+        let transfer = heap_no_space(
+            self.heap_charge
+                .prepare_owner_transfer(self.heap_charge.owner().or_else(|| owner.clone())),
+        )?;
 
         let need_index_grow = target_pages > self.pages.capacity();
         let reservation = if need_index_grow {
@@ -1124,38 +1151,53 @@ impl FileState {
                 .max(self.pages.capacity().saturating_mul(2))
                 .max(8)
                 .min(max_pages);
-            let idx_est = heap_no_space(mm::vec_charge_bytes::<(u64, RamFsPage)>(target_cap))?;
-            let mut res = heap_no_space(mm::heap_admission::try_reserve_owned(
-                HeapClass::RamFs,
-                idx_est,
+            let shared_prefix = if self.index_shares.shared(&self.heap_charge, &owner) {
+                Some(heap_no_space(vec_charge_bytes::<(u64, RamFsPage)>(
+                    self.pages.capacity(),
+                ))?)
+            } else {
+                None
+            };
+            Some(Self::prepare_index(
+                target_cap,
                 owner.clone(),
-            ))?;
-            let prepared =
-                FallibleOrderedMap::<u64, RamFsPage>::try_prepare_backing_exact(target_cap)
-                    .map_err(|_| FsError::NoMem)?;
-            let idx_actual = heap_no_space(mm::vec_charge_bytes::<(u64, RamFsPage)>(
-                prepared.capacity(),
-            ))?;
-            heap_no_space(res.resize(idx_actual))?;
-            Some((res, prepared))
+                shared_prefix,
+            )?)
         } else {
             None
         };
 
         let transient_added_charge =
-            heap_no_space(mm::vec_charge_bytes::<(u64, RamFsPage)>(missing))?;
+            heap_no_space(vec_charge_bytes::<(u64, PendingPage)>(missing))?;
         let transient_added_res = heap_no_space(mm::heap_admission::try_reserve_owned(
             HeapClass::RamFs,
             transient_added_charge,
-            owner,
+            owner.clone(),
         ))?;
-        let mut allocated: Vec<(u64, RamFsPage)> = Vec::new();
+        let mut allocated: Vec<(u64, PendingPage)> = Vec::new();
         allocated
             .try_reserve_exact(missing)
             .map_err(|_| FsError::NoMem)?;
         for pg in start_page..end_page {
             if !self.pages.contains_key(&pg) {
+                #[cfg(not(any(test, feature = "host_harness")))]
                 let page = RamFsPage::try_alloc_zeroed(charge_cgroup_id)?;
+                #[cfg(any(test, feature = "host_harness"))]
+                let page = {
+                    let mut res = heap_no_space(mm::heap_admission::try_reserve_owned(
+                        HeapClass::RamFs,
+                        string_buffer_charge(RAMFS_PAGE_SIZE)?,
+                        owner.clone(),
+                    ))?;
+                    let mut data = Vec::new();
+                    data.try_reserve_exact(RAMFS_PAGE_SIZE)
+                        .map_err(|_| FsError::NoMem)?;
+                    heap_no_space(res.resize(string_buffer_charge(data.capacity())?))?;
+                    // lint-fallible: PREALLOCATED(one admitted page)
+                    data.resize(RAMFS_PAGE_SIZE, 0);
+                    (data, res)
+                };
+                // lint-fallible: PREALLOCATED(missing page count reserved above)
                 allocated.push((pg, page));
             }
         }
@@ -1163,19 +1205,21 @@ impl FileState {
         transfer
             .commit(&mut self.heap_charge)
             .expect("RAMFS stable owner transfer");
-        if let Some((res, prepared)) = reservation {
-            absorb_prepared(&mut self.heap_charge, res);
-            let old_cap = self
-                .pages
-                .replace_backing(prepared)
-                .unwrap_or_else(|_| panic!("pre-sized RamFsPage map backing"));
-            if old_cap > 0 {
-                let old_idx_charge = mm::vec_charge_bytes::<(u64, RamFsPage)>(old_cap)
-                    .expect("valid old index capacity");
-                release_deallocated(&mut self.heap_charge, old_idx_charge);
-            }
+        if let Some(index) = reservation {
+            self.install_index(index);
         }
         for (pg, page) in allocated.drain(..) {
+            #[cfg(any(test, feature = "host_harness"))]
+            let page = {
+                let (data, res) = page;
+                let charge = if different_payer(&self.heap_charge, &owner) {
+                    Some(res.commit().expect("reserved page buffer"))
+                } else {
+                    absorb_prepared(&mut self.heap_charge, res);
+                    None
+                };
+                RamFsPage { data, charge }
+            };
             let prev = self
                 .pages
                 .try_insert(pg, page)
@@ -1188,51 +1232,63 @@ impl FileState {
         Ok(())
     }
 
+    fn prepare_index(
+        capacity: usize,
+        owner: RamFsOwner,
+        shared_prefix: Option<usize>,
+    ) -> Result<
+        (
+            PreparedOrderedMapBacking<u64, RamFsPage>,
+            PreparedIndexCharge,
+        ),
+        FsError,
+    > {
+        let estimate = heap_no_space(vec_charge_bytes::<(u64, RamFsPage)>(capacity))?;
+        let mut charge = PreparedIndexCharge::new(owner, estimate, shared_prefix)?;
+        let backing = FallibleOrderedMap::<u64, RamFsPage>::try_prepare_backing_exact(capacity)
+            .map_err(|_| FsError::NoMem)?;
+        charge.resize(heap_no_space(vec_charge_bytes::<(u64, RamFsPage)>(
+            backing.capacity(),
+        ))?)?;
+        Ok((backing, charge))
+    }
+
+    fn install_index(
+        &mut self,
+        index: (
+            PreparedOrderedMapBacking<u64, RamFsPage>,
+            PreparedIndexCharge,
+        ),
+    ) {
+        let (backing, charge) = index;
+        let old_cap = self
+            .pages
+            .replace_backing(backing)
+            .unwrap_or_else(|_| panic!("pre-sized RamFsPage map backing"));
+        let old = vec_charge_bytes::<(u64, RamFsPage)>(old_cap).expect("valid old index capacity");
+        charge.finish(&mut self.heap_charge, &mut self.index_shares, old);
+    }
+
     fn compact_map_after_remove(&mut self) {
+        let cap = self.pages.capacity();
         if self.pages.is_empty() {
-            let old_cap = self.pages.capacity();
-            if old_cap > 0 {
+            if cap > 0 {
                 self.pages.release_empty_capacity();
-                let old_idx_charge = mm::vec_charge_bytes::<(u64, RamFsPage)>(old_cap)
-                    .expect("valid old index capacity");
-                release_deallocated(&mut self.heap_charge, old_idx_charge);
+                let bytes =
+                    vec_charge_bytes::<(u64, RamFsPage)>(cap).expect("valid old index capacity");
+                self.index_shares.shrink(&mut self.heap_charge, bytes);
             }
-            return;
-        }
-        let cur_len = self.pages.len();
-        if self.pages.capacity() <= cur_len.saturating_mul(2) {
-            return;
-        }
-        let owner = self.heap_charge.owner();
-        if let Ok(idx_est) = mm::vec_charge_bytes::<(u64, RamFsPage)>(cur_len) {
-            if let Ok(mut res) =
-                mm::heap_admission::try_reserve_owned(HeapClass::RamFs, idx_est, owner)
+        } else if cap > self.pages.len().saturating_mul(2) {
+            if let Ok(index) = Self::prepare_index(self.pages.len(), self.heap_charge.owner(), None)
             {
-                if let Ok(prepared) =
-                    FallibleOrderedMap::<u64, RamFsPage>::try_prepare_backing_exact(cur_len)
-                {
-                    if let Ok(idx_actual) =
-                        mm::vec_charge_bytes::<(u64, RamFsPage)>(prepared.capacity())
-                    {
-                        if res.resize(idx_actual).is_ok() {
-                            absorb_prepared(&mut self.heap_charge, res);
-                            let old_cap = self
-                                .pages
-                                .replace_backing(prepared)
-                                .unwrap_or_else(|_| panic!("compact RamFsPage map backing"));
-                            if old_cap > 0 {
-                                let old_idx_charge =
-                                    mm::vec_charge_bytes::<(u64, RamFsPage)>(old_cap)
-                                        .expect("valid old index capacity");
-                                release_deallocated(&mut self.heap_charge, old_idx_charge);
-                            }
-                        }
-                    }
-                }
+                self.install_index(index);
             }
         }
     }
+}
 
+#[cfg(not(any(test, feature = "host_harness")))]
+impl FileState {
     /// Update logical file length. Growing is O(1) sparse (zero pages allocated);
     /// shrinking frees all pages at or beyond `ceil(new_len / 4096)` and zeroes
     /// any existing partial tail page, returning the count of removed swapped pages.
@@ -1381,25 +1437,23 @@ impl FileState {
             .saturating_mul(RAMFS_PAGE_SIZE as u64)
             .min(self.len))
     }
-
-    #[inline(always)]
-    fn claim_for_write(&mut self) -> Result<(), FsError> {
-        let cur = mm::heap_admission::current_owner_key();
-        if cur == 0 || cur == self.heap_charge.owner_key() {
-            return Ok(());
-        }
-        let transfer = heap_no_space(
-            self.heap_charge
-                .prepare_owner_transfer(self.heap_charge.growth_owner()),
-        )?;
-        transfer
-            .commit(&mut self.heap_charge)
-            .expect("RAMFS stable owner transfer");
-        Ok(())
-    }
 }
 
 impl FileState {
+    /// An in-place write only needs admission for the first boot adoption.
+    #[inline]
+    fn claim_for_write(&mut self) -> Result<(), FsError> {
+        if self.heap_charge.owner_key() == 0 && mm::heap_admission::current_owner_key() != 0 {
+            heap_no_space(
+                self.heap_charge
+                    .prepare_owner_transfer(self.heap_charge.growth_owner()),
+            )?
+            .commit(&mut self.heap_charge)
+            .expect("RAMFS stable boot owner");
+        }
+        Ok(())
+    }
+
     /// Count even a large fallocate prefix without walking it on every relock.
     fn allocated_pages_in_range(&self, start_page: u64, end_page: u64) -> u64 {
         if start_page >= end_page {
@@ -1412,46 +1466,8 @@ impl FileState {
     }
 }
 
-/// Hosted-test sparse 4 KiB page-indexed regular-file storage (no physical
-/// buddy allocator in `host_harness`/`test` builds; retains full `HeapOwner`
-/// data charging for `ramfs_owner_tests.rs`).
-#[cfg(any(test, feature = "host_harness"))]
-struct FileState {
-    pages: FallibleOrderedMap<u64, Vec<u8>>,
-    len: u64,
-    heap_charge: HeapCharge,
-}
-
 #[cfg(any(test, feature = "host_harness"))]
 impl FileState {
-    fn new(heap_charge: HeapCharge) -> Self {
-        Self {
-            pages: FallibleOrderedMap::new(),
-            len: 0,
-            heap_charge,
-        }
-    }
-
-    #[inline]
-    fn len(&self) -> u64 {
-        self.len
-    }
-
-    #[inline]
-    fn allocated_pages(&self) -> usize {
-        self.pages.len()
-    }
-
-    #[inline]
-    fn allocated_bytes(&self) -> usize {
-        self.pages.len().saturating_mul(RAMFS_PAGE_SIZE)
-    }
-
-    #[inline]
-    fn has_page(&self, page_idx: u64) -> bool {
-        self.pages.contains_key(&page_idx)
-    }
-
     #[inline]
     #[allow(dead_code)]
     fn page_slice(&self, page_idx: u64) -> Option<&[u8]> {
@@ -1557,191 +1573,6 @@ impl FileState {
         mutated
     }
 
-    /// Allocate any missing 4 KiB pages in `[start_page, end_page)` with full
-    /// transactional `HeapOwner` + `TmpfsQuota` rollback on OOM / `NoSpace`.
-    fn ensure_pages_allocated(
-        &mut self,
-        start_page: u64,
-        end_page: u64,
-        mount_quota: Option<&TmpfsQuota>,
-        charge_cgroup_id: u64,
-    ) -> Result<(), FsError> {
-        let _ = charge_cgroup_id;
-        if start_page >= end_page {
-            return Ok(());
-        }
-        let max_pages = runtime_max_file_size() / RAMFS_PAGE_SIZE;
-        let span = end_page - start_page;
-        if span > (max_pages as u64).saturating_add(self.pages.len() as u64) {
-            return Err(FsError::NoSpace);
-        }
-        let present = self.pages.range(start_page..end_page).count() as u64;
-        let missing =
-            usize::try_from(span.saturating_sub(present)).map_err(|_| FsError::NoSpace)?;
-        if missing == 0 {
-            return self.claim_for_write();
-        }
-        let target_pages = self
-            .pages
-            .len()
-            .checked_add(missing)
-            .ok_or(FsError::NoSpace)?;
-        if target_pages > max_pages {
-            return Err(FsError::NoSpace);
-        }
-        let added_bytes = missing
-            .checked_mul(RAMFS_PAGE_SIZE)
-            .ok_or(FsError::NoSpace)?;
-        let growth_quota = QuotaGuard::try_new(added_bytes, mount_quota)?;
-
-        let owner = self.heap_charge.growth_owner();
-        let transfer = heap_no_space(self.heap_charge.prepare_owner_transfer(owner.clone()))?;
-
-        let need_index_grow = target_pages > self.pages.capacity();
-        let target_cap = if need_index_grow {
-            target_pages
-                .max(self.pages.capacity().saturating_mul(2))
-                .max(8)
-                .min(max_pages)
-        } else {
-            0
-        };
-
-        let mut est_charge = 0usize;
-        if need_index_grow {
-            let idx_est = heap_no_space(mm::vec_charge_bytes::<(u64, Vec<u8>)>(target_cap))?;
-            est_charge = est_charge.checked_add(idx_est).ok_or(FsError::NoSpace)?;
-        }
-        let per_page_est = string_buffer_charge(RAMFS_PAGE_SIZE)?;
-        let pages_est = per_page_est.checked_mul(missing).ok_or(FsError::NoSpace)?;
-        est_charge = est_charge.checked_add(pages_est).ok_or(FsError::NoSpace)?;
-
-        let transient_added_charge =
-            heap_no_space(mm::vec_charge_bytes::<(u64, Vec<u8>)>(missing))?;
-        let mut reservation = heap_no_space(mm::heap_admission::try_reserve_owned(
-            HeapClass::RamFs,
-            est_charge,
-            owner.clone(),
-        ))?;
-        let transient_added_res = heap_no_space(mm::heap_admission::try_reserve_owned(
-            HeapClass::RamFs,
-            transient_added_charge,
-            owner,
-        ))?;
-
-        let prepared_backing = if need_index_grow {
-            Some(
-                FallibleOrderedMap::<u64, Vec<u8>>::try_prepare_backing_exact(target_cap)
-                    .map_err(|_| FsError::NoMem)?,
-            )
-        } else {
-            None
-        };
-
-        let mut added_pages: Vec<(u64, Vec<u8>)> = Vec::new();
-        added_pages
-            .try_reserve_exact(missing)
-            .map_err(|_| FsError::NoMem)?;
-        for pg in start_page..end_page {
-            if !self.pages.contains_key(&pg) {
-                let mut buf = Vec::new();
-                buf.try_reserve_exact(RAMFS_PAGE_SIZE)
-                    .map_err(|_| FsError::NoMem)?;
-                buf.resize(RAMFS_PAGE_SIZE, 0);
-                added_pages.push((pg, buf));
-            }
-        }
-
-        let mut actual_charge = 0usize;
-        if let Some(ref prepared) = prepared_backing {
-            let idx_actual =
-                heap_no_space(mm::vec_charge_bytes::<(u64, Vec<u8>)>(prepared.capacity()))?;
-            actual_charge = actual_charge
-                .checked_add(idx_actual)
-                .ok_or(FsError::NoSpace)?;
-        }
-        for (_, buf) in &added_pages {
-            let p_actual = string_buffer_charge(buf.capacity())?;
-            actual_charge = actual_charge
-                .checked_add(p_actual)
-                .ok_or(FsError::NoSpace)?;
-        }
-        heap_no_space(reservation.resize(actual_charge))?;
-
-        transfer
-            .commit(&mut self.heap_charge)
-            .expect("RAMFS stable owner transfer");
-        absorb_prepared(&mut self.heap_charge, reservation);
-
-        if let Some(prepared) = prepared_backing {
-            let old_cap = self
-                .pages
-                .replace_backing(prepared)
-                .unwrap_or_else(|_| panic!("pre-sized hosted page map backing"));
-            if old_cap > 0 {
-                let old_idx_charge = mm::vec_charge_bytes::<(u64, Vec<u8>)>(old_cap)
-                    .expect("valid old index capacity");
-                release_deallocated(&mut self.heap_charge, old_idx_charge);
-            }
-        }
-        for (pg, buf) in added_pages.drain(..) {
-            let prev = self
-                .pages
-                .try_insert(pg, buf)
-                .expect("pre-reserved hosted page map insert");
-            debug_assert!(prev.is_none());
-        }
-        drop(added_pages);
-        drop(transient_added_res);
-        growth_quota.commit();
-        Ok(())
-    }
-
-    fn compact_map_after_remove(&mut self) {
-        if self.pages.is_empty() {
-            let old_cap = self.pages.capacity();
-            if old_cap > 0 {
-                self.pages.release_empty_capacity();
-                let old_idx_charge = mm::vec_charge_bytes::<(u64, Vec<u8>)>(old_cap)
-                    .expect("valid old index capacity");
-                release_deallocated(&mut self.heap_charge, old_idx_charge);
-            }
-            return;
-        }
-        let cur_len = self.pages.len();
-        if self.pages.capacity() <= cur_len.saturating_mul(2) {
-            return;
-        }
-        let owner = self.heap_charge.owner();
-        if let Ok(idx_est) = mm::vec_charge_bytes::<(u64, Vec<u8>)>(cur_len) {
-            if let Ok(mut res) =
-                mm::heap_admission::try_reserve_owned(HeapClass::RamFs, idx_est, owner)
-            {
-                if let Ok(prepared) =
-                    FallibleOrderedMap::<u64, Vec<u8>>::try_prepare_backing_exact(cur_len)
-                {
-                    if let Ok(idx_actual) =
-                        mm::vec_charge_bytes::<(u64, Vec<u8>)>(prepared.capacity())
-                    {
-                        if res.resize(idx_actual).is_ok() {
-                            absorb_prepared(&mut self.heap_charge, res);
-                            let old_cap = self
-                                .pages
-                                .replace_backing(prepared)
-                                .unwrap_or_else(|_| panic!("compact hosted page map backing"));
-                            if old_cap > 0 {
-                                let old_idx_charge =
-                                    mm::vec_charge_bytes::<(u64, Vec<u8>)>(old_cap)
-                                        .expect("valid old index capacity");
-                                release_deallocated(&mut self.heap_charge, old_idx_charge);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     fn truncate_len(
         &mut self,
         new_len: u64,
@@ -1756,7 +1587,10 @@ impl FileState {
         let first_drop_pg = new_len.div_ceil(RAMFS_PAGE_SIZE as u64);
         let mut released_heap = 0usize;
         let removed = self.pages.retain_range(first_drop_pg.., |_, buf| {
-            released_heap += string_buffer_charge(buf.capacity()).expect("valid page capacity");
+            if buf.charge.is_none() {
+                released_heap +=
+                    string_buffer_charge(buf.data.capacity()).expect("valid page capacity");
+            }
             false
         });
         let tail_off = (new_len % RAMFS_PAGE_SIZE as u64) as usize;
@@ -1816,8 +1650,10 @@ impl FileState {
             let removed = self
                 .pages
                 .retain_range(full_start_pg..full_end_pg, |_, buf| {
-                    released_heap +=
-                        string_buffer_charge(buf.capacity()).expect("valid page capacity");
+                    if buf.charge.is_none() {
+                        released_heap +=
+                            string_buffer_charge(buf.data.capacity()).expect("valid page capacity");
+                    }
                     false
                 });
             if released_heap > 0 {
@@ -1886,29 +1722,11 @@ impl FileState {
             .saturating_mul(RAMFS_PAGE_SIZE as u64)
             .min(self.len))
     }
-
-    /// In-place writes must adopt existing boot capacity as well. All fallible
-    /// preparation is complete before the caller changes any file bytes.
-    #[inline(always)]
-    fn claim_for_write(&mut self) -> Result<(), FsError> {
-        let cur = mm::heap_admission::current_owner_key();
-        if cur == 0 || cur == self.heap_charge.owner_key() {
-            return Ok(());
-        }
-        let transfer = heap_no_space(
-            self.heap_charge
-                .prepare_owner_transfer(self.heap_charge.growth_owner()),
-        )?;
-        transfer
-            .commit(&mut self.heap_charge)
-            .expect("RAMFS stable owner transfer");
-        Ok(())
-    }
 }
 
-/// Directory storage and its aggregate lifetime charge: map backing plus every
-/// retained String-key buffer. The inode/control-block charge is held separately
-/// by `allocation_owner` so Weak parent links preserve its exact lifetime.
+/// The primary charge covers the original index and its owner's keys.
+/// Other contributors retain individual key and index growth charges.
+/// Weak parents pin the separate inode charge via `allocation_owner`.
 struct DirectoryState {
     entries: DirectoryMap,
     /// Persistent cookie-ordered index `(cookie, entries_slice_idx)`, kept
@@ -1918,9 +1736,16 @@ struct DirectoryState {
     /// empty directories allocate zero bytes.
     cookie_order: Option<Box<Vec<(u32, u32)>>>,
     heap_charge: HeapCharge,
+    index_shares: IndexShares,
 }
 
 impl DirectoryState {
+    fn key_payer(&self) -> (RamFsOwner, bool) {
+        let owner = self.heap_charge.growth_owner();
+        let shared = different_payer(&self.heap_charge, &owner);
+        (owner, shared)
+    }
+
     #[inline]
     fn cookie_order_capacity(&self) -> usize {
         self.cookie_order.as_ref().map_or(0, |v| v.capacity())
@@ -1931,14 +1756,14 @@ impl DirectoryState {
         self.entries
             .as_slice()
             .last()
-            .is_none_or(|(last_k, _)| new_name > last_k.as_str())
+            .is_none_or(|(last_k, _)| new_name > last_k.as_ref())
     }
 
     #[inline]
     fn inserts_at_end_excluding(&self, new_name: &str, excluded_name: &str) -> bool {
         let slice = self.entries.as_slice();
         let last = match slice.last() {
-            Some((k, _)) if k.as_str() == excluded_name => {
+            Some((k, _)) if k.as_ref() == excluded_name => {
                 if slice.len() >= 2 {
                     Some(&slice[slice.len() - 2])
                 } else {
@@ -1947,7 +1772,7 @@ impl DirectoryState {
             }
             other => other,
         };
-        last.is_none_or(|(last_k, _)| new_name > last_k.as_str())
+        last.is_none_or(|(last_k, _)| new_name > last_k.as_ref())
     }
 }
 
@@ -2427,7 +2252,7 @@ fn string_buffer_charge(capacity: usize) -> Result<usize, FsError> {
 
 #[inline]
 fn directory_backing_charge(capacity: usize) -> Result<usize, FsError> {
-    heap_no_space(vec_charge_bytes::<(String, DirectoryEntry)>(capacity))
+    heap_no_space(vec_charge_bytes::<(Box<str>, DirectoryEntry)>(capacity))
 }
 
 #[inline]
@@ -2440,36 +2265,178 @@ fn cookie_order_charge(capacity: usize) -> Result<usize, FsError> {
     box_bytes.checked_add(vec_bytes).ok_or(FsError::NoSpace)
 }
 
+type RamFsOwner = Option<Arc<mm::heap_admission::HeapOwner>>;
+
+fn different_payer(primary: &HeapCharge, owner: &RamFsOwner) -> bool {
+    primary.owner_key() != 0
+        && owner
+            .as_ref()
+            .is_some_and(|payer| primary.owner_key() != Arc::as_ptr(payer) as usize)
+}
+
+/// Index capacity is fungible. Keep the original prefix in the inode's
+/// primary charge. Once another owner contributes, record each increment
+/// separately so compaction can refund the most recent increments first.
+/// A key paid by a different owner uses a single share, released on removal.
+/// Single-owner files and directories never allocate a share.
+#[derive(Default)]
+struct IndexShares(Option<Box<IndexShare>>);
+
+struct IndexShare {
+    charge: Option<HeapCharge>,
+    older: Option<Box<IndexShare>>,
+}
+
+impl IndexShares {
+    fn shared(&self, primary: &HeapCharge, owner: &RamFsOwner) -> bool {
+        self.0.is_some() || different_payer(primary, owner)
+    }
+
+    fn pop(&mut self) {
+        let mut share = self.0.take().expect("live index share");
+        self.0 = share.older.take();
+        let charge = share.charge.take();
+        drop(share);
+        drop(charge);
+    }
+
+    fn shrink(&mut self, primary: &mut HeapCharge, mut bytes: usize) {
+        while let Some(share) = &mut self.0 {
+            let charge = share.charge.as_mut().expect("committed index share");
+            let growth = charge.bytes() - index_share_bytes();
+            if bytes < growth {
+                release_deallocated(charge, bytes);
+                return;
+            }
+            bytes -= growth;
+            self.pop();
+            if bytes == 0 {
+                return;
+            }
+        }
+        release_deallocated(primary, bytes);
+    }
+}
+
+impl Drop for IndexShares {
+    fn drop(&mut self) {
+        // Exact-fit fallback can produce many small increments. Do not
+        // recurse once per contributor on the kernel stack.
+        while self.0.is_some() {
+            self.pop();
+        }
+    }
+}
+
+fn index_share_bytes() -> usize {
+    vec_charge_bytes::<IndexShare>(1).expect("fixed index share layout")
+}
+
+/// Reserve the full detached allocation before touching the allocator.
+/// For a shared replacement, only the net growth and its bookkeeping persist
+/// on the writer. The copied prefix needs transient global/class headroom.
+struct PreparedIndexCharge {
+    share: Option<Box<IndexShare>>,
+    reservation: HeapReservation,
+    copied: Option<HeapReservation>,
+}
+
+impl PreparedIndexCharge {
+    fn new(owner: RamFsOwner, bytes: usize, shared_prefix: Option<usize>) -> Result<Self, FsError> {
+        let (retained, copied) = match shared_prefix {
+            Some(old) => {
+                let delta = bytes.checked_sub(old).ok_or(FsError::NoSpace)?;
+                let copy = heap_no_space(mm::heap_admission::try_reserve_owned(
+                    HeapClass::RamFs,
+                    old,
+                    None,
+                ))?;
+                (checked_charge_add(delta, index_share_bytes())?, Some(copy))
+            }
+            None => (bytes, None),
+        };
+        let reservation = heap_no_space(mm::heap_admission::try_reserve_owned(
+            HeapClass::RamFs,
+            retained,
+            owner,
+        ))?;
+        let share = if copied.is_some() {
+            Some(
+                Box::try_new(IndexShare {
+                    charge: None,
+                    older: None,
+                })
+                .map_err(|_| FsError::NoSpace)?,
+            )
+        } else {
+            None
+        };
+        Ok(Self {
+            share,
+            reservation,
+            copied,
+        })
+    }
+
+    fn resize(&mut self, bytes: usize) -> Result<(), FsError> {
+        let retained = if let Some(copy) = &self.copied {
+            checked_charge_add(
+                bytes.checked_sub(copy.bytes()).ok_or(FsError::NoSpace)?,
+                index_share_bytes(),
+            )?
+        } else {
+            bytes
+        };
+        heap_no_space(self.reservation.resize(retained))
+    }
+
+    /// The replacement has been installed and all replaced backing freed.
+    fn finish(mut self, primary: &mut HeapCharge, shares: &mut IndexShares, old: usize) {
+        if let Some(mut node) = self.share {
+            assert_eq!(self.copied.as_ref().map(HeapReservation::bytes), Some(old));
+            node.charge = Some(self.reservation.commit().expect("reserved index share"));
+            node.older = shares.0.take();
+            shares.0 = Some(node);
+        } else if self.reservation.bytes() < old {
+            shares.shrink(primary, old - self.reservation.bytes());
+        } else {
+            // lint-fallible: INFALLIBLE-OK(only shrinking a live heap reservation)
+            self.reservation
+                .resize(self.reservation.bytes() - old)
+                .expect("shrink detached index reservation");
+            absorb_prepared(primary, self.reservation);
+        }
+    }
+}
+
+/// Directory keys and parent names are immutable. Storing the exact slice
+/// leaves room for a separate payer without growing every map entry. The
+/// caller reserves the name's charge before allocating here.
+fn try_directory_name(name: &str) -> Result<Box<str>, FsError> {
+    let mut key = String::new();
+    key.try_reserve_exact(name.len())
+        .map_err(|_| FsError::NoSpace)?;
+    // Never allow into_boxed_str to make an infallible shrink allocation.
+    if key.capacity() != name.len() {
+        return Err(FsError::NoSpace);
+    }
+    key.push_str(name);
+    Ok(key.into_boxed_str())
+}
+
 /// A detached, admitted directory key. The reservation remains rollback-armed
 /// until the caller has completed every fallible preparation step.
 struct PreparedDirectoryKey {
-    key: String,
-    reservation: HeapReservation,
-    charge_bytes: usize,
+    key: Box<str>,
+    charge: PreparedIndexCharge,
 }
 
 impl PreparedDirectoryKey {
-    fn try_new(
-        name: &str,
-        owner: Option<Arc<mm::heap_admission::HeapOwner>>,
-    ) -> Result<Self, FsError> {
+    fn try_new(name: &str, owner: RamFsOwner, shared: bool) -> Result<Self, FsError> {
         let estimated = string_buffer_charge(name.len())?;
-        let mut reservation = heap_no_space(mm::heap_admission::try_reserve_owned(
-            HeapClass::RamFs,
-            estimated,
-            owner,
-        ))?;
-        let mut key = String::new();
-        key.try_reserve_exact(name.len())
-            .map_err(|_| FsError::NoSpace)?;
-        let actual = string_buffer_charge(key.capacity())?;
-        heap_no_space(reservation.resize(actual))?;
-        key.push_str(name);
-        Ok(Self {
-            key,
-            reservation,
-            charge_bytes: actual,
-        })
+        let charge = PreparedIndexCharge::new(owner, estimated, shared.then_some(0))?;
+        let key = try_directory_name(name)?;
+        Ok(Self { key, charge })
     }
 }
 
@@ -2480,13 +2447,7 @@ struct PreparedDirectoryCapacity {
     backing: Option<DirectoryBacking>,
     cookie_order: Option<Box<Vec<(u32, u32)>>>,
     clear_cookie_order: bool,
-    reservation: HeapReservation,
-}
-
-struct AdmittedDirectoryCapacity {
-    backing: Option<DirectoryBacking>,
-    cookie_order: Option<Box<Vec<(u32, u32)>>>,
-    clear_cookie_order: bool,
+    charge: PreparedIndexCharge,
 }
 
 impl PreparedDirectoryCapacity {
@@ -2499,7 +2460,8 @@ impl PreparedDirectoryCapacity {
         entries_capacity: Option<usize>,
         cookie_capacity: Option<usize>,
         clear_cookie_order: bool,
-        owner: Option<Arc<mm::heap_admission::HeapOwner>>,
+        owner: RamFsOwner,
+        shared_prefix: Option<usize>,
     ) -> Result<Self, FsError> {
         let est_entries = match entries_capacity {
             Some(cap) => directory_backing_charge(cap)?,
@@ -2512,11 +2474,7 @@ impl PreparedDirectoryCapacity {
         let estimated = est_entries
             .checked_add(est_cookie)
             .ok_or(FsError::NoSpace)?;
-        let mut reservation = heap_no_space(mm::heap_admission::try_reserve_owned(
-            HeapClass::RamFs,
-            estimated,
-            owner,
-        ))?;
+        let mut charge = PreparedIndexCharge::new(owner, estimated, shared_prefix)?;
         let backing = match entries_capacity {
             Some(cap) => {
                 Some(DirectoryMap::try_prepare_backing_exact(cap).map_err(|_| FsError::NoSpace)?)
@@ -2542,12 +2500,12 @@ impl PreparedDirectoryCapacity {
         let actual = actual_entries
             .checked_add(actual_cookie)
             .ok_or(FsError::NoSpace)?;
-        heap_no_space(reservation.resize(actual))?;
+        charge.resize(actual)?;
         Ok(Self {
             backing,
             cookie_order,
             clear_cookie_order,
-            reservation,
+            charge,
         })
     }
 }
@@ -2569,21 +2527,9 @@ fn release_deallocated(charge: &mut HeapCharge, bytes: usize) {
         .expect("R180 RAMFS heap ledger corrupt during release");
 }
 
-/// Install already-admitted backing and release the old backing charge only
-/// after its allocation has been deallocated by `replace_backing`.
-fn admit_directory_backing(
-    state: &mut DirectoryState,
-    prepared: PreparedDirectoryCapacity,
-) -> AdmittedDirectoryCapacity {
-    absorb_prepared(&mut state.heap_charge, prepared.reservation);
-    AdmittedDirectoryCapacity {
-        backing: prepared.backing,
-        cookie_order: prepared.cookie_order,
-        clear_cookie_order: prepared.clear_cookie_order,
-    }
-}
-
-fn install_admitted_backing(state: &mut DirectoryState, admitted: AdmittedDirectoryCapacity) {
+/// Keep the detached reservation until the old buffers are both gone.
+fn install_admitted_backing(state: &mut DirectoryState, admitted: PreparedDirectoryCapacity) {
+    let mut old_bytes = 0;
     if let Some(new_backing) = admitted.backing {
         let expected_old_capacity = state.entries.capacity();
         let old_capacity = state
@@ -2591,9 +2537,7 @@ fn install_admitted_backing(state: &mut DirectoryState, admitted: AdmittedDirect
             .replace_backing(new_backing)
             .unwrap_or_else(|_| panic!("R180 RAMFS prepared backing too small"));
         debug_assert_eq!(old_capacity, expected_old_capacity);
-        let old_charge =
-            directory_backing_charge(old_capacity).expect("R180 RAMFS old backing charge overflow");
-        release_deallocated(&mut state.heap_charge, old_charge);
+        old_bytes = directory_backing_charge(old_capacity).expect("valid old directory capacity");
     }
     if let Some(mut new_order) = admitted.cookie_order {
         let old_cookie_capacity = state.cookie_order_capacity();
@@ -2614,7 +2558,7 @@ fn install_admitted_backing(state: &mut DirectoryState, admitted: AdmittedDirect
         if old_cookie_capacity > 0 {
             let old_cookie_charge = cookie_order_charge(old_cookie_capacity)
                 .expect("R180 RAMFS old cookie_order charge overflow");
-            release_deallocated(&mut state.heap_charge, old_cookie_charge);
+            old_bytes += old_cookie_charge;
         }
     } else if admitted.clear_cookie_order {
         debug_assert!(state.entries.is_empty());
@@ -2624,9 +2568,12 @@ fn install_admitted_backing(state: &mut DirectoryState, admitted: AdmittedDirect
         if old_cookie_capacity > 0 {
             let old_cookie_charge = cookie_order_charge(old_cookie_capacity)
                 .expect("R180 RAMFS old cookie_order charge overflow");
-            release_deallocated(&mut state.heap_charge, old_cookie_charge);
+            old_bytes += old_cookie_charge;
         }
     }
+    admitted
+        .charge
+        .finish(&mut state.heap_charge, &mut state.index_shares, old_bytes);
 }
 
 fn directory_growth_capacity(capacity: usize, required: usize) -> usize {
@@ -2665,7 +2612,7 @@ fn prepare_directory_growth_for_name(
     excluded_name: Option<&str>,
     owner: Option<Arc<mm::heap_admission::HeapOwner>>,
 ) -> Result<PreparedDirectoryGrowth, FsError> {
-    let (required, entries_cap, cookie_cap, need_cookie_index, transfer) = {
+    let (required, entries_cap, cookie_cap, need_cookie_index, shared, transfer) = {
         let state = directory.dir_entries().ok_or(FsError::NotDir)?.read();
         let required = if excluded_name.is_some() {
             state.entries.len()
@@ -2686,6 +2633,7 @@ fn prepare_directory_growth_for_name(
             state.entries.capacity(),
             state.cookie_order_capacity(),
             need_cookie_index,
+            state.index_shares.shared(&state.heap_charge, &owner),
             transfer,
         )
     };
@@ -2698,12 +2646,21 @@ fn prepare_directory_growth_for_name(
         });
         let exact_entries = need_entries.then_some(required);
         let exact_cookie = need_cookie.then_some(required);
+        let shared_prefix = if shared {
+            Some(checked_charge_add(
+                directory_backing_charge(if need_entries { entries_cap } else { 0 })?,
+                cookie_order_charge(if need_cookie { cookie_cap } else { 0 })?,
+            )?)
+        } else {
+            None
+        };
         Some(
             match PreparedDirectoryCapacity::try_new_parts(
                 pref_entries,
                 pref_cookie,
                 false,
                 owner.clone(),
+                shared_prefix,
             ) {
                 Err(FsError::NoSpace)
                     if pref_entries != exact_entries || pref_cookie != exact_cookie =>
@@ -2713,6 +2670,7 @@ fn prepare_directory_growth_for_name(
                         exact_cookie,
                         false,
                         owner,
+                        shared_prefix,
                     )?
                 }
                 result => result?,
@@ -2737,27 +2695,30 @@ fn commit_directory_insert(
     let insert_pos = state
         .entries
         .as_slice()
-        .partition_point(|(k, _)| k.as_str() < prepared_key.key.as_str());
+        .partition_point(|(k, _)| k.as_ref() < prepared_key.key.as_ref());
     let insert_pos_u32 = u32::try_from(insert_pos).map_err(|_| FsError::NoSpace)?;
 
     if let Some(prepared) = prepared_backing {
-        let admitted = admit_directory_backing(state, prepared);
-        install_admitted_backing(state, admitted);
+        install_admitted_backing(state, prepared);
     }
 
-    let PreparedDirectoryKey {
+    let PreparedDirectoryKey { key, charge } = prepared_key;
+    let charge_bytes = charge.reservation.bytes();
+    let mut key_charge = IndexShares::default();
+    charge.finish(&mut state.heap_charge, &mut key_charge, 0);
+    if let Err((key, entry)) = state.entries.insert_unique_reserved(
         key,
-        reservation,
-        charge_bytes,
-    } = prepared_key;
-    absorb_prepared(&mut state.heap_charge, reservation);
-    if let Err((key, entry)) = state
-        .entries
-        .insert_unique_reserved(key, DirectoryEntry { child, cookie })
-    {
+        DirectoryEntry {
+            child,
+            cookie,
+            key_charge,
+        },
+    ) {
         drop(key);
+        if entry.key_charge.0.is_none() {
+            release_deallocated(&mut state.heap_charge, charge_bytes);
+        }
         drop(entry);
-        release_deallocated(&mut state.heap_charge, charge_bytes);
         return Err(FsError::NoSpace);
     }
     if let Some(order) = state.cookie_order.as_mut() {
@@ -2795,12 +2756,11 @@ fn commit_directory_remove(
     name: &str,
     prepared: Option<PreparedDirectoryCapacity>,
 ) -> Edge<RamFsInode> {
-    let admitted = prepared.map(|prepared| admit_directory_backing(state, prepared));
     let remove_pos_u32 = if state.cookie_order.is_some() {
         state
             .entries
             .as_slice()
-            .binary_search_by(|(k, _)| k.as_str().cmp(name))
+            .binary_search_by(|(k, _)| k.as_ref().cmp(name))
             .expect("R180 RAMFS remove precondition changed under write lock") as u32
     } else {
         0
@@ -2821,12 +2781,14 @@ fn commit_directory_remove(
         }
     }
     let key_charge =
-        string_buffer_charge(key.capacity()).expect("R180 RAMFS key charge overflow during remove");
+        string_buffer_charge(key.len()).expect("R180 RAMFS key charge overflow during remove");
     drop(key);
-    if let Some(admitted) = admitted {
+    if let Some(admitted) = prepared {
         install_admitted_backing(state, admitted);
     }
-    release_deallocated(&mut state.heap_charge, key_charge);
+    if entry.key_charge.0.is_none() {
+        release_deallocated(&mut state.heap_charge, key_charge);
+    }
     entry.child
 }
 
@@ -2839,13 +2801,14 @@ fn prepare_directory_compaction(
     owner: Option<Arc<mm::heap_admission::HeapOwner>>,
 ) -> Option<PreparedDirectoryCapacity> {
     let result = if target_len == 0 {
-        PreparedDirectoryCapacity::try_new_parts(Some(0), None, true, owner)
+        PreparedDirectoryCapacity::try_new_parts(Some(0), None, true, owner, None)
     } else {
         PreparedDirectoryCapacity::try_new_parts(
             Some(target_len),
             has_cookie_order.then_some(target_len),
             false,
             owner,
+            None,
         )
     };
     match result {
@@ -2944,15 +2907,15 @@ pub struct RamFsInode {
 
 struct ParentState {
     parent: Weak<RamFsInode>,
-    name: mm::AdmittedString,
+    name: Box<str>,
+    _name_charge: HeapCharge,
     retained: Option<Edge<RamFsInode>>,
     // Declared after Weak so the allocation is freed before this owner releases.
     _parent_allocation: Arc<spin::Mutex<HeapCharge>>,
 }
 
-/// Aggregate ownership follows a successful inserting/growing task. Reserve
-/// both directory storage and an ownerless inode control block before either
-/// charge changes. Parent Weak references continue to pin the allocation charge.
+/// Adopt ownerless boot storage and metadata together. An established owner
+/// retains its existing charges even when another task inserts or renames.
 struct DirectoryOwnerTransfer {
     contents: mm::heap_admission::HeapOwnerTransfer,
     allocation: mm::heap_admission::HeapOwnerTransfer,
@@ -2964,14 +2927,16 @@ impl DirectoryOwnerTransfer {
         state: &DirectoryState,
         owner: Option<Arc<mm::heap_admission::HeapOwner>>,
     ) -> Result<Self, FsError> {
-        let contents = heap_no_space(state.heap_charge.prepare_owner_transfer(owner.clone()))?;
+        let contents = heap_no_space(
+            state
+                .heap_charge
+                .prepare_owner_transfer(state.heap_charge.owner().or_else(|| owner.clone())),
+        )?;
         let allocation = inode
             .allocation_owner
             .as_ref()
             .ok_or(FsError::NotDir)?
             .lock();
-        // An existing inode allocation does not grow. Only boot-owned metadata
-        // needs adoption; the mutable contents above follow the current writer.
         let allocation =
             heap_no_space(allocation.prepare_owner_transfer(allocation.owner().or(owner)))?;
         Ok(Self {
@@ -3406,10 +3371,14 @@ impl RamFsInode {
     }
 
     fn parent_record(&self, name: &str) -> Result<ParentState, FsError> {
+        let reservation = heap_no_space(try_reserve_heap(
+            HeapClass::RamFs,
+            string_buffer_charge(name.len())?,
+        ))?;
         Ok(ParentState {
             parent: self.self_weak.get().ok_or(FsError::NotDir)?.clone(),
-            name: mm::AdmittedString::try_from_str(HeapClass::RamFs, name)
-                .map_err(|_| FsError::NoSpace)?,
+            name: try_directory_name(name)?,
+            _name_charge: heap_no_space(reservation.commit())?,
             retained: None,
             _parent_allocation: self
                 .allocation_owner
@@ -3487,6 +3456,7 @@ impl RamFsInode {
                     entries: FallibleOrderedMap::new(),
                     cookie_order: None,
                     heap_charge: charge,
+                    index_shares: IndexShares::default(),
                 }),
             },
             tmpfile_linkable: AtomicBool::new(false),
@@ -4308,7 +4278,7 @@ impl RamFsInode {
                 // allocation-free publication step; retry if a nonstandard
                 // direct caller changed capacity outside the topology mutex.
                 loop {
-                    let (needs_growth, owner) = {
+                    let (needs_growth, (owner, shared), original_caps) = {
                         let state = state.read();
                         if state.entries.contains_key(name) {
                             return Err(FsError::Exists);
@@ -4319,10 +4289,15 @@ impl RamFsInode {
                             && state.cookie_order_capacity() <= state.entries.len();
                         (
                             need_entries || need_cookie,
-                            state.heap_charge.growth_owner(),
+                            state.key_payer(),
+                            (
+                                state.entries.capacity(),
+                                state.cookie_order_capacity(),
+                                state.heap_charge.owner_key(),
+                            ),
                         )
                     };
-                    let prepared_key = PreparedDirectoryKey::try_new(name, owner.clone())?;
+                    let prepared_key = PreparedDirectoryKey::try_new(name, owner.clone(), shared)?;
                     let prepared_backing = if needs_growth {
                         // A direct add revalidates the live owner under the write
                         // lock, so only keep the detached backing here.
@@ -4352,7 +4327,14 @@ impl RamFsInode {
                             Some(p) => p.cookie_capacity() >= current_target,
                             None => state.cookie_order_capacity() >= current_target,
                         };
-                    if !entries_ok || !cookie_ok {
+                    // A changed prefix or first boot adoption invalidates
+                    // the payer and net growth computed outside the lock.
+                    let current_caps = (
+                        state.entries.capacity(),
+                        state.cookie_order_capacity(),
+                        state.heap_charge.owner_key(),
+                    );
+                    if !entries_ok || !cookie_ok || original_caps != current_caps {
                         drop(state);
                         drop(prepared_key);
                         drop(prepared_backing);
@@ -7045,7 +7027,7 @@ impl FileSystem for RamFs {
             .ok_or(FsError::NotFound)?;
         Ok(Some(crate::traits::DirectoryParent {
             inode: parent,
-            name: crate::types::try_dirent_name(state.name.as_str())?,
+            name: crate::types::try_dirent_name(&state.name)?,
             attached: !detached.load(Ordering::Acquire),
         }))
     }
@@ -7518,9 +7500,13 @@ impl FileSystem for RamFs {
             None
         };
         let is_move = matches!(decision, RenameDecision::Move);
-        let new_owner = new_entries.read().heap_charge.growth_owner();
+        let (new_owner, shared) = new_entries.read().key_payer();
         let prepared_key = if is_move {
-            Some(PreparedDirectoryKey::try_new(new_name, new_owner.clone())?)
+            Some(PreparedDirectoryKey::try_new(
+                new_name,
+                new_owner.clone(),
+                shared,
+            )?)
         } else {
             None
         };
@@ -7898,9 +7884,13 @@ impl FileSystem for RamFs {
         )?;
 
         let is_move = matches!(decision, RenameDecision::Move);
-        let new_owner = new_entries.read().heap_charge.growth_owner();
+        let (new_owner, shared) = new_entries.read().key_payer();
         let prepared_key = if is_move {
-            Some(PreparedDirectoryKey::try_new(new_name, new_owner.clone())?)
+            Some(PreparedDirectoryKey::try_new(
+                new_name,
+                new_owner.clone(),
+                shared,
+            )?)
         } else {
             None
         };
@@ -9971,7 +9961,7 @@ mod tests {
         assert_eq!(post, Err(kernel_core::SyscallError::EINTR));
         assert_eq!(dyn_inode.stat().unwrap().mode.perm, 0o0755);
 
-        // Late Phase-2 NoSpace (e.g. ownership re-adoption failure) must also
+        // Late Phase-2 NoSpace must also
         // strip set-ID bits via the manager post-op path.
         {
             let guard = crate::topology::write();

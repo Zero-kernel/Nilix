@@ -88,9 +88,9 @@ jobs:
         uses: actions/cache@v6
         with:
           path: build/.cache/debian-trixie
-          key: debian-trixie-megatest-v1-${{ runner.os }}-${{ hashFiles('scripts/iso/build_glibc_image.py', 'scripts/gates/conformance/megatest_gate.py') }}
+          key: debian-trixie-megatest-v2-${{ runner.os }}-${{ hashFiles('scripts/iso/build_glibc_image.py', 'scripts/gates/conformance/megatest_gate.py') }}
           restore-keys: |
-            debian-trixie-megatest-v1-${{ runner.os }}-
+            debian-trixie-megatest-v2-${{ runner.os }}-
 
       - name: Build UEFI bootloader, kernel, and nilix-init
         shell: bash

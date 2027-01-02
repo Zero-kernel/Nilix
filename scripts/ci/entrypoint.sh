@@ -159,7 +159,14 @@ case "$group" in
         check concurrency-models -- python3 scripts/tools/fuzz_coverage.py --models --output "$out/concurrency-models.json"
         check fuzz-properties -- python3 scripts/tools/fuzz_coverage.py --output "$out/fuzz-coverage.json"
         check fuzz-features -- cargo check --locked --manifest-path fuzz/Cargo.toml --all-targets --all-features --target x86_64-unknown-linux-gnu
-        check executor -- cargo test --locked --manifest-path userspace/nilix-syz-fuzzer/Cargo.toml --all-targets --target x86_64-unknown-linux-gnu
+        check executor -- env -u CARGO_BUILD_STD -u CARGO_UNSTABLE_BUILD_STD -u CARGO_ENCODED_RUSTFLAGS RUSTFLAGS= \
+            cargo test --locked --manifest-path userspace/nilix-syz-fuzzer/Cargo.toml \
+            --all-targets --target x86_64-unknown-linux-gnu --target-dir target/nilix-syz-fuzzer
+        check syz-fuzzer-build -- env -u CARGO_BUILD_STD -u CARGO_UNSTABLE_BUILD_STD -u CARGO_ENCODED_RUSTFLAGS RUSTFLAGS= \
+            cargo build --release --locked --manifest-path userspace/nilix-syz-fuzzer/Cargo.toml \
+            --target x86_64-unknown-linux-gnu --target-dir target/nilix-syz-fuzzer
+        check fuzz-executor -- cargo test --locked --manifest-path tools/fuzz_executor/Cargo.toml \
+            --all-targets --target x86_64-unknown-linux-gnu --target-dir target/fuzz-executor
         ;;
     proofs)
         # Proofs over production kernel source, then planted bugs that the

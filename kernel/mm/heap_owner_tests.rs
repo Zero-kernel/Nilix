@@ -266,6 +266,101 @@ fn owner_transfer_adopts_all_boot_bytes_and_releases_exactly() {
 }
 
 #[test]
+fn same_uid_transfer_at_class_limit_charges_only_local_counters() {
+    let _serial = TEST_LEDGER_LOCK.lock();
+    publish();
+    let before = snapshot();
+    {
+        let class = HeapClass::RamFs;
+        let bytes = class.limit_bytes() / 2;
+        let a = HeapOwner::try_new_for_uid(41100).unwrap();
+        let b = HeapOwner::try_new_for_uid(41100).unwrap();
+        let other = HeapOwner::try_new_for_uid(41100).unwrap();
+        let mut charge = try_reserve_owned(class, bytes, Some(a.clone()))
+            .unwrap()
+            .commit()
+            .unwrap();
+        let fill =
+            try_reserve_owned(class, class.limit_bytes() / 8 * 7 - bytes, Some(other)).unwrap();
+        assert!(matches!(
+            try_reserve_owned(class, 1, Some(b.clone())),
+            Err(HeapAdmissionError::UidClassLimit)
+        ));
+        let full = a.uid_snapshot().unwrap();
+        let global = snapshot();
+
+        let pending = charge.prepare_owner_transfer(Some(b.clone())).unwrap();
+        assert_eq!(a.class_used_bytes(class), bytes);
+        assert_eq!(b.class_used_bytes(class), bytes);
+        assert_eq!(b.uid_snapshot().unwrap(), full);
+        assert_eq!(snapshot(), global);
+        assert_eq!(a.try_rebind_host_uid(41101), Err(UidTransferError::Busy));
+        assert_eq!(b.try_rebind_host_uid(41101), Err(UidTransferError::Busy));
+        drop(pending);
+        assert_eq!(b.class_used_bytes(class), 0);
+        assert_eq!(a.uid_snapshot().unwrap(), full);
+        b.try_rebind_host_uid(41101).unwrap();
+        b.try_rebind_host_uid(41100).unwrap();
+
+        charge
+            .prepare_owner_transfer(Some(b.clone()))
+            .unwrap()
+            .commit(&mut charge)
+            .unwrap();
+        assert_eq!(a.snapshot().used_bytes, 0);
+        assert_eq!(b.snapshot().used_bytes, bytes);
+        assert_eq!(b.uid_snapshot().unwrap(), full);
+        assert_eq!(snapshot(), global);
+        drop(fill);
+        b.try_rebind_host_uid(41101).unwrap();
+        assert_eq!(a.uid_snapshot().unwrap().used_bytes, 0);
+        assert_eq!(b.uid_snapshot().unwrap().used_bytes, bytes);
+        drop(charge);
+        assert_eq!(b.uid_snapshot().unwrap().used_bytes, 0);
+    }
+    assert_eq!(snapshot(), before);
+}
+
+#[test]
+fn same_uid_transfer_denial_and_stale_commit_preserve_uid_usage() {
+    let _serial = TEST_LEDGER_LOCK.lock();
+    publish();
+    let before = snapshot();
+    {
+        let a = HeapOwner::try_new_for_uid(41102).unwrap();
+        let b = HeapOwner::try_new_for_uid(41102).unwrap();
+        let mut charge = try_reserve_owned(HeapClass::RamFs, 4096, Some(a.clone()))
+            .unwrap()
+            .commit()
+            .unwrap();
+        let full =
+            try_reserve_owned(HeapClass::Pipe, OWNER_NON_EXEC_BYTES, Some(b.clone())).unwrap();
+        assert!(matches!(
+            charge.prepare_owner_transfer(Some(b.clone())),
+            Err(HeapAdmissionError::OwnerLimit)
+        ));
+        drop(full);
+        let transfer = charge.prepare_owner_transfer(Some(b.clone())).unwrap();
+        charge.release_after_deallocation(1).unwrap();
+        assert_eq!(
+            transfer.commit(&mut charge),
+            Err(HeapAdmissionError::CorruptState)
+        );
+        assert_eq!(b.snapshot().used_bytes, 0);
+        assert_eq!(a.uid_snapshot().unwrap().used_bytes, 4095);
+        b.try_rebind_host_uid(41103).unwrap();
+        let transfer = charge.prepare_owner_transfer(Some(b.clone())).unwrap();
+        assert_eq!(a.uid_snapshot().unwrap().used_bytes, 4095);
+        assert_eq!(b.uid_snapshot().unwrap().used_bytes, 4095);
+        transfer.commit(&mut charge).unwrap();
+        assert_eq!(a.uid_snapshot().unwrap().used_bytes, 0);
+        drop(charge);
+        assert_eq!(b.uid_snapshot().unwrap().used_bytes, 0);
+    }
+    assert_eq!(snapshot(), before);
+}
+
+#[test]
 fn owner_transfer_failure_and_stale_preparation_preserve_both_owners() {
     let _serial = TEST_LEDGER_LOCK.lock();
     publish();

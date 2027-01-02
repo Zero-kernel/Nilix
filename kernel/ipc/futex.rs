@@ -67,9 +67,9 @@ use kernel_core::request_resched_from_irq;
 use kernel_core::sched_policy::{PiPriority, SchedClass};
 use kernel_core::syscall::FutexWakeOp;
 use mm::{
-    arc_charge_bytes, try_reserve_heap, AdmittedDeque, AdmittedMap, HeapCharge, HeapClass,
-    PreparedAdmittedDequeCapacity, PreparedAdmittedMapCapacity, RetiredAdmittedDequeCapacity,
-    RetiredAdmittedMapCapacity,
+    arc_charge_bytes, try_reserve_heap, AdmittedDeque, AdmittedMap, AdmittedVec, HeapCharge,
+    HeapClass, PreparedAdmittedDequeCapacity, PreparedAdmittedMapCapacity,
+    RetiredAdmittedDequeCapacity, RetiredAdmittedMapCapacity,
 };
 use spin::Mutex;
 
@@ -1074,18 +1074,11 @@ fn clear_wait_marks(pid: ProcessId) {
     PI_DEADLOCK_MARKS.clear(pid);
 }
 
-/// Wakes of records whose task sleeps on another bucket's queue (it was
-/// requeued to the bucket being woken). They run after the home bucket lock
-/// is released, because finding the origin bucket takes `FUTEX_TABLE`. One
-/// lock hold removes at most one bucket's records, so the batch never fills.
-/// PI parity: PI grants and requeue-PI wakes are always deferred, so
-/// the caller can give a new owner its donation before it runs. Every wake
-/// of one pass (a wake, a requeue with its fallback wakes, a requeue-PI pass
-/// with its new owner) takes a record of one source bucket, or is a single
-/// grant, so the record bound covers a batch.
-/// Bounded inline batch capacity for foreign deferred wakes (`origin != home`).
-/// Sized at 64 so `FutexDeferredWakes` stays compact (~2 KiB) on the 16 KiB
-/// kernel stack even when `MAX_FUTEX_WAITERS_PER_BUCKET` scales to 256+.
+/// Origin lookups take table locks, so requeued waiters wake after dropping
+/// their home bucket. PI grants also wait until the new owner is boosted.
+/// Ordinary wakes and requeues flush full batches between passes. WAKE_OP
+/// collects both keys in one pass and reserves any overflow before the CAS.
+/// Keep the inline batch near 2 KiB on the 16 KiB kernel stack.
 const FUTEX_DEFERRED_WAKES: usize = 64;
 const FUTEX_WOKEN_HINTS: usize = 32;
 
@@ -1151,12 +1144,16 @@ impl<const N: usize> FutexDeferredWakes<N> {
     /// task left this wait and started another (on the same word or a newer
     /// bucket for it) does not end the new one.
     fn run(&self) {
+        self.run_with_extra(&[]);
+    }
+
+    fn run_with_extra(&self, extra: &[(FutexKey, u32)]) {
         let mut any_woken = false;
         for &(pid, generation) in &self.woken[..self.woken_len] {
             kernel_core::wait_kick::note_wake_affine(pid as ProcessId, generation);
             any_woken = true;
         }
-        for &(origin, pid) in &self.entries[..self.len] {
+        for &(origin, pid) in self.entries[..self.len].iter().chain(extra) {
             let bucket = lookup_bucket(origin);
             if let Some(bucket) = bucket {
                 let queue = bucket.lock().queue.clone();
@@ -1477,13 +1474,6 @@ fn with_two_futex_shards<R>(
         let b2 = s2.get(&key2).cloned();
         f(b1, b2)
     }
-}
-
-#[inline]
-#[cfg(test)]
-fn set_futex_table_len(len: usize) {
-    FUTEX_TABLE_LEN.store(len, Ordering::SeqCst);
-    kernel_core::syscall::set_futex_active_buckets(len);
 }
 
 fn lookup_bucket(key: FutexKey) -> Option<FutexBucketRef> {
@@ -4133,12 +4123,9 @@ fn check_requeue_compare_unlocked(uaddr: usize, compare: Option<u32>) -> Result<
 /// to `nr_wake` waiters of `uaddr1`, and, when `op.compare(old)` holds, up to
 /// `nr_wake2` waiters of `uaddr2`. Returns the total woken.
 ///
-/// The update is a compare-and-swap loop on the user word through the
-/// fault-safe accessors (a fault is EFAULT and leaves the word unchanged),
-/// done before either wake and without a bucket lock. A waiter queues only
-/// after reading the word under its bucket lock, which the later wake takes,
-/// so it either saw the new value or is found by the wake. Linux holds both
-/// bucket locks across the update for the same effect.
+/// Serialize validation, the no-fault word update and both FIFO removals
+/// with requeue. Otherwise a waiter moving from key2 to key1 between the
+/// two wakes can miss both. Fault resolution and wake delivery run unlocked.
 pub fn futex_wake_op(
     space: usize,
     uaddr1: usize,
@@ -4166,12 +4153,15 @@ pub fn futex_wake_op_with_keys(
     nr_wake2: usize,
     op: FutexWakeOp,
 ) -> Result<usize, FutexError> {
-    let old = atomic_op_user_u32(user_uaddr2, op)?;
-    let mut woken = wake_key(key1, nr_wake, FUTEX_BITSET_MATCH_ANY)?;
-    if op.compare(old) {
-        woken += wake_key(key2, nr_wake2, FUTEX_BITSET_MATCH_ANY)?;
-    }
-    Ok(woken)
+    wake_op_with_word(
+        key1,
+        key2,
+        &LockedUserWord(user_uaddr2),
+        nr_wake,
+        nr_wake2,
+        op,
+        || fault_in_word(user_uaddr2, true),
+    )
 }
 
 /// Compare-and-swap attempts per round, and rounds (a yield between rounds),
@@ -4181,23 +4171,113 @@ pub fn futex_wake_op_with_keys(
 const WAKE_OP_CAS_ATTEMPTS: usize = 64;
 const WAKE_OP_CAS_ROUNDS: usize = 64;
 
-fn atomic_op_user_u32(uaddr: usize, op: FutexWakeOp) -> Result<u32, FutexError> {
-    use kernel_core::usercopy::{compare_exchange_user_u32, read_user_u32_atomic, UserAddr};
+fn wake_op_with_word(
+    key1: FutexKey,
+    key2: FutexKey,
+    word: &dyn LockedWord,
+    nr_wake: usize,
+    nr_wake2: usize,
+    op: FutexWakeOp,
+    mut fault_in: impl FnMut() -> Result<(), FutexError>,
+) -> Result<usize, FutexError> {
+    // A broadcast can exceed the inline batch. Releasing the locks between
+    // batches would reopen the requeue race, so prepare any overflow before
+    // the CAS, outside the locks, and revalidate both queues on retry.
+    let mut deferred = FutexDeferredWakes::new();
+    let mut extra = AdmittedVec::new(HeapClass::Futex);
+    let mut faults = 0;
+    let mut rounds = 0;
+    loop {
+        let mut buckets = [None, None];
+        let mut retired = [None, None];
+        // Hold the shard locks even for absent buckets: a concurrent first
+        // waiter must not publish into a missing key until the CAS is done.
+        let step = with_two_futex_shards(key1, key2, key1 != key2, |first, second| {
+            buckets = [first, second];
+            let lock = |i: usize| buckets[i].as_ref().map(|bucket| bucket.lock());
+            let (mut a, mut b) = if key2 < key1 {
+                let b = lock(1);
+                (lock(0), b)
+            } else {
+                (lock(0), lock(1))
+            };
+            if a.as_deref().is_some_and(plain_op_refused)
+                || b.as_deref().is_some_and(plain_op_refused)
+            {
+                return Err(FutexError::InvalidOperation);
+            }
 
-    for round in 0..WAKE_OP_CAS_ROUNDS {
-        if round != 0 {
-            kernel_core::force_reschedule();
+            for _ in 0..WAKE_OP_CAS_ATTEMPTS {
+                let old = word.read()?;
+                let second = if op.compare(old) { nr_wake2 } else { 0 };
+                let first = if key1 == key2 {
+                    nr_wake.saturating_add(second)
+                } else {
+                    nr_wake
+                };
+                let n1 = a.as_ref().map_or(0, |b| first.min(b.waiters.len()));
+                let n2 = b.as_ref().map_or(0, |b| second.min(b.waiters.len()));
+                let spill = (n1 + n2).saturating_sub(FUTEX_DEFERRED_WAKES);
+                if spill > extra.capacity() {
+                    return Ok(Some(spill));
+                }
+                if !word.cas(old, op.apply(old))? {
+                    continue;
+                }
+
+                // Every plain record matches MATCH_ANY. Publish all marks
+                // before either bucket can be observed by another operation.
+                for (i, (guard, count)) in
+                    [(a.as_mut(), n1), (b.as_mut(), n2)].into_iter().enumerate()
+                {
+                    let Some(bucket) = guard else { continue };
+                    for _ in 0..count {
+                        let record = bucket
+                            .waiters
+                            .pop_front_retaining_capacity()
+                            .expect("WAKE_OP counted a locked FIFO entry");
+                        let pid = record.pid();
+                        set_wake_mark(pid as ProcessId);
+                        if deferred.is_full() {
+                            extra
+                                .push_reserved((record.origin, pid))
+                                .expect("WAKE_OP reserved overflow before CAS");
+                        } else {
+                            deferred.push(record.origin, pid);
+                        }
+                    }
+                    retired[i] = bucket.waiters.take_empty_capacity();
+                }
+                return Ok(None);
+            }
+            Err(FutexError::WouldBlock)
+        });
+        drop(retired);
+        if matches!(step, Ok(None)) {
+            deferred.run_with_extra(&extra);
         }
-        for _ in 0..WAKE_OP_CAS_ATTEMPTS {
-            let old = read_user_u32_atomic(UserAddr::new(uaddr)).map_err(|_| FutexError::Fault)?;
-            match compare_exchange_user_u32(UserAddr::new(uaddr), old, op.apply(old)) {
-                Ok(true) => return Ok(old),
-                Ok(false) => continue,
-                Err(()) => return Err(FutexError::Fault),
+        for (key, bucket) in [key1, key2].into_iter().zip(buckets) {
+            if let Some(bucket) = bucket {
+                cleanup_empty_bucket(key, &bucket);
             }
         }
+        match step {
+            Ok(None) => return Ok(deferred.len + extra.len()),
+            Ok(Some(spill)) => extra
+                .try_reserve(spill)
+                .map_err(|_| FutexError::TooManyBuckets)?,
+            Err(FutexError::WordFault) if faults < FUTEX_REVALIDATE_RETRIES => {
+                faults += 1;
+                fault_in()?;
+            }
+            Err(FutexError::WordFault) => return Err(FutexError::Fault),
+            Err(FutexError::WouldBlock) if rounds + 1 < WAKE_OP_CAS_ROUNDS => {
+                rounds += 1;
+                kernel_core::force_reschedule();
+            }
+            Err(error) => return Err(error),
+        }
     }
-    Err(FutexError::WouldBlock)
 }
 
 // ============================================================================
@@ -5272,23 +5352,48 @@ fn leave_pi_wait(
         }
     };
     drop(retired);
-    let fixed = if granted {
-        pi_fixup_owner(user_uaddr, bucket, caller)
+    if granted {
+        finish_pi_grant(key, user_uaddr, bucket, caller)?;
     } else {
-        Ok(())
-    };
-    refresh_pi_boosts(key, bucket, previous);
-    cleanup_empty_bucket(key, bucket);
-    fixed.map(|()| granted)
+        refresh_pi_boosts(key, bucket, previous);
+        cleanup_empty_bucket(key, bucket);
+    }
+    Ok(granted)
 }
 
-/// The caller was handed the lock after the previous owner died: store its
-/// TID in the word (Linux `fixup_pi_state_owner`). No-op when no fixup is
-/// pending. GAP-5 PI review D2-2 / D4: retried until it succeeds (a word
-/// user space keeps changing, a word to fault in). Only a kill (whose exit
-/// hands the lock on), an exec handoff or an unmapped word (EFAULT) leaves it
-/// pending; the
-/// caller's next FUTEX_LOCK_PI or FUTEX_UNLOCK_PI on the word finishes it.
+/// Both LOCK_PI and WAIT_REQUEUE_PI must relinquish a grant if they cannot
+/// report success. Otherwise the failed waiter pins a pending owner forever.
+fn finish_pi_grant(
+    key: FutexKey,
+    user_uaddr: usize,
+    bucket: &FutexBucketRef,
+    caller: &PiCaller,
+) -> Result<(), FutexError> {
+    let fixed = pi_fixup_owner(user_uaddr, bucket, caller);
+    let mut deferred = FutexDeferredWakes::<1>::new_bounded();
+    if fixed.is_err() {
+        let retired = {
+            let mut b = bucket.lock();
+            // Exit cleanup may already have handed this grant on.
+            if b.pi_owner
+                .is_some_and(|owner| owner.pid == caller.pid && owner.fixup)
+            {
+                prune_dead_pi_waiters_locked(&mut b);
+                pi_owner_died_locked(&mut b, caller.pid, &mut deferred);
+            }
+            b.pi_waiters.take_empty_capacity()
+        };
+        drop(retired);
+    }
+    refresh_pi_boosts(key, bucket, fixed.is_err().then_some(caller.pid));
+    deferred.run();
+    cleanup_empty_bucket(key, bucket);
+    fixed
+}
+
+/// Store the heir's TID after owner death (Linux `fixup_pi_state_owner`).
+/// Retry until success, interruption, or an unmapped word. The wait epilogue
+/// handles a failed grant with the bucket lock reacquired.
 fn pi_fixup_owner(
     user_uaddr: usize,
     bucket: &FutexBucketRef,
@@ -5342,15 +5447,6 @@ fn pi_fixup_locked(
     Ok(false)
 }
 
-/// Whether `pid` holds the PI state of `bucket` with its owner-death fixup
-/// still pending (review D4).
-fn pi_fixup_pending(bucket: &FutexBucketRef, pid: ProcessId) -> bool {
-    bucket
-        .lock()
-        .pi_owner
-        .is_some_and(|owner| owner.pid == pid && owner.fixup)
-}
-
 /// FUTEX_UNLOCK_PI: release the PI mutex at `uaddr`, which the word must
 /// name as the caller's (else EPERM). With kernel waiters, the top one
 /// (highest priority, then oldest) gets `its TID | FUTEX_WAITERS` in the
@@ -5380,22 +5476,10 @@ pub fn futex_unlock_pi_with_key(
     loop {
         // No lock held: this read faults the word in.
         let current = read_user_u32(user_uaddr)?;
-        let bucket = lookup_bucket(key);
-        if current & FUTEX_TID_MASK != caller.tid {
-            // PI review D4: a lock handed to the caller after its owner
-            // died, whose fixup an earlier call could not finish, is the
-            // caller's: finish the fixup, then unlock it.
-            match bucket {
-                Some(bucket) if pi_fixup_pending(&bucket, caller.pid) => {
-                    let fixed = pi_fixup_owner(user_uaddr, &bucket, caller);
-                    cleanup_empty_bucket(key, &bucket);
-                    fixed?;
-                    continue;
-                }
-                _ => return Err(FutexError::NotOwner),
+        let Some(bucket) = lookup_bucket(key) else {
+            if current & FUTEX_TID_MASK != caller.tid {
+                return Err(FutexError::NotOwner);
             }
-        }
-        let Some(bucket) = bucket else {
             // No kernel state. A waiter sets WAITERS only under a bucket it
             // created first, so if one raced in, this CAS fails and the next
             // round finds its bucket.
@@ -5428,7 +5512,7 @@ pub fn futex_unlock_pi_with_key(
                 return Ok(0);
             }
             Ok(PiUnlocked::Retry) => cleanup_empty_bucket(key, &bucket),
-            // Nothing changed under the lock; fault the word in.
+            // A completed fixup is safe to revalidate on the next pass.
             Err(FutexError::WordFault) => {
                 cleanup_empty_bucket(key, &bucket);
                 fault_in_word(user_uaddr, true)?;
@@ -5448,8 +5532,8 @@ enum PiUnlocked {
 }
 
 /// The locked part of FUTEX_UNLOCK_PI (Linux `wake_futex_pi`). The caller
-/// has pruned dead waiters. Nothing changes before a CAS succeeds, so a
-/// [`FutexError::WordFault`] leaves the state as it was.
+/// has pruned dead waiters. Each transition (fixup and release or handoff)
+/// commits only on a successful CAS and can be retried after a word fault.
 fn unlock_pi_locked<const N: usize>(
     b: &mut FutexBucket,
     word: &dyn LockedWord,
@@ -5457,6 +5541,15 @@ fn unlock_pi_locked<const N: usize>(
     deferred: &mut FutexDeferredWakes<N>,
 ) -> Result<PiUnlocked, FutexError> {
     if b.unlinked {
+        return Ok(PiUnlocked::Retry);
+    }
+    // The user word may already name the heir. Complete the pending
+    // handoff under the bucket lock in either case, but only for the exact
+    // owner. The ordinary word and PI-state checks still govern the unlock.
+    if b.pi_owner
+        .is_some_and(|owner| owner.fixup && owner.pid == caller.pid && owner.tid == caller.tid)
+        && !pi_fixup_locked(b, word, caller)?
+    {
         return Ok(PiUnlocked::Retry);
     }
     b.settle_pi_state();
@@ -5771,10 +5864,7 @@ fn requeue_pi_resolved(
     let Some(target) = lookup_bucket(key2) else {
         return Ok(0);
     };
-    let fixed = pi_fixup_owner(user_uaddr2, &target, caller);
-    refresh_pi_boosts(key2, &target, None);
-    cleanup_empty_bucket(key2, &target);
-    fixed.map(|()| 0)
+    finish_pi_grant(key2, user_uaddr2, &target, caller).map(|()| 0)
 }
 
 /// FUTEX_CMP_REQUEUE_PI (`nr_wake` is 1, checked at decode): with `*uaddr1
@@ -6710,17 +6800,15 @@ fn publish_futex_bucket_candidate(
     let owner = candidate
         .take()
         .expect("futex bucket candidate consumed once");
-    FUTEX_EVER_PUBLISHED.store(true, Ordering::Release);
+    // This fixture uses a private table. It must not publish its length
+    // into FUTEX_TABLE_LEN or affect subsequent sharded-table tests.
     match table.insert_unique_reserved(key, owner) {
-        Ok(()) => {
-            set_futex_table_len(table.len());
-            FutexBucketPublish::Ready(
-                table
-                    .get(&key)
-                    .expect("RF180-47 published futex bucket missing")
-                    .clone(),
-            )
-        }
+        Ok(()) => FutexBucketPublish::Ready(
+            table
+                .get(&key)
+                .expect("RF180-47 published futex bucket missing")
+                .clone(),
+        ),
         Err((_key, owner)) => {
             *candidate = Some(owner);
             FutexBucketPublish::RetryCapacity
@@ -8333,6 +8421,7 @@ mod tests {
         let _serial = crate::HEAP_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let before = mm::heap_class_snapshot(HeapClass::Futex);
+        let active_before = active_futex_count();
         let table = Mutex::new(AdmittedMap::new(HeapClass::Futex));
         let key: FutexKey = (0x1804, 0x0047);
 
@@ -8401,6 +8490,7 @@ mod tests {
             "table unlink must not release a stale strong owner's Arc charge"
         );
         drop(published);
+        assert_eq!(active_futex_count(), active_before);
         assert_eq!(mm::heap_class_snapshot(HeapClass::Futex), before);
     }
 
@@ -9085,6 +9175,244 @@ mod tests {
         };
         drop(retired);
         drain_test_bucket(bucket);
+    }
+
+    #[test]
+    fn futex_parity_wake_op_locks_both_buckets_and_faults_in_unlocked() {
+        struct Probe<'a> {
+            buckets: [&'a FutexBucketRef; 2],
+            word: TestWord,
+        }
+        impl LockedWord for Probe<'_> {
+            fn read(&self) -> Result<u32, FutexError> {
+                assert!(self.buckets.iter().all(|b| b.try_lock().is_none()));
+                // A readable COW word faults only on the write.
+                Ok(self.word.value.get())
+            }
+
+            fn cas(&self, old: u32, new: u32) -> Result<bool, FutexError> {
+                assert!(self.buckets.iter().all(|b| b.try_lock().is_none()));
+                self.word.cas(old, new)
+            }
+        }
+
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let before = mm::heap_class_snapshot(HeapClass::Futex);
+        let (k1, k2) = ((0x9021, 0x2000), (0x9020, 0x1000));
+        let a = get_or_create_bucket(k1).unwrap();
+        let b = get_or_create_bucket(k2).unwrap();
+        // A reversed key pair, with more requeued waiters than fit inline.
+        let records: [_; FUTEX_DEFERRED_WAKES] =
+            core::array::from_fn(|i| record((0x9020, 0x3000), 0x7900 + i as u32, 1));
+        queue_records(&mut a.lock(), &records);
+        queue_records(&mut b.lock(), &[record(k2, 0x7940, 1)]);
+        let probe = Probe {
+            buckets: [&a, &b],
+            word: TestWord::new(7),
+        };
+        let op = FutexWakeOp::decode((1 << 28) | (1 << 12) | 7).unwrap(); // ADD 1, EQ 7
+                                                                          // Even overflow admission failure must precede the irreversible CAS.
+        let usage = mm::heap_class_snapshot(HeapClass::Futex);
+        let pressure = try_reserve_heap(
+            HeapClass::Futex,
+            usage.capacity_bytes - usage.reserved_bytes - usage.committed_bytes,
+        )
+        .unwrap();
+        assert_eq!(
+            wake_op_with_word(k1, k2, &probe, usize::MAX, 1, op, || panic!()),
+            Err(FutexError::TooManyBuckets)
+        );
+        drop(pressure);
+        assert_eq!(probe.word.value.get(), 7);
+        assert_eq!(a.lock().waiters.len(), records.len());
+        assert_eq!(b.lock().waiters.len(), 1);
+
+        probe.word.fault.set(true);
+        let result = wake_op_with_word(k1, k2, &probe, usize::MAX, 1, op, || {
+            assert!(probe.word.fault.replace(false));
+            for key in [k1, k2] {
+                assert!(FUTEX_TABLE[futex_shard_index(key)].map.try_lock().is_some());
+            }
+            assert_eq!(a.try_lock().unwrap().waiters.len(), records.len());
+            assert_eq!(b.try_lock().unwrap().waiters.len(), 1);
+            Ok(())
+        });
+        assert_eq!(result, Ok(records.len() + 1));
+        assert_eq!(probe.word.value.get(), 8);
+        assert!(records.iter().all(|r| wake_mark_is_set(r.pid() as usize)));
+        assert!(wake_mark_is_set(0x7940));
+        assert!(lookup_bucket(k1).is_none() && lookup_bucket(k2).is_none());
+        drop((a, b));
+        assert_eq!(mm::heap_class_snapshot(HeapClass::Futex), before);
+    }
+
+    #[test]
+    fn futex_parity_wake_op_refuses_either_pi_key_before_changes_and_handles_aliases() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let (key, other) = ((0x9022, 0x1000), (0x9022, 0x2000));
+        let plain = get_or_create_bucket(key).unwrap();
+        let pi = get_or_create_bucket(other).unwrap();
+        queue_records(
+            &mut plain.lock(),
+            &[record(key, 0x7941, 1), record(key, 0x7942, 1)],
+        );
+        queue_records(
+            &mut pi.lock(),
+            &[FutexWaiterRecord::requeue_pi(key, 0x7943)],
+        );
+        let word = TestWord::new(7);
+        let op = FutexWakeOp::decode((1 << 28) | (1 << 12) | 7).unwrap();
+        for (first, second) in [(key, other), (other, key), (other, other)] {
+            assert_eq!(
+                wake_op_with_word(first, second, &word, 1, 1, op, || panic!()),
+                Err(FutexError::InvalidOperation)
+            );
+            assert_eq!(word.value.get(), 7);
+            assert_eq!(plain.lock().waiters.len(), 2);
+            assert!(!wake_mark_is_set(0x7941) && !wake_mark_is_set(0x7943));
+        }
+        word.value.set(6);
+        // Key 2 must be validated even if its conditional wake would be skipped.
+        assert_eq!(
+            wake_op_with_word(key, other, &word, 1, 1, op, || panic!()),
+            Err(FutexError::InvalidOperation)
+        );
+        assert_eq!(word.value.get(), 6);
+        drain_test_bucket(&pi);
+        cleanup_empty_bucket(other, &pi);
+        assert_eq!(
+            wake_op_with_word(key, key, &word, 0, 1, op, || panic!()),
+            Ok(0)
+        );
+        assert_eq!(word.value.get(), 7);
+        assert_eq!(plain.lock().waiters.len(), 2);
+        // Both requests share one locked FIFO. The second comparison sees
+        // the old value even though the CAS already changed it.
+        assert_eq!(
+            wake_op_with_word(key, key, &word, 1, 1, op, || panic!()),
+            Ok(2)
+        );
+        assert_eq!(word.value.get(), 8);
+        assert!(wake_mark_is_set(0x7941) && wake_mark_is_set(0x7942));
+        assert!(lookup_bucket(key).is_none());
+    }
+
+    #[test]
+    fn futex_pi_failed_fixup_hands_off_then_releases_the_last_grant() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let before = mm::heap_class_snapshot(HeapClass::Futex);
+        let [live] = process::reserve_test_pids();
+        let pcb = process::Process::try_new_pcb(
+            live,
+            0,
+            process::ProcessNameSnapshot::from_parts("pi-heir", ""),
+            120,
+        )
+        .unwrap();
+        pcb.lock().state = process::ProcessState::Ready;
+        process::insert_process_for_test(live, Arc::clone(&pcb));
+        let key = (0x9023, 0x3000);
+        let bucket = get_or_create_bucket(key).unwrap();
+        let first = pi_waiter(key, 0, 1);
+        let next = pi_waiter((0x9023, 0x4000), 2, 3);
+        let queue = {
+            let mut b = bucket.lock();
+            b.waiter_count = 1;
+            b.set_pi_owner(Some(PiOwner {
+                pid: 0x7944,
+                tid: 0x44,
+                fixup: false,
+            }));
+            // The middle waiter has no PCB and must be pruned before handoff.
+            queue_pi_waiters(
+                &mut b,
+                &[
+                    (0x7945, first),
+                    (0x7946, pi_waiter(key, 1, 2)),
+                    (live, next),
+                ],
+            );
+            let mut deferred = FutexDeferredWakes::<1>::new_bounded();
+            assert_eq!(
+                pi_owner_died_locked(&mut b, 0x7944, &mut deferred),
+                Some(Some(0x7945))
+            );
+            b.queue.clone()
+        };
+        // Unaligned user address fails both accessors before any usercopy.
+        assert_eq!(
+            leave_pi_wait(key, 1, &bucket, &queue, &pi_caller(0x7945, first.tid)),
+            Err(FutexError::Fault)
+        );
+        assert_eq!(
+            bucket.lock().pi_owner,
+            Some(PiOwner {
+                pid: live,
+                tid: next.tid,
+                fixup: true
+            })
+        );
+        assert!(!PI_GRANT_MARKS.is_set(0x7946));
+        assert!(PI_GRANT_MARKS.is_set(live) && wake_mark_is_set(live));
+        assert_eq!(
+            requeue_pi_resolved(key, 1, &pi_caller(live, next.tid)),
+            Err(FutexError::Fault)
+        );
+        assert!(bucket.lock().pi_owner.is_none());
+        assert!(lookup_bucket(key).is_none());
+        process::remove_process_for_test(live, &pcb);
+        clear_wait_marks(live);
+        drop((queue, bucket));
+        assert_eq!(mm::heap_class_snapshot(HeapClass::Futex), before);
+    }
+
+    #[test]
+    fn futex_pi_unlock_fixes_matching_heir_and_rejects_false_owners() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let bucket = new_test_bucket();
+        let mut b = bucket.lock();
+        let owner = PiOwner {
+            pid: 0x7947,
+            tid: 0x47,
+            fixup: true,
+        };
+        let mut deferred = FutexDeferredWakes::<1>::new_bounded();
+        b.set_pi_owner(Some(owner));
+        for wrong in [
+            pi_caller(owner.pid + 1, owner.tid),
+            pi_caller(owner.pid, owner.tid + 1),
+        ] {
+            let word = TestWord::new(wrong.tid);
+            assert!(matches!(
+                unlock_pi_locked(&mut b, &word, &wrong, &mut deferred),
+                Err(FutexError::InvalidOperation)
+            ));
+            assert_eq!(word.value.get(), wrong.tid);
+            assert_eq!(b.pi_owner, Some(owner));
+        }
+        let caller = pi_caller(owner.pid, owner.tid);
+        let word = TestWord::new(owner.tid | FUTEX_WAITERS);
+        assert!(matches!(
+            unlock_pi_locked(&mut b, &word, &caller, &mut deferred),
+            Ok(PiUnlocked::Done)
+        ));
+        assert_eq!(word.value.get(), 0);
+        assert!(b.pi_owner.is_none());
+        b.set_pi_owner(Some(owner));
+        let waiter = pi_waiter((0x9024, 0x4000), 0, 2);
+        queue_pi_waiters(&mut b, &[(0x7948, waiter)]);
+        word.value.set(owner.tid);
+        assert!(matches!(
+            unlock_pi_locked(&mut b, &word, &caller, &mut deferred),
+            Ok(PiUnlocked::Done)
+        ));
+        assert_eq!(word.value.get(), waiter.tid | FUTEX_WAITERS);
+        assert_eq!(deferred.entries[0], (waiter.origin, 0x7948));
+        assert!(b.pi_owner.is_none() && b.pi_waiters.is_empty());
     }
 
     #[test]
