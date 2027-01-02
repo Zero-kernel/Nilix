@@ -981,10 +981,7 @@ impl NamespacePlan {
         let has_resize = sb.feature_compat & EXT2_FEATURE_COMPAT_RESIZE_INODE != 0;
         if !is_kind(i.kind)
             || i.file_block != u32::MAX
-            || i.new_ino < sb.first_ino
-            || i.new_ino > sb.inodes_count
-            || i.new_ino == sb.journal_inum
-            || (has_resize && i.new_ino == 7)
+            || !sb.can_create_inode(i.new_ino)
             || i.new_ino == i.parent_ino
             || i.parent_ino > sb.inodes_count
             || i.parent_ino == sb.journal_inum
@@ -1191,10 +1188,7 @@ impl NamespacePlan {
             let ro = decode_rename_overwrite(x)?;
             let sb = fs.superblock.read();
             let has_resize = sb.feature_compat & EXT2_FEATURE_COMPAT_RESIZE_INODE != 0;
-            if ro.src_ino < sb.first_ino
-                || ro.src_ino > sb.inodes_count
-                || ro.src_ino == sb.journal_inum
-                || (has_resize && ro.src_ino == 7)
+            if !sb.can_create_inode(ro.src_ino)
                 || ro.src_ino == i.new_ino
                 || ro.src_ino == i.parent_ino
                 || ro.dest_dir_block == 0
@@ -3101,13 +3095,13 @@ impl Ext2Fs {
         if parent.fs_id != self.fs_id || new_parent.fs_id != self.fs_id {
             return Err(FsError::CrossDev);
         }
-        let first_ino = self.superblock.read().first_ino;
+        let sb = *self.superblock.read();
         if source_ino == parent.ino
             || source_ino == new_parent.ino
             || dest_ino == parent.ino
             || dest_ino == new_parent.ino
-            || source_ino < first_ino
-            || dest_ino < first_ino
+            || !sb.can_create_inode(source_ino)
+            || !sb.can_create_inode(dest_ino)
         {
             return Err(FsError::PermDenied);
         }

@@ -15771,6 +15771,27 @@ impl Ext2Fs {
         }
     }
 
+    /// Internal journal/checkpoint ordering barrier.
+    ///
+    /// On `FlushBarrier` and `WriteThrough` devices this always delegates to
+    /// `flush_device()` (preserving mandatory commit/checkpoint barriers even
+    /// under `nobarrier`). When a writable mount on a
+    /// `DurabilityGuarantee::Unsupported` device explicitly opted in via
+    /// `nobarrier` or `nojournal`, internal barriers record `journal_unflushed`
+    /// and succeed so creates/unlinks/renames/checkpoints do not immediately
+    /// poison the mount, while explicit `fsync`/`sync`/`shutdown_sync` still
+    /// call `flush_device()` and fail closed with `EIO`.
+    #[inline]
+    fn flush_internal_barrier(&self) -> Result<(), FsError> {
+        if (self.nobarrier || self.nojournal)
+            && self.dev.durability() == block::DurabilityGuarantee::Unsupported
+        {
+            self.journal_unflushed.store(true, Ordering::Release);
+            return Ok(());
+        }
+        self.flush_device()
+    }
+
     /// Journal ordering is required even for asynchronous commits. Only
     /// an explicit `nobarrier` mount opts out of these dependencies.
     #[inline]
@@ -18424,7 +18445,7 @@ impl Ext2Fs {
         let commit_barrier = if tx_allows_delayed {
             self.flush_tx_barrier()
         } else {
-            self.flush_device()
+            self.flush_internal_barrier()
         };
         if let Err(error) = commit_barrier {
             return Err(JournalTxFailure {
@@ -18582,8 +18603,8 @@ impl Ext2Fs {
             }
         }
         // Mandatory post-home durability barrier before clearing `s_start = 0`
-        // (even under `nobarrier`).
-        if self.flush_device().is_err() {
+        // (even under `nobarrier` on flush-capable devices).
+        if self.flush_internal_barrier().is_err() {
             return Err(JournalTxFailure {
                 error: FsError::Io,
                 committed: true,
@@ -18616,7 +18637,7 @@ impl Ext2Fs {
                 JournalMetadataPlan::Tree(t) if t.kind == tree::DETACH && t.edge.level != 0
             );
         if must_flush_clear {
-            if self.flush_device().is_err() {
+            if self.flush_internal_barrier().is_err() {
                 return Err(JournalTxFailure {
                     error: FsError::Io,
                     committed: true,
@@ -18815,7 +18836,7 @@ impl Ext2Fs {
             // and in `nojournal` mode persist any ordered data blocks written
             // before home metadata exposes them on disk.
             if self.nojournal || self.async_commit || self.nobarrier {
-                self.flush_device()?;
+                self.flush_internal_barrier()?;
             }
             {
                 let order = journal.checkpoint_order.as_mut_slice();
@@ -18943,15 +18964,16 @@ impl Ext2Fs {
             }
             // Always stabilize home blocks with a real device barrier before
             // clearing the journal or dropping retained pending images, even
-            // when `nobarrier` elided intermediate per-transaction barriers.
-            self.flush_device()?;
+            // when `nobarrier` elided intermediate per-transaction barriers on
+            // flush-capable devices.
+            self.flush_internal_barrier()?;
         }
 
         if !self.nojournal {
             self.write_journal_state(journal, journal.next_sequence, 0, scratch)?;
             // Persist the clear with a real device barrier before reusing the
             // ring or dropping its pending frames.
-            self.flush_device()?;
+            self.flush_internal_barrier()?;
             journal.start = 0;
             journal.tail_logical = journal.first;
             journal.clear_volatile = false;
@@ -29427,6 +29449,25 @@ mod ext2_fastpath_tests {
         };
         let fs = Ext2Fs::mount_with_options(dev, key, 0, opts).unwrap();
         assert!(fs.has_journal.load(Ordering::Acquire));
+        // Writable operations (including eager commits like create + unlink)
+        // must succeed under `-o nobarrier` without poisoning `io_faulted`,
+        // while explicit `sync()` still fails closed with `FsError::Io`.
+        let root = fs.root_inode();
+        {
+            let topo = crate::topology::write();
+            let ctx = topo.setup(0, 0);
+            let created = fs
+                .create(&root, "nobarrier-test", FileMode::regular(0o644), &ctx)
+                .expect("create under nobarrier on unsupported durability");
+            let created_ino = created.ino();
+            drop(created);
+            fs.unlink(&root, "nobarrier-test", created_ino, Some(false), &ctx)
+                .expect("eager unlink commit under nobarrier must not poison mount");
+        }
+        assert!(
+            !fs.io_faulted.load(Ordering::Acquire),
+            "nobarrier eager commit must not poison the filesystem"
+        );
         assert_eq!(fs.sync(), Err(FsError::Io));
     }
 
