@@ -493,6 +493,12 @@ static NODE_BY_CPU: [AtomicU64; cpu_local::MAX_CPUS] =
     [const { AtomicU64::new(0) }; cpu_local::MAX_CPUS];
 static NUMA_TOPOLOGY: RwLock<NumaTopology> = RwLock::new(NumaTopology::single_node_default());
 
+/// Resolve a bounded batch against one coherent set of ranges and online
+/// nodes. Do not acquire other locks or allocate in the callback.
+pub(crate) fn with_numa_topology<R>(f: impl FnOnce(&NumaTopology) -> R) -> R {
+    f(&NUMA_TOPOLOGY.read())
+}
+
 /// Fast lock-free bitmask of online NUMA nodes (bit 0 always set at minimum).
 #[inline]
 pub fn online_nodes_mask() -> u64 {
@@ -801,8 +807,15 @@ pub fn install_numa_topology(topo: NumaTopology) {
         });
         node.store(cached, Ordering::Relaxed);
     }
-    *NUMA_TOPOLOGY.write() = topo;
-    ONLINE_NODES_MASK_FAST.store(mask, Ordering::Release);
+    // Hold `NUMA_TOPOLOGY.write()` across `on_numa_topology_installed()` and
+    // topology publication so `AnonBatch::snapshot` (under `NUMA_TOPOLOGY.read()`)
+    // is strictly serialized against `NUMA_TOPOLOGY_GEN` increments.
+    {
+        let mut guard = NUMA_TOPOLOGY.write();
+        crate::reclaim::on_numa_topology_installed();
+        *guard = topo;
+        ONLINE_NODES_MASK_FAST.store(mask, Ordering::Release);
+    }
 }
 
 #[cfg(test)]

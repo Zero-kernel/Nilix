@@ -1548,7 +1548,7 @@ impl RmapTable {
                             None => sub_shard.has_anon_huge_2m(base_aligned),
                         },
                     };
-                    let mut add_buf = [0u64; 32];
+                    let mut add_buf = [0u64; crate::reclaim::ANON_BATCH_ADD_MAX];
                     let mut add_len = 0usize;
                     let mut rem_buf = [0u64; 32];
                     let mut rem_len = 0usize;
