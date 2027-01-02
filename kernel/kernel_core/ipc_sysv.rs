@@ -3345,6 +3345,10 @@ struct PosixMqQueue {
     // Occupancy includes claims, so neither mq_maxmsg nor writable readiness
     // can transiently admit a sender before a successful copyout.
     len: usize,
+    // Count of currently receivable (`MessageSlot::Ready`) messages, excluding
+    // in-flight `MessageSlot::Claimed` receives. Drives readable readiness and
+    // POSIX `mq_notify` empty->non-empty transitions.
+    ready_len: usize,
     claim_seq: u64,
 }
 
@@ -3353,6 +3357,7 @@ impl PosixMqQueue {
         Self {
             buckets: AdmittedMap::new(HeapClass::CoreProcess),
             len: 0,
+            ready_len: 0,
             claim_seq: 0,
         }
     }
@@ -3363,6 +3368,11 @@ impl PosixMqQueue {
     }
 
     #[inline]
+    fn has_ready(&self) -> bool {
+        self.ready_len > 0
+    }
+
+    #[inline]
     fn is_empty(&self) -> bool {
         self.len == 0
     }
@@ -3370,11 +3380,13 @@ impl PosixMqQueue {
     fn clear(&mut self) {
         self.buckets.clear();
         self.len = 0;
+        self.ready_len = 0;
     }
 
     fn clear_retaining_capacity(&mut self) {
         self.buckets.clear_retaining_capacity();
         self.len = 0;
+        self.ready_len = 0;
     }
 
     #[inline]
@@ -3398,6 +3410,7 @@ impl PosixMqQueue {
                 .map_err(|_| SyscallError::ENOMEM)?;
         }
         self.len += 1;
+        self.ready_len += 1;
         Ok(())
     }
 
@@ -3410,13 +3423,36 @@ impl PosixMqQueue {
         })
     }
 
-    fn remove_at(&mut self, prio: u32, idx: usize) {
+    fn remove_ready_at(&mut self, prio: u32, idx: usize) {
         let bucket = self.buckets.get_mut(&prio).unwrap();
-        bucket.remove_retaining_capacity(idx).unwrap();
+        let removed = bucket.remove_retaining_capacity(idx).unwrap();
+        debug_assert!(matches!(removed, MessageSlot::Ready(_)));
         if bucket.is_empty() {
             self.buckets.remove(&prio);
         }
         self.len -= 1;
+        self.ready_len -= 1;
+    }
+
+    fn commit_claim_at(&mut self, prio: u32, idx: usize) {
+        let bucket = self.buckets.get_mut(&prio).unwrap();
+        let removed = bucket.remove_retaining_capacity(idx).unwrap();
+        debug_assert!(matches!(removed, MessageSlot::Claimed(_)));
+        if bucket.is_empty() {
+            self.buckets.remove(&prio);
+        }
+        self.len -= 1;
+    }
+
+    /// Restore a claimed slot back to `Ready` in place and return `true` if
+    /// the queue transitioned from zero ready messages to one.
+    fn rollback_claim_at(&mut self, prio: u32, idx: usize, data: SmallIpcPayload) -> bool {
+        let was_empty_ready = self.ready_len == 0;
+        let slot = self.buckets.get_mut(&prio).unwrap().get_mut(idx).unwrap();
+        debug_assert!(matches!(slot, MessageSlot::Claimed(_)));
+        *slot = MessageSlot::Ready(data);
+        self.ready_len += 1;
+        was_empty_ready
     }
 
     fn claim_highest(&mut self) -> Result<Option<(u32, u64, SmallIpcPayload)>, SyscallError> {
@@ -3426,8 +3462,21 @@ impl PosixMqQueue {
         let token = self.claim_seq.checked_add(1).ok_or(SyscallError::EAGAIN)?;
         self.claim_seq = token;
         let slot = self.buckets.get_mut(&prio).unwrap().get_mut(idx).unwrap();
-        Ok(Some((prio, token, slot.claim(token))))
+        let data = slot.claim(token);
+        self.ready_len -= 1;
+        Ok(Some((prio, token, data)))
     }
+}
+
+fn take_notify_on_ready(inner: &mut PosixMqInner) -> Option<MqNotifyReg> {
+    if inner.waiting_receivers != 0 {
+        return None;
+    }
+    let reg = inner.notify.take()?;
+    let _ = ACTIVE_MQ_NOTIFICATIONS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+        Some(v.saturating_sub(1))
+    });
+    (reg.notify_type == SIGEV_SIGNAL && reg.signo > 0).then_some(reg)
 }
 
 /// The borrowed queue stays pinned by the receiver's Arc even across a
@@ -3445,25 +3494,35 @@ impl MqReceive<'_> {
     }
 
     fn finish(&self, rollback: Option<SmallIpcPayload>) {
-        let mut inner = self.queue.inner.lock();
-        let bucket = inner.msgs.buckets.get_mut(&self.prio).unwrap();
-        let idx = bucket
-            .iter()
-            .position(|slot| slot.is_claim(self.token))
-            .expect("pinned POSIX queue lost a receive claim");
-        let wake = if let Some(data) = rollback {
-            *bucket.get_mut(idx).unwrap() = MessageSlot::Ready(data);
-            &self.queue.rx_wait
-        } else {
-            inner.msgs.remove_at(self.prio, idx);
-            &self.queue.tx_wait
+        let mut notify_sig: Option<MqNotifyReg> = None;
+        let wake = {
+            let mut inner = self.queue.inner.lock();
+            let idx = inner
+                .msgs
+                .buckets
+                .get(&self.prio)
+                .unwrap()
+                .iter()
+                .position(|slot| slot.is_claim(self.token))
+                .expect("pinned POSIX queue lost a receive claim");
+            if let Some(data) = rollback {
+                if inner.msgs.rollback_claim_at(self.prio, idx, data) {
+                    notify_sig = take_notify_on_ready(&mut inner);
+                }
+                &self.queue.rx_wait
+            } else {
+                inner.msgs.commit_claim_at(self.prio, idx);
+                &self.queue.tx_wait
+            }
         };
-        drop(inner);
         // lint-fetch-add: allow (monotonic wakeup sequence, never an identity)
         self.queue.rx_seq.fetch_add(1, Ordering::Release);
         wake.wake_one();
         if wait_key::has_active_waiters() {
             wait_key::notify_wait_key(WaitKey::PosixMq(self.queue.id()));
+        }
+        if let Some(reg) = notify_sig {
+            fire_mq_notify_signal(reg);
         }
     }
 
@@ -4147,7 +4206,7 @@ impl PosixMq {
     pub fn poll_status(&self, readable_handle: bool, writable_handle: bool) -> PollStatus {
         let inner = self.inner.lock();
         PollStatus {
-            readable: readable_handle && inner.msgs.highest_ready().is_some(),
+            readable: readable_handle && inner.msgs.has_ready(),
             writable: writable_handle && inner.msgs.len() < inner.maxmsg,
             hup: false,
             err: false,
@@ -4199,7 +4258,7 @@ impl PosixMq {
                 None
             };
         }
-        if inner.msgs.is_empty() && inner.waiting_receivers == 0 && inner.notify.is_some() {
+        if !inner.msgs.has_ready() && inner.waiting_receivers == 0 && inner.notify.is_some() {
             return None;
         }
         if !Self::can_commit_inline(&self.rx_wait) {
@@ -4248,7 +4307,7 @@ impl PosixMq {
                 core::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr().cast::<u8>(), n);
             }
         }
-        inner.msgs.remove_at(prio, idx);
+        inner.msgs.remove_ready_at(prio, idx);
         drop(inner);
         // lint-fetch-add: allow (monotonic wakeup sequence, never an identity)
         self.rx_seq.fetch_add(1, Ordering::Release);
@@ -4283,21 +4342,12 @@ impl PosixMq {
                 Ok(d) => d,
                 Err(e) => return Some(Err(e)),
             };
-            let was_empty = inner.msgs.is_empty();
+            let was_empty = !inner.msgs.has_ready();
             if let Err(err) = inner.msgs.push(prio, data) {
                 return Some(Err(err));
             }
-            if was_empty && inner.waiting_receivers == 0 {
-                if let Some(reg) = inner.notify.take() {
-                    let _ = ACTIVE_MQ_NOTIFICATIONS.fetch_update(
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                        |v| Some(v.saturating_sub(1)),
-                    );
-                    if reg.notify_type == SIGEV_SIGNAL && reg.signo > 0 {
-                        notify_sig = Some(reg);
-                    }
-                }
+            if was_empty {
+                notify_sig = take_notify_on_ready(&mut inner);
             }
         }
         // lint-fetch-add: allow (monotonic wakeup sequence, never an identity)
@@ -4334,20 +4384,11 @@ impl PosixMq {
                     return Err(SyscallError::EMSGSIZE);
                 }
                 if inner.msgs.len() < inner.maxmsg {
-                    let was_empty = inner.msgs.is_empty();
+                    let was_empty = !inner.msgs.has_ready();
                     let data = pending.take().ok_or(SyscallError::EINVAL)?;
                     inner.msgs.push(prio, data)?;
-                    if was_empty && inner.waiting_receivers == 0 {
-                        if let Some(reg) = inner.notify.take() {
-                            let _ = ACTIVE_MQ_NOTIFICATIONS.fetch_update(
-                                Ordering::AcqRel,
-                                Ordering::Acquire,
-                                |v| Some(v.saturating_sub(1)),
-                            );
-                            if reg.notify_type == SIGEV_SIGNAL && reg.signo > 0 {
-                                notify_sig = Some(reg);
-                            }
-                        }
+                    if was_empty {
+                        notify_sig = take_notify_on_ready(&mut inner);
                     }
                     drop(inner);
                     // lint-fetch-add: allow (monotonic wakeup sequence, never an identity)

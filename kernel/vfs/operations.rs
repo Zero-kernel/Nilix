@@ -31127,9 +31127,11 @@ impl Vfs {
                 (ns, Some(mount))
             }
         };
-        // Explicit namespace selection and a file from a foreign namespace
-        // require CAP_SYS_ADMIN in the user namespace that owns the target.
-        if (pin.is_none() || !Arc::ptr_eq(&namespace, context.mount_namespace()))
+        // Querying a foreign mount namespace (by ns fd, ns id, or pinned file)
+        // requires CAP_SYS_ADMIN in the user namespace that owns the target.
+        // Querying the caller's own mount namespace is always permitted (and
+        // remains subject to chroot filtering in `mount_query_root`).
+        if !Arc::ptr_eq(&namespace, context.mount_namespace())
             && !(context.has_cap_sys_admin
                 && context
                     .user_namespace()
@@ -73405,6 +73407,7 @@ mod tests {
         let retirement = vfs.retirement().expect("retirement");
         let cloned_table = path::NamespaceMountTable::try_new_with_lock(
             99468,
+            alloc::sync::Weak::new(),
             Some(&orig_table),
             true,
             &retirement,

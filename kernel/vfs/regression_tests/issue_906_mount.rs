@@ -57,6 +57,27 @@ fn issue_906_namespace_fd_and_id_select_the_owned_table() {
         .unwrap();
     assert_eq!(n, 1);
     let root_id = ids[0];
+    let own_ns_id = ROOT_MNT_NAMESPACE.id().raw();
+    let own_by_fd = MountQueryTarget::Namespace(ROOT_MNT_NAMESPACE.clone());
+    let own_by_id = MountQueryTarget::NamespaceId(own_ns_id);
+    for own_target in [&own_by_fd, &own_by_id] {
+        assert_eq!(
+            vfs.listmount_query_with_context(
+                &unprivileged,
+                own_target,
+                u64::MAX,
+                0,
+                false,
+                &mut ids
+            ),
+            Ok(1)
+        );
+        assert_eq!(ids[0], root_id);
+        assert_eq!(
+            stat(&vfs, &unprivileged, own_target, root_id),
+            Ok((root_id, own_ns_id))
+        );
+    }
     let by_id = MountQueryTarget::NamespaceId(child_id);
     let by_fd = MountQueryTarget::Namespace(child.clone());
     for target in [&by_fd, &by_id] {

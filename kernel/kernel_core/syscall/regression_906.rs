@@ -518,6 +518,57 @@ fn issue_906_mq_receive_payload_and_priority_faults_preserve_fifo() {
         assert_eq!(receive(buf.as_mut_ptr(), &mut prio), Ok(0));
         assert_eq!(prio, 13);
     }
+
+    // `mq_notify` must track ready-slot transitions across in-flight claims:
+    // both sending while the sole message is claimed and rolling back a claim
+    // when zero other messages are ready transition `ready_len` from 0 -> 1.
+    let sig_id = crate::process::current_signal_identity().unwrap();
+    let (group_id, exec_gen) = (sig_id.group_id, sig_id.mm_exec_gen);
+    let arm_notify = || {
+        mq.set_notify(
+            task.pid,
+            group_id,
+            exec_gen,
+            Some(ipc::SigEvent {
+                sigev_value: 0x906,
+                sigev_signo: 0,
+                sigev_notify: ipc::SIGEV_NONE,
+                _pad: [0; 6],
+            }),
+        )
+    };
+    // Case 1: send while the only existing slot is claimed.
+    mq.timedsend(b"first", 3, true, None).unwrap();
+    let claim1 = mq.claim_receive(256, true, None, false).unwrap().unwrap();
+    assert!(!mq.poll_status(true, true).readable);
+    assert_eq!(mq.getattr(true).mq_curmsgs, 1);
+    arm_notify().unwrap();
+    assert_eq!(arm_notify(), Err(SyscallError::EBUSY));
+    assert!(mq.try_send_fast_in_fd_lock(b"second", 3, true).is_none());
+    assert_eq!(mq.try_send_nonblock(b"second", 3, true), Some(Ok(())));
+    // Notification fired and disarmed; re-arming succeeds.
+    arm_notify().unwrap();
+    // Committing claim1 while "second" is still ready leaves notify armed.
+    let _ = claim1.commit();
+    assert_eq!(arm_notify(), Err(SyscallError::EBUSY));
+
+    // Case 2: rollback transitions ready_len 0 -> 1 and fires notify.
+    let claim2 = mq.claim_receive(256, true, None, false).unwrap().unwrap();
+    assert!(!mq.poll_status(true, true).readable);
+    drop(claim2);
+    assert!(mq.poll_status(true, true).readable);
+    // Notify fired on rollback; re-arming succeeds.
+    arm_notify().unwrap();
+
+    // Case 3: committing the last claim keeps ready_len at 0 and notify armed.
+    let claim3 = mq.claim_receive(256, true, None, false).unwrap().unwrap();
+    let _ = claim3.commit();
+    assert_eq!(mq.getattr(true).mq_curmsgs, 0);
+    assert_eq!(arm_notify(), Err(SyscallError::EBUSY));
+    assert_eq!(mq.try_send_nonblock(b"third", 1, true), Some(Ok(())));
+    arm_notify().unwrap();
+    let _ = mq.set_notify(task.pid, group_id, exec_gen, None);
+    let _ = mq.timedreceive(256, true, None).unwrap();
     ipc::mq_unlink(ns, name, 4906, false).unwrap();
 }
 
