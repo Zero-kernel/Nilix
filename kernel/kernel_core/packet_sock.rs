@@ -32,6 +32,8 @@ pub struct PacketSocketState {
     pub sock_type: u32,
     pub protocol: u32,
     refcount: AtomicU32,
+    // An in-flight recv may retain the allocation after the last FD closes.
+    closed: AtomicBool,
     status_flags: Arc<AtomicU32>,
     opt_broadcast: AtomicBool,
     rcvbuf_bytes: AtomicU32,
@@ -42,6 +44,19 @@ pub struct PacketSocketState {
 }
 
 impl PacketSocketState {
+    #[inline]
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    fn close_once(&self) {
+        if !self.closed.swap(true, Ordering::AcqRel) {
+            net::packet_sock::close_packet_socket(self.id);
+            crate::epoll::detach_watches_for_wait_key(WaitKey::PacketSocket(self.id));
+            wait_key::notify_wait_key(WaitKey::PacketSocket(self.id));
+        }
+    }
+
     #[inline]
     pub fn increment_refcount(&self) -> bool {
         self.refcount
@@ -148,9 +163,7 @@ impl PacketSocketState {
 
 impl Drop for PacketSocketState {
     fn drop(&mut self) {
-        net::packet_sock::close_packet_socket(self.id);
-        crate::epoll::detach_watches_for_wait_key(WaitKey::PacketSocket(self.id));
-        wait_key::notify_wait_key(WaitKey::PacketSocket(self.id));
+        self.close_once();
     }
 }
 
@@ -209,6 +222,7 @@ pub fn create_packet_socket_state(
         sock_type,
         protocol,
         refcount: AtomicU32::new(1),
+        closed: AtomicBool::new(false),
         status_flags,
         opt_broadcast: AtomicBool::new(false),
         rcvbuf_bytes: AtomicU32::new(DEFAULT_PACKET_BUF_BYTES),
@@ -241,5 +255,9 @@ pub fn get_packet_socket(id: u64) -> Option<Arc<PacketSocketState>> {
 /// Remove a packet/raw socket from `PACKET_SOCK_TABLE` on close/rollback.
 pub fn remove_packet_socket(id: u64) {
     let removed = PACKET_SOCK_TABLE.write().remove(&id);
-    drop(removed);
+    // Wake blocked receivers outside the table lock. Their Arc cannot be
+    // released until the wait finishes, so Drop alone would never run.
+    if let Some(sock) = removed {
+        sock.close_once();
+    }
 }

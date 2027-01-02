@@ -7028,10 +7028,7 @@ impl FileOps for FileHandle {
             return fifo.poll_arm();
         }
         if let Some(pty) = self.offset.pty_end() {
-            return kernel_core::poll::PollArm::Pty {
-                pty_gen: pty.generation(),
-                is_master: pty.is_master(),
-            };
+            return kernel_core::poll::PollArm::Pty(pty.endpoint_ref());
         }
         if let Some(tun) = self.offset.tuntap_end() {
             let (dev_id, ifindex) = tun.attached_ids();

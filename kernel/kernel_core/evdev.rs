@@ -960,6 +960,61 @@ fn fill_supported_key_bits(out: &mut [u8]) {
     }
 }
 
+// Snapshot ownership and live state together, then release the grab lock
+// before potentially faulting usercopy. Device capability bits remain public.
+fn key_state_bitmap(client_id: u64, is_mouse: bool) -> [u8; 96] {
+    let mut bits = [0u8; 96];
+    let _guard = EVDEV_GRAB_LOCK.lock();
+    let grab = if is_mouse {
+        &MOUSE_EVDEV_GRABBED_BY
+    } else {
+        &EVDEV_GRABBED_BY
+    };
+    let owner = grab.load(Ordering::Acquire);
+    if owner != 0 && owner != client_id {
+        return bits;
+    }
+    if is_mouse {
+        let buttons = MOUSE_PREV_BUTTONS.load(Ordering::Acquire);
+        for (mask, code) in [
+            (1u32 << 0, BTN_LEFT),
+            (1u32 << 1, BTN_RIGHT),
+            (1u32 << 2, BTN_MIDDLE),
+        ] {
+            if (buttons & mask) != 0 {
+                let byte_idx = (code / 8) as usize;
+                if byte_idx < bits.len() {
+                    bits[byte_idx] |= 1u8 << (code % 8);
+                }
+            }
+        }
+    } else {
+        for (i, word) in KEY_STATE_BITS.iter().enumerate() {
+            bits[i * 8..i * 8 + 8].copy_from_slice(&word.load(Ordering::Acquire).to_le_bytes());
+        }
+    }
+    bits
+}
+
+fn mouse_abs_info(client_id: u64, axis: u16) -> [u8; 24] {
+    let mut raw = [0u8; 24];
+    if axis == ABS_X || axis == ABS_Y {
+        // Only the current value is private. Preserve the axis range.
+        raw[8..12].copy_from_slice(&ABS_TABLET_MAX.to_le_bytes());
+        let _guard = EVDEV_GRAB_LOCK.lock();
+        let owner = MOUSE_EVDEV_GRABBED_BY.load(Ordering::Acquire);
+        if owner == 0 || owner == client_id {
+            let value = if axis == ABS_X {
+                &MOUSE_LAST_ABS_X
+            } else {
+                &MOUSE_LAST_ABS_Y
+            };
+            raw[..4].copy_from_slice(&value.load(Ordering::Acquire).to_le_bytes());
+        }
+    }
+    raw
+}
+
 /// Handle Linux `EVIOC*` ioctls on `/dev/input/event0` or `/dev/input/event1`.
 pub fn handle_evdev_ioctl(client_id: u64, cmd: u64, arg: u64) -> Result<usize, SyscallError> {
     use crate::syscall::copy_to_user;
@@ -1053,7 +1108,7 @@ pub fn handle_evdev_ioctl(client_id: u64, cmd: u64, arg: u64) -> Result<usize, S
     }
 
     if is_mouse {
-        return handle_mouse_evdev_ioctl(cmd, arg);
+        return handle_mouse_evdev_ioctl(client_id, cmd, arg);
     }
 
     match (dir, nr) {
@@ -1119,10 +1174,7 @@ pub fn handle_evdev_ioctl(client_id: u64, cmd: u64, arg: u64) -> Result<usize, S
         // EVIOCGKEY(len): _IOC(_IOC_READ, 'E', 0x18, len)
         (IOC_READ, 0x18) => {
             let copy_len = size.min(96);
-            let mut bits = [0u8; 96];
-            for (i, word) in KEY_STATE_BITS.iter().enumerate() {
-                bits[i * 8..i * 8 + 8].copy_from_slice(&word.load(Ordering::Acquire).to_le_bytes());
-            }
+            let bits = key_state_bitmap(client_id, false);
             if copy_len > 0 {
                 copy_to_user(arg as *mut u8, &bits[..copy_len])?;
             }
@@ -2737,7 +2789,7 @@ pub fn read_input_mice(buf: &mut [u8]) -> Result<usize, SyscallError> {
 }
 
 /// Handle Linux `EVIOC*` ioctls for `/dev/input/event1` (mouse/pointer device).
-pub fn handle_mouse_evdev_ioctl(cmd: u64, arg: u64) -> Result<usize, SyscallError> {
+pub fn handle_mouse_evdev_ioctl(client_id: u64, cmd: u64, arg: u64) -> Result<usize, SyscallError> {
     let dir = ((cmd >> 30) & 0x3) as u32;
     let size = ((cmd >> 16) & 0x3FFF) as usize;
     let ty = ((cmd >> 8) & 0xFF) as u8;
@@ -2796,20 +2848,7 @@ pub fn handle_mouse_evdev_ioctl(cmd: u64, arg: u64) -> Result<usize, SyscallErro
         }
         // EVIOCGKEY(len): live button bitmap from aggregate pointer button state.
         (2, 0x18) => {
-            let mut bits = [0u8; 96];
-            let buttons = MOUSE_PREV_BUTTONS.load(Ordering::Acquire);
-            for (mask, code) in [
-                (1u32 << 0, BTN_LEFT),
-                (1u32 << 1, BTN_RIGHT),
-                (1u32 << 2, BTN_MIDDLE),
-            ] {
-                if (buttons & mask) != 0 {
-                    let byte_idx = (code / 8) as usize;
-                    if byte_idx < bits.len() {
-                        bits[byte_idx] |= 1u8 << (code % 8);
-                    }
-                }
-            }
+            let bits = key_state_bitmap(client_id, true);
             let n = size.min(bits.len());
             if n > 0 {
                 crate::usercopy::copy_to_user_safe(arg as *mut u8, &bits[..n])
@@ -2869,17 +2908,7 @@ pub fn handle_mouse_evdev_ioctl(cmd: u64, arg: u64) -> Result<usize, SyscallErro
                 return Err(SyscallError::EINVAL);
             }
             let axis = (nr - 0x40) as u16;
-            let mut raw = [0u8; 24];
-            if axis == ABS_X || axis == ABS_Y {
-                let val = if axis == ABS_X {
-                    MOUSE_LAST_ABS_X.load(Ordering::Acquire)
-                } else {
-                    MOUSE_LAST_ABS_Y.load(Ordering::Acquire)
-                };
-                raw[0..4].copy_from_slice(&val.to_le_bytes());
-                raw[4..8].copy_from_slice(&0i32.to_le_bytes()); // minimum
-                raw[8..12].copy_from_slice(&ABS_TABLET_MAX.to_le_bytes()); // maximum
-            }
+            let raw = mouse_abs_info(client_id, axis);
             let copy_len = size.min(raw.len());
             if copy_len > 0 {
                 crate::usercopy::copy_to_user_safe(arg as *mut u8, &raw[..copy_len])
@@ -2968,6 +2997,105 @@ mod tests {
         drop(client_a);
         assert!(!poll_evdev_client(client_b.client_id()).readable);
         assert_eq!(client_b.read(&mut buf_b, true), Err(SyscallError::EAGAIN));
+    }
+
+    #[cfg(all(feature = "host_harness", not(target_os = "none")))]
+    #[test]
+    fn issue_908_grabs_hide_live_key_button_and_axis_state_only_from_peers() {
+        let _lock = EVDEV_TEST_LOCK.lock();
+        let _cpu = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        // Exercise the ioctl dispatch and usercopy paths, including the
+        // identity-less VFS fallback, with a hosted user address space.
+        struct Restore {
+            boot: u64,
+            active: u64,
+            attached: bool,
+            keys: u64,
+            buttons: u32,
+            x: i32,
+            y: i32,
+        }
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                mm::tlb_shootdown::track_cr3_switch(self.active);
+                crate::process::swap_boot_cr3_phys_for_test(self.boot);
+                set_abs_tablet_attached(self.attached);
+                KEY_STATE_BITS[0].store(self.keys, Ordering::Release);
+                MOUSE_PREV_BUTTONS.store(self.buttons, Ordering::Release);
+                MOUSE_LAST_ABS_X.store(self.x, Ordering::Release);
+                MOUSE_LAST_ABS_Y.store(self.y, Ordering::Release);
+            }
+        }
+        let _restore = Restore {
+            boot: crate::process::swap_boot_cr3_phys_for_test(0x1000_0000),
+            active: mm::tlb_shootdown::tracked_cr3_for_cpu(cpu_local::current_cpu_id()),
+            attached: MOUSE_MODE_STATE.load(Ordering::Acquire) & MOUSE_MODE_ATTACHED_BIT != 0,
+            keys: KEY_STATE_BITS[0].swap(1 << 30, Ordering::AcqRel),
+            buttons: MOUSE_PREV_BUTTONS.swap(5, Ordering::AcqRel),
+            x: MOUSE_LAST_ABS_X.swap(123, Ordering::AcqRel),
+            y: MOUSE_LAST_ABS_Y.swap(456, Ordering::AcqRel),
+        };
+        mm::tlb_shootdown::track_cr3_switch(0x2000_0000);
+        set_abs_tablet_attached(true);
+
+        fn query<const N: usize>(id: u64, nr: u64, expected: usize) -> [u8; N] {
+            let cmd = (2 << 30) | ((N as u64) << 16) | ((b'E' as u64) << 8) | nr;
+            let mut buf = [0xff; N];
+            let arg = buf.as_mut_ptr() as u64;
+            let result = if id == 0 {
+                handle_mouse_evdev_ioctl(0, cmd, arg)
+            } else {
+                handle_evdev_ioctl(id, cmd, arg)
+            };
+            assert_eq!(result, Ok(expected));
+            buf
+        }
+        let keys = |id| query::<96>(id, 0x18, 96);
+        let abs = |id, axis: u16| query::<24>(id, 0x40 + u64::from(axis), 0);
+
+        let keyboard = EvdevEndpoint::open_new().unwrap();
+        let other_keyboard = EvdevEndpoint::open_new().unwrap();
+        let mouse = EvdevEndpoint::open_new_mouse().unwrap();
+        let other_mouse = EvdevEndpoint::open_new_mouse().unwrap();
+        let key_bits = keys(other_keyboard.client_id());
+        let button_bits = keys(other_mouse.client_id());
+        assert_eq!(key_bits[30 / 8], 1 << (30 % 8));
+        assert_eq!(button_bits[(BTN_LEFT / 8) as usize], 5);
+        assert_eq!(
+            handle_evdev_ioctl(keyboard.client_id(), EVIOCGRAB, 1),
+            Ok(0)
+        );
+        assert_eq!(keys(keyboard.client_id()), key_bits);
+        assert_eq!(keys(other_keyboard.client_id()), [0; 96]);
+        assert_eq!(keys(other_mouse.client_id()), button_bits);
+
+        assert_eq!(handle_evdev_ioctl(mouse.client_id(), EVIOCGRAB, 1), Ok(0));
+        assert_eq!(keys(mouse.client_id()), button_bits);
+        for id in [other_mouse.client_id(), 0] {
+            assert_eq!(keys(id), [0; 96]);
+            for (axis, value) in [(ABS_X, 123i32), (ABS_Y, 456i32)] {
+                let owner = abs(mouse.client_id(), axis);
+                let peer = abs(id, axis);
+                assert_eq!(&owner[..4], &value.to_le_bytes());
+                assert_eq!(&peer[..4], &[0; 4]);
+                assert_eq!(&peer[4..], &owner[4..]);
+                assert_eq!(&peer[8..12], &ABS_TABLET_MAX.to_le_bytes());
+            }
+        }
+        assert_eq!(handle_evdev_ioctl(mouse.client_id(), EVIOCGRAB, 0), Ok(0));
+        assert_eq!(keys(other_mouse.client_id()), button_bits);
+        assert_eq!(
+            &abs(other_mouse.client_id(), ABS_X)[..4],
+            &123i32.to_le_bytes()
+        );
+        assert_eq!(keys(other_keyboard.client_id()), [0; 96]);
+        assert_eq!(
+            handle_evdev_ioctl(keyboard.client_id(), EVIOCGRAB, 0),
+            Ok(0)
+        );
+        assert_eq!(keys(other_keyboard.client_id()), key_bits);
     }
 
     #[test]

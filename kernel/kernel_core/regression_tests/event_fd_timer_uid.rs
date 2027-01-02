@@ -58,6 +58,7 @@ fn read_ticks(tfd: &TimerFdInstance) -> Result<u64, SyscallError> {
 
 #[test]
 fn timerfd_wall_steps_reindex_wake_and_preserve_periodic_phase() {
+    let _serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
     let _guard = super::tests::TIMERFD_DRAIN_TEST_LOCK.lock();
     let _clock = RestoreWallClock::start();
     let once = create_timerfd(CLOCK_REALTIME, true).unwrap();
@@ -87,16 +88,22 @@ fn timerfd_wall_steps_reindex_wake_and_preserve_periodic_phase() {
     assert!(indexed_deadline(&once).unwrap() < initial);
     assert_ne!(once.wait_q.wake_epoch(), epoch);
     assert!(!once.poll_readiness().readable);
-    let epoch = wait_key::current_epoch(WaitKey::TimerFd(once.id));
+    // Global epochs share 256 hash slots. Observe the exact keys so a
+    // parallel descriptor's wake cannot masquerade as a periodic timer edge.
+    let watch = |id| wait_key::PollWaitGuard::try_acquire(&[WaitKey::TimerFd(id)]).unwrap();
+    let once_watch = watch(once.id);
+    let periodic_watch = watch(periodic.id);
+    once_watch.prepare_scan();
+    periodic_watch.prepare_scan();
     crate::time::set_wall_clock_ns(WALL_BASE + 35 * NS_PER_SEC).unwrap();
-    assert_ne!(wait_key::current_epoch(WaitKey::TimerFd(once.id)), epoch);
+    assert!(once_watch.try_consume_wakeup_for_test());
+    assert!(periodic_watch.try_consume_wakeup_for_test());
     assert_eq!(indexed_deadline(&once), None);
     assert_eq!(read_ticks(&once), Ok(1));
     assert_eq!(read_ticks(&once), Err(SyscallError::EAGAIN));
-    let key = WaitKey::TimerFd(periodic.id);
-    let prior = wait_key::current_epoch(key);
+    periodic_watch.prepare_scan();
     crate::time::set_wall_clock_ns(WALL_BASE + 31 * NS_PER_SEC).unwrap();
-    assert_eq!(wait_key::current_epoch(key), prior);
+    assert!(!periodic_watch.try_consume_wakeup_for_test());
     assert_eq!(read_ticks(&periodic), Ok(3));
     let next = WALL_BASE + 40 * NS_PER_SEC;
     assert_eq!(
