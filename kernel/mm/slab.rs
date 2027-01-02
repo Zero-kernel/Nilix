@@ -237,7 +237,17 @@ pub const fn large_alloc_pages(layout: Layout) -> Option<(usize, usize)> {
 }
 
 /// Backing page allocator abstraction (buddy in production, `std::alloc` in host tests).
-pub trait PageBackend: Sync {
+///
+/// # Safety
+/// Every `Some(ptr)` returned by [`Self::alloc_pages`] or [`Self::alloc_pages_no_oom`]
+/// for a power-of-two `pages >= 1` MUST point to a uniquely owned, writable
+/// contiguous region of at least `pages * SLAB_PAGE_SIZE` bytes aligned to at
+/// least `SLAB_PAGE_SIZE` (4 KiB), remaining valid and unaliased until passed
+/// back to [`Self::free_pages`] with the identical `(ptr, pages)` pair.
+/// `SlabHeap` relies on these guarantees for slab metadata headers and
+/// over-aligned large-block base-pointer back-links written immediately before
+/// the aligned sub-pointer.
+pub unsafe trait PageBackend: Sync {
     /// Allocate `pages` (power of two) contiguous, 4 KiB-aligned pages.
     fn alloc_pages(&self, pages: usize) -> Option<NonNull<u8>>;
     /// Non-OOM variant that attempts page allocation without invoking the
@@ -268,7 +278,10 @@ impl BuddyPageBackend {
     }
 }
 
-impl PageBackend for BuddyPageBackend {
+// SAFETY: `BuddyPageBackend` allocates power-of-two 4 KiB-aligned physical
+// buddy blocks and maps their full `pages * SLAB_PAGE_SIZE` extent via the
+// direct map, keeping each block exclusively owned until `free_pages`.
+unsafe impl PageBackend for BuddyPageBackend {
     fn alloc_pages(&self, pages: usize) -> Option<NonNull<u8>> {
         debug_assert!(pages > 0 && pages.is_power_of_two());
         let frame = crate::buddy_allocator::alloc_physical_pages(pages)?;
@@ -2403,8 +2416,11 @@ impl HostPageBackend {
     }
 }
 
+// SAFETY: `HostPageBackend` allocates `pages * SLAB_PAGE_SIZE` bytes via
+// `std::alloc::alloc` with alignment `pages * SLAB_PAGE_SIZE >= SLAB_PAGE_SIZE`,
+// remaining exclusively owned until freed with the identical layout.
 #[cfg(all(test, feature = "host_harness"))]
-impl PageBackend for HostPageBackend {
+unsafe impl PageBackend for HostPageBackend {
     fn alloc_pages(&self, pages: usize) -> Option<NonNull<u8>> {
         self.oom_calls.fetch_add(1, Ordering::Relaxed);
         self.alloc_pages_inner(pages)
@@ -2449,7 +2465,9 @@ mod tests {
         }
     }
 
-    impl PageBackend for HookPageBackend {
+    // SAFETY: `HookPageBackend` delegates all allocations and frees directly to
+    // `HostPageBackend`, preserving its alignment, extent, and exclusivity contract.
+    unsafe impl PageBackend for HookPageBackend {
         fn alloc_pages(&self, pages: usize) -> Option<NonNull<u8>> {
             let maybe_hook = self.hook.lock().take();
             if let Some(mut f) = maybe_hook {
@@ -2631,7 +2649,10 @@ mod tests {
 
         struct Zone(Mutex<BuddyAllocator>);
 
-        impl PageBackend for Zone {
+        // SAFETY: `Zone` allocates power-of-two page-aligned spans from an
+        // owned heap-backed `BuddyAllocator` region and frees the exact
+        // returned `(frame, order)` without aliasing.
+        unsafe impl PageBackend for Zone {
             fn alloc_pages(&self, pages: usize) -> Option<NonNull<u8>> {
                 let frame = self.0.lock().alloc_pages(pages.ilog2() as usize)?;
                 NonNull::new(frame.start_address().as_u64() as *mut u8)
