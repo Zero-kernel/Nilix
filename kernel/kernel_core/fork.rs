@@ -13702,6 +13702,7 @@ mod tests {
                 0x1000,
                 make_unpriv_creds(),
                 rlimit_nproc,
+                crate::signal_frame::SignalFrameTracker::new(),
                 &mut cfg,
             );
             parent.mm.lock().fork_in_progress = false;
@@ -13735,6 +13736,7 @@ mod tests {
                 0x1000,
                 make_unpriv_creds(),
                 rlimit_nproc,
+                crate::signal_frame::SignalFrameTracker::new(),
                 &mut cfg,
             );
             parent.mm.lock().fork_in_progress = false;

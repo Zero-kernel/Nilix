@@ -686,6 +686,36 @@ fn write_all_fd(
     Ok(())
 }
 
+/// Populate `buf_slice` for one unfaulted file-backed `DemandElfSegment` page
+/// directly from its backing file (strictly outside all PCB/MM locks), leaving
+/// any leading pre-`seg_vaddr` or trailing BSS bytes zero-filled.
+fn read_demand_elf_page(
+    backing: &dyn crate::process::MmapFileBacking,
+    dst_off: usize,
+    file_off: u64,
+    copy_len: usize,
+    buf_slice: &mut [u8],
+) -> Result<(), ()> {
+    buf_slice.fill(0);
+    let end_off = dst_off.saturating_add(copy_len).min(buf_slice.len());
+    if dst_off >= end_off {
+        return Ok(());
+    }
+    let total = end_off - dst_off;
+    let mut done = 0usize;
+    while done < total {
+        let read_off = file_off.checked_add(done as u64).ok_or(())?;
+        match backing.read_at(read_off, &mut buf_slice[dst_off + done..end_off]) {
+            Ok(0) => break,
+            Ok(n) if n <= total - done => {
+                done += n;
+            }
+            Ok(_) | Err(_) => return Err(()),
+        }
+    }
+    Ok(())
+}
+
 /// Attempt to write an ELF64 core dump for the dying process `pid` if `exit_code`
 /// corresponds to a core-dumping signal (`128 + sig`), `RLIMIT_CORE > 0`, and
 /// the address space is dumpable.
@@ -799,21 +829,36 @@ fn write_coredump(
                 let mut va = align_down(start as u64, PAGE_SIZE);
                 let end = align_up(end as u64, PAGE_SIZE);
                 while va < end {
-                    let (page, next) = probe_elf(&proc, va, end);
+                    let (page, mut next) = probe_elf(&proc, va, end);
                     // The loader records both the executable and PT_INTERP. A
                     // materialized page (notably GNU_RELRO) overrides its
                     // original permissions. A hole with no backing is omitted.
                     let flags = match page {
                         ElfPage::Resident(flags) | ElfPage::Swapped(flags) => flags,
-                        ElfPage::Missing => mm
-                            .elf_demand_segments
-                            .as_deref()
-                            .and_then(|segs| {
-                                segs.iter().find(|seg| {
-                                    (seg.page_base..seg.page_end).contains(&(va as usize))
-                                })
-                            })
-                            .map_or(0, |seg| seg.load_flags()),
+                        ElfPage::Missing => {
+                            let segs = mm
+                                .elf_demand_segments
+                                .as_deref()
+                                .map_or(&[][..], alloc::vec::Vec::as_slice);
+                            if let Some(seg) = segs
+                                .iter()
+                                .find(|seg| (seg.page_base..seg.page_end).contains(&(va as usize)))
+                            {
+                                next = next.min(seg.page_end as u64);
+                                seg.load_flags()
+                            } else {
+                                // Clip missing-hole span before any later demand segment.
+                                if let Some(later_start) = segs
+                                    .iter()
+                                    .filter(|seg| (seg.page_base as u64) > va)
+                                    .map(|seg| seg.page_base as u64)
+                                    .min()
+                                {
+                                    next = next.min(later_start);
+                                }
+                                0
+                            }
+                        }
                     };
                     if flags != 0
                         && !push_excluding_dontdump(
@@ -1085,10 +1130,42 @@ fn write_coredump(
                         CoreSource::Elf => {
                             // Page tables may change during VFS I/O. Recheck
                             // residency under the PCB lock, then drop *all*
-                            // locks before usercopy. Only swap may fault in.
-                            let page = probe_elf(&proc_arc.lock(), va, va + PAGE_SIZE).0;
+                            // locks before usercopy or backing reads.
+                            let (page, demand_slice) = {
+                                let proc = proc_arc.lock();
+                                let page = probe_elf(&proc, va, va + PAGE_SIZE).0;
+                                let demand_slice = if matches!(page, ElfPage::Missing) {
+                                    let mm = proc.mm.lock();
+                                    mm.elf_demand_segments.as_deref().and_then(|segs| {
+                                        segs.iter()
+                                            .find(|seg| {
+                                                (seg.page_base..seg.page_end)
+                                                    .contains(&(va as usize))
+                                            })
+                                            .and_then(|seg| {
+                                                crate::elf_loader::compute_elf_page_slice(
+                                                    seg.seg_vaddr,
+                                                    seg.file_offset,
+                                                    seg.filesz,
+                                                    va as usize,
+                                                )
+                                                .map(|slice| (Arc::clone(&seg.backing), slice))
+                                            })
+                                    })
+                                } else {
+                                    None
+                                };
+                                (page, demand_slice)
+                            };
                             match page {
-                                ElfPage::Missing => Err(()),
+                                ElfPage::Missing => match demand_slice {
+                                    Some((backing, (dst_off, file_off, copy_len))) => {
+                                        read_demand_elf_page(
+                                            &*backing, dst_off, file_off, copy_len, buf_slice,
+                                        )
+                                    }
+                                    None => Err(()),
+                                },
                                 ElfPage::Resident(_) => {
                                     crate::usercopy::copy_from_user_no_fault(buf_slice, src)
                                 }
@@ -1322,6 +1399,147 @@ mod tests {
                 );
             }
             assert!(!core.windows(16).any(|window| window == [0xa7; 16]));
+        }
+
+        #[test]
+        fn coredump_reads_unfaulted_file_backed_demand_elf_segments() {
+            struct SliceBacking {
+                bytes: alloc::vec::Vec<u8>,
+                max_chunk: usize,
+                reads: core::sync::atomic::AtomicUsize,
+            }
+            impl crate::process::MmapFileBacking for SliceBacking {
+                fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, SyscallError> {
+                    self.reads
+                        .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    let off = usize::try_from(offset).unwrap_or(self.bytes.len());
+                    if off >= self.bytes.len() {
+                        return Ok(0);
+                    }
+                    let n = buf.len().min(self.bytes.len() - off).min(self.max_chunk);
+                    buf[..n].copy_from_slice(&self.bytes[off..off + n]);
+                    Ok(n)
+                }
+                fn file_size(&self) -> Result<u64, SyscallError> {
+                    Ok(self.bytes.len() as u64)
+                }
+                fn dev_ino(&self) -> (u64, u64) {
+                    (2, 7)
+                }
+            }
+            struct PanicIfRead;
+            impl crate::process::MmapFileBacking for PanicIfRead {
+                fn read_at(&self, _: u64, _: &mut [u8]) -> Result<usize, SyscallError> {
+                    panic!("pure BSS demand page must not touch backing")
+                }
+                fn file_size(&self) -> Result<u64, SyscallError> {
+                    Ok(0)
+                }
+                fn dev_ino(&self) -> (u64, u64) {
+                    (2, 8)
+                }
+            }
+
+            let mut tasks = HostedTasks::new();
+            tasks.enable_usercopy();
+            crate::process::set_current_pid(Some(tasks.pids[0]));
+            let mut memory = alloc::vec![0xeeu8; 6 * PAGE_SIZE as usize];
+            let base = align_up(memory.as_mut_ptr() as u64, PAGE_SIZE);
+            let addr = |page: u64| (base + page * PAGE_SIZE) as usize;
+
+            // File backing holds distinct patterns for:
+            // - Segment 0 (RX): page 0, full 4 KiB at file offset 0x100
+            // - Segment 1 (RW): pages 2..5 (leaving page 1 as a missing hole),
+            //   non-page-aligned start `addr(2) + 0x120`, `filesz = 0x1400`
+            //   (so page 2 has 0x120 leading zeros + 0xee0 file bytes,
+            //    page 3 has 0x520 file bytes + 0xae0 BSS zeros,
+            //    page 4 is pure BSS and must be zeroed without reading).
+            let mut file_bytes = alloc::vec![0u8; 0x3000];
+            file_bytes[0x100..0x1100].fill(0x3c);
+            file_bytes[0x1200..0x1200 + 0x1400].fill(0x6d);
+            let backing = Arc::new(SliceBacking {
+                bytes: file_bytes,
+                max_chunk: 512, // exercise multi-chunk short reads
+                reads: core::sync::atomic::AtomicUsize::new(0),
+            });
+
+            {
+                let p = tasks.tasks[0].lock();
+                let mut mm = p.mm.lock();
+                // Single coalesced elf_segments span covering page 0 (RX),
+                // page 1 (hole), pages 2..5 (file+BSS RW), proving Pass 1
+                // clips coalesced missing spans to each DemandElfSegment.
+                mm.elf_segments = Some(Arc::new(alloc::vec![(addr(0), addr(5))]));
+                mm.elf_demand_segments = Some(Arc::new(alloc::vec![
+                    crate::elf_loader::DemandElfSegment::new(
+                        addr(0),
+                        addr(1),
+                        addr(0),
+                        0x100,
+                        PAGE_SIZE as usize,
+                        true,
+                        false,
+                        true,
+                        Arc::clone(&backing) as Arc<dyn crate::process::MmapFileBacking>,
+                    ),
+                    crate::elf_loader::DemandElfSegment::new(
+                        addr(2),
+                        addr(4),
+                        addr(2) + 0x120,
+                        0x1200,
+                        0x1400,
+                        true,
+                        true,
+                        false,
+                        Arc::clone(&backing) as Arc<dyn crate::process::MmapFileBacking>,
+                    ),
+                    crate::elf_loader::DemandElfSegment::new(
+                        addr(4),
+                        addr(5),
+                        addr(4),
+                        0,
+                        0,
+                        true,
+                        true,
+                        false,
+                        Arc::new(PanicIfRead),
+                    ),
+                ]));
+            }
+
+            // Probe coalesces the entire 5-page range as `ElfPage::Missing`.
+            let core = dump(&tasks, None, |_, _, end| (ElfPage::Missing, end));
+            let phnum = u16::from_le_bytes(core[56..58].try_into().unwrap());
+            // PT_NOTE + 2 PT_LOADs (page 0 RX, pages 2..5 RW; hole at page 1 omitted).
+            assert_eq!(phnum, 3);
+
+            // PT_LOAD #0: page 0 (RX), all 0x3c from file backing.
+            let h0 = ELF64_EHDR_SIZE + ELF64_PHDR_SIZE;
+            assert_eq!(word(&core, h0) as u32, PT_LOAD);
+            assert_eq!((word(&core, h0) >> 32) as u32, PF_R | PF_X);
+            assert_eq!(word(&core, h0 + 16), addr(0) as u64);
+            assert_eq!(word(&core, h0 + 32), PAGE_SIZE);
+            let off0 = word(&core, h0 + 8) as usize;
+            assert!(core[off0..off0 + PAGE_SIZE as usize]
+                .iter()
+                .all(|&b| b == 0x3c));
+
+            // PT_LOAD #1: pages 2..5 (RW, 3 pages).
+            let h1 = ELF64_EHDR_SIZE + 2 * ELF64_PHDR_SIZE;
+            assert_eq!(word(&core, h1) as u32, PT_LOAD);
+            assert_eq!((word(&core, h1) >> 32) as u32, PF_R | PF_W);
+            assert_eq!(word(&core, h1 + 16), addr(2) as u64);
+            assert_eq!(word(&core, h1 + 32), 3 * PAGE_SIZE);
+            let off1 = word(&core, h1 + 8) as usize;
+            let p2 = &core[off1..off1 + PAGE_SIZE as usize];
+            let p3 = &core[off1 + PAGE_SIZE as usize..off1 + 2 * PAGE_SIZE as usize];
+            let p4 = &core[off1 + 2 * PAGE_SIZE as usize..off1 + 3 * PAGE_SIZE as usize];
+            assert!(p2[..0x120].iter().all(|&b| b == 0));
+            assert!(p2[0x120..].iter().all(|&b| b == 0x6d));
+            assert!(p3[..0x520].iter().all(|&b| b == 0x6d));
+            assert!(p3[0x520..].iter().all(|&b| b == 0));
+            assert!(p4.iter().all(|&b| b == 0));
+            assert!(backing.reads.load(core::sync::atomic::Ordering::Relaxed) > 0);
         }
 
         #[test]
