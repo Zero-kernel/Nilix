@@ -3340,8 +3340,31 @@ impl Ord for MqNameKey {
 /// Maps each active priority `0..MQ_PRIO_MAX` to an `AdmittedDeque` FIFO list so
 /// the uncontended receive takes the front of the highest bucket. During
 /// concurrent usercopies, skip only the outstanding claims before it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MqNotifySender {
+    tgid: usize,
+    host_uid: u32,
+}
+
+fn capture_mq_notify_sender() -> Option<MqNotifySender> {
+    crate::process::current_pid()
+        .and_then(crate::process::get_process)
+        .map(|sarc| {
+            let s = sarc.lock();
+            MqNotifySender {
+                tgid: s.tgid,
+                host_uid: s.sigpending_host_uid(),
+            }
+        })
+}
+
+struct MqSlot {
+    slot: MessageSlot,
+    sender: Option<MqNotifySender>,
+}
+
 struct PosixMqQueue {
-    buckets: AdmittedMap<u32, AdmittedDeque<MessageSlot>>,
+    buckets: AdmittedMap<u32, AdmittedDeque<MqSlot>>,
     // Occupancy includes claims, so neither mq_maxmsg nor writable readiness
     // can transiently admit a sender before a successful copyout.
     len: usize,
@@ -3394,16 +3417,24 @@ impl PosixMqQueue {
         self.buckets.charge_owner_key()
     }
 
-    fn push(&mut self, prio: u32, data: SmallIpcPayload) -> Result<(), SyscallError> {
-        let data = MessageSlot::Ready(data);
+    fn push(
+        &mut self,
+        prio: u32,
+        data: SmallIpcPayload,
+        sender: Option<MqNotifySender>,
+    ) -> Result<(), SyscallError> {
+        let entry = MqSlot {
+            slot: MessageSlot::Ready(data),
+            sender,
+        };
         if let Some(deque) = self.buckets.get_mut(&prio) {
             deque
-                .try_push_back(data)
+                .try_push_back(entry)
                 .map_err(|_| SyscallError::ENOMEM)?;
         } else {
             let mut deque = AdmittedDeque::new(HeapClass::CoreProcess);
             deque
-                .try_push_back(data)
+                .try_push_back(entry)
                 .map_err(|_| SyscallError::ENOMEM)?;
             self.buckets
                 .try_insert(prio, deque)
@@ -3419,14 +3450,14 @@ impl PosixMqQueue {
             bucket
                 .iter()
                 .enumerate()
-                .find_map(|(idx, slot)| slot.ready().map(|data| (prio, idx, data)))
+                .find_map(|(idx, entry)| entry.slot.ready().map(|data| (prio, idx, data)))
         })
     }
 
     fn remove_ready_at(&mut self, prio: u32, idx: usize) {
         let bucket = self.buckets.get_mut(&prio).unwrap();
         let removed = bucket.remove_retaining_capacity(idx).unwrap();
-        debug_assert!(matches!(removed, MessageSlot::Ready(_)));
+        debug_assert!(matches!(removed.slot, MessageSlot::Ready(_)));
         if bucket.is_empty() {
             self.buckets.remove(&prio);
         }
@@ -3437,7 +3468,7 @@ impl PosixMqQueue {
     fn commit_claim_at(&mut self, prio: u32, idx: usize) {
         let bucket = self.buckets.get_mut(&prio).unwrap();
         let removed = bucket.remove_retaining_capacity(idx).unwrap();
-        debug_assert!(matches!(removed, MessageSlot::Claimed(_)));
+        debug_assert!(matches!(removed.slot, MessageSlot::Claimed(_)));
         if bucket.is_empty() {
             self.buckets.remove(&prio);
         }
@@ -3448,45 +3479,52 @@ impl PosixMqQueue {
     /// the queue transitioned from zero ready messages to one.
     fn rollback_claim_at(&mut self, prio: u32, idx: usize, data: SmallIpcPayload) -> bool {
         let was_empty_ready = self.ready_len == 0;
-        let slot = self.buckets.get_mut(&prio).unwrap().get_mut(idx).unwrap();
-        debug_assert!(matches!(slot, MessageSlot::Claimed(_)));
-        *slot = MessageSlot::Ready(data);
+        let entry = self.buckets.get_mut(&prio).unwrap().get_mut(idx).unwrap();
+        debug_assert!(matches!(entry.slot, MessageSlot::Claimed(_)));
+        entry.slot = MessageSlot::Ready(data);
         self.ready_len += 1;
         was_empty_ready
     }
 
-    fn claim_highest(&mut self) -> Result<Option<(u32, u64, SmallIpcPayload)>, SyscallError> {
+    fn claim_highest(
+        &mut self,
+    ) -> Result<Option<(u32, u64, SmallIpcPayload, Option<MqNotifySender>)>, SyscallError> {
         let Some((prio, idx, _)) = self.highest_ready() else {
             return Ok(None);
         };
         let token = self.claim_seq.checked_add(1).ok_or(SyscallError::EAGAIN)?;
         self.claim_seq = token;
-        let slot = self.buckets.get_mut(&prio).unwrap().get_mut(idx).unwrap();
-        let data = slot.claim(token);
+        let entry = self.buckets.get_mut(&prio).unwrap().get_mut(idx).unwrap();
+        let data = entry.slot.claim(token);
+        let sender = entry.sender;
         self.ready_len -= 1;
-        Ok(Some((prio, token, data)))
+        Ok(Some((prio, token, data, sender)))
     }
 }
 
-fn take_notify_on_ready(inner: &mut PosixMqInner) -> Option<MqNotifyReg> {
+fn take_notify_on_ready(
+    inner: &mut PosixMqInner,
+    sender: Option<MqNotifySender>,
+) -> Option<(MqNotifyReg, Option<MqNotifySender>)> {
     if inner.notify.is_none() {
-        inner.notify_deferred = false;
+        inner.notify_deferred = None;
         return None;
     }
     if inner.waiting_receivers != 0 {
-        // Suppress delivery while a blocking receiver is present, but record
-        // the empty->ready transition so if every waiting receiver withdraws
-        // (ETIMEDOUT / EINTR) before consuming a message, the last withdrawal
-        // delivers the notification instead of stranding it.
-        inner.notify_deferred = true;
+        // Suppress delivery while a blocking receiver is present, but preserve
+        // the original sender credentials across deferral and provisional claims
+        // so withdrawal or copyout rollback still reports the real sender.
+        if inner.notify_deferred.is_none() {
+            inner.notify_deferred = Some(sender);
+        }
         return None;
     }
-    inner.notify_deferred = false;
+    let delivery_sender = inner.notify_deferred.take().unwrap_or(sender);
     let reg = inner.notify.take()?;
     let _ = ACTIVE_MQ_NOTIFICATIONS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
         Some(v.saturating_sub(1))
     });
-    (reg.notify_type == SIGEV_SIGNAL && reg.signo > 0).then_some(reg)
+    (reg.notify_type == SIGEV_SIGNAL && reg.signo > 0).then_some((reg, delivery_sender))
 }
 
 /// The borrowed queue stays pinned by the receiver's Arc even across a
@@ -3495,6 +3533,7 @@ pub(crate) struct MqReceive<'a> {
     queue: &'a PosixMq,
     pub(crate) prio: u32,
     token: u64,
+    sender: Option<MqNotifySender>,
     data: Option<SmallIpcPayload>,
 }
 
@@ -3504,7 +3543,7 @@ impl MqReceive<'_> {
     }
 
     fn finish(&self, rollback: Option<SmallIpcPayload>) {
-        let mut notify_sig: Option<MqNotifyReg> = None;
+        let mut notify_sig: Option<(MqNotifyReg, Option<MqNotifySender>)> = None;
         let wake = {
             let mut inner = self.queue.inner.lock();
             let idx = inner
@@ -3513,15 +3552,18 @@ impl MqReceive<'_> {
                 .get(&self.prio)
                 .unwrap()
                 .iter()
-                .position(|slot| slot.is_claim(self.token))
+                .position(|entry| entry.slot.is_claim(self.token))
                 .expect("pinned POSIX queue lost a receive claim");
             if let Some(data) = rollback {
-                if inner.msgs.rollback_claim_at(self.prio, idx, data) {
-                    notify_sig = take_notify_on_ready(&mut inner);
+                let was_empty = inner.msgs.rollback_claim_at(self.prio, idx, data);
+                if was_empty || inner.notify_deferred.is_some() {
+                    let trigger_sender = inner.notify_deferred.unwrap_or(self.sender);
+                    notify_sig = take_notify_on_ready(&mut inner, trigger_sender);
                 }
                 &self.queue.rx_wait
             } else {
                 inner.msgs.commit_claim_at(self.prio, idx);
+                inner.notify_deferred = None;
                 &self.queue.tx_wait
             }
         };
@@ -3531,8 +3573,8 @@ impl MqReceive<'_> {
         if wait_key::has_active_waiters() {
             wait_key::notify_wait_key(WaitKey::PosixMq(self.queue.id()));
         }
-        if let Some(reg) = notify_sig {
-            fire_mq_notify_signal(reg);
+        if let Some((reg, sender)) = notify_sig {
+            fire_mq_notify_signal(reg, sender);
         }
     }
 
@@ -3564,20 +3606,14 @@ struct MqNotifyReg {
 /// Deliver a one-shot `mq_notify(SIGEV_SIGNAL)` notification carrying
 /// `SI_MESGQ`, `sigev_value`, and namespace-translated sender PID/UID while
 /// enforcing the recipient's `RLIMIT_SIGPENDING`.
-fn fire_mq_notify_signal(reg: MqNotifyReg) {
+fn fire_mq_notify_signal(reg: MqNotifyReg, sender: Option<MqNotifySender>) {
     let Ok(sig) = crate::signal::Signal::from_raw(reg.signo) else {
         return;
     };
     if reg.group_id == 0 {
         return;
     }
-    let sender_info = crate::process::current_pid()
-        .and_then(crate::process::get_process)
-        .map(|sarc| {
-            let s = sarc.lock();
-            let host_uid = s.sigpending_host_uid();
-            (s.tgid, host_uid)
-        });
+    let sender_info = sender.map(|s| (s.tgid, s.host_uid));
     let (visible_pid, visible_uid) = match (sender_info, crate::process::get_process(reg.tgid)) {
         (Some((sender_tgid, sender_host_uid)), Some(tarc)) => {
             let t = tarc.lock();
@@ -3624,7 +3660,7 @@ struct PosixMqInner {
     bytes_quota: Option<LedgerGuard<'static>>,
     msgs: PosixMqQueue,
     notify: Option<MqNotifyReg>,
-    notify_deferred: bool,
+    notify_deferred: Option<Option<MqNotifySender>>,
     waiting_receivers: usize,
     unlinked: bool,
 }
@@ -3696,7 +3732,7 @@ pub fn cleanup_mq_notify_for_process(tgid: usize, group_id: u64) {
             .is_some_and(|reg| reg.tgid == tgid && (group_id == 0 || reg.group_id == group_id))
         {
             inner.notify = None;
-            inner.notify_deferred = false;
+            inner.notify_deferred = None;
             cleared += 1;
         }
     }
@@ -3941,7 +3977,7 @@ pub fn mq_open_arc_with_limits(
             inner.bytes_quota = None;
             inner.msgs.clear();
             inner.notify = None;
-            inner.notify_deferred = false;
+            inner.notify_deferred = None;
             inner.waiting_receivers = 0;
             inner.unlinked = false;
             reused
@@ -3970,7 +4006,7 @@ pub fn mq_open_arc_with_limits(
                     bytes_quota: None,
                     msgs: PosixMqQueue::new(),
                     notify: None,
-                    notify_deferred: false,
+                    notify_deferred: None,
                     waiting_receivers: 0,
                     unlinked: false,
                 }),
@@ -4003,7 +4039,7 @@ pub fn mq_open_arc_with_limits(
                 bytes_quota: None,
                 msgs: PosixMqQueue::new(),
                 notify: None,
-                notify_deferred: false,
+                notify_deferred: None,
                 waiting_receivers: 0,
                 unlinked: false,
             }),
@@ -4273,7 +4309,7 @@ impl PosixMq {
                 None
             };
         }
-        if (!inner.msgs.has_ready() && inner.notify.is_some()) || inner.waiting_receivers != 0 {
+        if inner.notify.is_some() || inner.waiting_receivers != 0 {
             return None;
         }
         if !Self::can_commit_inline(&self.rx_wait) {
@@ -4283,7 +4319,7 @@ impl PosixMq {
             Ok(d) => d,
             Err(e) => return Some(Err(e)),
         };
-        if let Err(err) = inner.msgs.push(prio, data) {
+        if let Err(err) = inner.msgs.push(prio, data, None) {
             return Some(Err(err));
         }
         drop(inner);
@@ -4323,7 +4359,7 @@ impl PosixMq {
             }
         }
         inner.msgs.remove_ready_at(prio, idx);
-        inner.notify_deferred = false;
+        inner.notify_deferred = None;
         drop(inner);
         // lint-fetch-add: allow (monotonic wakeup sequence, never an identity)
         self.rx_seq.fetch_add(1, Ordering::Release);
@@ -4341,7 +4377,8 @@ impl PosixMq {
         if prio >= MQ_PRIO_MAX {
             return Some(Err(SyscallError::EINVAL));
         }
-        let mut notify_sig: Option<MqNotifyReg> = None;
+        let sender = capture_mq_notify_sender();
+        let mut notify_sig: Option<(MqNotifyReg, Option<MqNotifySender>)> = None;
         {
             let mut inner = self.inner.lock();
             if payload.len() > inner.msgsize {
@@ -4359,11 +4396,11 @@ impl PosixMq {
                 Err(e) => return Some(Err(e)),
             };
             let was_empty = !inner.msgs.has_ready();
-            if let Err(err) = inner.msgs.push(prio, data) {
+            if let Err(err) = inner.msgs.push(prio, data, sender) {
                 return Some(Err(err));
             }
             if was_empty {
-                notify_sig = take_notify_on_ready(&mut inner);
+                notify_sig = take_notify_on_ready(&mut inner, sender);
             }
         }
         // lint-fetch-add: allow (monotonic wakeup sequence, never an identity)
@@ -4372,8 +4409,8 @@ impl PosixMq {
         if wait_key::has_active_waiters() {
             wait_key::notify_wait_key(WaitKey::PosixMq(self.id()));
         }
-        if let Some(reg) = notify_sig {
-            fire_mq_notify_signal(reg);
+        if let Some((reg, delivery_sender)) = notify_sig {
+            fire_mq_notify_signal(reg, delivery_sender);
         }
         Some(Ok(()))
     }
@@ -4388,12 +4425,13 @@ impl PosixMq {
         if prio >= MQ_PRIO_MAX {
             return Err(SyscallError::EINVAL);
         }
+        let sender = capture_mq_notify_sender();
         let data = SmallIpcPayload::try_from_slice(payload)?;
         let mut pending = Some(data);
 
         loop {
             let wait_epoch = self.tx_wait.wake_epoch();
-            let mut notify_sig: Option<MqNotifyReg> = None;
+            let mut notify_sig: Option<(MqNotifyReg, Option<MqNotifySender>)> = None;
             {
                 let mut inner = self.inner.lock();
                 if payload.len() > inner.msgsize {
@@ -4402,9 +4440,9 @@ impl PosixMq {
                 if inner.msgs.len() < inner.maxmsg {
                     let was_empty = !inner.msgs.has_ready();
                     let data = pending.take().ok_or(SyscallError::EINVAL)?;
-                    inner.msgs.push(prio, data)?;
+                    inner.msgs.push(prio, data, sender)?;
                     if was_empty {
-                        notify_sig = take_notify_on_ready(&mut inner);
+                        notify_sig = take_notify_on_ready(&mut inner, sender);
                     }
                     drop(inner);
                     // lint-fetch-add: allow (monotonic wakeup sequence, never an identity)
@@ -4413,8 +4451,8 @@ impl PosixMq {
                     if wait_key::has_active_waiters() {
                         wait_key::notify_wait_key(WaitKey::PosixMq(self.id()));
                     }
-                    if let Some(reg) = notify_sig {
-                        fire_mq_notify_signal(reg);
+                    if let Some((reg, delivery_sender)) = notify_sig {
+                        fire_mq_notify_signal(reg, delivery_sender);
                     }
                     return Ok(());
                 }
@@ -4471,21 +4509,27 @@ impl PosixMq {
             let mut inner = self.inner.lock();
             inner.waiting_receivers = inner.waiting_receivers.saturating_sub(1);
             if inner.msgs.has_ready() {
-                if inner.waiting_receivers == 0 && inner.notify_deferred {
-                    (false, take_notify_on_ready(&mut inner))
+                if inner.waiting_receivers == 0 {
+                    if let Some(deferred_sender) = inner.notify_deferred {
+                        (false, take_notify_on_ready(&mut inner, deferred_sender))
+                    } else {
+                        (false, None)
+                    }
                 } else {
-                    (inner.waiting_receivers > 0, None)
+                    (true, None)
                 }
             } else {
-                inner.notify_deferred = false;
+                if inner.msgs.is_empty() {
+                    inner.notify_deferred = None;
+                }
                 (false, None)
             }
         };
         if wake_peer {
             self.rx_wait.wake_one();
         }
-        if let Some(reg) = notify_sig {
-            fire_mq_notify_signal(reg);
+        if let Some((reg, sender)) = notify_sig {
+            fire_mq_notify_signal(reg, sender);
         }
     }
 
@@ -4499,7 +4543,7 @@ impl PosixMq {
         let mut registered_waiter = false;
         loop {
             let wait_epoch = self.rx_wait.wake_epoch();
-            let mut deferred_notify: Option<MqNotifyReg> = None;
+            let mut deferred_notify: Option<(MqNotifyReg, Option<MqNotifySender>)> = None;
             let mut deferred_wake_peer = false;
             let mut claim_err: Option<SyscallError> = None;
             {
@@ -4512,17 +4556,21 @@ impl PosixMq {
                     return Err(SyscallError::EMSGSIZE);
                 }
                 match inner.msgs.claim_highest() {
-                    Ok(Some((prio, token, data))) => {
-                        inner.notify_deferred = false;
+                    Ok(Some((prio, token, data, sender))) => {
+                        // Do NOT clear `inner.notify_deferred` here: the claim is
+                        // provisional until copyout commits in `MqReceive::finish(None)`.
                         return Ok(Some(MqReceive {
                             queue: self,
                             prio,
                             token,
+                            sender,
                             data: Some(data),
                         }));
                     }
                     Ok(None) => {
-                        inner.notify_deferred = false;
+                        if inner.msgs.is_empty() {
+                            inner.notify_deferred = None;
+                        }
                         if nonblock {
                             return Err(SyscallError::EAGAIN);
                         }
@@ -4534,9 +4582,12 @@ impl PosixMq {
                     }
                     Err(err) => {
                         if inner.msgs.has_ready() {
-                            if inner.waiting_receivers == 0 && inner.notify_deferred {
-                                deferred_notify = take_notify_on_ready(&mut inner);
-                            } else if inner.waiting_receivers > 0 {
+                            if inner.waiting_receivers == 0 {
+                                if let Some(deferred_sender) = inner.notify_deferred {
+                                    deferred_notify =
+                                        take_notify_on_ready(&mut inner, deferred_sender);
+                                }
+                            } else {
                                 deferred_wake_peer = true;
                             }
                         }
@@ -4548,8 +4599,8 @@ impl PosixMq {
                 if deferred_wake_peer {
                     self.rx_wait.wake_one();
                 }
-                if let Some(reg) = deferred_notify {
-                    fire_mq_notify_signal(reg);
+                if let Some((reg, sender)) = deferred_notify {
+                    fire_mq_notify_signal(reg, sender);
                 }
                 return Err(err);
             }
@@ -4594,7 +4645,7 @@ impl PosixMq {
                 if let Some(reg) = inner.notify {
                     if reg.tgid == tgid && (group_id == 0 || reg.group_id == group_id) {
                         inner.notify = None;
-                        inner.notify_deferred = false;
+                        inner.notify_deferred = None;
                         let _ = ACTIVE_MQ_NOTIFICATIONS.fetch_update(
                             Ordering::AcqRel,
                             Ordering::Acquire,
@@ -4622,7 +4673,7 @@ impl PosixMq {
                     signo: ev.sigev_signo,
                     sival: ev.sigev_value,
                 });
-                inner.notify_deferred = false;
+                inner.notify_deferred = None;
                 let _ = ACTIVE_MQ_NOTIFICATIONS.fetch_update(
                     Ordering::AcqRel,
                     Ordering::Acquire,
@@ -5826,7 +5877,7 @@ mod tests {
             let inner = mq.inner.lock();
             assert!(inner.msgs.has_ready());
             assert!(inner.notify.is_some());
-            assert!(inner.notify_deferred);
+            assert!(inner.notify_deferred.is_some());
         }
         mq.withdraw_waiting_receiver();
         {
@@ -5836,7 +5887,7 @@ mod tests {
                 inner.notify.is_none(),
                 "withdrawing last waiter must fire deferred notify"
             );
-            assert!(!inner.notify_deferred);
+            assert!(inner.notify_deferred.is_none());
         }
         let _ = mq.timedreceive(64, true, None).unwrap();
 
@@ -5853,7 +5904,7 @@ mod tests {
             let inner = mq.inner.lock();
             assert_eq!(inner.waiting_receivers, 1);
             assert!(inner.notify.is_some());
-            assert!(inner.notify_deferred);
+            assert!(inner.notify_deferred.is_some());
         }
         // Remaining waiter claims and commits the message.
         mq.inner.lock().waiting_receivers = 0;
@@ -5864,8 +5915,120 @@ mod tests {
                 inner.notify.is_some(),
                 "consuming message keeps notify armed"
             );
-            assert!(!inner.notify_deferred);
+            assert!(inner.notify_deferred.is_none());
         }
+
+        // Case 3: Cross-process SIGEV_SIGNAL preserves original sender credentials
+        // across both multi-message provisional-claim rollback and waiter withdrawal.
+        mq.set_notify(9061, 777, 1, None).unwrap();
+        let _cpu = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let prev_pid = crate::process::current_pid();
+        let [sender_pid, receiver_pid, target_pid] = crate::process::reserve_test_pids();
+        let sender_arc = crate::process::Process::try_new_pcb(
+            sender_pid,
+            0,
+            crate::process::ProcessNameSnapshot::from_parts("mq-sender", ""),
+            120,
+        )
+        .unwrap();
+        let receiver_arc = crate::process::Process::try_new_pcb(
+            receiver_pid,
+            0,
+            crate::process::ProcessNameSnapshot::from_parts("mq-recv", ""),
+            120,
+        )
+        .unwrap();
+        let target_arc = crate::process::Process::try_new_pcb(
+            target_pid,
+            0,
+            crate::process::ProcessNameSnapshot::from_parts("mq-target", ""),
+            120,
+        )
+        .unwrap();
+        sender_arc.lock().state = crate::process::ProcessState::Running;
+        receiver_arc.lock().state = crate::process::ProcessState::Running;
+        {
+            let mut t = target_arc.lock();
+            t.state = crate::process::ProcessState::Running;
+            t.blocked |= crate::signal::Signal::SIGUSR1.bit();
+        }
+        sender_arc
+            .lock()
+            .shared_credentials()
+            .hosted_mutate_credentials(|c| c.uid = 2001);
+        receiver_arc
+            .lock()
+            .shared_credentials()
+            .hosted_mutate_credentials(|c| c.uid = 3002);
+        crate::process::insert_process_for_test(sender_pid, Arc::clone(&sender_arc));
+        crate::process::insert_process_for_test(receiver_pid, Arc::clone(&receiver_arc));
+        crate::process::insert_process_for_test(target_pid, Arc::clone(&target_arc));
+        let (target_group, target_exec_gen) = {
+            let t = target_arc.lock();
+            (t.thread_group.id(), t.mm.exec_gen())
+        };
+        let sig_ev = SigEvent {
+            sigev_value: 0x1234_9060,
+            sigev_signo: crate::signal::Signal::SIGUSR1.as_i32(),
+            sigev_notify: SIGEV_SIGNAL,
+            _pad: [0; 6],
+        };
+
+        // 3a: 2 messages sent by sender_pid while receiver_pid is waiting.
+        // receiver_pid wakes, provisionally claims msg 1, and rolls back (EFAULT)
+        // while msg 2 is still ready -> deferred notify fires with sender_pid/2001.
+        mq.set_notify(target_pid, target_group, target_exec_gen, Some(sig_ev))
+            .unwrap();
+        mq.inner.lock().waiting_receivers = 1;
+        crate::process::set_current_pid(Some(sender_pid));
+        mq.timedsend(b"m1", 5, true, None).unwrap();
+        mq.timedsend(b"m2", 5, true, None).unwrap();
+        crate::process::set_current_pid(Some(receiver_pid));
+        mq.inner.lock().waiting_receivers = 0;
+        let claim_fault = mq.claim_receive(64, true, None, false).unwrap().unwrap();
+        assert!(mq.inner.lock().notify_deferred.is_some());
+        drop(claim_fault);
+        assert!(mq.inner.lock().notify.is_none());
+        {
+            let mut t = target_arc.lock();
+            let (sig, info) = t
+                .take_pending_for_sigwait(crate::signal::Signal::SIGUSR1.bit())
+                .expect("SIGUSR1 siginfo queued on rollback");
+            assert_eq!(sig, crate::signal::Signal::SIGUSR1);
+            assert_eq!(info.code, crate::signal::SI_MESGQ);
+            assert_eq!(info.pid, sender_pid as i32);
+            assert_eq!(info.uid, 2001);
+            assert_eq!(info.value, 0x1234_9060);
+        }
+        let _ = mq.timedreceive(64, true, None).unwrap();
+        let _ = mq.timedreceive(64, true, None).unwrap();
+
+        // 3b: 1 message sent by sender_pid while receiver_pid is waiting;
+        // receiver_pid withdraws -> SIGUSR1 reports sender_pid/2001, not receiver_pid/3002.
+        mq.set_notify(target_pid, target_group, target_exec_gen, Some(sig_ev))
+            .unwrap();
+        mq.inner.lock().waiting_receivers = 1;
+        crate::process::set_current_pid(Some(sender_pid));
+        mq.timedsend(b"m3", 5, true, None).unwrap();
+        crate::process::set_current_pid(Some(receiver_pid));
+        mq.withdraw_waiting_receiver();
+        {
+            let mut t = target_arc.lock();
+            let (sig, info) = t
+                .take_pending_for_sigwait(crate::signal::Signal::SIGUSR1.bit())
+                .expect("SIGUSR1 siginfo queued on withdrawal");
+            assert_eq!(sig, crate::signal::Signal::SIGUSR1);
+            assert_eq!(info.code, crate::signal::SI_MESGQ);
+            assert_eq!(info.pid, sender_pid as i32);
+            assert_eq!(info.uid, 2001);
+        }
+        let _ = mq.timedreceive(64, true, None).unwrap();
+
+        crate::process::set_current_pid(prev_pid);
+        crate::process::remove_process_for_test(sender_pid, &sender_arc);
+        crate::process::remove_process_for_test(receiver_pid, &receiver_arc);
+        crate::process::remove_process_for_test(target_pid, &target_arc);
+
         // Expired-deadline claim_receive cleanly withdraws without stranding waiting_receivers.
         assert_eq!(
             mq.claim_receive(64, false, Some(0), true).map(|_| ()),
@@ -5873,7 +6036,6 @@ mod tests {
         );
         assert_eq!(mq.inner.lock().waiting_receivers, 0);
 
-        mq.set_notify(9061, 777, 1, None).unwrap();
         mq_unlink(ns, "issue_906_withdraw_notify", 9061, false).unwrap();
         mq_release_handle_arc(id, Some(mq));
     }
