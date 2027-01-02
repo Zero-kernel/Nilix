@@ -785,9 +785,14 @@ impl WaitQueue {
     /// Lock-free check for whether any waiter is queued or arming on this queue.
     /// Safe without an extra fence when the caller holds the condition lock
     /// (e.g., `Pipe::inner`) that serializes `try_prepare_to_wait_with_capacity`.
+    /// Reads `arming` strictly BEFORE `queued_len`: a waiter increments `arming`
+    /// before publishing `queued_len > 0` and decrements `arming` (Release) after
+    /// publishing `queued_len`, so observing `arming == 0` (Acquire) first
+    /// guarantees any waiter that finished arming is already visible in
+    /// `queued_len`.
     #[inline]
     pub fn has_waiters(&self) -> bool {
-        self.queued_len.load(Ordering::Acquire) != 0 || self.arming.load(Ordering::Acquire) != 0
+        self.arming.load(Ordering::Acquire) != 0 || self.queued_len.load(Ordering::Acquire) != 0
     }
 
     fn prepare_queue_capacity_for_pid(
@@ -1515,7 +1520,7 @@ impl WaitQueue {
     /// executed a `SeqCst` fence/RMW after publishing the shared wake condition.
     #[inline]
     pub fn wake_one_after_seqcst_with_gen(&self) -> Option<(ProcessId, u64)> {
-        if self.queued_len.load(Ordering::Acquire) == 0 && self.arming.load(Ordering::Acquire) == 0
+        if self.arming.load(Ordering::Acquire) == 0 && self.queued_len.load(Ordering::Acquire) == 0
         {
             return None;
         }
@@ -1552,7 +1557,7 @@ impl WaitQueue {
     /// fence/RMW after publishing the wake condition before relying on `false`.
     #[inline]
     pub fn has_waiters_or_arming(&self) -> bool {
-        self.queued_len.load(Ordering::Acquire) != 0 || self.arming.load(Ordering::Acquire) != 0
+        self.arming.load(Ordering::Acquire) != 0 || self.queued_len.load(Ordering::Acquire) != 0
     }
 
     #[inline(never)]
@@ -1619,7 +1624,7 @@ impl WaitQueue {
     /// `SeqCst` operation strictly after publishing the shared wake condition.
     #[inline]
     pub fn wake_all_after_seqcst(&self) -> usize {
-        if self.queued_len.load(Ordering::Acquire) == 0 && self.arming.load(Ordering::Acquire) == 0
+        if self.arming.load(Ordering::Acquire) == 0 && self.queued_len.load(Ordering::Acquire) == 0
         {
             return 0;
         }
@@ -1629,6 +1634,10 @@ impl WaitQueue {
     #[inline(never)]
     fn wake_all_locked(&self) -> usize {
         let mut waiters = self.waiters.lock();
+        self.wake_all_with_guard(&mut waiters)
+    }
+
+    fn wake_all_with_guard(&self, waiters: &mut AdmittedDeque<WaitQueueEntry>) -> usize {
         let mut woken = 0usize;
 
         while let Some((pid, entry_gen)) = waiters
@@ -2050,8 +2059,9 @@ impl WaitQueue {
     ///
     /// # X-6 安全增强
     pub fn close(&self) {
+        let mut waiters = self.waiters.lock();
         self.closed.store(true, Ordering::Release);
-        self.wake_all();
+        let _ = self.wake_all_with_guard(&mut waiters);
     }
 
     /// Hosted unit-test helper: enable virtual-waiter mode so `wake_one` /
@@ -3857,5 +3867,29 @@ mod rwsem_tests {
         }
         let retired = shard.heap.lock().take_empty_capacity();
         drop(retired);
+    }
+
+    #[test]
+    fn waitq_close_serializes_with_lock_open_waiters_and_wakes_under_lock() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let queue = WaitQueue::new(HeapClass::Pipe);
+        queue.enable_virtual_waiters_for_test();
+        queue.push_virtual_waiter_for_test(42);
+        assert!(queue.has_waiters());
+        assert!(queue.has_waiters_or_arming());
+        assert!(!queue.is_closed());
+
+        // `close()` must mark `closed == true` and drain+wake all queued waiters
+        // atomically under `self.waiters.lock()` so a concurrent waiter entering
+        // `lock_open_waiters()` cannot observe `closed == false` after `wake_all`.
+        queue.close();
+        assert!(queue.is_closed());
+        let mut cap = queue.prepare_queue_capacity_for_pid(Some(43)).unwrap();
+        assert!(queue.lock_open_waiters(&mut cap).is_err());
+        assert!(!queue.has_waiters());
+        assert!(!queue.has_waiters_or_arming());
+        assert_eq!(queue.take_virtual_woken_pids_for_test(), alloc::vec![42]);
     }
 }
