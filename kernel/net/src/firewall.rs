@@ -568,9 +568,18 @@ impl FirewallTable {
         })
     }
 
-    fn for_namespace(budget: Arc<NsByteBudget>) -> Option<Self> {
-        let entries =
-            AdmittedVec::try_copy_from_slice(HeapClass::NetnsConfig, &default_rules()).ok()?;
+    fn for_namespace(budget: Arc<NsByteBudget>, unowned: bool) -> Option<Self> {
+        let defaults = default_rules();
+        let entries = if unowned {
+            let mut v = AdmittedVec::new(HeapClass::NetnsConfig);
+            v.try_reserve_exact_unowned(defaults.len()).ok()?;
+            for rule in defaults {
+                v.push_reserved(rule).ok()?;
+            }
+            v
+        } else {
+            AdmittedVec::try_copy_from_slice(HeapClass::NetnsConfig, &defaults).ok()?
+        };
         let lease = FirewallRules::lease_for(Some(&budget), entries.capacity()).ok()?;
         Some(Self {
             rules: RwLock::new(FirewallRules { entries, lease }),
@@ -992,9 +1001,19 @@ pub fn firewall_create_ns(ns_id: u64, budget: Arc<NsByteBudget>) -> Option<Firew
         return Some(Arc::clone(table));
     }
 
-    let table = FirewallTable::for_namespace(budget)?;
-    let table =
-        Arc::try_new_in(table, mm::AdmittedArcAllocator::new(HeapClass::NetnsConfig)).ok()?;
+    // The root namespace (ns_id == 0) is permanent kernel state and may be
+    // initialized lazily on the first packet from an arbitrary unprivileged
+    // user task. Allocate its table and default rules unowned so it never
+    // permanently pins the first caller's per-owner quota or fails closed when
+    // that caller's personal quota is exhausted.
+    let unowned = ns_id == 0;
+    let table = FirewallTable::for_namespace(budget, unowned)?;
+    let alloc = if unowned {
+        mm::AdmittedArcAllocator::new_unowned(HeapClass::NetnsConfig)
+    } else {
+        mm::AdmittedArcAllocator::new(HeapClass::NetnsConfig)
+    };
+    let table = Arc::try_new_in(table, alloc).ok()?;
     guard.try_insert_unowned(ns_id, Arc::clone(&table)).ok()?;
     Some(table)
 }
@@ -1483,5 +1502,28 @@ mod tests {
             "removed namespace must not be lazily recreated by try_firewall_table_for_ns"
         );
         assert!(!FIREWALL_TABLES.read().contains_key(&ns));
+    }
+
+    #[test]
+    fn root_firewall_unowned_allocation_never_charges_caller_owner() {
+        mm::publish_heap_budgets();
+        let owner = crate::TestHeapOwner::enter(916_199);
+        let budget = Arc::new(NsByteBudget::new(crate::runtime_netns_config_budget_bytes()));
+        let table = FirewallTable::for_namespace(budget.clone(), true).expect("unowned root table");
+        let arc_table = Arc::try_new_in(
+            table,
+            mm::AdmittedArcAllocator::new_unowned(HeapClass::NetnsConfig),
+        )
+        .expect("unowned root arc");
+        owner.assert_bytes(0);
+        assert_eq!(arc_table.rule_count(), 3);
+        assert!(budget.snapshot().used_bytes > 0);
+        drop(arc_table);
+        assert_eq!(budget.snapshot().used_bytes, 0);
+
+        // Also ensure lazy root lookup under a user owner charges 0 bytes to it.
+        let root_tbl = try_firewall_table_for_ns(0).expect("root firewall");
+        owner.assert_bytes(0);
+        drop(root_tbl);
     }
 }

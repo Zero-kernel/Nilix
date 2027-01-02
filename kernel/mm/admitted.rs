@@ -39,12 +39,26 @@ use crate::heap_admission::{
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AdmittedArcAllocator {
     class: HeapClass,
+    unowned: bool,
 }
 
 impl AdmittedArcAllocator {
     #[inline]
     pub const fn new(class: HeapClass) -> Self {
-        Self { class }
+        Self {
+            class,
+            unowned: false,
+        }
+    }
+
+    /// Allocate whole-heap-admitted `Arc`/`Weak` backing without pinning the
+    /// charge to `current_owner()` (for global/root kernel metadata).
+    #[inline]
+    pub const fn new_unowned(class: HeapClass) -> Self {
+        Self {
+            class,
+            unowned: true,
+        }
     }
 
     #[inline]
@@ -75,7 +89,11 @@ unsafe impl core::alloc::Allocator for AdmittedArcAllocator {
         let charge_bytes =
             crate::heap_admission::allocation_charge_bytes(full_layout.size(), full_layout.align())
                 .map_err(|_| AllocError)?;
-        let reservation = try_reserve(self.class, charge_bytes).map_err(|_| AllocError)?;
+        let reservation = if self.unowned {
+            try_reserve_owned(self.class, charge_bytes, None).map_err(|_| AllocError)?
+        } else {
+            try_reserve(self.class, charge_bytes).map_err(|_| AllocError)?
+        };
         let raw = alloc::alloc::Global.allocate(full_layout)?;
         let charge = match reservation.commit() {
             Ok(charge) => charge,
