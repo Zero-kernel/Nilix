@@ -3594,7 +3594,7 @@ fn anon_batch_keeps_original_shards_across_topology_replacement() {
     // must keep `numa_topology_replaced() == false` so an older missed Remove
     // on one shard never probes other shards or supersedes a newer watcher.
     clear_all_lru_shards_for_test();
-    install_numa_topology(topo);
+    install_numa_topology(topo.clone());
     assert!(
         !numa_topology_replaced(),
         "installing topology on an empty LRU must not activate cross-shard fallback"
@@ -3610,6 +3610,106 @@ fn anon_batch_keeps_original_shards_across_topology_replacement() {
     );
     drop(watch);
     lru_anon_account_batch_sync(&[], &[OLD], false);
+
+    // Case 6: an add-only `AnonBatch` snapshotted on EMPTY shards before a
+    // topology replacement must still activate `numa_topology_replaced()` when
+    // it commits onto the old shards so subsequent untrack finds shard 15.
+    clear_all_lru_shards_for_test();
+    install_numa_topology(topo.clone());
+    assert!(!numa_topology_replaced());
+    let empty_adds = [OLD, NEW];
+    let batch_on_empty = AnonBatch::snapshot(&empty_adds, &[]);
+    assert_eq!(batch_on_empty.shard_mask, (1 << 2) | (1 << 15));
+    let mut changed6 = NumaTopology::single_node_default();
+    changed6.online_nodes_mask = 1 | (1 << 3);
+    changed6.mem_ranges[0] = range(NEW, 3);
+    changed6.mem_range_count = 1;
+    install_numa_topology(changed6.clone());
+    flush_anon_batch_multi_shard(&batch_on_empty, false);
+    assert!(
+        numa_topology_replaced(),
+        "committing an in-flight batch after topology replacement must mark topology replaced"
+    );
+    assert!(lru_untrack_page(NEW));
+    with_lru_shard(15, |shard, _, _| {
+        assert_eq!(shard.tracked_nodes(), 0);
+        assert_eq!(shard.resident_anon, 0);
+    });
+    clear_all_lru_shards_for_test();
+
+    // Case 7: same-CPU Remove -> Insert coalescing after topology replacement
+    // must drain and reconcile the old-shard Remove before inserting onto the
+    // new shard so no duplicate node or credit remains on shard 15.
+    install_numa_topology(topo.clone());
+    lru_anon_account_batch_sync(&[NEW], &[], false);
+    install_numa_topology(changed6.clone());
+    lru_anon_account_remove_sync(NEW, 1);
+    lru_anon_account_add_sync(NEW, false, false, 1);
+    drain_all_pagevecs();
+    with_lru_shard(15, |shard, _, _| {
+        assert_eq!(shard.tracked_nodes(), 0);
+        assert_eq!(shard.resident_anon, 0);
+    });
+    with_lru_shard(3, |shard, _, _| {
+        assert_eq!(shard.tracked_nodes(), 1);
+        assert_eq!(shard.resident_anon, 1);
+    });
+    assert_eq!(snapshot_all_lru_shard_counts_exact(), (0, 1, 0, 1, 1));
+    clear_all_lru_shards_for_test();
+
+    // Case 8: 2 MiB anonymous huge head untracked BEFORE topology replacement,
+    // then demoted with `keep_page0_4k = true` while an unrelated tracked page
+    // resides on new shard 3. Demotion must debit all 512 untracked credits
+    // from shard 15 and credit +1 on shard 3 alongside the retained 4 KiB page.
+    const HUGE: u64 = 0x8200_0000; // 2 MiB aligned
+    let huge_range = |base, node| {
+        Some(NumaMemRange {
+            base,
+            end: base + 0x40_0000,
+            node,
+            hotpluggable: false,
+        })
+    };
+    let mut topo_huge = NumaTopology::single_node_default();
+    topo_huge.online_nodes_mask = (1 << 2) | (1 << 15);
+    topo_huge.mem_ranges[0] = range(OLD, 2);
+    topo_huge.mem_ranges[1] = huge_range(HUGE, 15);
+    topo_huge.mem_range_count = 2;
+    install_numa_topology(topo_huge);
+    lru_anon_account_add_sync(HUGE, true, false, HUGE_2M_BASE_PAGES);
+    drain_all_pagevecs();
+    assert!(lru_untrack_page(HUGE));
+    with_lru_shard(15, |shard, _, _| {
+        assert_eq!(shard.tracked_nodes(), 0);
+        assert_eq!(shard.resident_anon, HUGE_2M_BASE_PAGES);
+    });
+    let mut changed_huge = NumaTopology::single_node_default();
+    changed_huge.online_nodes_mask = 1 | (1 << 3);
+    changed_huge.mem_ranges[0] = huge_range(HUGE, 3);
+    changed_huge.mem_range_count = 1;
+    install_numa_topology(changed_huge);
+    const UNRELATED_3: u64 = HUGE + 0x20_0000;
+    lru_anon_account_batch_sync(&[UNRELATED_3], &[], false);
+    let _ = lru_demote_huge_head_sync(HUGE, true);
+    with_lru_shard(15, |shard, _, _| {
+        assert_eq!(shard.tracked_nodes(), 0);
+        assert_eq!(shard.resident_anon, 0);
+    });
+    with_lru_shard(3, |shard, _, _| {
+        assert_eq!(shard.tracked_nodes(), 2);
+        assert_eq!(shard.resident_anon, 2);
+    });
+    lru_anon_account_batch_sync(&[], &[HUGE], false);
+    with_lru_shard(15, |shard, _, _| {
+        assert_eq!(shard.tracked_nodes(), 0);
+        assert_eq!(shard.resident_anon, 0);
+    });
+    with_lru_shard(3, |shard, _, _| {
+        assert_eq!(shard.tracked_nodes(), 1);
+        assert_eq!(shard.resident_anon, 1);
+    });
+    assert_eq!(snapshot_all_lru_shard_counts_exact(), (0, 1, 0, 1, 1));
+    lru_anon_account_batch_sync(&[], &[UNRELATED_3], false);
 }
 
 #[test]

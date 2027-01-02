@@ -912,22 +912,29 @@ fn current_lru_cpu_id() -> usize {
 static LRU_SHARDS_NONEMPTY_MASK: core::sync::atomic::AtomicU32 =
     core::sync::atomic::AtomicU32::new(0);
 /// Set when `install_numa_topology` replaces the active NUMA topology while at
-/// least one LRU shard or per-CPU pagevec already holds tracked pages or
-/// resident anonymous accounting. Gates cross-shard removal fallbacks so normal
-/// steady-state multi-node NUMA never probes unrelated shards or interferes
-/// with concurrent `lru_track_page` watchers.
+/// least one LRU shard, per-CPU pagevec, or in-flight `AnonBatch` already
+/// carries shard classifications from an older topology. Gates cross-shard
+/// removal fallbacks so normal steady-state multi-node NUMA never probes
+/// unrelated shards or interferes with concurrent `lru_track_page` watchers.
 static NUMA_TOPOLOGY_REPLACED: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
+/// Monotone generation incremented under `NUMA_TOPOLOGY.write()` on every
+/// `install_numa_topology` call so an in-flight `AnonBatch` captured before a
+/// topology change detects the replacement even if shards were empty at snapshot.
+static NUMA_TOPOLOGY_GEN: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
 fn numa_topology_replaced() -> bool {
     NUMA_TOPOLOGY_REPLACED.load(Ordering::Acquire)
 }
 
-/// Called by `numa::install_numa_topology` right before publishing a new NUMA
-/// topology. Marks `NUMA_TOPOLOGY_REPLACED` iff any shard or per-CPU pagevec
-/// currently holds tracked pages or resident anonymous accounting.
+/// Called by `numa::install_numa_topology` under `NUMA_TOPOLOGY.write()` right
+/// before publishing a new NUMA topology. Bumps `NUMA_TOPOLOGY_GEN` and marks
+/// `NUMA_TOPOLOGY_REPLACED` iff any shard or per-CPU pagevec currently holds
+/// tracked pages or resident anonymous accounting.
 pub(crate) fn on_numa_topology_installed() {
+    // lint-fetch-add: allow (64-bit monotone NUMA topology generation)
+    NUMA_TOPOLOGY_GEN.fetch_add(1, Ordering::AcqRel);
     let shards_nonempty =
         (LRU_SHARDS_NONEMPTY_MASK.load(Ordering::Acquire) & valid_lru_shard_mask()) != 0;
     let pagevecs_active = PUSH_INFLIGHT_ACTIVE_MASK.load(Ordering::Acquire) != 0
@@ -4004,12 +4011,12 @@ fn with_lru_shard_with_scratch<R>(
             if g.shard.initialized {
                 let buckets_len = g.shard.buckets_len(&g.static_buckets);
                 note_shard_capacity(0, g.shard.free_nodes, buckets_len);
-                note_shard_residency(
-                    0,
-                    g.shard.tracked_nodes() > 0 || g.shard.resident_anon > 0,
-                    g.shard.inactive_nodes,
-                );
             }
+            note_shard_residency(
+                0,
+                g.shard.tracked_nodes() > 0 || g.shard.resident_anon > 0,
+                g.shard.inactive_nodes,
+            );
             out
         } else {
             let mut g = GLOBAL_LRU_EXTRA_SHARDS[shard_id - 1].0.lock();
@@ -4018,12 +4025,12 @@ fn with_lru_shard_with_scratch<R>(
             if g.shard.initialized {
                 let buckets_len = g.shard.buckets_len(&[]);
                 note_shard_capacity(shard_id, g.shard.free_nodes, buckets_len);
-                note_shard_residency(
-                    shard_id,
-                    g.shard.tracked_nodes() > 0 || g.shard.resident_anon > 0,
-                    g.shard.inactive_nodes,
-                );
             }
+            note_shard_residency(
+                shard_id,
+                g.shard.tracked_nodes() > 0 || g.shard.resident_anon > 0,
+                g.shard.inactive_nodes,
+            );
             out
         }
     };
@@ -4264,6 +4271,16 @@ fn reconcile_missed_anon_removals(missed: &[(u64, u8, usize, u64)]) {
         }
     }
 
+    reconcile_missed_anon_debit_only(&mut unresolved);
+}
+
+/// Pass-2-only cross-shard anonymous debit helper (does not touch any LRU hash
+/// table): debits unresolved anonymous counts strictly from untracked/spilled
+/// `resident_anon` (`resident_anon - active_anon - inactive_anon`) first
+/// (primary shard, then offline populated shards, then online populated shards),
+/// falling back to remaining `resident_anon` only as a last resort.
+fn reconcile_missed_anon_debit_only(unresolved: &mut [usize; MAX_LRU_SHARDS]) {
+    let valid_bits = valid_lru_shard_mask();
     // Pass 2a: debit untracked/spilled anon on each primary shard first.
     let mut total_shortfall = 0usize;
     for (s, debit) in unresolved.iter_mut().enumerate() {
@@ -4303,8 +4320,11 @@ fn reconcile_missed_anon_removals(missed: &[(u64, u8, usize, u64)]) {
     // untracked anon across all shards.
     if total_shortfall > 0 {
         for (s, &debit) in unresolved.iter().enumerate() {
-            if debit == 0 || total_shortfall == 0 {
+            if total_shortfall == 0 {
                 break;
+            }
+            if debit == 0 {
+                continue;
             }
             let want = debit.min(total_shortfall);
             let taken = with_lru_shard(s, |shard, _, _| {
@@ -4483,12 +4503,12 @@ fn try_with_lru_shard_with_scratch<R>(
             if g.shard.initialized {
                 let buckets_len = g.shard.buckets_len(&g.static_buckets);
                 note_shard_capacity(0, g.shard.free_nodes, buckets_len);
-                note_shard_residency(
-                    0,
-                    g.shard.tracked_nodes() > 0 || g.shard.resident_anon > 0,
-                    g.shard.inactive_nodes,
-                );
             }
+            note_shard_residency(
+                0,
+                g.shard.tracked_nodes() > 0 || g.shard.resident_anon > 0,
+                g.shard.inactive_nodes,
+            );
             Some(out)
         } else {
             let mut g = GLOBAL_LRU_EXTRA_SHARDS[shard_id - 1].0.try_lock()?;
@@ -4498,12 +4518,12 @@ fn try_with_lru_shard_with_scratch<R>(
             if g.shard.initialized {
                 let buckets_len = g.shard.buckets_len(&[]);
                 note_shard_capacity(shard_id, g.shard.free_nodes, buckets_len);
-                note_shard_residency(
-                    shard_id,
-                    g.shard.tracked_nodes() > 0 || g.shard.resident_anon > 0,
-                    g.shard.inactive_nodes,
-                );
             }
+            note_shard_residency(
+                shard_id,
+                g.shard.tracked_nodes() > 0 || g.shard.resident_anon > 0,
+                g.shard.inactive_nodes,
+            );
             Some(out)
         }
     };
@@ -7740,6 +7760,14 @@ fn enqueue_pagevec_op(cpu_id: usize, op: PagevecOp) {
                             ..
                         },
                     ) => true,
+                    (PagevecOp::Remove { .. }, PagevecOp::Insert { .. })
+                        if numa_topology_replaced() =>
+                    {
+                        // Drain the pending Remove first so cross-shard
+                        // reconciliation clears any node on the old shard
+                        // before inserting onto the new topology's shard.
+                        true
+                    }
                     _ => false,
                 };
                 if need_pre_drain {
@@ -8438,6 +8466,12 @@ fn lru_track_page_with_hooks(
                             // leave that newer removal intact and abort so
                             // we never resurrect the freed frame.
                             return TrackAttemptOutcome::Done { drain_after: false };
+                        }
+                        if numa_topology_replaced() {
+                            // Drain the pending Remove before inserting so
+                            // cross-shard reconciliation removes any node left
+                            // on an older topology shard.
+                            return TrackAttemptOutcome::DrainAndRetry;
                         }
                         Some((
                             existing_idx,
@@ -9575,6 +9609,7 @@ struct AnonBatch<'a> {
     add_shards: [u8; ANON_BATCH_ADD_MAX],
     remove_shards: [u8; BATCH_REMOVE_CHUNK_MAX],
     shard_mask: u32,
+    topo_gen: u64,
 }
 
 impl<'a> AnonBatch<'a> {
@@ -9585,8 +9620,10 @@ impl<'a> AnonBatch<'a> {
             add_shards: [0; ANON_BATCH_ADD_MAX],
             remove_shards: [0; BATCH_REMOVE_CHUNK_MAX],
             shard_mask: 0,
+            topo_gen: 0,
         };
         crate::numa::with_numa_topology(|topo| {
+            batch.topo_gen = NUMA_TOPOLOGY_GEN.load(Ordering::Acquire);
             let mut classify = |phys: u64| {
                 let node = topo.node_for_phys_addr(phys & !0xfff) as usize;
                 let s = lru_shard_for_node(node, topo.online_nodes_mask as u32);
@@ -9995,6 +10032,16 @@ fn flush_anon_batch_multi_shard(batch: &AnonBatch<'_>, active_hint: bool) {
                     }
                 }
             }
+            if committed
+                && !add_phys.is_empty()
+                && NUMA_TOPOLOGY_GEN.load(Ordering::Acquire) != batch.topo_gen
+            {
+                // Topology changed between `AnonBatch::snapshot` and this
+                // commit on the old shards; ensure subsequent untracks/removals
+                // know to reconcile across shards even if shards were empty at
+                // the instant `install_numa_topology` ran.
+                NUMA_TOPOLOGY_REPLACED.store(true, Ordering::Release);
+            }
             drop(extra_guards);
             drop(s0_guard);
         };
@@ -10110,8 +10157,12 @@ pub(crate) fn lru_anon_account_batch_sync(
         // ordering between queued single-page ops and this bulk update is exact.
         drain_all_pagevecs();
 
+        let topo_gen = NUMA_TOPOLOGY_GEN.load(Ordering::Acquire);
         if active_lru_shard_count() == 1 {
             flush_anon_batch_for_shard(0, add_phys, remove_phys, active_hint);
+            if !add_phys.is_empty() && NUMA_TOPOLOGY_GEN.load(Ordering::Acquire) != topo_gen {
+                NUMA_TOPOLOGY_REPLACED.store(true, Ordering::Release);
+            }
             return;
         }
         let batch = AnonBatch::snapshot(add_phys, remove_phys);
@@ -10122,6 +10173,9 @@ pub(crate) fn lru_anon_account_batch_sync(
                 remove_phys,
                 active_hint,
             );
+            if !add_phys.is_empty() && NUMA_TOPOLOGY_GEN.load(Ordering::Acquire) != batch.topo_gen {
+                NUMA_TOPOLOGY_REPLACED.store(true, Ordering::Release);
+            }
         } else {
             flush_anon_batch_multi_shard(&batch, active_hint);
         }
@@ -10176,61 +10230,67 @@ pub(crate) fn lru_demote_huge_head_sync(base_phys: u64, keep_page0_4k: bool) -> 
                 None
             }
         });
-        let (was_active, needs_growth, growth_shard) = if let Some((wa, ng)) = primary {
-            (wa, ng, shard_id)
-        } else {
-            let mut found = None;
-            let mut alt_mask = (LRU_SHARDS_NONEMPTY_MASK.load(Ordering::Acquire)
-                & valid_lru_shard_mask())
-                & !(1u32 << shard_id);
-            while alt_mask != 0 {
-                let alt = alt_mask.trailing_zeros() as usize;
-                alt_mask &= alt_mask - 1;
-                if let Some((wa, ng)) =
-                    with_lru_shard(alt, |shard, static_nodes, static_buckets| {
-                        if shard
-                            .hash_find(static_nodes, static_buckets, base_aligned)
-                            .is_some()
-                        {
-                            let taken = debit.min(shard.resident_anon);
-                            shard.resident_anon -= taken;
-                            if debit > taken {
-                                // Remaining shortfall handled below if needed.
-                            }
-                            Some((
-                                shard.demote_huge_head(
-                                    static_nodes,
-                                    static_buckets,
-                                    base_aligned,
-                                    keep_page0_4k,
-                                ),
-                                debit - taken,
-                            ))
-                        } else {
-                            None
-                        }
-                    })
-                {
-                    let ((wa, ng), leftover) = (wa, ng);
-                    if leftover > 0 {
-                        reconcile_missed_anon_removals(&[(
-                            base_aligned,
-                            shard_id as u8,
-                            leftover,
-                            u64::MAX,
-                        )]);
-                    }
-                    found = Some((wa, ng, alt));
-                    break;
-                }
-            }
-            if let Some(res) = found {
-                res
+        let (was_active, needs_growth, growth_shard, retain_anon_delta) =
+            if let Some((wa, ng)) = primary {
+                (wa, ng, shard_id, 0i32)
             } else {
-                reconcile_missed_anon_removals(&[(base_aligned, shard_id as u8, debit, u64::MAX)]);
-                (false, keep_page0_4k, shard_id)
-            }
-        };
+                let mut found = None;
+                let mut alt_mask = (LRU_SHARDS_NONEMPTY_MASK.load(Ordering::Acquire)
+                    & valid_lru_shard_mask())
+                    & !(1u32 << shard_id);
+                while alt_mask != 0 {
+                    let alt = alt_mask.trailing_zeros() as usize;
+                    alt_mask &= alt_mask - 1;
+                    if let Some(((wa, ng), leftover)) =
+                        with_lru_shard(alt, |shard, static_nodes, static_buckets| {
+                            if shard
+                                .hash_find(static_nodes, static_buckets, base_aligned)
+                                .is_some()
+                            {
+                                let taken = debit.min(shard.resident_anon);
+                                shard.resident_anon -= taken;
+                                Some((
+                                    shard.demote_huge_head(
+                                        static_nodes,
+                                        static_buckets,
+                                        base_aligned,
+                                        keep_page0_4k,
+                                    ),
+                                    debit - taken,
+                                ))
+                            } else {
+                                None
+                            }
+                        })
+                    {
+                        if leftover > 0 {
+                            let mut unresolved = [0usize; MAX_LRU_SHARDS];
+                            unresolved[shard_id.min(MAX_LRU_SHARDS - 1)] = leftover;
+                            reconcile_missed_anon_debit_only(&mut unresolved);
+                        }
+                        found = Some((wa, ng, alt, 0i32));
+                        break;
+                    }
+                }
+                if let Some(res) = found {
+                    res
+                } else if keep_page0_4k {
+                    // The huge head was already untracked before topology
+                    // replacement. Debit the full 512 untracked pages from the
+                    // original shard and credit +1 on `shard_id` alongside the
+                    // retained 4 KiB page 0 so no 1-page credit is stranded on
+                    // the old shard.
+                    let mut unresolved = [0usize; MAX_LRU_SHARDS];
+                    unresolved[shard_id.min(MAX_LRU_SHARDS - 1)] = HUGE_2M_BASE_PAGES;
+                    reconcile_missed_anon_debit_only(&mut unresolved);
+                    (false, true, shard_id, 1i32)
+                } else {
+                    let mut unresolved = [0usize; MAX_LRU_SHARDS];
+                    unresolved[shard_id.min(MAX_LRU_SHARDS - 1)] = debit;
+                    reconcile_missed_anon_debit_only(&mut unresolved);
+                    (false, false, shard_id, 0i32)
+                }
+            };
         if needs_growth && keep_page0_4k {
             let _ = flush_ops_for_shard(
                 growth_shard,
@@ -10242,7 +10302,7 @@ pub(crate) fn lru_demote_huge_head_sync(base_phys: u64, keep_page0_4k: bool) -> 
                     pre_access: 0,
                     post_access: 0,
                     reset_existing: false,
-                    anon_delta: 0,
+                    anon_delta: retain_anon_delta,
                 }],
                 &[u64::MAX],
             );
@@ -11009,43 +11069,44 @@ fn snapshot_all_lru_shard_counts_exact() -> (usize, usize, usize, usize, usize) 
             }
 
             let topology_replaced = numa_topology_replaced();
-            let lookup_existing = |phys_aligned: u64, shard_id: usize| -> Option<LruNode> {
-                let find_in = |sid: usize| -> Option<LruNode> {
-                    if sid == 0 {
-                        if s0.shard.initialized {
-                            s0.shard
-                                .hash_find(&s0.static_nodes, &s0.static_buckets, phys_aligned)
-                                .map(|idx| *s0.shard.node(&s0.static_nodes, idx))
+            let lookup_existing =
+                |phys_aligned: u64, shard_id: usize| -> Option<(usize, LruNode)> {
+                    let find_in = |sid: usize| -> Option<LruNode> {
+                        if sid == 0 {
+                            if s0.shard.initialized {
+                                s0.shard
+                                    .hash_find(&s0.static_nodes, &s0.static_buckets, phys_aligned)
+                                    .map(|idx| *s0.shard.node(&s0.static_nodes, idx))
+                            } else {
+                                None
+                            }
+                        } else if extra_guards.contains(sid) {
+                            let gs = extra_guards.get(sid);
+                            if gs.initialized {
+                                gs.hash_find(&[], &[], phys_aligned)
+                                    .map(|idx| *gs.node(&[], idx))
+                            } else {
+                                None
+                            }
                         } else {
                             None
                         }
-                    } else if extra_guards.contains(sid) {
-                        let gs = extra_guards.get(sid);
-                        if gs.initialized {
-                            gs.hash_find(&[], &[], phys_aligned)
-                                .map(|idx| *gs.node(&[], idx))
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
+                    };
+                    if let Some(node) = find_in(shard_id) {
+                        return Some((shard_id, node));
                     }
+                    if topology_replaced {
+                        for sid in 0..MAX_LRU_SHARDS {
+                            if sid == shard_id {
+                                continue;
+                            }
+                            if let Some(node) = find_in(sid) {
+                                return Some((sid, node));
+                            }
+                        }
+                    }
+                    None
                 };
-                if let Some(node) = find_in(shard_id) {
-                    return Some(node);
-                }
-                if topology_replaced {
-                    for sid in 0..MAX_LRU_SHARDS {
-                        if sid == shard_id {
-                            continue;
-                        }
-                        if let Some(node) = find_in(sid) {
-                            return Some(node);
-                        }
-                    }
-                }
-                None
-            };
 
             // Simulate draining all CPUs in exact global ascending `seq` order in
             // `MERGED_DRAIN_BATCH_CAP`-op chunks, matching
@@ -11094,8 +11155,10 @@ fn snapshot_all_lru_shard_counts_exact() -> (usize, usize, usize, usize, usize) 
 
                     let phys_aligned = op.phys_aligned();
                     let shard_id = shard_for_phys(phys_aligned);
-                    let initial_state = lookup_existing(phys_aligned, shard_id)
-                        .map(|n| (n.kind, n.list, n.referenced, n.is_huge_2m));
+                    let existing = lookup_existing(phys_aligned, shard_id);
+                    let initial_shard = existing.map(|(sid, _)| sid).unwrap_or(shard_id);
+                    let initial_state =
+                        existing.map(|(_, n)| (n.kind, n.list, n.referenced, n.is_huge_2m));
                     let cur_state = replay_snapshot_cur_state(
                         &pv_guards,
                         &scratch.cpu_applied_mask,
@@ -11123,9 +11186,9 @@ fn snapshot_all_lru_shard_counts_exact() -> (usize, usize, usize, usize, usize) 
                                     inactive_anon -= old_w;
                                 }
                             }
-                            if shard_id < MAX_LRU_SHARDS {
-                                scratch.shard_free_est[shard_id] =
-                                    scratch.shard_free_est[shard_id].saturating_add(1);
+                            if initial_shard < MAX_LRU_SHARDS {
+                                scratch.shard_free_est[initial_shard] =
+                                    scratch.shard_free_est[initial_shard].saturating_add(1);
                             }
                         }
                         if deferred_mask != 0 {
@@ -11151,7 +11214,7 @@ fn snapshot_all_lru_shard_counts_exact() -> (usize, usize, usize, usize, usize) 
                                         continue;
                                     }
                                     let d_initial = lookup_existing(dphys, dshard)
-                                        .map(|n| (n.kind, n.list, n.referenced, n.is_huge_2m));
+                                        .map(|(_, n)| (n.kind, n.list, n.referenced, n.is_huge_2m));
                                     let d_cur_state = replay_snapshot_cur_state(
                                         &pv_guards,
                                         &scratch.cpu_applied_mask,
