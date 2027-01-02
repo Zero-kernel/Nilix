@@ -410,6 +410,16 @@ fn create_cloexec_pipe() -> std::io::Result<(RawFd, RawFd)> {
     if rc != 0 {
         return Err(std::io::Error::last_os_error());
     }
+    // Keep the parent's read end non-blocking so completion-record reads are
+    // strictly bounded by `poll(..., deadline)` even if another process still
+    // holds a copy of the write end.
+    let flags = unsafe { libc::fcntl(fds[0], libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(fds[0], libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        let err = std::io::Error::last_os_error();
+        let _ = close(fds[0]);
+        let _ = close(fds[1]);
+        return Err(err);
+    }
     Ok((fds[0], fds[1]))
 }
 
@@ -446,7 +456,16 @@ fn write_all_fd(fd: RawFd, mut bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-fn read_bounded_fd(fd: RawFd, max_bytes: usize) -> std::io::Result<Vec<u8>> {
+enum PipeReadOutcome {
+    Complete(Vec<u8>),
+    TimedOut,
+}
+
+fn read_bounded_fd_until(
+    fd: RawFd,
+    max_bytes: usize,
+    deadline: Instant,
+) -> std::io::Result<PipeReadOutcome> {
     let mut out = Vec::with_capacity(max_bytes);
     let mut chunk = [0u8; 64];
     while out.len() < max_bytes {
@@ -455,16 +474,64 @@ fn read_bounded_fd(fd: RawFd, max_bytes: usize) -> std::io::Result<Vec<u8>> {
         if read_rc > 0 {
             out.extend_from_slice(&chunk[..read_rc as usize]);
         } else if read_rc == 0 {
-            break;
+            return Ok(PipeReadOutcome::Complete(out));
         } else {
             let err = std::io::Error::last_os_error();
             if err.kind() == std::io::ErrorKind::Interrupted {
                 continue;
             }
+            if err.kind() == std::io::ErrorKind::WouldBlock {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Ok(PipeReadOutcome::TimedOut);
+                }
+                let rem_ms = deadline
+                    .saturating_duration_since(now)
+                    .as_millis()
+                    .clamp(1, i32::MAX as u128) as libc::c_int;
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let poll_rc = unsafe { libc::poll(&mut pfd, 1, rem_ms) };
+                if poll_rc < 0 {
+                    let poll_err = std::io::Error::last_os_error();
+                    if poll_err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(poll_err);
+                }
+                if poll_rc == 0 {
+                    return Ok(PipeReadOutcome::TimedOut);
+                }
+                continue;
+            }
             return Err(err);
         }
     }
-    Ok(out)
+    Ok(PipeReadOutcome::Complete(out))
+}
+
+fn kill_child_process_group(child: Pid) {
+    let raw = child.as_raw();
+    if raw > 0 {
+        unsafe {
+            let _ = libc::kill(-raw, libc::SIGKILL);
+        }
+    }
+    let _ = nix::sys::signal::kill(child, Signal::SIGKILL);
+}
+
+fn kill_and_reap_child(child: Pid) {
+    kill_child_process_group(child);
+    loop {
+        match waitpid(child, None) {
+            Ok(_) => break,
+            Err(nix::errno::Errno::EINTR) => continue,
+            Err(_) => break,
+        }
+    }
 }
 
 /// Execute a sequence of Nilix syscalls against the verified native Nilix kernel.
@@ -484,9 +551,26 @@ fn execute_sequence_with_backend<B: SyscallBackend>(
 ) -> Result<ExecutionResult> {
     backend.verify_environment()?;
 
+    const MAX_TIMEOUT_MS: u64 = 86_400_000;
+    if timeout_ms > MAX_TIMEOUT_MS {
+        bail!("timeout_ms {timeout_ms} exceeds maximum {MAX_TIMEOUT_MS}");
+    }
+
     let (read_fd, write_fd) = create_cloexec_pipe().context("failed to create completion pipe")?;
 
     let start = Instant::now();
+    let deadline = start
+        .checked_add(Duration::from_millis(timeout_ms))
+        .ok_or_else(|| {
+            let _ = close(read_fd);
+            let _ = close(write_fd);
+            anyhow::anyhow!("timeout_ms {timeout_ms} overflows Instant")
+        })?;
+    // Pre-allocate the child's KCOV buffer BEFORE `fork()` so the post-fork
+    // child never touches heap allocator locks (async-signal-safe in
+    // multi-threaded hosted test binaries).
+    let mut coverage_buf = vec![0u8; KCOV_BUFFER_SIZE];
+
     if let Some(counter) = fork_counter {
         counter.fetch_add(1, Ordering::SeqCst);
     }
@@ -503,15 +587,23 @@ fn execute_sequence_with_backend<B: SyscallBackend>(
 
     match fork_res {
         ForkResult::Parent { child } => {
+            drop(coverage_buf);
             let _ = close(write_fd);
-            let outcome = wait_for_child_and_decode(child, read_fd, start, timeout_ms);
+            // Establish child's own process group from both sides (ignoring
+            // races where the child already called setpgid or exited).
+            unsafe {
+                let _ = libc::setpgid(child.as_raw(), child.as_raw());
+            }
+            let outcome = wait_for_child_and_decode(child, read_fd, start, deadline);
             let _ = close(read_fd);
             outcome
         }
         ForkResult::Child => {
+            unsafe {
+                let _ = libc::setpgid(0, 0);
+            }
             let _ = close(read_fd);
             let guarded_write_fd = relocate_completion_fd(write_fd);
-            let mut coverage_buf = vec![0u8; KCOV_BUFFER_SIZE];
             let record =
                 execute_sequence_child(sequence, backend, &mut coverage_buf, guarded_write_fd);
             let encoded = record.encode();
@@ -532,40 +624,48 @@ fn wait_for_child_and_decode(
     child: Pid,
     read_fd: RawFd,
     start: Instant,
-    timeout_ms: u64,
+    deadline: Instant,
 ) -> Result<ExecutionResult> {
-    let timeout = Duration::from_millis(timeout_ms);
-    let deadline = start + timeout;
-
     loop {
         match waitpid(child, Some(WaitPidFlag::WNOHANG)) {
             Ok(WaitStatus::Exited(_, exit_code)) => {
+                // Terminate any grandchildren left in the child's process group
+                // that may have inherited `guarded_write_fd`, and bound pipe
+                // draining by the same overall deadline.
+                kill_child_process_group(child);
                 let duration_us = start.elapsed().as_micros() as u64;
-                let payload = read_bounded_fd(read_fd, COMPLETION_RECORD_SIZE + 1)
-                    .context("failed to read child completion pipe")?;
-                return Ok(classify_exited_child(exit_code, &payload, duration_us));
+                match read_bounded_fd_until(read_fd, COMPLETION_RECORD_SIZE + 1, deadline)
+                    .context("failed to read child completion pipe")?
+                {
+                    PipeReadOutcome::Complete(payload) => {
+                        return Ok(classify_exited_child(exit_code, &payload, duration_us));
+                    }
+                    PipeReadOutcome::TimedOut => {
+                        let duration_us = start.elapsed().as_micros() as u64;
+                        return Ok(ExecutionResult::Timeout { duration_us });
+                    }
+                }
             }
             Ok(WaitStatus::Signaled(_, signal, _)) => {
+                kill_child_process_group(child);
                 let duration_us = start.elapsed().as_micros() as u64;
                 return Ok(ExecutionResult::Crash {
                     signal,
                     duration_us,
                 });
             }
-            Ok(WaitStatus::StillAlive) => {
+            Ok(WaitStatus::StillAlive) | Ok(_) => {
                 let now = Instant::now();
                 if now >= deadline {
-                    let _ = nix::sys::signal::kill(child, Signal::SIGKILL);
-                    let _ = waitpid(child, None);
+                    kill_and_reap_child(child);
                     let duration_us = start.elapsed().as_micros() as u64;
                     return Ok(ExecutionResult::Timeout { duration_us });
                 }
                 std::thread::sleep(Duration::from_millis(5).min(deadline - now));
             }
-            Ok(_) => {
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            Err(nix::errno::Errno::EINTR) => continue,
             Err(err) => {
+                kill_and_reap_child(child);
                 return Err(anyhow::anyhow!("waitpid failed: {err}"));
             }
         }
@@ -609,9 +709,10 @@ fn execute_sequence_child<B: SyscallBackend>(
     coverage_buf: &mut [u8],
     completion_fd: RawFd,
 ) -> CompletionRecord {
+    // Runs inside a post-fork child: avoid heap allocation and stdio locks
+    // (`eprintln!`) so multi-threaded callers cannot deadlock on stderr/malloc.
     let ret = backend.kcov_init(coverage_buf.len());
     if ret < 0 {
-        eprintln!("[CHILD] kcov_init failed: {ret}");
         return CompletionRecord::KcovFailed {
             stage: KcovStage::Init,
             return_code: ret,
@@ -620,7 +721,6 @@ fn execute_sequence_child<B: SyscallBackend>(
 
     let ret = backend.kcov_enable();
     if ret < 0 {
-        eprintln!("[CHILD] kcov_enable failed: {ret}");
         return CompletionRecord::KcovFailed {
             stage: KcovStage::Enable,
             return_code: ret,
@@ -633,7 +733,6 @@ fn execute_sequence_child<B: SyscallBackend>(
 
     let ret = backend.kcov_disable();
     if ret < 0 {
-        eprintln!("[CHILD] kcov_disable failed: {ret}");
         return CompletionRecord::KcovFailed {
             stage: KcovStage::Disable,
             return_code: ret,
@@ -642,7 +741,6 @@ fn execute_sequence_child<B: SyscallBackend>(
 
     let edge_count = backend.kcov_dump(coverage_buf);
     if edge_count < 0 {
-        eprintln!("[CHILD] kcov_dump failed: {edge_count}");
         return CompletionRecord::KcovFailed {
             stage: KcovStage::Dump,
             return_code: edge_count,
@@ -808,6 +906,7 @@ mod tests {
             exit_code: i32,
         },
         RaiseSignal(libc::c_int),
+        ForkGrandchildHoldingPipe,
     }
 
     struct MockBackend {
@@ -878,6 +977,16 @@ mod tests {
                     libc::raise(*sig);
                     0
                 },
+                MockAction::ForkGrandchildHoldingPipe => unsafe {
+                    let pid = libc::fork();
+                    if pid == 0 {
+                        // Grandchild inherits `completion_fd` and stays alive
+                        // until terminated by parent's process-group SIGKILL.
+                        libc::pause();
+                        libc::_exit(0);
+                    }
+                    0
+                },
                 _ => 0,
             }
         }
@@ -905,7 +1014,12 @@ mod tests {
                     // Bounded kernel-style copyout into uniquely borrowed `&mut [u8]`.
                     let copy_len = payload.len().min(coverage_buf.len());
                     coverage_buf[..copy_len].copy_from_slice(&payload[..copy_len]);
-                    self.last_dump_snapshot = coverage_buf.to_vec();
+                    // Only snapshot into pre-allocated capacity so post-fork
+                    // children never invoke heap allocation inside `kcov_dump`.
+                    if self.last_dump_snapshot.capacity() >= coverage_buf.len() {
+                        self.last_dump_snapshot.clear();
+                        self.last_dump_snapshot.extend_from_slice(coverage_buf);
+                    }
                     reported_edges.unwrap_or_else(|| {
                         coverage_buf
                             .iter()
@@ -1109,6 +1223,7 @@ mod tests {
             payload: vec![0xff; KCOV_BUFFER_SIZE + 128],
             reported_edges: None,
         });
+        backend.last_dump_snapshot = Vec::with_capacity(64);
         let mut buf = vec![0u8; 64];
         let record = execute_sequence_child(&sample_sequence(), &mut backend, &mut buf, -1);
         assert_eq!(record, CompletionRecord::Completed { edge_count: 64 * 8 });
@@ -1116,5 +1231,42 @@ mod tests {
         assert!(buf.iter().all(|&b| b == 0xff));
         assert_eq!(backend.last_dump_snapshot.len(), 64);
         assert_eq!(backend.observed_syscalls, 1);
+    }
+
+    #[test]
+    fn completion_pipe_read_times_out_when_writer_stays_open() {
+        let (read_fd, write_fd) = create_cloexec_pipe().expect("pipe");
+        let record = CompletionRecord::Completed { edge_count: 7 }.encode();
+        write_all_fd(write_fd, &record).expect("write 24B record");
+        // Intentionally keep `write_fd` open (simulating a leaked writer) and
+        // confirm `read_bounded_fd_until` returns TimedOut instead of hanging.
+        let deadline = Instant::now() + Duration::from_millis(60);
+        let outcome =
+            read_bounded_fd_until(read_fd, COMPLETION_RECORD_SIZE + 1, deadline).expect("read");
+        assert!(matches!(outcome, PipeReadOutcome::TimedOut));
+        let _ = close(read_fd);
+        let _ = close(write_fd);
+    }
+
+    #[test]
+    fn grandchild_holding_completion_pipe_does_not_hang_parent() {
+        let mut backend = MockBackend::new(MockAction::ForkGrandchildHoldingPipe);
+        let result =
+            execute_sequence_with_backend(&sample_sequence(), 1500, &mut backend, None).unwrap();
+        assert!(
+            matches!(result, ExecutionResult::Ok { edge_count: 0, .. }),
+            "killing child process group must release inherited pipe write end cleanly, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn overflowing_timeout_ms_returns_error_instead_of_panicking() {
+        let mut backend = MockBackend::new(MockAction::CompleteWithDump {
+            payload: Vec::new(),
+            reported_edges: Some(0),
+        });
+        let err = execute_sequence_with_backend(&sample_sequence(), u64::MAX, &mut backend, None)
+            .unwrap_err();
+        assert!(err.to_string().contains("exceeds maximum"));
     }
 }
