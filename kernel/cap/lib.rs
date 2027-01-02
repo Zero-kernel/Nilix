@@ -548,7 +548,7 @@ impl CapTable {
     /// No production caller exists. A user-reachable caller must first
     /// call `lsm::hook_task_cap_modify(.., cap_op::DELEGATE)`; the LSM hook
     /// census (`kernel/tests/lsm_hook_census.rs`) rejects a production
-    /// `.delegate(` call in a file that never names `cap_op::DELEGATE`.
+    /// `.delegate(` without that hook call in the enclosing function.
     pub fn delegate(
         &self,
         cap_id: CapId,
@@ -1785,19 +1785,29 @@ mod tests {
 
     #[test]
     fn capability_growth_rejection_is_transaction_neutral() {
-        // Unit tests do not publish the runtime heap ledger. The first slot is
-        // pre-existing; the second allocation must therefore reject at detached
-        // admission without changing either live vector or generation state.
-        let mut inner = CapTableInner::with_capacity(1);
+        // The host harness publishes the ledger on first use. Force even
+        // exact-size detached growth past the class ceiling without taking
+        // budget away from other tests or changing the global heap policy.
+        let capacity =
+            HeapClass::Capability.runtime_limit_bytes() / core::mem::size_of::<Option<CapSlot>>();
+        assert!((1..MAX_CAP_SLOTS).contains(&capacity));
+        let mut inner = CapTableInner::with_capacity(capacity);
         let first = inner
             .allocate(CapEntry::new(CapObject::Process(1), CapRights::SIGNAL))
             .expect("preallocated capability slot");
+        for _ in 1..capacity {
+            inner
+                .reserve_allocation()
+                .expect("preallocated reservation");
+        }
+        assert!(inner.free.is_empty());
         let before = (
             inner.slots.len(),
             inner.slots.capacity(),
             inner.free.len(),
             inner.free.capacity(),
             inner.next_generation,
+            inner.reserved_allocations,
         );
 
         assert_eq!(
@@ -1811,6 +1821,7 @@ mod tests {
                 inner.free.len(),
                 inner.free.capacity(),
                 inner.next_generation,
+                inner.reserved_allocations,
             ),
             before,
             "rejected detached growth must leave both vectors and generation exact"

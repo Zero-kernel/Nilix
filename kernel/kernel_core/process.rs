@@ -9582,12 +9582,12 @@ impl FdState {
             .fds_charged_count
             .checked_add(1)
             .ok_or(SyscallError::EMFILE)?;
-        let cap_id = cap_table
-            .allocate(cap_entry)
-            .map_err(crate::syscall::cap_error_to_syscall)?;
+        let cap_id = allocate_capability_slot(cap_table, None, cap_entry)?;
         let fd_obj = make_desc(cap_id);
         if self.fd_table.insert_unique_reserved(fd, fd_obj).is_err() {
-            let _ = cap_table.revoke(cap_id);
+            // Roll back the unpublished FD's one reference just as close
+            // would. This is mandatory cleanup, not a user revoke request.
+            let _ = cap_table.decrement_refcount_or_revoke(cap_id);
             return Err(SyscallError::EMFILE);
         }
         if cloexec && !self.cloexec_fds.contains(&fd) {
@@ -9596,6 +9596,26 @@ impl FdState {
         self.fds_charged_count = next_charged;
         Ok((fd, cap_id))
     }
+}
+
+/// The fast FD installer has no credential snapshot and holds the files lock.
+/// Never try to fetch a subject under that lock. Only the built-in no-op
+/// policy permits a subjectless allocation. All other allocations require
+/// the subject pinned by the caller's credential authorization.
+#[inline]
+fn allocate_capability_slot(
+    table: &CapTable,
+    subject: Option<&LsmProcessCtx>,
+    entry: cap::CapEntry,
+) -> Result<cap::CapId, SyscallError> {
+    if !lsm::is_permissive_noop() {
+        let subject = subject.ok_or(SyscallError::EPERM)?;
+        lsm::hook_task_cap_modify(subject, cap::CapId::INVALID, lsm::cap_op::ALLOCATE)
+            .map_err(|_| SyscallError::EPERM)?;
+    }
+    table
+        .allocate(entry)
+        .map_err(crate::syscall::cap_error_to_syscall)
 }
 
 /// A job-control identity is copied on fork and join. Neither leader
@@ -17741,14 +17761,7 @@ impl Process {
             credentials.egid,
         )
         .with_audit_ids(audit_uid, audit_gid, audit_user_ns_id);
-        if !lsm::is_permissive_noop() {
-            lsm::hook_task_cap_modify(&proc_ctx, cap::CapId::INVALID, lsm::cap_op::ALLOCATE)
-                .map_err(|_| SyscallError::EPERM)?;
-        }
-        let cap_id = self
-            .cap_table
-            .allocate(entry)
-            .map_err(crate::syscall::cap_error_to_syscall)?;
+        let cap_id = allocate_capability_slot(&self.cap_table, Some(&proc_ctx), entry)?;
         drop(credentials);
         Ok((
             cap_id,

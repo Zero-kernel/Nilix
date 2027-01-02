@@ -831,11 +831,45 @@ struct RegisteredDevice {
     name: String,
     index: usize,
     device: NetDeviceHandle,
+    supports_rx_replenish: bool,
+}
+
+/// A temporary RX fixture cannot unregister a physical NIC. Its lifetime is
+/// bounded by the caller's background-poll quiescence guard.
+#[must_use]
+pub struct RxTestDevice<'a> {
+    registry: &'a NetDeviceRegistry,
+    index: usize,
+}
+
+impl Drop for RxTestDevice<'_> {
+    fn drop(&mut self) {
+        let mut devices = self.registry.devices.write();
+        let pos = devices
+            .iter()
+            .position(|d| d.index == self.index)
+            .expect("registered RX fixture disappeared");
+        let removed = devices.remove(pos);
+        self.registry
+            .fast_count
+            .store(devices.len(), Ordering::Release);
+        if removed.supports_rx_replenish {
+            self.registry
+                .rx_replenish_count
+                .fetch_sub(1, Ordering::Release);
+        }
+        // Dropping the driver can return buffers to the ingress pool. Never
+        // nest a device or pool lock under the registry write lock.
+        drop(devices);
+        drop(removed);
+    }
 }
 
 /// Global network device registry.
 struct NetDeviceRegistry {
     devices: RwLock<Vec<RegisteredDevice>>,
+    /// Permanent devices occupy the dense prefix [0, next_index). Boot
+    /// fixtures borrow spare slots without consuming permanent indices.
     next_index: AtomicUsize,
     /// Lock-free mirror of `devices.len()` (safe to query with IRQs masked).
     fast_count: AtomicUsize,
@@ -862,7 +896,15 @@ impl NetDeviceRegistry {
     }
 
     fn register_handle(&self, device: NetDeviceHandle) -> Result<usize, NetError> {
-        self.register_handle_with_fault(device, |_| false)
+        self.register_handle_with_fault(device, false, |_| false)
+    }
+
+    fn register_rx_fixture(&self, device: NetDeviceHandle) -> Result<RxTestDevice<'_>, NetError> {
+        let index = self.register_handle_with_fault(device, true, |_| false)?;
+        Ok(RxTestDevice {
+            registry: self,
+            index,
+        })
     }
 
     /// Single implementation of registry publication, with a private fault
@@ -871,12 +913,18 @@ impl NetDeviceRegistry {
     fn register_handle_with_fault(
         &self,
         device: NetDeviceHandle,
+        rx_fixture: bool,
         mut fail_allocation: impl FnMut(RegistryAllocationPoint) -> bool,
     ) -> Result<usize, NetError> {
         let mut name = String::new();
         let supports_rx_replenish;
         {
             let guard = device.lock();
+            if rx_fixture
+                && (guard.dma_domain_id() != 0 || !matches!(guard.name(), "rxtest0" | "rxpool0"))
+            {
+                return Err(NetError::InvalidConfig);
+            }
             supports_rx_replenish = guard.supports_rx_replenishment();
             if fail_allocation(RegistryAllocationPoint::DeviceName) {
                 return Err(NetError::NoMemory);
@@ -901,12 +949,26 @@ impl NetDeviceRegistry {
         }
         devices.try_reserve(1).map_err(|_| NetError::NoMemory)?;
 
-        let index = self.next_index.fetch_add(1, Ordering::SeqCst);
+        let next = self.next_index.load(Ordering::Relaxed);
+        let index = if rx_fixture {
+            // Fixtures may be dropped in either order. Never renumber an
+            // existing device or let repeated suites exhaust the index space.
+            (next..MAX_NET_DEVICES)
+                .find(|i| devices.iter().all(|d| d.index != *i))
+                .ok_or(NetError::InvalidState)?
+        } else {
+            // Physical discovery must finish before scoped self-tests.
+            if next != devices.len() {
+                return Err(NetError::InvalidState);
+            }
+            self.next_index.fetch_add(1, Ordering::SeqCst)
+        };
 
         devices.push(RegisteredDevice {
             name,
             index,
             device,
+            supports_rx_replenish,
         });
         self.fast_count.store(devices.len(), Ordering::Release);
         if supports_rx_replenish {
@@ -958,10 +1020,10 @@ impl NetDeviceRegistry {
     }
 
     /// RX-INGRESS: snapshot every registered device handle in
-    /// ONE read-lock critical section. Registration order is preserved and the
-    /// registry lock is released before ANY per-device mutex is taken (the RX
-    /// poll must never nest device locks under the registry lock — root
-    /// `network_config()` re-enters this registry for its lazy MAC autodetect).
+    /// ONE read-lock critical section. Preserve stable indices even when a
+    /// fixture leaves a hole. Release the registry lock before taking any
+    /// per-device mutex. Root `network_config()` re-enters this registry
+    /// for its lazy MAC autodetect.
     /// Heap-free: registration is capped at `MAX_NET_DEVICES`, so a fixed array
     /// suffices and the poll path allocates nothing.
     fn snapshot_handles(&self) -> ([Option<NetDeviceHandle>; MAX_NET_DEVICES], usize) {
@@ -969,7 +1031,7 @@ impl NetDeviceRegistry {
         let mut out: [Option<NetDeviceHandle>; MAX_NET_DEVICES] = [const { None }; MAX_NET_DEVICES];
         let mut count = 0;
         for entry in devices.iter().take(MAX_NET_DEVICES) {
-            out[count] = Some(entry.device.clone());
+            out[entry.index] = Some(entry.device.clone());
             count += 1;
         }
         (out, count)
@@ -1022,11 +1084,23 @@ fn registry() -> &'static NetDeviceRegistry {
     NET_REGISTRY.call_once(NetDeviceRegistry::new)
 }
 
+fn device_handle<D: NetDevice + 'static>(device: D) -> Result<NetDeviceHandle, NetError> {
+    let boxed: Box<dyn NetDevice> = Box::try_new(device).map_err(|_| NetError::NoMemory)?;
+    Arc::try_new(Mutex::new(boxed)).map_err(|_| NetError::NoMemory)
+}
+
 /// Register a network device in the global registry.
 pub fn register_device<D: NetDevice + 'static>(device: D) -> Result<usize, NetError> {
-    let boxed: Box<dyn NetDevice> = Box::try_new(device).map_err(|_| NetError::NoMemory)?;
-    let handle = Arc::try_new(Mutex::new(boxed)).map_err(|_| NetError::NoMemory)?;
-    registry().register_handle(handle)
+    registry().register_handle(device_handle(device)?)
+}
+
+/// Register a domain-zero synthetic RX device until the returned guard
+/// drops. The boot runner is the only explicit poller during this scope.
+pub fn register_rx_test_device<D: NetDevice + 'static>(
+    _quiesced: &RxIngressQuiesceGuard,
+    device: D,
+) -> Result<RxTestDevice<'_>, NetError> {
+    registry().register_rx_fixture(device_handle(device)?)
 }
 
 /// Resolve (handle, stable index) for the SOLE sanctioned
@@ -1401,7 +1475,7 @@ fn publish_probed_pci_device_with_fault(
     probed: ProbedPciNetDevice,
     fail_allocation: impl FnMut(RegistryAllocationPoint) -> bool,
 ) -> Result<usize, NetError> {
-    let index = registry.register_handle_with_fault(probed.handle(), fail_allocation)?;
+    let index = registry.register_handle_with_fault(probed.handle(), false, fail_allocation)?;
     probed.commit();
     Ok(index)
 }
@@ -2134,7 +2208,7 @@ mod tests {
         }
 
         fn supports_rx_replenishment(&self) -> bool {
-            false
+            self.name == "rxpool0"
         }
 
         fn poll(&mut self) -> bool {
@@ -2348,6 +2422,36 @@ mod tests {
             }
         );
         assert!(registry.link_snapshot(index + 1).is_none());
+    }
+
+    #[test]
+    fn scoped_rx_devices_restore_registry_and_pool_participation() {
+        let registry = NetDeviceRegistry::new();
+        let device = |name| fault_device(name, true, lifecycle_log());
+        assert_eq!(registry.register_handle(device("eth0")), Ok(0));
+        assert!(registry.register_rx_fixture(device("eth1")).is_err());
+
+        for _ in 0..=MAX_NET_DEVICES {
+            let first = registry.register_rx_fixture(device("rxtest0")).unwrap();
+            let pooled = registry.register_rx_fixture(device("rxpool0")).unwrap();
+            assert_eq!(registry.fast_count.load(Ordering::Acquire), 3);
+            assert_eq!(registry.rx_replenish_count.load(Ordering::Acquire), 1);
+            assert!(registry.register_rx_fixture(device("rxpool0")).is_err());
+            assert!(registry.register_handle(device("eth1")).is_err());
+            drop(first);
+            let (handles, count) = registry.snapshot_handles();
+            assert_eq!(count, 2);
+            assert!(handles[1].is_none());
+            assert!(handles[pooled.index].is_some());
+            drop(handles);
+            drop(pooled);
+            assert_eq!(registry.fast_count.load(Ordering::Acquire), 1);
+            assert_eq!(registry.rx_replenish_count.load(Ordering::Acquire), 0);
+            assert!(registry.get_by_name_with_index("rxtest0").is_none());
+            assert!(registry.get_by_name_with_index("rxpool0").is_none());
+            assert_eq!(registry.get_by_name_with_index("eth0").unwrap().1, 0);
+        }
+        assert_eq!(registry.register_handle(device("eth1")), Ok(1));
     }
 
     #[test]

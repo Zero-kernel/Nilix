@@ -4,8 +4,8 @@
 //! caller outside `kernel/lsm` or be listed in `lsm::FEATURE_ABSENT_HOOKS`
 //! with the boundary that keeps its feature unreachable. A listed hook must
 //! not be referenced from production code at all, and guarded private APIs
-//! (capability delegation, IPC endpoints) may only be called from files that
-//! name their hook. The syscall numbers of each listed family are checked
+//! (capability changes, IPC endpoints) require a matching hook call in the
+//! enclosing function. The syscall numbers of each listed family are checked
 //! against the dispatcher by kernel-core `dispatch_parity_tests`.
 //! Limits: one call site counts as wired (per-emitter coverage is review's
 //! job), and calls through function pointers are not seen.
@@ -175,6 +175,33 @@ mod lsm_hook_census_tests {
         Exact,
     }
 
+    /// Opening brace (if any) and exclusive item end. In signatures,
+    /// ignore array lengths, attributes and const expressions in groups.
+    fn item_bounds(bytes: &[u8], start: usize) -> (Option<usize>, usize) {
+        let mut nesting = 0usize;
+        let mut body = None;
+        let mut depth = 0usize;
+        for (i, &byte) in bytes.iter().enumerate().skip(start) {
+            match byte {
+                b'(' | b'[' => nesting += 1,
+                b')' | b']' => nesting = nesting.saturating_sub(1),
+                b';' if nesting == 0 && depth == 0 => return (None, i + 1),
+                b'{' if nesting == 0 => {
+                    body.get_or_insert(i);
+                    depth += 1;
+                }
+                b'}' if nesting == 0 => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return (body, i + 1);
+                    }
+                }
+                _ => {}
+            }
+        }
+        (body, bytes.len())
+    }
+
     /// Blank every item guarded by a test attribute selected by `strip`
     /// (the item's braced body, or up to `;` for a bodiless item). Input is
     /// `code_only`.
@@ -183,47 +210,7 @@ mod lsm_hook_census_tests {
         let mut search = 0;
         while let Some(found) = find_test_attribute(&bytes, search, strip) {
             let (attr_start, attr_end) = found;
-            let mut i = attr_end;
-            let mut body_end = None;
-            // `;` ends a bodiless item only outside (), [] (e.g. `[u8; 4]`).
-            let mut nesting = 0usize;
-            while i < bytes.len() {
-                match bytes[i] {
-                    b'(' | b'[' => {
-                        nesting += 1;
-                        i += 1;
-                    }
-                    b')' | b']' => {
-                        nesting = nesting.saturating_sub(1);
-                        i += 1;
-                    }
-                    b';' if nesting == 0 => {
-                        body_end = Some(i + 1);
-                        break;
-                    }
-                    b'{' => {
-                        let mut depth = 0usize;
-                        let mut j = i;
-                        while j < bytes.len() {
-                            match bytes[j] {
-                                b'{' => depth += 1,
-                                b'}' => {
-                                    depth -= 1;
-                                    if depth == 0 {
-                                        break;
-                                    }
-                                }
-                                _ => {}
-                            }
-                            j += 1;
-                        }
-                        body_end = Some((j + 1).min(bytes.len()));
-                        break;
-                    }
-                    _ => i += 1,
-                }
-            }
-            let end = body_end.unwrap_or(bytes.len());
+            let (_, end) = item_bounds(&bytes, attr_end);
             for byte in &mut bytes[attr_start..end] {
                 if *byte != b'\n' {
                     *byte = b' ';
@@ -355,6 +342,28 @@ mod lsm_hook_census_tests {
         exact: String,
     }
 
+    // A substring match would hide boot code in usermode_test.rs and even
+    // ordinary production modules such as attestation.rs.
+    fn test_source(relative: &Path) -> bool {
+        matches!(
+            relative.to_str(),
+            Some(
+                "src/runtime_tests.rs"
+                    | "src/integration_test.rs"
+                    | "src/test_framework.rs"
+                    | "block/src/probe_test.rs"
+                    | "kernel_core/cow_test.rs"
+                    | "kernel_core/shared_fault_test.rs"
+                    | "kernel_core/shared_release_test.rs"
+                    | "mm/heap_owner_tests.rs"
+                    | "mm/heap_workflow_test_support.rs"
+                    | "mm/test_harness.rs"
+                    | "security/tests.rs"
+                    | "vfs/ramfs_owner_tests.rs"
+            )
+        )
+    }
+
     /// Production sources: every `.rs` under the kernel root except the LSM
     /// crate itself, test directories and test-only files.
     fn production_sources(root: &Path) -> Vec<Source> {
@@ -365,15 +374,16 @@ mod lsm_hook_census_tests {
                 let path = entry.expect("dir entry").path();
                 let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
                 if path.is_dir() {
-                    // `tests`, `runtime_tests` and friends hold test-only code.
                     let skip = name.starts_with('.')
-                        || name == "target"
-                        || name.contains("test")
+                        || matches!(
+                            name,
+                            "target" | "tests" | "runtime_tests" | "regression_tests"
+                        )
                         || (dir == root && name == "lsm");
                     if !skip {
                         stack.push(path);
                     }
-                } else if name.ends_with(".rs") && !name.contains("test") {
+                } else if name.ends_with(".rs") && !test_source(path.strip_prefix(root).unwrap()) {
                     let code = code_only(&fs::read_to_string(&path).expect("read source"));
                     out.push(Source {
                         broad: strip_test_items(&code, Strip::Broad),
@@ -386,18 +396,41 @@ mod lsm_hook_census_tests {
         out
     }
 
-    fn hook_names(lsm_lib: &str) -> Vec<String> {
-        code_only(lsm_lib)
-            .lines()
-            .filter_map(|line| {
-                let rest = line.trim_start().strip_prefix("pub fn hook_")?;
-                let ident: String = rest
-                    .chars()
-                    .take_while(|&c| is_ident_byte(c as u8))
-                    .collect();
-                Some(format!("hook_{ident}"))
+    // The code is already blanked, so comments between tokens count as
+    // whitespace. A function pointer type (`fn(...)`) has no name.
+    fn function_names(code: &str) -> impl Iterator<Item = (usize, &str)> {
+        references(code, "fn")
+            .into_iter()
+            .filter_map(|(start, end)| {
+                let rest = code[end..].trim_start();
+                let len = rest.bytes().take_while(|&b| is_ident_byte(b)).count();
+                (len != 0).then_some((start, &rest[..len]))
             })
+    }
+
+    fn hook_names(lsm_lib: &str) -> Vec<String> {
+        let code = strip_test_items(&code_only(lsm_lib), Strip::Exact);
+        function_names(&code)
+            .map(|(_, name)| name)
+            .filter(|name| name.starts_with("hook_"))
+            .map(str::to_owned)
             .collect()
+    }
+
+    #[test]
+    fn hook_and_source_scans_use_tokens_and_explicit_test_paths() {
+        let sample = "
+            pub(crate) unsafe fn /* split */
+              hook_a() {}
+            pub fn\thook_b<T>() {} fn hook_c() {}
+            fn hookless() {} type Cb = fn(u8);
+            #[cfg(test)] fn hook_fixture() {}
+            // fn hook_comment() {}
+        ";
+        assert_eq!(hook_names(sample), ["hook_a", "hook_b", "hook_c"]);
+        assert!(test_source(Path::new("src/integration_test.rs")));
+        assert!(!test_source(Path::new("src/attestation.rs")));
+        assert!(!test_source(Path::new("src/usermode_test.rs")));
     }
 
     fn feature_absent(lsm_lib: &str) -> Vec<String> {
@@ -441,6 +474,12 @@ mod lsm_hook_census_tests {
             "scanned only {} source files",
             sources.len()
         );
+        assert!(sources
+            .iter()
+            .any(|s| s.path.ends_with("src/usermode_test.rs")));
+        assert!(!sources
+            .iter()
+            .any(|s| s.path.ends_with("src/runtime_tests.rs")));
         let mut failures = Vec::new();
         for (index, name) in absent.iter().enumerate() {
             if !hooks.contains(name) {
@@ -550,23 +589,18 @@ mod lsm_hook_census_tests {
         );
     }
 
-    /// The LSM subject lookups and whether a bare `?` already fails
-    /// closed (they return `Result`). A `None` or `Err` from them means the
-    /// task's credentials are being written or its PCB is gone, never "no
-    /// policy applies". Limits (review): the scan sees these spellings only, so
-    /// a type alias, a wrapper that turns the error into `Ok`, or a `?` inside
-    /// a discarded closure is not seen; a fail-closed `let .. else { return
-    /// Err(..) }` or `match .. { Err(e) => return Err(e), .. }` is flagged and
-    /// must be written with `.ok_or(..)?` or `?`.
+    /// A leading `::` matches any receiver, including aliases such as
+    /// LsmProcessCtx. Only Result-returning lookups allow a bare `?`.
+    /// The scan checks the immediate expression, not control flow through
+    /// wrappers, match arms or discarded closures.
     const SUBJECT_LOOKUPS: &[(&str, bool)] = &[
-        ("ProcessCtx::from_current()", false),
-        ("Self::from_current()", false),
-        ("ProcessCtx::current_task()", false),
-        ("SyscallCtx::from_current(", false),
-        ("SyscallCtx::from_snapshot(", false),
-        ("SocketLabel::from_current(", false),
-        ("lsm_current_process_ctx()", false),
-        ("lsm_process_ctx_from(", true),
+        ("::from_current", false),
+        ("::current_task", false),
+        ("OperationContext::current", true),
+        ("OperationContext::current_using", true),
+        ("SyscallCtx::from_snapshot", false),
+        ("lsm_current_process_ctx", false),
+        ("lsm_process_ctx_from", true),
     ];
 
     /// Reviewed lookups that handle the missing subject themselves:
@@ -597,6 +631,18 @@ mod lsm_hook_census_tests {
             "pub fn from_current(secmark: u64) -> Option<Self> {",
             "",
             "the SocketLabel wrapper; its callers are scanned",
+        ),
+        (
+            "vfs/operations.rs",
+            "pub(crate) fn render_exec_handle_path(",
+            "Self::format_exec_display_path(fallback, deleted)",
+            "procfs already authorizes the snapshot via authorize_proc_exe_read; only display falls back",
+        ),
+        (
+            "vfs/traits.rs",
+            "let has_cap_fsetid = crate::context::",
+            ".ok() .is_some_and(|ctx| ctx.has_root_cap(CAP_FSETID)); maybe_clear_setid_on_modify_with_cap(inode, has_cap_fsetid);",
+            "no subject implies no CAP_FSETID exemption, so the write still clears set-id bits",
         ),
         (
             "sched/cpuset.rs",
@@ -673,16 +719,26 @@ mod lsm_hook_census_tests {
     fn fail_open_lookups(code: &str) -> Vec<OpenLookup> {
         let mut found = Vec::new();
         for &(lookup, bare_question) in SUBJECT_LOOKUPS {
-            let mut from = 0;
-            while let Some(offset) = code[from..].find(lookup) {
-                let at = from + offset;
-                let mut after = at + lookup.len();
-                if lookup.ends_with('(') {
-                    after = group_end(code, after - 1).unwrap_or(after);
+            let (qualifier, name) = lookup.rsplit_once("::").unwrap_or(("", lookup));
+            for (start, end) in references(code, name) {
+                let at = if lookup.contains("::") {
+                    let Some(owner) = code[..start].trim_end().strip_suffix("::") else {
+                        continue;
+                    };
+                    let Some(before) = owner.trim_end().strip_suffix(qualifier) else {
+                        continue;
+                    };
+                    before.len()
+                } else {
+                    start
+                };
+                let rest = code[end..].trim_start();
+                if !rest.starts_with('(') {
+                    continue;
                 }
-                // A definition (`fn lsm_current_process_ctx()`) is no call.
-                let definition = code[..at].trim_end().ends_with("fn");
-                if !definition && !fails_closed_at(code, after, bare_question) {
+                let open = code.len() - rest.len();
+                let after = group_end(code, open).unwrap_or(open + 1);
+                if !fails_closed_at(code, after, bare_question) {
                     let head = char_floor(code, at.saturating_sub(200));
                     let tail = char_floor(code, (after + 3000).min(code.len()));
                     found.push(OpenLookup {
@@ -691,7 +747,6 @@ mod lsm_hook_census_tests {
                         after: collapse(&code[after..tail]),
                     });
                 }
-                from = after.max(at + 1);
             }
         }
         found
@@ -703,6 +758,10 @@ mod lsm_hook_census_tests {
             "if let Some(ctx) =\n lsm::ProcessCtx::from_current() { hook(); }",
             "let t = ProcessCtx::from_current(); if let Some(t) = t { hook(); }",
             "let t = ProcessCtx::current_task().unwrap_or(None);",
+            "let c = LsmProcessCtx::from_current().unwrap_or_default();",
+            "let c = Alias :: current_task ().ok();",
+            "let c = crate::context::OperationContext::current().ok();",
+            "let c = OperationContext::current_using(Some(&auth)).ok();",
             "let Some(t) = ProcessCtx::from_current() else { return Ok(()) };",
             "match lsm_current_process_ctx() { None => return Ok(()), Some(c) => hook(c) }",
             "ProcessCtx::from_current().map_or(Ok(()), |c| hook(c))?;",
@@ -722,6 +781,9 @@ mod lsm_hook_census_tests {
             "let c = ProcessCtx::from_current()\n .ok_or_else(|| err(f(1)))?\n .uid;",
             "let c = SyscallCtx::from_current(nr, &args).ok_or(E)?;",
             "let c = lsm_process_ctx_from(&proc.lock())?;",
+            "let c = Alias::from_current().ok_or(E)?;",
+            "let c = OperationContext::current()?;",
+            "let c = OperationContext :: current_using (None).map_err(E::from)?;",
             "fn lsm_current_process_ctx() -> Option<X> { None }",
             "pub fn lsm_process_ctx_from(p: &P) -> Result<X, E> { todo!() }",
         ];
@@ -790,46 +852,191 @@ mod lsm_hook_census_tests {
         out
     }
 
-    /// `(API call, token the calling file must contain, defining file)`.
-    /// The private APIs behind a dormant or op-specific hook: a production
-    /// caller elsewhere must mediate through the named hook.
-    const GUARDED_APIS: &[(&str, &str, &str)] = &[
-        ("delegate", "cap_op::DELEGATE", "cap/lib.rs"),
-        ("send_message", "hook_ipc_send", "ipc/ipc.rs"),
-        ("send_message_notify", "hook_ipc_send", "ipc/ipc.rs"),
-        ("receive_message", "hook_ipc_recv", "ipc/ipc.rs"),
-        ("receive_message_blocking", "hook_ipc_recv", "ipc/ipc.rs"),
-        (
-            "receive_message_with_retries",
-            "hook_ipc_recv",
-            "ipc/ipc.rs",
-        ),
+    /// Follow syscall/ipc_sysv.rs: creation, control and unlink use the
+    /// send hook. Only receiving uses the recv hook. Capability changes
+    /// require the corresponding operation in hook_task_cap_modify.
+    #[derive(Clone, Copy)]
+    enum Guard {
+        Ipc(&'static str),
+        Cap(&'static str),
+    }
+
+    use Guard::{Cap, Ipc};
+
+    const GUARDED_APIS: &[(&str, Guard)] = &[
+        ("delegate", Cap("DELEGATE")),
+        ("allocate", Cap("ALLOCATE")),
+        ("prepare_allocation", Cap("ALLOCATE")),
+        ("revoke", Cap("REVOKE")),
+        ("register_endpoint", Ipc("hook_ipc_send")),
+        ("grant_access", Ipc("hook_ipc_send")),
+        ("revoke_access", Ipc("hook_ipc_send")),
+        ("destroy_endpoint", Ipc("hook_ipc_send")),
+        ("send_message", Ipc("hook_ipc_send")),
+        ("send_message_notify", Ipc("hook_ipc_send")),
+        ("receive_message", Ipc("hook_ipc_recv")),
+        ("receive_message_blocking", Ipc("hook_ipc_recv")),
+        ("receive_message_with_retries", Ipc("hook_ipc_recv")),
     ];
+
+    struct Function<'a> {
+        name: &'a str,
+        body: std::ops::Range<usize>,
+    }
+
+    /// Use the innermost body for both ends of a pair. A hook in a nested
+    /// helper does not guard the outer caller (or vice versa).
+    fn enclosing<'a>(functions: &'a [Function<'a>], at: usize) -> Option<&'a Function<'a>> {
+        functions.iter().rev().find(|f| f.body.contains(&at))
+    }
+
+    // Without type resolution, treat unknown receivers conservatively. Only
+    // the known memory/interrupt allocators and two standalone boot fixtures
+    // operate outside the process capability table.
+    fn unrelated_cap_call(path: &Path, function: &Function<'_>, prefix: &str, api: &str) -> bool {
+        let prefix = prefix.trim_end();
+        if api == "allocate"
+            && (prefix
+                .strip_suffix("Global.")
+                .is_some_and(|p| !p.as_bytes().last().is_some_and(|b| is_ident_byte(*b)))
+                || prefix.ends_with("mm::AdmittedArcAllocator::new(mm::HeapClass::CoreProcess).")
+                || (path.ends_with("iommu/interrupt.rs") && prefix.ends_with("Self::")))
+        {
+            return true;
+        }
+        if !path.ends_with("kernel_core/syscall/helpers.rs") {
+            return false;
+        }
+        let receiver = match (function.name, api) {
+            ("run_fd_publication_transaction_self_test", "prepare_allocation" | "revoke") => {
+                "table"
+            }
+            ("run_fork_reconcile_refcount_self_test", "allocate") => "parent_table",
+            _ => return false,
+        };
+        prefix.contains(&format!("let {receiver} = cap::CapTable::new();"))
+            && prefix
+                .strip_suffix('.')
+                .is_some_and(|p| p.split_whitespace().last() == Some(receiver))
+    }
+
+    fn unguarded_apis(path: &Path, code: &str) -> Vec<String> {
+        let code = strip_pub_use(code);
+        let functions: Vec<_> = function_names(&code)
+            .filter_map(|(start, name)| {
+                let (open, end) = item_bounds(code.as_bytes(), start);
+                Some(Function {
+                    name,
+                    body: open? + 1..end,
+                })
+            })
+            .collect();
+        let mut failures = Vec::new();
+        for &(api, guard) in GUARDED_APIS {
+            let (home, hook) = match guard {
+                Ipc(name) => ("ipc/ipc.rs", name),
+                Cap(_) => ("cap/lib.rs", "hook_task_cap_modify"),
+            };
+            if path.ends_with(home) {
+                continue;
+            }
+            // Include aliases and function pointers. A reference outside
+            // any function has no local authorization and fails the scan.
+            for (at, end) in references(&code, api) {
+                // `allocate` also names ordinary local values. Retain method
+                // calls, associated functions and references to either.
+                if api == "allocate"
+                    && !code[..at].trim_end().ends_with(['.', ':'])
+                    && !code[end..].trim_start().starts_with('(')
+                {
+                    continue;
+                }
+                if let Some(caller) = enclosing(&functions, at) {
+                    let prefix = &code[caller.body.start..at];
+                    if matches!(guard, Cap(_)) && unrelated_cap_call(path, caller, prefix, api) {
+                        continue;
+                    }
+                    let guarded = references(prefix, hook).into_iter().any(|(start, end)| {
+                        if !enclosing(&functions, caller.body.start + start)
+                            .is_some_and(|owner| owner.body == caller.body)
+                        {
+                            return false;
+                        }
+                        let args = prefix[end..].trim_start();
+                        if !args.starts_with('(') {
+                            return false;
+                        }
+                        let Some(close) = group_end(args, 0) else {
+                            return false;
+                        };
+                        match guard {
+                            Ipc(_) => true,
+                            Cap(op) => args[1..close - 1].split(',').any(|arg| {
+                                let arg: String = arg.split_whitespace().collect();
+                                arg == format!("cap_op::{op}")
+                                    || arg.ends_with(&format!("::cap_op::{op}"))
+                            }),
+                        }
+                    });
+                    if guarded {
+                        continue;
+                    }
+                }
+                let line = code[..at].bytes().filter(|&b| b == b'\n').count() + 1;
+                failures.push(format!(
+                    "{}:{line}: {api} requires {hook} in its own function",
+                    path.display()
+                ));
+            }
+        }
+        failures
+    }
 
     #[test]
     fn guarded_api_callers_name_their_hook() {
-        let root = kernel_root();
         let mut failures = Vec::new();
-        for source in production_sources(&root) {
-            let uses = strip_pub_use(&source.exact);
-            for &(api, hook, home) in GUARDED_APIS {
-                if source.path.ends_with(home) {
-                    continue;
-                }
-                // Any reference counts (calls, `use .. as`, fn pointers). The
-                // hook requirement is file-granular (a documented limit).
-                if !references(&uses, api).is_empty() && !source.exact.contains(hook) {
-                    failures.push(format!(
-                        "{}: uses {api} without {hook}",
-                        source.path.display()
-                    ));
-                }
-            }
+        for source in production_sources(&kernel_root()) {
+            failures.extend(unguarded_apis(&source.path, &source.exact));
         }
         assert!(
             failures.is_empty(),
             "guarded API callers without their LSM hook:\n  {}",
             failures.join("\n  ")
+        );
+    }
+
+    #[test]
+    fn guarded_apis_require_a_matching_local_call() {
+        let scan = |code: &str| unguarded_apis(Path::new("src/usermode_test.rs"), &code_only(code));
+        for &(api, guard) in GUARDED_APIS {
+            let hook = match guard {
+                Ipc(name) => format!("lsm::{name}(&task, &ctx)?;"),
+                Cap(op) => format!("lsm::hook_task_cap_modify(&task, id, lsm::cap_op::{op})?;"),
+            };
+            assert!(scan(&format!("fn ok() {{ {hook} obj.{api}(x); }}")).is_empty());
+            assert_eq!(
+                scan(&format!("fn a() {{ {hook} }} fn b() {{ obj.{api}(x); }}")).len(),
+                1
+            );
+        }
+        for sample in [
+            "fn x() { fn inner() { hook_ipc_send(); } ipc::grant_access(x); }",
+            "fn x() { hook_ipc_send(); fn inner() { ipc::register_endpoint(x); } }",
+            "fn x() { ipc::destroy_endpoint(x); hook_ipc_send(); }",
+            "fn x() { let p = lsm::hook_ipc_send; ipc::revoke_access(x); }",
+            "fn x() { hook_task_cap_modify(t, id, cap_op::REVOKE); t.allocate(e); }",
+            "fn x() { let _ = cap_op::REVOKE; cap::CapTable::revoke(t, id); }",
+            "fn x() { /* hook_task_cap_modify(t, id, cap_op::ALLOCATE) */ t.prepare_allocation(); }",
+            "use ipc::register_endpoint as register;",
+            "fn x() { CapTable::allocate(&table, entry); }",
+            "fn x() { let p = cap::CapTable::allocate; }",
+            "fn x() { notGlobal.allocate(cap_entry); }",
+        ] {
+            assert_eq!(scan(sample).len(), 1, "missed {sample}");
+        }
+        assert!(scan("pub use ipc::{register_endpoint, destroy_endpoint};").is_empty());
+        assert!(
+            scan("fn x() { let allocate = 0; foo(allocate); Global.allocate(layout); }").is_empty()
         );
     }
 

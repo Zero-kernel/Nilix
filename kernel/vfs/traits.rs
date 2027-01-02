@@ -8092,9 +8092,9 @@ impl FileOps for FileHandle {
             }
         }
         let task = lsm::ProcessCtx::current_task().map_err(|_| SyscallError::EACCES)?;
-        if let Some(task) = task {
+        if let Some(task) = task.as_ref() {
             let perm = if require_write { 0x6 } else { 0x4 };
-            lsm::hook_file_permission(&task, inode_stat.ino, perm)
+            lsm::hook_file_permission(task, inode_stat.ino, perm)
                 .map_err(|_| SyscallError::EACCES)?;
         }
         let exec_sealed_noexec = self
@@ -8109,13 +8109,17 @@ impl FileOps for FileHandle {
             .mmap_pin_backing(require_write)
             .map_err(SyscallError::from)?
             .unwrap_or_else(|| Arc::clone(&self.inode));
-        let ima_path_hash = if lsm::ima_mode() != lsm::ImaMode::Disabled
+        // A trusted kernel caller has no current task or namespace path.
+        // current_task above already rejects a task with missing credentials.
+        let ima_path_hash = if task.is_some()
+            && lsm::ima_mode() != lsm::ImaMode::Disabled
             && inode_stat.mode.file_type == crate::types::FileType::Regular
             && Arc::ptr_eq(&mmap_inode, &self.inode)
         {
-            crate::context::OperationContext::current()
-                .and_then(|ctx| crate::manager::VFS.mmap_ima_identity(self, &ctx))
-                .ok()
+            // A path may be unavailable, but a missing subject must fail
+            // the mapping before any IMA identity fallback is considered.
+            let ctx = crate::context::OperationContext::current().map_err(SyscallError::from)?;
+            crate::manager::VFS.mmap_ima_identity(self, &ctx).ok()
         } else {
             None
         };

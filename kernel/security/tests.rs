@@ -188,7 +188,7 @@ impl TestReport {
     /// Note: This method is intentionally empty as logging is handled by the caller.
     /// Use the struct fields directly for reporting.
     pub fn print_summary(&self) {
-        // Logging handled by caller (lib.rs init function)
+        // Logging handled by the boot or runtime test runner.
         // Access self.passed, self.failed, self.warnings, self.outcomes for details
     }
 
@@ -256,6 +256,9 @@ pub struct TestContext {
 // ============================================================================
 
 /// Execute all built-in security tests.
+///
+/// Boot callers must first initialize KASLR and enable CPU protections.
+/// The enforcement tests inspect live CR4 bits, not just CPUID support.
 ///
 /// # Arguments
 ///
@@ -805,4 +808,127 @@ macro_rules! security_assert {
             panic!("Security assertion failed: {}", $msg);
         }
     };
+}
+
+#[cfg(test)]
+mod boot_qualification {
+    use super::*;
+    use crate::{
+        CleanupOutcome, MitigationStatus, NxEnforcementSummary, SecurityConfig, SecurityReport,
+        ValidationSummary,
+    };
+
+    fn hardened_report() -> SecurityReport {
+        let mut report = SecurityReport::new(&SecurityConfig::strict());
+        report.identity_cleanup = CleanupOutcome::AlreadyAbsent;
+        report.nx_summary = Some(NxEnforcementSummary {
+            text_rx_pages: 1,
+            ro_pages: 1,
+            data_nx_pages: 1,
+        });
+        report.wxorx_summary = Some(ValidationSummary {
+            scanned_entries: 3,
+            violations: 0,
+            alias_violations: 0,
+            low_identity_exec_pages: 0,
+            first_violation: None,
+        });
+        report.rng_ready = true;
+        report.kptr_guard_active = true;
+        report.spectre_status = Some(MitigationStatus {
+            retpoline_compiler: true,
+            ..MitigationStatus::empty()
+        });
+        report
+    }
+
+    fn outcome(result: TestResult) -> TestReport {
+        let mut tests = TestReport::empty();
+        tests.passed = usize::from(result.is_ok());
+        tests.failed = usize::from(result.is_fail());
+        tests.deferred = usize::from(matches!(result, TestResult::Deferred(_)));
+        tests.outcomes.push(TestOutcome {
+            name: "boot",
+            owner: "security",
+            scope: TestScope::InScope,
+            result,
+        });
+        tests
+    }
+
+    #[test]
+    fn boot_configures_kaslr_and_cr4_before_qualification() {
+        // The hosted runner cannot execute privileged CR4 reads. Pin the BSP
+        // call order as well as testing the report transitions below.
+        let boot = include_str!("../src/main.rs")
+            .split_once("fn kernel_main(")
+            .unwrap()
+            .1;
+        let position = |call: &str| boot.find(call).expect(call);
+        let tests = position("report.run_post_configuration_tests()");
+        assert!(position("security::init_kaslr(") < tests);
+        assert!(position("arch::cpu_protection::enable_protections()") < tests);
+        assert!(tests < position("report.is_secure()"));
+        assert!(position("report.spectre_v2_protected()") < position("compliance::lock_profile()"));
+    }
+
+    #[test]
+    fn secure_requires_one_clean_post_configuration_pass() {
+        let mut report = hardened_report();
+        assert!(!report.is_secure());
+        report.test_report = Some(outcome(TestResult::Pass));
+        assert!(!report.is_secure(), "early results cannot qualify the boot");
+        report.run_pending_tests_with(|ctx| {
+            assert_eq!(ctx.phys_offset, SecurityConfig::strict().phys_offset);
+            outcome(TestResult::Pass)
+        });
+        assert!(report.is_secure());
+        report.run_pending_tests_with(|_| panic!("ran twice"));
+
+        let mut deferred = hardened_report();
+        deferred.run_pending_tests_with(|_| outcome(TestResult::Deferred("unsupported")));
+        assert!(!deferred.is_secure());
+        let mut failed = hardened_report();
+        failed.total_violations = 2;
+        failed.run_pending_tests_with(|_| outcome(TestResult::Fail("CR4")));
+        failed.run_pending_tests_with(|_| panic!("retried failed boot tests"));
+        assert_eq!(failed.total_violations, 3);
+        assert!(!failed.is_secure());
+    }
+
+    #[test]
+    fn secure_requires_active_hardware_when_retpoline_cannot_protect() {
+        let mut report = hardened_report();
+        report.run_pending_tests_with(|_| outcome(TestResult::Pass));
+        report.spectre_status.as_mut().unwrap().retpoline_safe = false;
+        assert!(!report.is_secure());
+
+        let mut status = MitigationStatus::empty();
+        status.ibrs_enabled = true; // Legacy IBRS alone does not qualify.
+        report.spectre_status = Some(status);
+        assert!(!report.is_secure());
+        status.enhanced_ibrs = true;
+        report.spectre_status = Some(status);
+        assert!(report.is_secure());
+
+        status = MitigationStatus::empty();
+        status.auto_ibrs_supported = true;
+        report.spectre_status = Some(status);
+        assert!(!report.is_secure());
+        status.auto_ibrs_enabled = true;
+        report.spectre_status = Some(status);
+        assert!(report.is_secure());
+        report.spectre_status = None;
+        assert!(!report.spectre_v2_protected());
+        assert!(!report.is_secure());
+    }
+
+    #[test]
+    fn disabled_boot_tests_remain_disabled() {
+        for config in [SecurityConfig::default(), SecurityConfig::permissive()] {
+            let mut report = SecurityReport::new(&config);
+            report.run_pending_tests_with(|_| panic!("unexpected boot self-test"));
+            assert!(report.test_report.is_none());
+        }
+    }
 }

@@ -689,47 +689,57 @@ fn test_mounted_ext3_fixture() -> Result<(), vfs::FsError> {
             | vfs::OpenFlags::O_EXCL
             | vfs::OpenFlags::O_NOFOLLOW,
     );
-    match vfs::VFS.open_trusted("/mnt/test/.syz-create-probe.bin", create_flags, 0o600) {
-        Ok(probe_ops) => {
-            let probe = probe_ops
-                .as_any()
-                .downcast_ref::<vfs::FileHandle>()
-                .ok_or(vfs::FsError::Invalid)?;
-            check_image!(probe.write(b"X") == Ok(1), "create probe write");
-            let probe_ino = probe.inode.stat()?.ino;
-            let _ = probe;
-            drop(probe_ops);
-            let rd = vfs::VFS.open_trusted(
-                "/mnt/test/.syz-create-probe.bin",
-                vfs::OpenFlags::new(vfs::OpenFlags::O_RDONLY),
-                0,
-            )?;
-            let rd = rd
-                .as_any()
-                .downcast_ref::<vfs::FileHandle>()
-                .ok_or(vfs::FsError::Invalid)?;
-            check_image!(
-                rd.inode.stat()?.ino == probe_ino,
-                "create probe must be cache-canonical across opens"
-            );
-            let mut buf = [0u8; 1];
-            check_image!(
-                rd.inode.read_at(0, &mut buf) == Ok(1),
-                "create probe readback"
-            );
-            check_image!(buf == *b"X");
-            check_image!(
-                matches!(
-                    vfs::VFS.open_trusted("/mnt/test/.syz-create-probe.bin", create_flags, 0o600),
-                    Err(_),
-                ),
-                "O_CREAT|O_EXCL on existing must fail"
-            );
-            klog_always!("    Ext2Fs::create production probe passed");
+    const PROBE_PATH: &str = "/mnt/test/.syz-create-probe.bin";
+    let create = || vfs::VFS.open_trusted(PROBE_PATH, create_flags, 0o600);
+    let probe_ops = match create() {
+        Err(vfs::FsError::Exists) => {
+            // A previous boot may have stopped between create and unlink.
+            // Retry once with the same exclusive, no-follow semantics.
+            vfs::VFS.unlink_trusted(PROBE_PATH, Some(false))?;
+            create()?
         }
-        Err(vfs::FsError::Exists) => {}
-        Err(e) => return Err(e),
-    }
+        result => result?,
+    };
+
+    // Close both descriptions before unlink, including on a failed check.
+    let checked = (|| {
+        let probe = probe_ops
+            .as_any()
+            .downcast_ref::<vfs::FileHandle>()
+            .ok_or(vfs::FsError::Invalid)?;
+        check_image!(probe.write(b"X") == Ok(1), "create probe write");
+        let probe_ino = probe.inode.stat()?.ino;
+        drop(probe_ops);
+
+        let read_ops = vfs::VFS.open_trusted(
+            PROBE_PATH,
+            vfs::OpenFlags::new(vfs::OpenFlags::O_RDONLY | vfs::OpenFlags::O_NOFOLLOW),
+            0,
+        )?;
+        let rd = read_ops
+            .as_any()
+            .downcast_ref::<vfs::FileHandle>()
+            .ok_or(vfs::FsError::Invalid)?;
+        check_image!(
+            rd.inode.stat()?.ino == probe_ino,
+            "create probe must be cache-canonical across opens"
+        );
+        let mut buf = [0u8; 1];
+        check_image!(
+            rd.inode.read_at(0, &mut buf) == Ok(1),
+            "create probe readback"
+        );
+        check_image!(buf == *b"X");
+        check_image!(
+            matches!(create(), Err(vfs::FsError::Exists)),
+            "O_CREAT|O_EXCL on existing must return Exists"
+        );
+        drop(read_ops);
+        Ok(())
+    })();
+    vfs::VFS.unlink_trusted(PROBE_PATH, Some(false))?;
+    checked?;
+    klog_always!("    Ext2Fs::create production probe passed");
     Ok(())
 }
 

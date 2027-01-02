@@ -22,7 +22,9 @@
 //! ```rust,ignore
 //! let config = SecurityConfig::default();
 //! let mut allocator = FrameAllocator::new();
-//! let report = security::init(config, &mut allocator)?;
+//! let mut report = security::init(config, &mut allocator)?;
+//! // Initialize KASLR and enable CPU protections before qualifying the report.
+//! report.run_post_configuration_tests();
 //! ```
 
 #![no_std]
@@ -254,6 +256,8 @@ pub struct SecurityReport {
     pub kptr_guard_active: bool,
     /// Spectre/Meltdown mitigation status
     pub spectre_status: Option<MitigationStatus>,
+    /// Captured during early setup and consumed exactly once after CR4 setup.
+    pending_tests: Option<TestContext>,
     /// Security test report (if tests were run)
     pub test_report: Option<TestReport>,
     /// Total security violations detected (0 = secure)
@@ -261,8 +265,7 @@ pub struct SecurityReport {
 }
 
 impl SecurityReport {
-    /// Create an empty report
-    fn empty() -> Self {
+    fn new(config: &SecurityConfig) -> Self {
         SecurityReport {
             identity_cleanup: CleanupOutcome::Skipped,
             nx_summary: None,
@@ -271,16 +274,58 @@ impl SecurityReport {
             rng_ready: false,
             kptr_guard_active: false,
             spectre_status: None,
+            pending_tests: config.run_security_tests.then_some(TestContext {
+                phys_offset: config.phys_offset,
+            }),
             test_report: None,
             total_violations: 0,
         }
     }
 
+    /// Finish boot qualification after KASLR initialization and CR4.SMEP/SMAP/UMIP
+    /// enablement. Until then even an otherwise clean report fails `is_secure`.
+    pub fn run_post_configuration_tests(&mut self) {
+        self.run_pending_tests_with(tests::run_security_tests);
+    }
+
+    fn run_pending_tests_with(&mut self, run: impl FnOnce(&TestContext) -> TestReport) {
+        let Some(ctx) = self.pending_tests.take() else {
+            return;
+        };
+        klog_always!("    [7/7] Running security self-tests...");
+        let test_report = run(&ctx);
+        if test_report.failed > 0 {
+            klog!(
+                Warn,
+                "      WARNING: {} security tests failed",
+                test_report.failed
+            );
+            self.total_violations += test_report.failed;
+        } else if test_report.ok() {
+            klog_always!("      All {} tests passed", test_report.passed);
+        } else {
+            klog_always!("      Security tests: {} passed, {} warnings, {} deferred, {} skipped, {} not applicable, {} out of scope, {} covered; qualification pending", test_report.passed, test_report.warnings, test_report.deferred, test_report.skipped, test_report.not_applicable, test_report.out_of_scope, test_report.covered);
+        }
+        test_report.emit_evidence("SECURITY-BOOT");
+
+        self.test_report = Some(test_report);
+    }
+
+    /// Secure requires active hardware eIBRS/AutoIBRS when compiler retpoline
+    /// is absent or unsafe on this CPU (e.g. RSBA or Retbleed). Legacy IBRS
+    /// alone cannot qualify. Failed mitigation setup leaves no status.
+    pub fn spectre_v2_protected(&self) -> bool {
+        self.spectre_status
+            .as_ref()
+            .is_some_and(MitigationStatus::hardened)
+    }
+
     /// Check if the system is in a secure state
     /// Consider skipped protections and test warnings
     pub fn is_secure(&self) -> bool {
-        // Tests must pass (no failures) and have no warnings
-        let tests_ok = self.test_report.as_ref().map(|t| t.ok()).unwrap_or(false);
+        // An early snapshot cannot substitute for the pass over live CR4.
+        let tests_ok =
+            self.pending_tests.is_none() && self.test_report.as_ref().is_some_and(TestReport::ok);
 
         // Identity cleanup must not be skipped
         let identity_ok = !matches!(self.identity_cleanup, CleanupOutcome::Skipped);
@@ -289,13 +334,6 @@ impl SecurityReport {
         let nx_enabled = self.nx_summary.is_some();
         let wxorx_enabled = self.wxorx_summary.is_some();
 
-        // Presence alone is not a mitigation guarantee.
-        let spectre_enabled = self
-            .spectre_status
-            .as_ref()
-            .map(MitigationStatus::hardened)
-            .unwrap_or(false);
-
         self.total_violations == 0
             && self.rng_ready
             && self.kptr_guard_active
@@ -303,7 +341,7 @@ impl SecurityReport {
             && identity_ok
             && nx_enabled
             && wxorx_enabled
-            && spectre_enabled
+            && self.spectre_v2_protected()
     }
 
     /// Print the security report to console
@@ -411,7 +449,9 @@ impl SecurityReport {
 /// 4. Validate W^X policy (if enabled)
 /// 5. Initialize hardware RNG and CSPRNG (if enabled)
 /// 6. Enable Spectre/Meltdown mitigations (if enabled)
-/// 7. Run security self-tests (optional)
+///
+/// Step 7 is deferred. Call [`SecurityReport::run_post_configuration_tests`]
+/// once KASLR and CPU protections are configured, before checking `is_secure`.
 ///
 /// # Arguments
 ///
@@ -430,7 +470,7 @@ pub fn init(
     config: SecurityConfig,
     frame_allocator: &mut FrameAllocator,
 ) -> Result<SecurityReport, SecurityError> {
-    let mut report = SecurityReport::empty();
+    let mut report = SecurityReport::new(&config);
 
     // Publish the selected boot policy before BSP/AP or
     // scheduler mitigation hooks can run.
@@ -666,30 +706,7 @@ pub fn init(
         klog_always!("    [6/7] Spectre mitigations: SKIPPED (disabled)");
     }
 
-    // Step 7: Run security self-tests (optional)
-    if config.run_security_tests {
-        klog_always!("    [7/7] Running security self-tests...");
-        let ctx = TestContext {
-            phys_offset: config.phys_offset,
-        };
-        let test_report = tests::run_security_tests(&ctx);
-
-        if test_report.failed > 0 {
-            klog!(
-                Warn,
-                "      WARNING: {} security tests failed",
-                test_report.failed
-            );
-            report.total_violations += test_report.failed;
-        } else if test_report.ok() {
-            klog_always!("      All {} tests passed", test_report.passed);
-        } else {
-            klog_always!("      Security tests: {} passed, {} warnings, {} deferred, {} skipped, {} not applicable, {} out of scope, {} covered; qualification pending", test_report.passed, test_report.warnings, test_report.deferred, test_report.skipped, test_report.not_applicable, test_report.out_of_scope, test_report.covered);
-        }
-        test_report.emit_evidence("SECURITY-BOOT");
-
-        report.test_report = Some(test_report);
-    } else {
+    if !config.run_security_tests {
         klog_always!("    [7/7] Security self-tests: SKIPPED (disabled)");
     }
 

@@ -4865,6 +4865,9 @@ impl Vfs {
         Ok((path, context))
     }
 
+    /// Procfs has already authorized the saved executable path via
+    /// authorize_proc_exe_read. Without a VFS context we may display that
+    /// snapshot, but must not resolve any new path in the caller's namespace.
     pub(crate) fn render_exec_handle_path(
         &self,
         handle: &crate::path::ExecFileHandle,
@@ -5075,9 +5078,7 @@ impl Vfs {
         &self,
         handle: &FileHandle,
     ) -> Result<Option<String>, FsError> {
-        let Ok(context) = OperationContext::current() else {
-            return Ok(None);
-        };
+        let context = OperationContext::current()?;
         self.render_fd_handle_path_with_context(&context, handle)
     }
 
