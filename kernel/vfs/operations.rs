@@ -464,7 +464,7 @@ impl UnlockedEntryGuard {
         shared: &Arc<crate::manager::VfsSharedRegistry>,
         key: UnlockedEntryKey,
     ) -> Result<Self, FsError> {
-        Self::acquire_pair_with_reservation(shared, key, None, None)
+        Self::acquire_pair_with_reservation(shared, key, None, None, false)
     }
 
     fn acquire_pair(
@@ -472,7 +472,7 @@ impl UnlockedEntryGuard {
         a: UnlockedEntryKey,
         b: Option<UnlockedEntryKey>,
     ) -> Result<Self, FsError> {
-        Self::acquire_pair_with_reservation(shared, a, b, None)
+        Self::acquire_pair_with_reservation(shared, a, b, None, false)
     }
 
     fn acquire_pair_with_reservation(
@@ -480,6 +480,7 @@ impl UnlockedEntryGuard {
         a: UnlockedEntryKey,
         b: Option<UnlockedEntryKey>,
         mut reservation: Option<UnlockedEntrySlotReservation>,
+        uninterruptible: bool,
     ) -> Result<Self, FsError> {
         let keys: [Option<UnlockedEntryKey>; 2] = match b {
             None => [Some(a), None],
@@ -526,7 +527,7 @@ impl UnlockedEntryGuard {
                     });
                 }
             }
-            Self::wait_for_conflict(shared, &wait_keys[..wait_len], |active| {
+            Self::wait_for_conflict(shared, &wait_keys[..wait_len], uninterruptible, |active| {
                 keys.iter().flatten().any(|k| active.iter().any(|e| e == k))
             })?;
         }
@@ -617,7 +618,7 @@ impl UnlockedEntryGuard {
                     });
                 }
             }
-            Self::wait_for_conflict(shared, wait_keys.as_slice(), |active| {
+            Self::wait_for_conflict(shared, wait_keys.as_slice(), false, |active| {
                 active
                     .iter()
                     .any(|e| unique.as_slice().binary_search(e).is_ok())
@@ -628,6 +629,7 @@ impl UnlockedEntryGuard {
     fn wait_for_conflict(
         shared: &Arc<crate::manager::VfsSharedRegistry>,
         wait_keys: &[kernel_core::wait_key::WaitKey],
+        uninterruptible: bool,
         has_conflict: impl Fn(&[UnlockedEntryKey]) -> bool,
     ) -> Result<(), FsError> {
         if let Some(wait_guard) = kernel_core::wait_key::PollWaitGuard::try_acquire(wait_keys) {
@@ -645,23 +647,33 @@ impl UnlockedEntryGuard {
                 TEST_UNLOCKED_ENTRY_CONFLICT_WAITS.fetch_add(1, Ordering::AcqRel);
             }
             #[cfg(not(test))]
-            if kernel_core::process::current_pid().is_some_and(|pid| {
-                kernel_core::process::wait_should_abort(pid)
-                    || kernel_core::signal::has_deliverable_signal(pid)
-            }) {
+            if !uninterruptible
+                && kernel_core::process::current_pid().is_some_and(|pid| {
+                    kernel_core::process::wait_should_abort(pid)
+                        || kernel_core::signal::has_deliverable_signal(pid)
+                })
+            {
                 return Err(FsError::Interrupted);
             }
             let outcome = wait_guard.wait_with_timeout(Some(10_000_000));
             if matches!(outcome, kernel_core::wait_key::WaitOutcome::Interrupted) {
-                return Err(FsError::Interrupted);
+                if !uninterruptible {
+                    return Err(FsError::Interrupted);
+                }
+                #[cfg(not(test))]
+                kernel_core::scheduler_hook::force_reschedule();
+                #[cfg(test)]
+                core::hint::spin_loop();
             }
         } else {
             #[cfg(not(test))]
             {
-                if kernel_core::process::current_pid().is_some_and(|pid| {
-                    kernel_core::process::wait_should_abort(pid)
-                        || kernel_core::signal::has_deliverable_signal(pid)
-                }) {
+                if !uninterruptible
+                    && kernel_core::process::current_pid().is_some_and(|pid| {
+                        kernel_core::process::wait_should_abort(pid)
+                            || kernel_core::signal::has_deliverable_signal(pid)
+                    })
+                {
                     return Err(FsError::Interrupted);
                 }
                 kernel_core::scheduler_hook::force_reschedule();
@@ -22481,157 +22493,183 @@ impl Vfs {
         }
     }
 
-    fn execute_unlocked_with_late_commit_inner<T>(
+    fn execute_unlocked_sync<T>(
         mutation: &topology::MutationContext<'_>,
         mut plan: UnlockedCommitPlan,
         extract_inode: impl FnOnce(&T) -> Option<Arc<dyn Inode>>,
         rpc: impl FnOnce() -> Result<T, FsError>,
     ) -> Result<T, FsError> {
-        if !plan.is_userspace_blocking() {
-            return match rpc() {
-                Ok(val) => {
-                    if let UnlockedMutationKind::Create {
-                        ref mut created_inode,
+        match rpc() {
+            Ok(val) => {
+                if let UnlockedMutationKind::Create {
+                    ref mut created_inode,
+                    ref mut created_nodeid,
+                    ..
+                } = plan.kind
+                {
+                    if let Some(inode) = extract_inode(&val) {
+                        *created_inode = Some(inode);
+                    }
+                    if created_nodeid.is_none() {
+                        *created_nodeid = mutation.created_nodeid();
+                    }
+                } else {
+                    Self::normalize_unlocked_rename_plan(&mut plan, mutation.rename_committed());
+                }
+                Self::commit_unlocked_plan(plan);
+                Ok(val)
+            }
+            Err(err) => {
+                match &mut plan.kind {
+                    UnlockedMutationKind::Create {
                         ref mut created_nodeid,
                         ..
-                    } = plan.kind
-                    {
-                        if let Some(inode) = extract_inode(&val) {
-                            *created_inode = Some(inode);
-                        }
-                        if created_nodeid.is_none() {
+                    } => {
+                        if mutation.create_succeeded() || mutation.created_nodeid().is_some() {
                             *created_nodeid = mutation.created_nodeid();
-                        }
-                    } else {
-                        Self::normalize_unlocked_rename_plan(
-                            &mut plan,
-                            mutation.rename_committed(),
-                        );
-                    }
-                    Self::commit_unlocked_plan(plan);
-                    Ok(val)
-                }
-                Err(err) => {
-                    match &mut plan.kind {
-                        UnlockedMutationKind::Create {
-                            ref mut created_nodeid,
-                            ..
-                        } => {
-                            if mutation.create_succeeded() || mutation.created_nodeid().is_some() {
-                                *created_nodeid = mutation.created_nodeid();
-                                Self::commit_unlocked_plan(plan);
-                            } else {
-                                drop(plan);
-                            }
-                        }
-                        UnlockedMutationKind::Unlink {
-                            fs,
-                            parent,
-                            name,
-                            victim_fs_id,
-                            victim_ino,
-                            ..
-                        } => {
-                            let removed = if mutation.target_removed() {
-                                true
-                            } else if Self::has_foreign_bloom_candidate_shared(
-                                &plan.shared,
-                                plan.caller_ns_id,
-                                *victim_ino,
-                            ) {
-                                match fs.lookup(&parent.inode, name.as_str()) {
-                                    Err(FsError::NotFound) => true,
-                                    Ok(cur) => {
-                                        cur.fs_id() != *victim_fs_id || cur.ino() != *victim_ino
-                                    }
-                                    Err(_) => false,
-                                }
-                            } else {
-                                false
-                            };
-                            if removed {
-                                Self::commit_unlocked_plan(plan);
-                            } else {
-                                drop(plan);
-                            }
-                        }
-                        UnlockedMutationKind::Rename { .. } => {
-                            if mutation.rename_committed()
-                                || mutation.target_removed()
-                                || mutation.source_removed()
-                                || mutation.created_nodeid().is_some()
-                            {
-                                Self::reconcile_unlocked_disk_rename_error(mutation, plan);
-                            } else {
-                                drop(plan);
-                            }
-                        }
-                        UnlockedMutationKind::Exchange { .. } => {
+                            Self::commit_unlocked_plan(plan);
+                        } else {
                             drop(plan);
                         }
                     }
-                    Err(err)
-                }
-            };
-        }
-        let holder_bytes = mm::arc_charge_bytes::<LateCommitHolder>()
-            .map_err(|_| FsError::NoMem)?
-            .checked_add(
-                mm::arc_charge_bytes::<core::sync::atomic::AtomicBool>()
-                    .map_err(|_| FsError::NoMem)?,
-            )
-            .ok_or(FsError::NoMem)?;
-        let holder_charge = mm::try_reserve_heap(HeapClass::Vfs, holder_bytes)
-            .map_err(|_| FsError::NoMem)?
-            .commit()
-            .map_err(|_| FsError::NoMem)?;
-        let rename_flag =
-            Arc::try_new(core::sync::atomic::AtomicBool::new(false)).map_err(|_| FsError::NoMem)?;
-        let holder = Arc::try_new(LateCommitHolder {
-            plan: Mutex::new(Some(plan)),
-            rename_committed: Arc::clone(&rename_flag),
-            _charge: holder_charge,
-        })
-        .map_err(|_| FsError::NoMem)?;
-        let cb_holder = Arc::clone(&holder);
-        // Reserve exact heap admission for the boxed closure (payload + charge).
-        let cb_bytes = mm::allocation_charge_bytes(
-            core::mem::size_of::<(Arc<LateCommitHolder>, mm::HeapCharge)>(),
-            core::mem::align_of::<(Arc<LateCommitHolder>, mm::HeapCharge)>(),
-        )
-        .map_err(|_| FsError::NoMem)?;
-        let cb_charge = mm::try_reserve_heap(HeapClass::Vfs, cb_bytes)
-            .map_err(|_| FsError::NoMem)?
-            .commit()
-            .map_err(|_| FsError::NoMem)?;
-        let cb: topology::LateCompletionCallback =
-            alloc::boxed::Box::try_new(move |err, late_nodeid| {
-                let _charge = cb_charge;
-                // Extract the owned plan in a separate statement so `cb_holder.plan`
-                // mutex guard drops strictly BEFORE `commit_unlocked_plan` or `drop`.
-                let taken = { cb_holder.plan.lock().take() };
-                if let Some(mut p) = taken {
-                    if err == 0 {
-                        if let UnlockedMutationKind::Create {
-                            ref mut created_nodeid,
-                            ..
-                        } = p.kind
-                        {
-                            if created_nodeid.is_none() {
-                                *created_nodeid = late_nodeid;
+                    UnlockedMutationKind::Unlink {
+                        fs,
+                        parent,
+                        name,
+                        victim_fs_id,
+                        victim_ino,
+                        ..
+                    } => {
+                        let removed = if mutation.target_removed() {
+                            true
+                        } else if Self::has_foreign_bloom_candidate_shared(
+                            &plan.shared,
+                            plan.caller_ns_id,
+                            *victim_ino,
+                        ) {
+                            match fs.lookup(&parent.inode, name.as_str()) {
+                                Err(FsError::NotFound) => true,
+                                Ok(cur) => cur.fs_id() != *victim_fs_id || cur.ino() != *victim_ino,
+                                Err(_) => false,
                             }
                         } else {
-                            let committed = cb_holder.rename_committed.load(Ordering::Acquire)
-                                || late_nodeid.is_some_and(|v| v != 0);
-                            Self::normalize_unlocked_rename_plan(&mut p, committed);
+                            false
+                        };
+                        if removed {
+                            Self::commit_unlocked_plan(plan);
+                        } else {
+                            drop(plan);
                         }
-                        Self::commit_unlocked_plan(p);
-                    } else {
-                        drop(p);
+                    }
+                    UnlockedMutationKind::Rename { .. } => {
+                        if mutation.rename_committed()
+                            || mutation.target_removed()
+                            || mutation.source_removed()
+                            || mutation.created_nodeid().is_some()
+                        {
+                            Self::reconcile_unlocked_disk_rename_error(mutation, plan);
+                        } else {
+                            drop(plan);
+                        }
+                    }
+                    UnlockedMutationKind::Exchange { .. } => {
+                        drop(plan);
                     }
                 }
+                Err(err)
+            }
+        }
+    }
+
+    fn execute_unlocked_with_late_commit_inner<T>(
+        mutation: &topology::MutationContext<'_>,
+        plan: UnlockedCommitPlan,
+        allow_sync_fallback_on_oom: bool,
+        extract_inode: impl FnOnce(&T) -> Option<Arc<dyn Inode>>,
+        rpc: impl FnOnce() -> Result<T, FsError>,
+    ) -> Result<T, FsError> {
+        if !plan.is_userspace_blocking() {
+            return Self::execute_unlocked_sync(mutation, plan, extract_inode, rpc);
+        }
+        let prepared = (|| -> Result<
+            (
+                Arc<LateCommitHolder>,
+                Arc<core::sync::atomic::AtomicBool>,
+                topology::LateCompletionCallback,
+            ),
+            FsError,
+        > {
+            let holder_bytes = mm::arc_charge_bytes::<LateCommitHolder>()
+                .map_err(|_| FsError::NoMem)?
+                .checked_add(
+                    mm::arc_charge_bytes::<core::sync::atomic::AtomicBool>()
+                        .map_err(|_| FsError::NoMem)?,
+                )
+                .ok_or(FsError::NoMem)?;
+            let holder_charge = mm::try_reserve_heap(HeapClass::Vfs, holder_bytes)
+                .map_err(|_| FsError::NoMem)?
+                .commit()
+                .map_err(|_| FsError::NoMem)?;
+            let rename_flag = Arc::try_new(core::sync::atomic::AtomicBool::new(false))
+                .map_err(|_| FsError::NoMem)?;
+            let holder = Arc::try_new(LateCommitHolder {
+                plan: Mutex::new(None),
+                rename_committed: Arc::clone(&rename_flag),
+                _charge: holder_charge,
             })
             .map_err(|_| FsError::NoMem)?;
+            let cb_holder = Arc::clone(&holder);
+            // Reserve exact heap admission for the boxed closure (payload + charge).
+            let cb_bytes = mm::allocation_charge_bytes(
+                core::mem::size_of::<(Arc<LateCommitHolder>, mm::HeapCharge)>(),
+                core::mem::align_of::<(Arc<LateCommitHolder>, mm::HeapCharge)>(),
+            )
+            .map_err(|_| FsError::NoMem)?;
+            let cb_charge = mm::try_reserve_heap(HeapClass::Vfs, cb_bytes)
+                .map_err(|_| FsError::NoMem)?
+                .commit()
+                .map_err(|_| FsError::NoMem)?;
+            let cb: topology::LateCompletionCallback =
+                alloc::boxed::Box::try_new(move |err, late_nodeid| {
+                    let _charge = cb_charge;
+                    // Extract the owned plan in a separate statement so `cb_holder.plan`
+                    // mutex guard drops strictly BEFORE `commit_unlocked_plan` or `drop`.
+                    let taken = { cb_holder.plan.lock().take() };
+                    if let Some(mut p) = taken {
+                        if err == 0 {
+                            if let UnlockedMutationKind::Create {
+                                ref mut created_nodeid,
+                                ..
+                            } = p.kind
+                            {
+                                if created_nodeid.is_none() {
+                                    *created_nodeid = late_nodeid;
+                                }
+                            } else {
+                                let committed = cb_holder.rename_committed.load(Ordering::Acquire)
+                                    || late_nodeid.is_some_and(|v| v != 0);
+                                Self::normalize_unlocked_rename_plan(&mut p, committed);
+                            }
+                            Self::commit_unlocked_plan(p);
+                        } else {
+                            drop(p);
+                        }
+                    }
+                })
+                .map_err(|_| FsError::NoMem)?;
+            Ok((holder, rename_flag, cb))
+        })();
+        let (holder, rename_flag, cb) = match prepared {
+            Ok(parts) => parts,
+            Err(FsError::NoMem) if allow_sync_fallback_on_oom => {
+                // Rollback path: execute synchronously without late-commit
+                // wrapper allocations so post-create OOM does not abort before
+                // dispatching `unlink`.
+                return Self::execute_unlocked_sync(mutation, plan, extract_inode, rpc);
+            }
+            Err(err) => return Err(err),
+        };
+        *holder.plan.lock() = Some(plan);
         // Attach the shared flag only AFTER every fallible allocation above has
         // succeeded so an early `NoMem` never leaves `rename_flag` pinned on
         // `mutation` after `holder`'s heap charge is released.
@@ -22702,7 +22740,22 @@ impl Vfs {
         plan: UnlockedCommitPlan,
         rpc: impl FnOnce() -> Result<T, FsError>,
     ) -> Result<T, FsError> {
-        Self::execute_unlocked_with_late_commit_inner(mutation, plan, |_| None, rpc)
+        Self::execute_unlocked_with_late_commit_inner(mutation, plan, false, |_| None, rpc)
+    }
+
+    fn execute_unlocked_with_late_commit_best_effort<T>(
+        mutation: &topology::MutationContext<'_>,
+        plan: UnlockedCommitPlan,
+        allow_sync_fallback_on_oom: bool,
+        rpc: impl FnOnce() -> Result<T, FsError>,
+    ) -> Result<T, FsError> {
+        Self::execute_unlocked_with_late_commit_inner(
+            mutation,
+            plan,
+            allow_sync_fallback_on_oom,
+            |_| None,
+            rpc,
+        )
     }
 
     fn execute_unlocked_create_with_late_commit(
@@ -22713,6 +22766,7 @@ impl Vfs {
         Self::execute_unlocked_with_late_commit_inner(
             mutation,
             plan,
+            false,
             |inode| Some(Arc::clone(inode)),
             rpc,
         )
@@ -27358,6 +27412,7 @@ impl Vfs {
                 ),
                 Some(UnlockedEntryKey::inode_link(expected_dev, expected_ino)),
                 prebuilt_entry_reservation,
+                failed_open,
             )?;
             if failed_open && !created_entry_track.is_some_and(|t| t.is_unmoved_original()) {
                 return Ok(());
@@ -27434,12 +27489,20 @@ impl Vfs {
                 _writer_guard: writer_guard,
                 _entry_guard: entry_guard,
             };
-            Self::execute_unlocked_with_late_commit(&mutation, plan, || {
-                parent
-                    .mount
-                    .fs
-                    .unlink(&parent.inode, name, expected_ino, Some(false), &mutation)
-            })?;
+            Self::execute_unlocked_with_late_commit_best_effort(
+                &mutation,
+                plan,
+                failed_open,
+                || {
+                    parent.mount.fs.unlink(
+                        &parent.inode,
+                        name,
+                        expected_ino,
+                        Some(false),
+                        &mutation,
+                    )
+                },
+            )?;
             return Ok(());
         }
         let table = self.ensure_namespace_table(namespace)?;
@@ -27502,35 +27565,25 @@ impl Vfs {
         let exec_len = self.exec_handles_len();
         let mut intrusive_detached: Option<Arc<Mount>> = None;
         let mut intrusive_did_detach = false;
-        if failed_open {
+        let use_intrusive_foreign_detach = if failed_open {
             // Best-effort reservation: `defer_exec_handle_and_inode` and
             // `detach_foreign_mounts_alloc_free_fallback_locked_shared` provide
             // zero-allocation fallbacks so post-create OOM cannot strand a
-            // newly published entry.
+            // newly published entry. Never detach foreign mounts before
+            // `fs.unlink()` succeeds (or confirms partial removal), and never
+            // swallow non-OOM errors such as `FsError::Busy`.
             let _ = foreign_detach.reserve_exec_drops(exec_len, 0);
-            if self
-                .prepare_foreign_detach_entry_locked(
-                    &mut foreign_detach,
-                    namespace.id(),
-                    expected_dev,
-                    expected_ino,
-                    current.inode.ino(),
-                    name,
-                )
-                .is_err()
-            {
-                if let Some(shared) = self.shared_if_init() {
-                    intrusive_did_detach =
-                        Self::detach_foreign_mounts_alloc_free_fallback_locked_shared(
-                            shared,
-                            namespace.id(),
-                            expected_dev,
-                            expected_ino,
-                            current.inode.ino(),
-                            name,
-                            &mut intrusive_detached,
-                        );
-                }
+            match self.prepare_foreign_detach_entry_locked(
+                &mut foreign_detach,
+                namespace.id(),
+                expected_dev,
+                expected_ino,
+                current.inode.ino(),
+                name,
+            ) {
+                Ok(()) => false,
+                Err(FsError::NoMem) => true,
+                Err(err) => return Err(err),
             }
         } else {
             foreign_detach.reserve_exec_drops(exec_len, 0)?;
@@ -27542,7 +27595,8 @@ impl Vfs {
                 current.inode.ino(),
                 name,
             )?;
-        }
+            false
+        };
         crate::cache::invalidate_for_unlink(
             &current.mount.fs,
             current.inode.ino(),
@@ -27558,15 +27612,64 @@ impl Vfs {
                 .fs
                 .unlink(&current.inode, name, expected_ino, Some(false), &mutation)
         {
-            self.maybe_reconcile_partial_removal_on_error_locked(
-                &mut foreign_detach,
-                &mutation,
-                &current,
-                name,
-                expected_dev,
-                expected_ino,
-                false,
-            );
+            if use_intrusive_foreign_detach {
+                let removed = if mutation.target_removed() {
+                    true
+                } else {
+                    match current.mount.fs.lookup(&current.inode, name) {
+                        Err(FsError::NotFound) => true,
+                        Ok(cur) => cur.fs_id() != expected_dev || cur.ino() != expected_ino,
+                        Err(_) => false,
+                    }
+                };
+                if removed {
+                    crate::manager::evict_exported_file_handle_on_unlink(
+                        &current.mount.fs,
+                        expected_ino,
+                        false,
+                    );
+                    if !mutation.leaf_tracker_notified_for(current.inode.fs_id()) {
+                        crate::devpts::notify_external_ptmx_unlink(
+                            current.inode.fs_id(),
+                            current.inode.ino(),
+                            name,
+                            expected_ino,
+                            current.mount.fs.is_case_insensitive(),
+                        );
+                    }
+                    invalidate_exec_image_cache_ino(expected_ino);
+                    if exec_len > 0 {
+                        self.notify_exec_handles_unlinked(
+                            &current,
+                            name,
+                            Some(expected_ino),
+                            &mut foreign_detach,
+                        );
+                    }
+                    if let Some(shared) = self.shared_if_init() {
+                        intrusive_did_detach =
+                            Self::detach_foreign_mounts_alloc_free_fallback_locked_shared(
+                                shared,
+                                namespace.id(),
+                                expected_dev,
+                                expected_ino,
+                                current.inode.ino(),
+                                name,
+                                &mut intrusive_detached,
+                            );
+                    }
+                }
+            } else {
+                self.maybe_reconcile_partial_removal_on_error_locked(
+                    &mut foreign_detach,
+                    &mutation,
+                    &current,
+                    name,
+                    expected_dev,
+                    expected_ino,
+                    false,
+                );
+            }
             drop(mutation);
             drop(topology);
             foreign_detach.finish_with_vfs(self);
@@ -27579,7 +27682,7 @@ impl Vfs {
                 true,
                 false,
                 self.shared_if_init().map(Arc::as_ref),
-                None,
+                Some(self),
             );
             return Err(err);
         }
@@ -27608,7 +27711,22 @@ impl Vfs {
                 );
             }
         }
-        self.commit_foreign_detach_locked(&mut foreign_detach);
+        if use_intrusive_foreign_detach {
+            if let Some(shared) = self.shared_if_init() {
+                intrusive_did_detach =
+                    Self::detach_foreign_mounts_alloc_free_fallback_locked_shared(
+                        shared,
+                        namespace.id(),
+                        expected_dev,
+                        expected_ino,
+                        current.inode.ino(),
+                        name,
+                        &mut intrusive_detached,
+                    );
+            }
+        } else {
+            self.commit_foreign_detach_locked(&mut foreign_detach);
+        }
         drop(mutation);
         drop(topology);
         foreign_detach.finish_with_vfs(self);
@@ -27621,7 +27739,7 @@ impl Vfs {
             true,
             false,
             self.shared_if_init().map(Arc::as_ref),
-            None,
+            Some(self),
         );
         Ok(())
     }
@@ -37585,6 +37703,7 @@ mod tests {
             inner: Arc<RamFs>,
             stat_attempts: Arc<core::sync::atomic::AtomicUsize>,
             disk_backed: bool,
+            fail_unlink: Arc<core::sync::atomic::AtomicBool>,
         }
         impl FileSystem for TransientStatFs {
             fn fs_id(&self) -> u64 {
@@ -37627,6 +37746,9 @@ mod tests {
                 must_dir: Option<bool>,
                 context: &topology::MutationContext<'_>,
             ) -> Result<(), FsError> {
+                if self.fail_unlink.load(core::sync::atomic::Ordering::Acquire) {
+                    return Err(FsError::Io);
+                }
                 self.inner
                     .unlink(parent, name, expected_ino, must_dir, context)
             }
@@ -37641,6 +37763,7 @@ mod tests {
                 inner: RamFs::try_new().unwrap(),
                 stat_attempts: Arc::clone(&stat_attempts),
                 disk_backed: false,
+                fail_unlink: Arc::new(core::sync::atomic::AtomicBool::new(false)),
             }),
         )
         .unwrap();
@@ -37676,6 +37799,7 @@ mod tests {
                     inner: RamFs::try_new().unwrap(),
                     stat_attempts: Arc::new(core::sync::atomic::AtomicUsize::new(2)),
                     disk_backed: true,
+                    fail_unlink: Arc::new(core::sync::atomic::AtomicBool::new(false)),
                 }),
             )
             .unwrap();
@@ -37723,6 +37847,112 @@ mod tests {
             assert_eq!(
                 lookup(&vfs, "/oom-locked/rolled-back", &ctx()).err(),
                 Some(FsError::NotFound)
+            );
+
+            // Locked rollback under OOM with a foreign-namespace bind mount:
+            // (a) when backend `unlink` fails, the foreign mount MUST stay intact;
+            // (b) when backend `unlink` succeeds, the intrusive fallback MUST
+            //     detach the foreign mount cleanly with zero allocations.
+            let fail_unlink = Arc::new(core::sync::atomic::AtomicBool::new(false));
+            vfs.create_trusted("/oom-foreign", FileMode::directory(0o755))
+                .unwrap();
+            vfs.create_trusted("/oom-bind-src", FileMode::regular(0o644))
+                .unwrap();
+            vfs.mount_in_namespace(
+                &ROOT_MNT_NAMESPACE,
+                "/oom-foreign",
+                Arc::new(TransientStatFs {
+                    inner: RamFs::try_new().unwrap(),
+                    stat_attempts: Arc::new(core::sync::atomic::AtomicUsize::new(2)),
+                    disk_backed: false,
+                    fail_unlink: Arc::clone(&fail_unlink),
+                }),
+            )
+            .unwrap();
+            let child_ns = MountNamespace::new_child(ROOT_MNT_NAMESPACE.clone()).unwrap();
+            let child_table = vfs.ensure_namespace_table(&child_ns).unwrap();
+            let child_ctx = || vfs.trusted_context(&child_ns).expect("child ctx");
+            const MS_BIND_OOM: u64 = 4096;
+
+            // (a) Backend unlink fails under OOM -> entry & foreign mount survive.
+            fail_unlink.store(true, core::sync::atomic::Ordering::Release);
+            let mut fail_target_id = (0u64, 0u64);
+            let res_fail = vfs.open_authorized(
+                "/oom-foreign/fail-unlink",
+                create,
+                0o600,
+                ResolveFlags::empty(),
+                PreparedFileHandle::try_new,
+                ctx(),
+                |_, resolved, _| {
+                    fail_target_id = (resolved.inode.fs_id(), resolved.inode.ino());
+                    vfs.mount_syscall_with_context(
+                        Some("/oom-bind-src"),
+                        "/oom-foreign/fail-unlink",
+                        None,
+                        MS_BIND_OOM,
+                        None,
+                        true,
+                        Some(child_ctx()),
+                    )
+                    .expect("foreign file bind mount");
+                    crate::allocation_probe::fail_allocations_from(0);
+                    Err(FsError::PermDenied)
+                },
+            );
+            let _ = crate::allocation_probe::finish_failure();
+            assert_eq!(res_fail.err(), Some(FsError::PermDenied));
+            assert!(
+                lookup(&vfs, "/oom-foreign/fail-unlink", &ctx()).is_ok(),
+                "failed rollback unlink must leave entry in place"
+            );
+            assert!(
+                child_table
+                    .view
+                    .read()
+                    .covers_inode(fail_target_id.0, fail_target_id.1),
+                "failed rollback unlink under OOM must NOT detach foreign mount"
+            );
+
+            // (b) Backend unlink succeeds under OOM -> entry removed AND
+            //     foreign mount detached via intrusive zero-alloc fallback.
+            fail_unlink.store(false, core::sync::atomic::Ordering::Release);
+            let mut ok_target_id = (0u64, 0u64);
+            let res_ok = vfs.open_authorized(
+                "/oom-foreign/ok-unlink",
+                create,
+                0o600,
+                ResolveFlags::empty(),
+                PreparedFileHandle::try_new,
+                ctx(),
+                |_, resolved, _| {
+                    ok_target_id = (resolved.inode.fs_id(), resolved.inode.ino());
+                    vfs.mount_syscall_with_context(
+                        Some("/oom-bind-src"),
+                        "/oom-foreign/ok-unlink",
+                        None,
+                        MS_BIND_OOM,
+                        None,
+                        true,
+                        Some(child_ctx()),
+                    )
+                    .expect("foreign file bind mount");
+                    crate::allocation_probe::fail_allocations_from(0);
+                    Err(FsError::PermDenied)
+                },
+            );
+            let _ = crate::allocation_probe::finish_failure();
+            assert_eq!(res_ok.err(), Some(FsError::PermDenied));
+            assert_eq!(
+                lookup(&vfs, "/oom-foreign/ok-unlink", &ctx()).err(),
+                Some(FsError::NotFound)
+            );
+            assert!(
+                !child_table
+                    .view
+                    .read()
+                    .covers_inode(ok_target_id.0, ok_target_id.1),
+                "successful rollback unlink under OOM must detach foreign mount via intrusive fallback"
             );
         }
     }
@@ -72772,6 +73002,7 @@ mod tests {
             let res: Result<(), FsError> = Vfs::execute_unlocked_with_late_commit_inner(
                 &mutation,
                 plan,
+                false,
                 |_| None,
                 || {
                     if mark_ctx_committed {
