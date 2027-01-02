@@ -77,12 +77,14 @@ pub fn split_reclaim_scan_budget(
 pub struct InactiveAnonScan {
     /// Number of cold 4 KiB anonymous physical frame addresses written to `out`.
     pub candidates: usize,
-    /// Total anonymous inactive nodes examined (including promoted/huge/collected).
+    /// Inactive nodes examined plus any bounded overflow probes by the swap caller.
     pub scanned: usize,
     /// Number of referenced inactive anonymous nodes promoted back to `ActiveAnon`.
     pub promoted: usize,
-    /// `true` if no further unexamined inactive anonymous nodes remain in this pass.
+    /// `true` if no further inactive nodes or overflow probes remain in this pass.
     pub exhausted: bool,
+    /// `true` if any LRU shard, pagevec drain, or overflow probe hit lock/inhibit contention.
+    pub contended: bool,
 }
 
 /// Zone free-page watermarks (`min < low < high`).
@@ -94,24 +96,37 @@ pub struct ZoneWatermarks {
 }
 
 impl ZoneWatermarks {
-    /// Compute watermarks for a zone of `total_pages` (matching Linux `min_free_kbytes`
-    /// proportions: `min ~ 1.5%`, `low ~ 3%`, `high ~ 5%`, clamped safely).
+    /// Single source for allocation floors, reclaim triggers and the kswapd
+    /// stop point. Preserve the allocator's 1/32 trigger and the old zone
+    /// minimum-to-low gap where the 4096-page allocator cap would erase it.
     #[inline]
     pub const fn from_total_pages(total_pages: usize) -> Self {
-        let min_pages = if total_pages < 256 {
-            16
-        } else {
-            let m = total_pages / 64;
-            if m < 32 {
-                32
-            } else if m > 4096 {
-                4096
-            } else {
-                m
+        let min_pages = match total_pages {
+            0..64 => total_pages / 4,
+            64..256 => 16,
+            256..2048 => 32,
+            2048..262144 => total_pages / 64,
+            _ => 4096,
+        };
+        let low_pages = match total_pages {
+            0..=2 => total_pages.saturating_sub(1),
+            3..128 => total_pages / 2,
+            128..2048 => 64,
+            2048..131072 => total_pages / 32,
+            _ => {
+                let zone_low = min_pages * 5 / 4;
+                if zone_low > 4096 {
+                    zone_low
+                } else {
+                    4096
+                }
             }
         };
-        let low_pages = min_pages.saturating_mul(5) / 4;
-        let high_pages = min_pages.saturating_mul(3) / 2;
+        // Three distinct levels below capacity require at least three pages.
+        let high_pages = match total_pages {
+            0..=3 => total_pages.saturating_sub(1),
+            _ => low_pages * 3 / 2,
+        };
         Self {
             min_pages,
             low_pages,
@@ -727,6 +742,7 @@ impl LruCore {
                 scanned: 0,
                 promoted: 0,
                 exhausted: self.inactive_nodes == 0,
+                contended: false,
             };
         }
 
@@ -771,6 +787,7 @@ impl LruCore {
             scanned: anon_scanned,
             promoted,
             exhausted: steps >= self.inactive_nodes,
+            contended: false,
         }
     }
 }
@@ -854,18 +871,66 @@ impl ActiveInactiveLru {
     }
 }
 
+#[cfg(any(test, not(feature = "host_harness")))]
+const WATERMARK_RESERVE_HEADROOM_PAGES: usize = 64;
+
+#[cfg(any(test, not(feature = "host_harness")))]
+#[inline]
+fn has_watermark_headroom(free_pages: usize, low_wm: usize, pages_needed: usize) -> bool {
+    free_pages
+        >= low_wm
+            .saturating_add(pages_needed)
+            .saturating_add(WATERMARK_RESERVE_HEADROOM_PAGES)
+}
+
 /// Number of NUMA-partitioned global LRU shards (one per ACPI NUMA node).
 const MAX_LRU_SHARDS: usize = crate::numa::MAX_ACPI_NUMA_NODES;
 /// Static `.bss` initial capacity for NUMA node 0 (zero heap before slab init).
 const GLOBAL_LRU_STATIC_CAPACITY: usize = 16_384;
 const GLOBAL_LRU_STATIC_BUCKETS: usize = 16_384;
-/// Dynamic chunk geometry for unbounded anonymous/file LRU growth (4,096 nodes
-/// = 96 KiB per chunk; up to 1,024 dynamic chunks = 4,194,304 extra nodes =
-/// 16 GiB of 4 KiB pages per NUMA node).
-const LRU_CHUNK_SHIFT: usize = 12;
+/// An order-0 page holds 128 nodes. Use the spare 1 KiB in the first
+/// page of each group to index the next 63 pages. This keeps O(1) lookup
+/// and 4,194,304 dynamic nodes per NUMA shard without a 32x static table.
+const LRU_CHUNK_SHIFT: usize = 7;
 const LRU_CHUNK_LEN: usize = 1 << LRU_CHUNK_SHIFT;
 const LRU_CHUNK_MASK: usize = LRU_CHUNK_LEN - 1;
-const MAX_DYNAMIC_CHUNKS: usize = 1024;
+const CHUNKS_PER_GROUP: usize = 64;
+const MAX_DYNAMIC_CHUNKS: usize = (1 << 22) / LRU_CHUNK_LEN;
+const LRU_CHUNK_GROUPS: usize = MAX_DYNAMIC_CHUNKS / CHUNKS_PER_GROUP;
+
+struct LruChunk {
+    nodes: [LruNode; LRU_CHUNK_LEN],
+    siblings: [Option<LruChunkBox>; CHUNKS_PER_GROUP - 1],
+}
+
+const LRU_CHUNK_PAGES: usize = core::mem::size_of::<LruChunk>().div_ceil(4096);
+const _: () = assert!(LRU_CHUNK_PAGES == 1 && core::mem::align_of::<LruChunk>() <= 4096);
+
+/// High-order bucket tables are optional. Ask the compactor for a run
+/// only on exhaustion with enough total memory. A busy allocator or the
+/// reserve floor alone is not fragmentation.
+#[cfg(any(test, not(feature = "host_harness")))]
+fn bucket_alloc_error(
+    error: crate::buddy_allocator::AllocError,
+    pages: usize,
+    free: usize,
+    low: usize,
+    min_free_after: usize,
+) -> LruAllocError {
+    use crate::buddy_allocator::AllocError;
+    if error == AllocError::Busy {
+        return LruAllocError::Busy;
+    }
+    if error == AllocError::Exhausted
+        && pages > 1
+        && free > low
+        && free >= min_free_after.saturating_add(pages)
+    {
+        request_kcompactd(pages.trailing_zeros());
+    }
+    LruAllocError::Unavailable
+}
+
 /// Maximum hash bucket table length per NUMA shard (`1 << 20` = 4 MiB =
 /// 1,024 pages = max buddy allocation order 10).
 const MAX_LRU_BUCKETS: usize = 1 << 20;
@@ -1083,8 +1148,9 @@ pub(crate) enum LruPrewarmOp {
 mod lru_phys_backing {
     use super::{
         active_lru_shard_count, active_lru_shard_mask, can_alloc_large_lru_buckets,
-        heap_ready_for_lru_growth, LruAllocError, LruAllocMode, LruNode, LruPrewarmOp,
-        LRU_CHUNK_LEN, LRU_NONE, LRU_PAGEVEC_CAP, MAX_LRU_BUCKETS, MAX_LRU_SHARDS,
+        has_watermark_headroom, heap_ready_for_lru_growth, LruAllocError, LruAllocMode, LruChunk,
+        LruNode, LruPrewarmOp, CHUNKS_PER_GROUP, LRU_CHUNK_LEN, LRU_CHUNK_PAGES, LRU_NONE,
+        LRU_PAGEVEC_CAP, MAX_LRU_BUCKETS, MAX_LRU_SHARDS, WATERMARK_RESERVE_HEADROOM_PAGES,
     };
     use core::ops::{Deref, DerefMut};
     use core::ptr::NonNull;
@@ -1093,9 +1159,6 @@ mod lru_phys_backing {
     use x86_64::structures::paging::PhysFrame;
     use x86_64::PhysAddr;
 
-    const LRU_CHUNK_PAGES: usize = (LRU_CHUNK_LEN * core::mem::size_of::<LruNode>())
-        .div_ceil(4096)
-        .next_power_of_two();
     const LRU_INITIAL_BUCKETS_PAGES: usize = (LRU_CHUNK_LEN * core::mem::size_of::<u32>())
         .div_ceil(4096)
         .next_power_of_two();
@@ -1105,14 +1168,16 @@ mod lru_phys_backing {
     const LRU_RESERVE_BUCKETS_CAP: usize = MAX_LRU_SHARDS;
     /// A single `try_with_allocator` drain can touch up to `MAX_LRU_SHARDS`
     /// previously uninitialized or low-headroom NUMA shards simultaneously.
-    const LRU_HOLDER_RESERVE_CHUNKS: usize = MAX_LRU_SHARDS;
+    // Each low shard may need one page, plus enough pages for the
+    // remaining operations even if they all target one shard.
+    const LRU_HOLDER_RESERVE_CHUNKS: usize =
+        MAX_LRU_SHARDS + SHARD_LOW_FREE_THRESHOLD / LRU_CHUNK_LEN;
     const LRU_HOLDER_RESERVE_BUCKETS: usize = MAX_LRU_SHARDS;
     /// Maximum inserts that all per-CPU pagevecs plus one `try_with_allocator`
-    /// fault can deliver to a single shard before buddy lock release (`< 4096`).
-    /// Any shard with strictly more free nodes cannot exhaust its current chunk
+    /// fault can deliver to a single shard before buddy lock release.
+    /// Any shard with strictly more free nodes cannot exhaust its capacity
     /// during a single `try_with_allocator` call.
     const SHARD_LOW_FREE_THRESHOLD: usize = cpu_local::MAX_CPUS * LRU_PAGEVEC_CAP + 64;
-    const WATERMARK_RESERVE_HEADROOM_PAGES: usize = 64;
 
     /// Bitmask of NUMA shards currently having `<= SHARD_LOW_FREE_THRESHOLD`
     /// free nodes (updated lazily under the shard lock when crossing the threshold).
@@ -1150,7 +1215,7 @@ mod lru_phys_backing {
         (LRU_SHARDS_LOW_FREE_MASK.load(Ordering::Acquire) & online_mask) | no_bucket_mask
     }
 
-    /// Exact `(chunks_needed, initial_buckets_needed)` across all online NUMA
+    /// Upper bound on `(chunks_needed, initial_buckets_needed)` across online NUMA
     /// shards that either lack an initial bucket table or have `<= SHARD_LOW_FREE_THRESHOLD`
     /// free nodes, so `try_with_allocator` can reserve non-stealable backing for
     /// every shard that could possibly grow during one buddy-locked fault.
@@ -1160,7 +1225,11 @@ mod lru_phys_backing {
         let no_bucket_mask = online_mask & !LRU_SHARDS_HAS_BUCKETS_MASK.load(Ordering::Acquire);
         let low_free_mask =
             (LRU_SHARDS_LOW_FREE_MASK.load(Ordering::Acquire) & online_mask) | no_bucket_mask;
-        let need_chunks = (low_free_mask.count_ones() as usize).min(LRU_HOLDER_RESERVE_CHUNKS);
+        let need_chunks = if low_free_mask == 0 {
+            0
+        } else {
+            low_free_mask.count_ones() as usize + SHARD_LOW_FREE_THRESHOLD / LRU_CHUNK_LEN
+        };
         let need_buckets = (no_bucket_mask.count_ones() as usize).min(LRU_HOLDER_RESERVE_BUCKETS);
         (need_chunks, need_buckets)
     }
@@ -1475,14 +1544,6 @@ mod lru_phys_backing {
             });
         }
         push_deferred_node(node_ptr);
-    }
-
-    #[inline]
-    fn has_watermark_headroom(free_pages: usize, low_wm: usize, pages_needed: usize) -> bool {
-        free_pages
-            >= low_wm
-                .saturating_add(pages_needed)
-                .saturating_add(WATERMARK_RESERVE_HEADROOM_PAGES)
     }
 
     #[inline]
@@ -1937,12 +1998,12 @@ mod lru_phys_backing {
         }
     }
 
-    /// Non-blocking, no-OOM direct-mapped physical backing for one 4,096-node
+    /// Non-blocking, no-OOM direct-mapped physical backing for one 128-node
     /// LRU chunk. Never touches slab locks, never spins on the global buddy
     /// lock (preventing recursive deadlock from `try_with_allocator` callers),
     /// and never invokes the OOM killer.
     pub(super) struct LruChunkBox {
-        ptr: NonNull<LruNode>,
+        ptr: NonNull<LruChunk>,
         frame: PhysFrame,
     }
 
@@ -1953,10 +2014,18 @@ mod lru_phys_backing {
         fn from_preallocated(frame: PhysFrame) -> Option<Self> {
             let bytes = (LRU_CHUNK_PAGES * 4096) as u64;
             let virt = crate::page_table::try_phys_to_virt(frame.start_address(), bytes)?;
-            let ptr = NonNull::new(virt.as_mut_ptr::<LruNode>())?;
+            let ptr = NonNull::new(virt.as_mut_ptr::<LruChunk>())?;
+            // SAFETY: initialize in place in the exclusively owned page. No
+            // 4 KiB temporary on the fault stack, no references before init.
             unsafe {
+                let nodes = core::ptr::addr_of_mut!((*ptr.as_ptr()).nodes).cast::<LruNode>();
                 for i in 0..LRU_CHUNK_LEN {
-                    ptr.as_ptr().add(i).write(LruNode::empty());
+                    nodes.add(i).write(LruNode::empty());
+                }
+                let slots =
+                    core::ptr::addr_of_mut!((*ptr.as_ptr()).siblings).cast::<Option<LruChunkBox>>();
+                for i in 0..CHUNKS_PER_GROUP - 1 {
+                    slots.add(i).write(None);
                 }
             }
             Some(Self { ptr, frame })
@@ -2067,22 +2136,24 @@ mod lru_phys_backing {
     }
 
     impl Deref for LruChunkBox {
-        type Target = [LruNode];
+        type Target = LruChunk;
         #[inline]
-        fn deref(&self) -> &[LruNode] {
-            unsafe { core::slice::from_raw_parts(self.ptr.as_ptr(), LRU_CHUNK_LEN) }
+        fn deref(&self) -> &LruChunk {
+            unsafe { self.ptr.as_ref() }
         }
     }
 
     impl DerefMut for LruChunkBox {
         #[inline]
-        fn deref_mut(&mut self) -> &mut [LruNode] {
-            unsafe { core::slice::from_raw_parts_mut(self.ptr.as_ptr(), LRU_CHUNK_LEN) }
+        fn deref_mut(&mut self) -> &mut LruChunk {
+            unsafe { self.ptr.as_mut() }
         }
     }
 
     impl Drop for LruChunkBox {
         fn drop(&mut self) {
+            // Only a group head can own siblings. Release those pages first.
+            unsafe { core::ptr::drop_in_place(self.ptr.as_ptr()) };
             free_lru_phys_backing(self.ptr.cast::<u8>(), self.frame, LRU_CHUNK_PAGES);
         }
     }
@@ -2102,6 +2173,22 @@ mod lru_phys_backing {
     unsafe impl Sync for LruBucketsBox {}
 
     impl LruBucketsBox {
+        fn alloc_error(
+            error: crate::buddy_allocator::AllocError,
+            pages: usize,
+            min_free_after: usize,
+        ) -> LruAllocError {
+            let free =
+                crate::buddy_allocator::free_and_total_pages_fast().map_or(0, |(free, _)| free);
+            super::bucket_alloc_error(
+                error,
+                pages,
+                free,
+                crate::buddy_allocator::low_watermark_pages(),
+                min_free_after,
+            )
+        }
+
         #[inline]
         fn len(&self) -> usize {
             1usize << ((self.frame_and_len_log2 & 0x3f) as usize)
@@ -2179,17 +2266,11 @@ mod lru_phys_backing {
                 .div_ceil(4096)
                 .checked_next_power_of_two()
                 .ok_or(LruAllocError::Unavailable)?;
-            let frame =
-                match crate::buddy_allocator::try_alloc_physical_pages_nonblocking_with_headroom(
-                    pages,
-                    min_free_after,
-                ) {
-                    Ok(frame) => frame,
-                    Err(crate::buddy_allocator::AllocError::Busy) => {
-                        return Err(LruAllocError::Busy)
-                    }
-                    Err(_) => return Err(LruAllocError::Unavailable),
-                };
+            let frame = crate::buddy_allocator::try_alloc_physical_pages_nonblocking_with_headroom(
+                pages,
+                min_free_after,
+            )
+            .map_err(|err| Self::alloc_error(err, pages, min_free_after))?;
             match Self::from_preallocated(frame, len, pages) {
                 Some(buckets) => Ok(buckets),
                 None => {
@@ -2213,13 +2294,9 @@ mod lru_phys_backing {
                 .div_ceil(4096)
                 .checked_next_power_of_two()
                 .ok_or(LruAllocError::Unavailable)?;
-            let frame = match crate::buddy_allocator::try_alloc_physical_pages_wait_unless_try_with_allocator_no_oom(
+            let frame = crate::buddy_allocator::try_alloc_physical_pages_wait_unless_try_with_allocator_no_oom(
                 pages,
-            ) {
-                Ok(frame) => frame,
-                Err(crate::buddy_allocator::AllocError::Busy) => return Err(LruAllocError::Busy),
-                Err(_) => return Err(LruAllocError::Unavailable),
-            };
+            ).map_err(|err| Self::alloc_error(err, pages, 0))?;
             match Self::from_preallocated(frame, len, pages) {
                 Some(buckets) => Ok(buckets),
                 None => {
@@ -2244,7 +2321,7 @@ mod lru_phys_backing {
                 .checked_next_power_of_two()
                 .ok_or(LruAllocError::Unavailable)?;
             let frame = crate::buddy_allocator::try_alloc_physical_pages_blocking_no_oom(pages)
-                .map_err(|_| LruAllocError::Unavailable)?;
+                .map_err(|err| Self::alloc_error(err, pages, 0))?;
             match Self::from_preallocated(frame, len, pages) {
                 Some(buckets) => Ok(buckets),
                 None => {
@@ -2402,7 +2479,10 @@ mod lru_phys_backing {
 
 #[cfg(feature = "host_harness")]
 mod lru_phys_backing {
-    use super::{LruAllocError, LruAllocMode, LruNode, LRU_CHUNK_LEN, LRU_NONE, MAX_LRU_BUCKETS};
+    use super::{
+        LruAllocError, LruAllocMode, LruChunk, LruNode, CHUNKS_PER_GROUP, LRU_CHUNK_LEN, LRU_NONE,
+        MAX_LRU_BUCKETS,
+    };
     use alloc::boxed::Box;
     use alloc::vec::Vec;
     use core::ops::{Deref, DerefMut};
@@ -2433,34 +2513,31 @@ mod lru_phys_backing {
     #[inline]
     pub(super) fn try_recycle_unused_lru_buckets_nonblocking(_buckets: Option<LruBucketsBox>) {}
 
-    pub(super) struct LruChunkBox(Box<[LruNode; LRU_CHUNK_LEN]>);
+    pub(super) struct LruChunkBox(Box<LruChunk>);
 
     impl LruChunkBox {
         pub(super) fn try_new_result(_mode: LruAllocMode) -> Result<Self, LruAllocError> {
-            let mut v = Vec::new();
-            v.try_reserve_exact(LRU_CHUNK_LEN)
-                .map_err(|_| LruAllocError::Unavailable)?;
-            v.resize(LRU_CHUNK_LEN, LruNode::empty());
-            let boxed: Box<[LruNode]> = v.into_boxed_slice();
-            boxed
-                .try_into()
-                .map(Self)
-                .map_err(|_| LruAllocError::Unavailable)
+            Box::try_new(LruChunk {
+                nodes: [LruNode::empty(); LRU_CHUNK_LEN],
+                siblings: [const { None }; CHUNKS_PER_GROUP - 1],
+            })
+            .map(Self)
+            .map_err(|_| LruAllocError::Unavailable)
         }
     }
 
     impl Deref for LruChunkBox {
-        type Target = [LruNode];
+        type Target = LruChunk;
         #[inline]
-        fn deref(&self) -> &[LruNode] {
-            &self.0[..]
+        fn deref(&self) -> &LruChunk {
+            &self.0
         }
     }
 
     impl DerefMut for LruChunkBox {
         #[inline]
-        fn deref_mut(&mut self) -> &mut [LruNode] {
-            &mut self.0[..]
+        fn deref_mut(&mut self) -> &mut LruChunk {
+            &mut self.0
         }
     }
 
@@ -2588,9 +2665,8 @@ fn try_alloc_lru_buckets_blocking(len: usize) -> Option<LruBucketsBox> {
 }
 
 /// Chunked O(1) 2-list Active/Inactive LRU shard that starts from an optional
-/// zero-heap `.bss` static slice and grows dynamically in 4,096-node chunks
-/// outside its spinlock so cold anonymous pages are never forgotten when
-/// resident memory exceeds 64 MiB.
+/// zero-heap `.bss` static slice and grows in order-0 pages outside its
+/// spinlock. Untracked residents remain visible to the spill scanner.
 struct DynamicLruShard {
     initialized: bool,
     free_head: u32,
@@ -2607,7 +2683,7 @@ struct DynamicLruShard {
     active_file: usize,
     inactive_file: usize,
     num_dyn_chunks: usize,
-    dyn_chunks: [Option<LruChunkBox>; MAX_DYNAMIC_CHUNKS],
+    groups: [Option<LruChunkBox>; LRU_CHUNK_GROUPS],
     dyn_buckets: Option<LruBucketsBox>,
     /// Previous dynamic bucket table being incrementally migrated into
     /// `dyn_buckets` in O(1) bounded steps so `IF=0` latency stays bounded.
@@ -2637,7 +2713,7 @@ impl DynamicLruShard {
             active_file: 0,
             inactive_file: 0,
             num_dyn_chunks: 0,
-            dyn_chunks: [const { None }; MAX_DYNAMIC_CHUNKS],
+            groups: [const { None }; LRU_CHUNK_GROUPS],
             dyn_buckets: None,
             rehash_old_buckets: None,
             rehash_from_static: false,
@@ -2705,7 +2781,12 @@ impl DynamicLruShard {
             let dyn_i = i - static_len;
             let chunk = dyn_i >> LRU_CHUNK_SHIFT;
             let off = dyn_i & LRU_CHUNK_MASK;
-            &self.dyn_chunks[chunk].as_deref().unwrap()[off]
+            let head = self.groups[chunk / CHUNKS_PER_GROUP].as_deref().unwrap();
+            let page = match chunk % CHUNKS_PER_GROUP {
+                0 => head,
+                i => head.siblings[i - 1].as_deref().unwrap(),
+            };
+            &page.nodes[off]
         }
     }
 
@@ -2719,7 +2800,14 @@ impl DynamicLruShard {
             let dyn_i = i - static_len;
             let chunk = dyn_i >> LRU_CHUNK_SHIFT;
             let off = dyn_i & LRU_CHUNK_MASK;
-            &mut self.dyn_chunks[chunk].as_deref_mut().unwrap()[off]
+            let head = self.groups[chunk / CHUNKS_PER_GROUP]
+                .as_deref_mut()
+                .unwrap();
+            let page = match chunk % CHUNKS_PER_GROUP {
+                0 => head,
+                i => head.siblings[i - 1].as_deref_mut().unwrap(),
+            };
+            &mut page.nodes[off]
         }
     }
 
@@ -2743,6 +2831,11 @@ impl DynamicLruShard {
     #[inline]
     fn tracked_nodes(&self) -> usize {
         self.active_nodes.saturating_add(self.inactive_nodes)
+    }
+
+    #[inline]
+    fn has_spilled_anon(&self) -> bool {
+        self.resident_anon > self.active_anon.saturating_add(self.inactive_anon)
     }
 
     #[inline]
@@ -2787,7 +2880,7 @@ impl DynamicLruShard {
         }
         let chunk_idx = self.num_dyn_chunks;
         let base = static_len + chunk_idx * LRU_CHUNK_LEN;
-        for (off, node) in chunk.iter_mut().enumerate() {
+        for (off, node) in chunk.nodes.iter_mut().enumerate() {
             *node = LruNode::empty();
             node.next = if off + 1 < LRU_CHUNK_LEN {
                 (base + off + 1) as u32
@@ -2795,7 +2888,11 @@ impl DynamicLruShard {
                 self.free_head
             };
         }
-        self.dyn_chunks[chunk_idx] = Some(chunk);
+        let head = &mut self.groups[chunk_idx / CHUNKS_PER_GROUP];
+        match chunk_idx % CHUNKS_PER_GROUP {
+            0 => *head = Some(chunk),
+            i => head.as_deref_mut().unwrap().siblings[i - 1] = Some(chunk),
+        }
         self.num_dyn_chunks += 1;
         self.free_head = base as u32;
         self.free_nodes = self.free_nodes.saturating_add(LRU_CHUNK_LEN);
@@ -3651,6 +3748,7 @@ impl DynamicLruShard {
                     scanned: 0,
                     promoted: 0,
                     exhausted: self.inactive_nodes == 0,
+                    contended: false,
                 },
                 0,
                 self.inactive_nodes,
@@ -3708,6 +3806,7 @@ impl DynamicLruShard {
                 scanned: anon_scanned,
                 promoted,
                 exhausted: !skipped_pending && steps >= initial_inactive,
+                contended: false,
             },
             steps,
             initial_inactive,
@@ -7019,6 +7118,9 @@ struct NonblockingDrainOutcome {
     /// both physical memory and LRU slots, while per-frame
     /// `frame_has_pending_or_inflight_pagevec_op` protects pending entries.
     growth_blocked_shards: u32,
+    /// True only when mandatory chunk/bucket growth failed due to transient
+    /// allocator lock contention (`LruAllocError::Busy`), not physical OOM.
+    growth_busy: bool,
     /// True when this drain applied a `Remove` or newer `reset_existing`
     /// targeting the caller's watched `phys_aligned`.
     removed_watched: bool,
@@ -7054,6 +7156,7 @@ fn try_drain_all_pagevecs_opts_for(
     let cutoff_seq = PAGEVEC_SEQ.load(Ordering::Acquire);
     let mut contended_shards = 0u32;
     let mut growth_blocked_shards = 0u32;
+    let mut growth_busy = false;
     let mut removed_watched = false;
     let mut pending_chunk: Option<(usize, LruChunkBox)> = None;
     let mut bucket_growth_failed_shards: u32 = 0;
@@ -7507,12 +7610,15 @@ fn try_drain_all_pagevecs_opts_for(
         if let Some(s) = need_chunk_shard {
             match try_alloc_lru_chunk_result(LruAllocMode::NonBlocking) {
                 Ok(chunk) => pending_chunk = Some((s, chunk)),
-                Err(_) => {
+                Err(err) => {
                     // Best-effort nonblocking drain never discards pending
                     // inserts when chunk growth fails (whether due to buddy
                     // contention or fragmentation): leave ops intact in `pv`
                     // and mark `growth_blocked_shards` so reclaim can still
                     // scan existing cold pages on this shard to free memory.
+                    if matches!(err, LruAllocError::Busy) {
+                        growth_busy = true;
+                    }
                     growth_blocked_shards |= 1u32 << s;
                     newly_blocked = true;
                 }
@@ -7540,10 +7646,13 @@ fn try_drain_all_pagevecs_opts_for(
                         newly_blocked = true;
                     }
                 }
-                Err(_) if want_b == LRU_CHUNK_LEN => {
+                Err(err) if want_b == LRU_CHUNK_LEN => {
                     // Mandatory initial bucket table allocation failed on a
                     // nonblocking drain: defer this shard rather than dropping
                     // pending inserts.
+                    if matches!(err, LruAllocError::Busy) {
+                        growth_busy = true;
+                    }
                     growth_blocked_shards |= 1u32 << s;
                     newly_blocked = true;
                 }
@@ -7575,6 +7684,7 @@ fn try_drain_all_pagevecs_opts_for(
     NonblockingDrainOutcome {
         contended_shards,
         growth_blocked_shards,
+        growth_busy,
         removed_watched,
     }
 }
@@ -10937,11 +11047,11 @@ fn snapshot_all_lru_shard_counts_exact() -> (usize, usize, usize, usize, usize) 
     let mut pending_buckets: [Option<LruBucketsBox>; MAX_LRU_SHARDS] =
         [const { None }; MAX_LRU_SHARDS];
 
-    // At most 2 iterations: if any shard lacks free slots or initial buckets
-    // for the currently pending pagevec inserts, release locks, allocate 1
-    // chunk (4,096 > 1,984 = MAX_CPUS * 31) and/or initial buckets outside
-    // `without_interrupts`, and attach them directly under `flush_lock + shard
-    // + pv` so no concurrent drain can consume capacity before simulation.
+    // Allocate at most one page per short shard per iteration outside
+    // the locks. A full set of pagevecs can require several iterations.
+    // Stop growing on allocation failure and simulate any actual spill.
+    // Bound retries even if concurrent drains consume the new capacity.
+    let mut growth_rounds = (cpu_local::MAX_CPUS * LRU_PAGEVEC_CAP).div_ceil(LRU_CHUNK_LEN);
     loop {
         let mut need_chunks = [false; MAX_LRU_SHARDS];
         let mut need_init_buckets = [false; MAX_LRU_SHARDS];
@@ -11426,6 +11536,11 @@ fn snapshot_all_lru_shard_counts_exact() -> (usize, usize, usize, usize, usize) 
             return counts;
         }
 
+        if growth_rounds == 0 {
+            growth_failed = true;
+            continue;
+        }
+        growth_rounds -= 1;
         for s in 0..MAX_LRU_SHARDS {
             if need_chunks[s] {
                 if let Some(chunk) = try_alloc_lru_chunk_blocking() {
@@ -11457,6 +11572,60 @@ fn snapshot_all_lru_shard_counts_consistent() -> (usize, usize, usize, usize, us
     snapshot_all_lru_shard_counts_exact()
 }
 
+/// Nonblocking check for resident base anonymous pages that spilled outside
+/// tracked LRU shards, distinguishing lock contention from absence.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SpilledAnonCheck {
+    /// `true` if at least one observed shard has spilled anonymous pages.
+    pub has_spilled: bool,
+    /// `true` if at least one shard try-lock was contended during discovery.
+    pub contended: bool,
+}
+
+/// Committed resident base pages without an LRU node. Check each shard
+/// independently so an idle NUMA shard with only spills is visible too, and
+/// propagate shard try-lock contention instead of collapsing it into `false`.
+pub fn check_spilled_anon() -> SpilledAnonCheck {
+    let mut mask = reclaim_round_robin_shard_mask();
+    let mut has_spilled = false;
+    let mut contended = false;
+    while mask != 0 {
+        let id = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        match try_with_lru_shard(id, |shard, _, _| shard.has_spilled_anon()) {
+            Some(true) => has_spilled = true,
+            Some(false) => {}
+            None => contended = true,
+        }
+    }
+    SpilledAnonCheck {
+        has_spilled,
+        contended,
+    }
+}
+
+/// Convenience wrapper over [`check_spilled_anon`].
+pub fn has_spilled_anon() -> bool {
+    check_spilled_anon().has_spilled
+}
+
+/// The fallback walker must never bypass normal aging for an active page
+/// or race an insertion buffered in a pagevec. Returns `None` on shard lock
+/// contention so callers can distinguish lock contention from tracked pages.
+pub fn try_is_spilled_anon(phys: u64) -> Option<bool> {
+    try_with_lru_shard(shard_for_phys(phys), |shard, nodes, buckets| {
+        shard.has_spilled_anon()
+            && shard.hash_find(nodes, buckets, phys).is_none()
+            && !frame_has_pending_or_inflight_pagevec_op(phys)
+    })
+}
+
+/// Convenience wrapper over [`try_is_spilled_anon`] that fails closed (`false`)
+/// on shard lock contention.
+pub fn is_spilled_anon(phys: u64) -> bool {
+    try_is_spilled_anon(phys).unwrap_or(false)
+}
+
 /// Return current `(active_anon, inactive_anon)` base-page counts across all
 /// NUMA LRU shards.
 pub fn active_inactive_anon_counts() -> (usize, usize) {
@@ -11468,10 +11637,17 @@ pub fn active_inactive_anon_counts() -> (usize, usize) {
 
 /// Return current `(active_nodes, inactive_nodes)` tracked across all NUMA LRU
 /// shards (1 node per tracked 4 KiB or 2 MiB entry, excluding untracked overflow).
-/// Used by `kswapd` to size bounded no-progress sweeps in scannable node units.
 pub fn active_inactive_tracked_node_counts() -> (usize, usize) {
     let (_, _, active, inactive, _) = snapshot_all_lru_shard_counts_consistent();
     (active, inactive)
+}
+
+/// Size a bounded kswapd sweep in units of tracked nodes plus untracked
+/// base pages. A tracked huge page is still scanned only once.
+pub fn anon_sweep_counts() -> (usize, usize) {
+    let (aa, ia, active, inactive, resident) = snapshot_all_lru_shard_counts_consistent();
+    let spilled = resident.saturating_sub(aa.saturating_add(ia));
+    (active, inactive.saturating_add(spilled))
 }
 
 /// Scan up to `scan_budget` nodes from the global `InactiveAnon` tail(s) for
@@ -11484,6 +11660,7 @@ pub fn lru_scan_inactive_anon_candidates(scan_budget: usize, out: &mut [u64]) ->
             scanned: 0,
             promoted: 0,
             exhausted: false,
+            contended: false,
         };
     }
     drain_deferred_lru_frees();
@@ -12177,6 +12354,7 @@ fn lru_scan_inactive_anon_candidates_inner(
         scanned: total_scanned,
         promoted: total_promoted,
         exhausted: all_exhausted && !has_pending_adds,
+        contended: contended_mask != 0 || runtime_contended || drain.growth_busy,
     }
 }
 
@@ -12954,6 +13132,68 @@ static COMPACT_TARGET_ORDER: AtomicU32 = AtomicU32::new(0);
 static LAST_KSWAPD_MS: AtomicU64 = AtomicU64::new(0);
 static KSWAPD_WAKEUP_HOOK: AtomicUsize = AtomicUsize::new(0);
 static KSWAPD_CACHE_WAKEUP_HOOK: AtomicUsize = AtomicUsize::new(0);
+static DIRECT_SWAP_RECLAIM_HOOK: AtomicUsize = AtomicUsize::new(0);
+static DIRECT_SWAP_RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// Reclaim one bounded batch of private anonymous and shmem pages. A
+/// contended pass must not be mistaken for proof that swap is exhausted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DirectSwapOutcome {
+    pub reclaimed_pages: usize,
+    pub scanned_pages: usize,
+    pub low_protected_skipped: usize,
+    pub contended: bool,
+}
+
+/// Caller-local candidate batch retained between pass 1 (`ignore_low == false`)
+/// and pass 2 (`ignore_low == true`) of a direct-swap reclaim sequence so
+/// concurrent reclaimers never overwrite or clear each other's `memory.low` batch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DirectLowBatch {
+    pub frames: [u64; 16],
+    pub len: usize,
+}
+
+pub type DirectSwapReclaimHook = fn(usize, bool, &mut DirectLowBatch) -> DirectSwapOutcome;
+
+pub fn register_direct_swap_reclaim_hook(hook: DirectSwapReclaimHook) {
+    DIRECT_SWAP_RECLAIM_HOOK.store(hook as usize, Ordering::Release);
+}
+
+/// Never perform blocking swap I/O from IRQ, allocator or page-table
+/// critical sections. The guard covers the entire callback, including
+/// allocations by the backing filesystem and any resulting nested OOM.
+pub(crate) fn direct_swap_reclaim(
+    target: usize,
+    ignore_low: bool,
+    low_batch: &mut DirectLowBatch,
+) -> DirectSwapOutcome {
+    let addr = DIRECT_SWAP_RECLAIM_HOOK.load(Ordering::Acquire);
+    if addr == 0 || target == 0 || swappiness() == 0 {
+        return DirectSwapOutcome::default();
+    }
+    if !crate::oom_killer::oom_context_safe()
+        || !cpu_local::current_cpu_is_preemptible_task_context()
+        || DIRECT_SWAP_RUNNING
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+    {
+        return DirectSwapOutcome {
+            contended: true,
+            ..Default::default()
+        };
+    }
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            DIRECT_SWAP_RUNNING.store(false, Ordering::Release);
+        }
+    }
+    let _reset = Reset;
+    // SAFETY: published only by register_direct_swap_reclaim_hook.
+    let hook = unsafe { core::mem::transmute::<usize, DirectSwapReclaimHook>(addr) };
+    hook(target.min(16), ignore_low, low_batch)
+}
 
 /// Raise a lock-free compaction wakeup hint for `kcompactd0` after a high-order
 /// (e.g. order-9 / 2 MiB) buddy allocation failure.
@@ -13069,6 +13309,17 @@ pub fn record_kswapd_scan(scanned: u64, stolen: u64) {
     }
     if stolen > 0 {
         PGSTEAL_KSWAPD.fetch_add(stolen, Ordering::Relaxed);
+    }
+}
+
+/// Count synchronous reclaim, including the OOM handler's last swap pass.
+#[inline]
+pub(crate) fn record_direct_scan(scanned: usize, stolen: usize) {
+    if scanned > 0 {
+        PGSCAN_DIRECT.fetch_add(scanned as u64, Ordering::Relaxed);
+    }
+    if stolen > 0 {
+        PGSTEAL_DIRECT.fetch_add(stolen as u64, Ordering::Relaxed);
     }
 }
 
@@ -13240,11 +13491,11 @@ pub fn maybe_run_kswapd(now_ms: u64, free_pages: usize, total_pages: usize) -> u
 pub struct DirectReclaimOutcome {
     /// Total 4 KiB pages reclaimed back to the buddy/slab allocators.
     pub reclaimed_pages: usize,
-    /// Total cache entries scanned across active aging and eviction passes.
+    /// Entries examined by aging, eviction and swap scans.
     pub scanned_pages: usize,
     /// `true` if a second pass breached soft `memory.low` protection (still honoring `memory.min`).
     pub breached_low_protection: bool,
-    /// `true` if page-cache lock contention cut a nonblocking scan short.
+    /// A busy cache or swap path left work for another pass.
     pub contended: bool,
     /// `true` if dirty pages exist in the page cache that writeback may free.
     pub has_dirty_pages: bool,
@@ -13301,6 +13552,13 @@ pub fn direct_reclaim_with_status(target_pages: usize) -> DirectReclaimOutcome {
         }
     }
 
+    let mut swap_low_batch = DirectLowBatch::default();
+    let swap = direct_swap_reclaim(target.saturating_sub(reclaimed), false, &mut swap_low_batch);
+    scanned = scanned.saturating_add(swap.scanned_pages);
+    lru_stolen = lru_stolen.saturating_add(swap.reclaimed_pages);
+    reclaimed = reclaimed.saturating_add(swap.reclaimed_pages);
+    contended |= swap.contended;
+
     // Pass 2: under genuine physical exhaustion, breach soft `memory.low`
     // (still strictly honoring hard `memory.min`) rather than failing with OOM.
     let mut breached_low_protection = false;
@@ -13314,9 +13572,20 @@ pub fn direct_reclaim_with_status(target_pages: usize) -> DirectReclaimOutcome {
         contended |= out_low.contended;
         breached_low_protection = out_low.reclaimed > 0;
     }
+    if should_breach_low_protection_for_direct_reclaim(
+        reclaimed,
+        target,
+        swap.low_protected_skipped,
+    ) {
+        let retry = direct_swap_reclaim(target - reclaimed, true, &mut swap_low_batch);
+        scanned = scanned.saturating_add(retry.scanned_pages);
+        lru_stolen = lru_stolen.saturating_add(retry.reclaimed_pages);
+        reclaimed = reclaimed.saturating_add(retry.reclaimed_pages);
+        contended |= retry.contended;
+        breached_low_protection |= retry.reclaimed_pages > 0;
+    }
 
-    PGSCAN_DIRECT.fetch_add(scanned as u64, Ordering::Relaxed);
-    PGSTEAL_DIRECT.fetch_add(lru_stolen as u64, Ordering::Relaxed);
+    record_direct_scan(scanned, lru_stolen);
     DirectReclaimOutcome {
         reclaimed_pages: reclaimed,
         scanned_pages: scanned,
@@ -13334,6 +13603,145 @@ pub fn direct_reclaim(target_pages: usize) -> usize {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[cfg(feature = "host_harness")]
+    pub(crate) fn with_test_swap_hook(hook: DirectSwapReclaimHook, test: impl FnOnce()) {
+        let _guard = GLOBAL_LRU_TEST_LOCK.lock();
+        struct Restore(usize, u32);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                DIRECT_SWAP_RECLAIM_HOOK.store(self.0, Ordering::Release);
+                set_swappiness(self.1).unwrap();
+            }
+        }
+        let _restore = Restore(
+            DIRECT_SWAP_RECLAIM_HOOK.load(Ordering::Acquire),
+            swappiness(),
+        );
+        set_swappiness(DEFAULT_SWAPPINESS).unwrap();
+        register_direct_swap_reclaim_hook(hook);
+        test();
+    }
+
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn direct_reclaim_swaps_only_the_shortfall_and_rejects_recursion() {
+        fn swap(
+            target: usize,
+            ignore_low: bool,
+            low_batch: &mut DirectLowBatch,
+        ) -> DirectSwapOutcome {
+            assert_eq!(target, 16);
+            let mut nested = DirectLowBatch::default();
+            assert!(direct_swap_reclaim(1, false, &mut nested).contended);
+            if !ignore_low {
+                low_batch.frames[0] = 0x5555_0000;
+                low_batch.len = 1;
+            } else {
+                assert_eq!(low_batch.len, 1);
+                assert_eq!(low_batch.frames[0], 0x5555_0000);
+            }
+            DirectSwapOutcome {
+                reclaimed_pages: if ignore_low { 2 } else { 3 },
+                scanned_pages: target,
+                low_protected_skipped: if ignore_low { 0 } else { 2 },
+                ..Default::default()
+            }
+        }
+        with_test_swap_hook(swap, || {
+            let mut batch = DirectLowBatch::default();
+            set_swappiness(0).unwrap();
+            assert_eq!(
+                direct_swap_reclaim(1, false, &mut batch),
+                DirectSwapOutcome::default()
+            );
+            set_swappiness(60).unwrap();
+            assert_eq!(
+                direct_swap_reclaim(0, false, &mut batch),
+                DirectSwapOutcome::default()
+            );
+            let outcome = direct_reclaim_with_status(64);
+            assert_eq!(outcome.reclaimed_pages, 5);
+            assert!(outcome.scanned_pages >= 32);
+            assert!(outcome.breached_low_protection);
+        });
+    }
+
+    #[test]
+    fn zone_watermarks_match_buddy_and_restore_reclaim_headroom() {
+        use crate::buddy_allocator::{compute_low_watermark_pages, compute_min_watermark_pages};
+        for total in (0..=256)
+            .chain([512, 2048, 131071, 131072, 262143, 262144, usize::MAX])
+            .chain([64, 128, 256, 512, 1024, 4096, 65536].map(|mib| mib * 256))
+        {
+            let wm = ZoneWatermarks::from_total_pages(total);
+            assert_eq!(wm.min_pages, compute_min_watermark_pages(total));
+            assert_eq!(wm.low_pages, compute_low_watermark_pages(total));
+            if total < 64 {
+                assert_eq!(wm.min_pages, total / 4);
+            }
+            if total >= 3 {
+                assert!(
+                    wm.min_pages < wm.low_pages
+                        && wm.low_pages < wm.high_pages
+                        && wm.high_pages < total,
+                    "total={total} {wm:?}"
+                );
+                assert!(wm.needs_kswapd(wm.low_pages - 1));
+                assert!(!wm.needs_kswapd(wm.high_pages));
+            }
+            if total >= 64 * 256 {
+                assert!(has_watermark_headroom(
+                    wm.high_pages,
+                    wm.low_pages,
+                    LRU_CHUNK_PAGES
+                ));
+            }
+        }
+        let wm = ZoneWatermarks::from_total_pages(512 * 256);
+        assert_eq!(
+            (wm.min_pages, wm.low_pages, wm.high_pages),
+            (2048, 4096, 6144)
+        );
+    }
+
+    #[test]
+    fn lru_chunk_order_zero_scales_across_groups() {
+        assert_eq!(LRU_CHUNK_PAGES, 1);
+        assert!(core::mem::size_of::<LruChunk>() <= 4096);
+        assert!(LRU_CHUNK_GROUPS * CHUNKS_PER_GROUP * LRU_CHUNK_LEN >= 4_194_304);
+        let mut shard = DynamicLruShard::new();
+        for i in 0..=CHUNKS_PER_GROUP {
+            let chunk = try_alloc_lru_chunk_blocking().unwrap();
+            let start = i * LRU_CHUNK_LEN;
+            assert!(shard.attach_chunk(0, chunk, start + 1).is_none());
+            for idx in [start, start + LRU_CHUNK_MASK] {
+                shard.node_mut(&mut [], idx as u32).phys_addr = (idx + 1) as u64 * 4096;
+            }
+        }
+        for i in 0..=CHUNKS_PER_GROUP {
+            for idx in [i * LRU_CHUNK_LEN, (i + 1) * LRU_CHUNK_LEN - 1] {
+                assert_eq!(
+                    shard.node(&[], idx as u32).phys_addr,
+                    (idx + 1) as u64 * 4096
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fragmented_lru_bucket_growth_requests_kcompactd() {
+        use crate::buddy_allocator::AllocError::{Busy, Exhausted};
+        let _serial = GLOBAL_LRU_TEST_LOCK.lock();
+        let _ = take_kcompactd_request();
+        bucket_alloc_error(Busy, 8, 512, 128, 0);
+        bucket_alloc_error(Exhausted, 1, 512, 128, 0);
+        bucket_alloc_error(Exhausted, 8, 128, 128, 0);
+        bucket_alloc_error(Exhausted, 8, 196, 128, 192);
+        assert_eq!(take_kcompactd_request(), None);
+        bucket_alloc_error(Exhausted, 8, 512, 128, 192);
+        assert_eq!(take_kcompactd_request(), Some(3));
+    }
 
     #[test]
     fn active_inactive_lru_second_chance_and_eviction() {
@@ -13450,6 +13858,7 @@ pub(crate) mod tests {
 
     #[test]
     fn swappiness_knob_and_reclaim_budget_split() {
+        let _guard = GLOBAL_LRU_TEST_LOCK.lock();
         let orig = swappiness();
         assert!(set_swappiness(0).is_ok());
         assert_eq!(swappiness(), 0);
@@ -13579,6 +13988,27 @@ pub(crate) mod tests {
 
     #[cfg(test)]
     pub(crate) static GLOBAL_LRU_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn spilled_anon_probe_excludes_active_and_pending_pages() {
+        let _serial = GLOBAL_LRU_TEST_LOCK.lock();
+        let tracked = 0x58_0000_0000;
+        let spilled = tracked + 4096;
+        // One resident page has a node, the other could not allocate one.
+        lru_anon_account_add_sync(tracked, false, true, 2);
+        drain_all_pagevecs();
+        assert!(has_spilled_anon());
+        assert!(is_spilled_anon(spilled));
+        assert!(!is_spilled_anon(tracked));
+        lru_anon_account_add_sync(spilled, false, false, 0);
+        assert!(!is_spilled_anon(spilled));
+        drain_all_pagevecs();
+        assert!(!is_spilled_anon(spilled));
+        lru_anon_account_remove_sync(spilled, 1);
+        lru_anon_account_remove_sync(tracked, 1);
+        drain_all_pagevecs();
+    }
 
     #[cfg(feature = "host_harness")]
     #[test]

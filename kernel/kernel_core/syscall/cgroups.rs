@@ -521,7 +521,7 @@ where
         return Err(SyscallError::EAGAIN);
     }
 
-    let total_charged_bytes = crate::process::compute_cgroup_charged_bytes(&proc);
+    let (total_charged_bytes, swapped_bytes) = crate::process::compute_cgroup_charges(&proc);
     let fd_count = proc.total_fd_charge_count();
 
     // Precharge every movable destination resource before publishing
@@ -601,6 +601,7 @@ where
     // Membership is committed. Release the source copies FIRST so shared
     // ancestors settle before updating destination `memory.peak` (no 2x spike).
     cgroup::uncharge_memory(from_id, total_charged_bytes);
+    cgroup::move_swap_charge(from_id, cgroup_id, swapped_bytes);
     cgroup::commit_memory_peak(cgroup_id);
     cgroup::uncharge_fds(from_id, fd_count);
 

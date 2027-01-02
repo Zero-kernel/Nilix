@@ -2243,8 +2243,8 @@ mod map_32bit_tests {
         }
 
         // Fault 1 page below `vma_base`: succeeds, coalesces `[vma_base - 4K, vma_base + 4K)`,
-        // preserves `lazy_anon_region_count` (no leak), inherits `VMA_MADV_DONTFORK`, and
-        // republishes `VmaLockTable` (`mark_vma_dirty`).
+        // preserves lazy-anon VMA accounting (`lazy_pt_bound_slots`, no leak), inherits
+        // `VMA_MADV_DONTFORK`, and republishes `VmaLockTable` (`mark_vma_dirty`).
         let one_below = vma_base - PAGE_SIZE;
         {
             let p = proc_arc.lock();
@@ -2259,9 +2259,21 @@ mod map_32bit_tests {
                 mm.query_madv_flags(one_below),
                 crate::process::VMA_FLAG_GROWSDOWN | crate::process::VMA_MADV_DONTFORK
             );
+            let lazy_anon_vmas = mm
+                .mmap_regions
+                .values()
+                .filter(|e| e.is_lazy_anon() && !e.is_prot_none() && !e.is_shared())
+                .count();
             assert_eq!(
-                mm.lazy_anon_region_count, 2,
-                "coalesced downward growth must not leak lazy_anon_region_count"
+                lazy_anon_vmas, 2,
+                "coalesced downward growth must keep exactly two lazy-anon VMAs"
+            );
+            let expected_slots = crate::process::MmState::shared_pt_bound(one_below, 2 * PAGE_SIZE)
+                .unwrap()
+                + crate::process::MmState::shared_pt_bound(guard_blocker_base, PAGE_SIZE).unwrap();
+            assert_eq!(
+                mm.lazy_pt_bound_slots as usize, expected_slots,
+                "coalesced downward growth must not leak lazy_pt_bound_slots"
             );
             let vma_table = p.mm.vma_table().expect("vma_table published");
             assert!(
@@ -6792,7 +6804,7 @@ pub(super) fn sys_munmap_4k_fast_on_cpu(
         let tgid = proc.tgid;
         let mm_root_phys = proc.memory_space as u64;
         let mut mm = proc.mm.lock();
-        if mm.fork_in_progress || mm.fork_waiters > 0 {
+        if mm.fork_in_progress || mm.fork_waiters > 0 || mm.swapped_anon_pages != 0 {
             // Fall through to `sys_munmap_impl`, which waits via
             // `ForkInhibitGuard` instead of returning non-POSIX `EAGAIN`.
             return None;
@@ -9106,6 +9118,7 @@ fn sys_munmap_impl(
                 Option<(PhysFrame, PageTableFlags)>,
                 [Option<PhysFrame>; 2],
                 usize,
+                bool,
             ),
             NeedsHugeSplit,
         }
@@ -9119,7 +9132,7 @@ fn sys_munmap_impl(
                 ) {
                     return (SingleUnmapOutcome::NeedsHugeSplit, false);
                 }
-                let (removed_leaf, pruned, pruned_len) =
+                let (removed_leaf, pruned, pruned_len, swapped) =
                     manager.unmap_single_user_page_with_flags_and_prune_no_flush(vaddr);
                 if removed_leaf.is_some() || pruned_len > 0 {
                     #[cfg(feature = "syscall_test")]
@@ -9131,13 +9144,15 @@ fn sys_munmap_impl(
                 // `unmap_single_user_page_with_flags_and_prune_no_flush` clears only leaf
                 // PTE / PDE / PDPTE entries and never writes lower-half PML4.
                 (
-                    SingleUnmapOutcome::Done(removed_leaf, pruned, pruned_len),
+                    SingleUnmapOutcome::Done(removed_leaf, pruned, pruned_len, swapped),
                     false,
                 )
             })
         };
 
-        if let SingleUnmapOutcome::Done(removed_leaf, pruned_tables, pruned_len) = single_res {
+        if let SingleUnmapOutcome::Done(removed_leaf, pruned_tables, pruned_len, swapped) =
+            single_res
+        {
             // Transfer atomically-captured DIRTY bit into PAGE_CACHE outside PT_LOCK,
             // strictly after TLB shootdown and before `stage_dirty_shared_pages`.
             if let Some((frame, leaf_flags)) = removed_leaf {
@@ -9268,7 +9283,11 @@ fn sys_munmap_impl(
                             .private_file_resident_pages
                             .saturating_sub(removed_leaf_count as u32);
                     }
-                    total_uncharge = total_uncharge.saturating_add(length_aligned as u64);
+                    total_uncharge = mm.take_mapping_charge(
+                        cgroup_id,
+                        length_aligned as u64,
+                        usize::from(swapped),
+                    );
                 } else if was_present
                     && (committed_flags & MMAP_REGION_FLAG_SHARED) != 0
                     && (committed_flags & MMAP_REGION_FLAG_PROT_NONE) == 0
@@ -9397,6 +9416,7 @@ fn sys_munmap_impl(
     let mut table_frames: alloc::vec::Vec<x86_64::structures::paging::PhysFrame> =
         alloc::vec::Vec::new();
     let mut removed_leaf_count = 0usize;
+    let mut removed_swap_count = 0usize;
     let mut chunk_off = 0usize;
     while chunk_off < length_aligned {
         let chunk_addr = addr + chunk_off;
@@ -9442,7 +9462,7 @@ fn sys_munmap_impl(
                     let mut removed_leaf = false;
                     let mut chunk_leaf_count = 0usize;
                     let mut huge_contig_broken = !track_huge_contig;
-                    manager.unmap_user_range_with_flags_no_flush(
+                    removed_swap_count += manager.unmap_user_range_with_flags_no_flush(
                         VirtAddr::new(chunk_addr as u64),
                         chunk_len,
                         |page, frame, leaf_flags| {
@@ -9805,7 +9825,8 @@ fn sys_munmap_impl(
                     .private_file_resident_pages
                     .saturating_sub(removed_leaf_count as u32);
             }
-            total_uncharge = total_uncharge.saturating_add(length_aligned as u64);
+            total_uncharge =
+                mm.take_mapping_charge(cgroup_id, length_aligned as u64, removed_swap_count);
         } else if was_present
             && (committed_flags & MMAP_REGION_FLAG_SHARED) != 0
             && (committed_flags & MMAP_REGION_FLAG_PROT_NONE) == 0
@@ -12719,6 +12740,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
             // `release_contiguous_2m_huge_span` outside PT_LOCK rather than
             // freed frame-by-frame to buddy while still tracked in `checked_out`.
             let mut removed_leaf_count = 0usize;
+            let mut removed_swap_count = 0usize;
             let mut chunk_off = 0usize;
             while chunk_off < region_len {
                 let chunk_base = region_base + chunk_off;
@@ -12746,7 +12768,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                             let mut huge_contig_broken = !track_huge_contig;
                             let mut removed_count = 0usize;
 
-                            manager.unmap_user_range_no_flush(
+                            removed_swap_count += manager.unmap_user_range_no_flush(
                                 VirtAddr::new(chunk_base as u64),
                                 chunk_len,
                                 |page, frame| {
@@ -12997,7 +13019,14 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                             mm.vm_charged_bytes =
                                 mm.vm_charged_bytes.saturating_sub(live_len as u64);
                             (
-                                Some((proc.cgroup_id, live_len as u64)),
+                                Some((
+                                    proc.cgroup_id,
+                                    mm.take_mapping_charge(
+                                        proc.cgroup_id,
+                                        live_len as u64,
+                                        removed_swap_count,
+                                    ),
+                                )),
                                 detached_sfp,
                                 detached_lease,
                             )
@@ -13814,13 +13843,14 @@ fn remove_mremap_tail(
     frame_alloc: &mut RecordingFrameAllocator,
     start: usize,
     len: usize,
-) -> usize {
+) -> (usize, usize) {
     use mm::page_table::{with_current_manager_opt_sync, UserPtSpan};
     use x86_64::VirtAddr;
 
     let end = start + len;
     let mut cur = start;
     let mut count = 0;
+    let mut swapped = 0;
     while cur < end {
         let mut single = None;
         // SAFETY: source removal was reserved in Phase 1. The sparse probe,
@@ -13835,7 +13865,7 @@ fn remove_mremap_tail(
                     // carry just one frame on the stack, without allocating.
                     let capacity = batch.capacity();
                     next = next.min(cur + capacity.max(1) * 4096);
-                    manager.unmap_user_range_no_flush(addr, next - cur, |_, frame| {
+                    swapped += manager.unmap_user_range_no_flush(addr, next - cur, |_, frame| {
                         if capacity == 0 {
                             single = Some(frame);
                         } else {
@@ -13870,7 +13900,7 @@ fn remove_mremap_tail(
             crate::scheduler_hook::cond_resched();
         }
     }
-    count
+    (count, swapped)
 }
 
 /// The most page tables `map_page` can create for `[dst, dst +
@@ -14410,13 +14440,13 @@ fn sys_mremap_shared_file(
                 old_base.saturating_add(old_len),
                 true,
             );
-            let (removed_leaves, old_pt) = unmap_vma_pt_range_with_sfp(
+            let (removed_leaves, old_pt, _) = unmap_vma_pt_range_with_sfp(
                 old_base,
                 old_len,
                 true,
                 Some((old_sfp.as_ref(), old_base, file_offset)),
             )
-            .unwrap_or((0, vec::Vec::new()));
+            .unwrap_or((0, vec::Vec::new(), 0));
             (new_pt, old_pt, removed_leaves, new_sfp, new_lease)
         }
         SharedFileMremapMode::ShrinkInPlace => {
@@ -14444,13 +14474,13 @@ fn sys_mremap_shared_file(
                 tail_start.saturating_add(tail_len),
                 true,
             );
-            let (removed_leaves, old_pt) = unmap_vma_pt_range_with_sfp(
+            let (removed_leaves, old_pt, _) = unmap_vma_pt_range_with_sfp(
                 tail_start,
                 tail_len,
                 true,
                 Some((old_sfp.as_ref(), old_base, file_offset)),
             )
-            .unwrap_or((0, vec::Vec::new()));
+            .unwrap_or((0, vec::Vec::new(), 0));
             (vec::Vec::new(), old_pt, removed_leaves, new_sfp, new_lease)
         }
         SharedFileMremapMode::GrowInPlace => {
@@ -15518,7 +15548,7 @@ pub(super) fn sys_mremap(
             match hold {
                 Ok(()) => {
                     let moved_prefix = if relocating { copy_len } else { 0 };
-                    let removed = remove_mremap_tail(
+                    let (removed, swapped) = remove_mremap_tail(
                         &mut stage,
                         frame_alloc,
                         removed_start + moved_prefix,
@@ -15528,6 +15558,7 @@ pub(super) fn sys_mremap(
                         new_pt_frames: populator.into_commit(),
                         reclaimed_tables: core::mem::take(&mut stage.reclaimed),
                         shrunk_leaf_count: if tx.new_len < tx.old_len { removed } else { 0 },
+                        shrunk_swap_count: swapped,
                     })
                 }
                 Err(error) => {
@@ -15796,7 +15827,12 @@ pub(super) fn sys_mremap(
                                     (phase2.shrunk_leaf_count as u64).saturating_mul(0x1000),
                                 );
                         }
-                        cgroup::uncharge_memory(cgroup_id, bytes as u64);
+                        let resident = mm.take_mapping_charge(
+                            cgroup_id,
+                            bytes as u64,
+                            phase2.shrunk_swap_count,
+                        );
+                        cgroup::uncharge_memory(cgroup_id, resident);
                     }
                 }
             }
@@ -15903,6 +15939,7 @@ pub(super) struct MremapPhase2 {
     pub(super) reclaimed_tables: vec::Vec<x86_64::structures::paging::PhysFrame>,
     /// Present leaf pages unmapped by an in-place shrink (for lazy-anon RSS).
     pub(super) shrunk_leaf_count: usize,
+    pub(super) shrunk_swap_count: usize,
 }
 
 // ============================================================================
@@ -17317,7 +17354,10 @@ fn unmap_vma_pt_range(
     len: usize,
     prune_tables: bool,
 ) -> Result<(usize, vec::Vec<x86_64::structures::paging::PhysFrame>), SyscallError> {
-    unmap_vma_pt_range_with_sfp(base, len, prune_tables, None)
+    unmap_vma_pt_range_with_sfp(base, len, prune_tables, None).map(|(resident, frames, swapped)| {
+        debug_assert_eq!(swapped, 0, "file or unpublished VMA contained a swap PTE");
+        (resident, frames)
+    })
 }
 
 fn unmap_vma_pt_range_with_sfp(
@@ -17325,7 +17365,14 @@ fn unmap_vma_pt_range_with_sfp(
     len: usize,
     prune_tables: bool,
     sfp_anchor: Option<(&crate::process::SharedFilePages, usize, u64)>,
-) -> Result<(usize, vec::Vec<x86_64::structures::paging::PhysFrame>), SyscallError> {
+) -> Result<
+    (
+        usize,
+        vec::Vec<x86_64::structures::paging::PhysFrame>,
+        usize,
+    ),
+    SyscallError,
+> {
     use mm::memory::FrameAllocator;
     use mm::page_table::with_current_manager;
     use x86_64::structures::paging::{PageTableFlags, PhysFrame};
@@ -17344,6 +17391,7 @@ fn unmap_vma_pt_range_with_sfp(
 
     let mut all_table_frames: vec::Vec<PhysFrame> = vec::Vec::new();
     let mut total_removed_leaves = 0usize;
+    let mut removed_swap_count = 0usize;
     let mut chunk_off = 0usize;
     let track_dirty = sfp_anchor.is_some();
     while chunk_off < len {
@@ -17377,7 +17425,7 @@ fn unmap_vma_pt_range_with_sfp(
                     let mut removed_leaf = false;
                     let mut removed_leaf_count = 0usize;
                     let mut huge_contig_broken = !track_huge_contig;
-                    manager.unmap_user_range_with_flags_no_flush(
+                    removed_swap_count += manager.unmap_user_range_with_flags_no_flush(
                         VirtAddr::new(chunk_base as u64),
                         chunk_len,
                         |page, frame, leaf_flags| {
@@ -17536,7 +17584,7 @@ fn unmap_vma_pt_range_with_sfp(
         }
     }
 
-    Ok((total_removed_leaves, all_table_frames))
+    Ok((total_removed_leaves, all_table_frames, removed_swap_count))
 }
 
 /// Evict any existing `mmap_regions` overlapping `[base, base + length_aligned)`
@@ -17954,7 +18002,7 @@ fn evict_map_fixed_overlaps_with_uffd(
             vma_base.saturating_add(vma_len),
             true,
         );
-        let (removed_leaf_count, mut table_frames) = match unmap_vma_pt_range_with_sfp(
+        let (removed_leaf_count, mut table_frames, swapped) = match unmap_vma_pt_range_with_sfp(
             vma_base,
             vma_len,
             true,
@@ -18030,7 +18078,8 @@ fn evict_map_fixed_overlaps_with_uffd(
                         .private_file_resident_pages
                         .saturating_sub(removed_leaf_count as u32);
                 }
-                cgroup::uncharge_memory(cgroup_id, vma_len as u64);
+                let resident = mm.take_mapping_charge(cgroup_id, vma_len as u64, swapped);
+                cgroup::uncharge_memory(cgroup_id, resident);
             } else if was_present
                 && (vma_flags & MMAP_REGION_FLAG_SHARED) != 0
                 && (vma_flags & MMAP_REGION_FLAG_PROT_NONE) == 0
@@ -18506,6 +18555,9 @@ pub(super) fn sys_madvise_on_cpu(
             if mm.fork_in_progress || mm.fork_waiters > 0 {
                 // Fall through to the slow path, which waits cleanly via
                 // `ForkInhibitGuard` instead of returning non-POSIX EAGAIN.
+                return None;
+            }
+            if mm.swapped_anon_pages != 0 {
                 return None;
             }
             if !mm.sealed_ranges.is_empty() && mm.is_range_sealed(addr, end) {
@@ -20730,10 +20782,34 @@ fn madvise_slow(
         }
         // Keep intermediate PT tables charged in the ledger (M2-1 SLICE-4e):
         // the next zero-fill fault reuses them without PT churn.
-        let (removed_leaf_count, _tables) = match unmap_vma_pt_range(clip_start, clip_len, false) {
-            Ok(pair) => pair,
-            Err(err) => {
+        // DONTNEED keeps the original lazy reservation. Re-admit discarded
+        // swap pages before dropping their data, while the VMA is claimed.
+        // The existing pending lane makes this charge visible to migration.
+        let mut reserved = 0u64;
+        let discard = (|| {
+            {
+                let proc = process.lock();
                 let mut mm = mm_arc.lock();
+                if mm.swapped_anon_pages != 0 {
+                    let pages =
+                        crate::swap::count_swap_ptes(&proc, clip_start, clip_start + clip_len)
+                            .ok_or(SyscallError::EFAULT)?;
+                    let bytes = u64::from(pages) * mm::PAGE_SIZE as u64;
+                    cgroup::try_charge_memory_precharge(proc.cgroup_id, bytes)
+                        .map_err(|_| SyscallError::ENOMEM)?;
+                    mm.mprotect_pending_bytes += bytes;
+                    reserved = bytes;
+                }
+            }
+            unmap_vma_pt_range_with_sfp(clip_start, clip_len, false, None)
+        })();
+        let proc = process.lock();
+        let mut mm = mm_arc.lock();
+        mm.mprotect_pending_bytes -= reserved;
+        let (removed_leaf_count, _tables, swapped) = match discard {
+            Ok(result) => result,
+            Err(err) => {
+                cgroup::uncharge_memory(proc.cgroup_id, reserved);
                 for &(rem_base, _, _, _, _, _) in &dontneed_targets[idx..] {
                     if let Some(slot) = mm.mmap_regions.get_mut(&rem_base) {
                         slot.clear_pending_mprotect();
@@ -20742,8 +20818,12 @@ fn madvise_slow(
                 return Err(err);
             }
         };
-        let _proc = process.lock();
-        let mut mm = mm_arc.lock();
+        let released = mm.remove_swap_charges(proc.cgroup_id, swapped);
+        debug_assert_eq!(released, reserved);
+        if reserved != 0 {
+            cgroup::uncharge_memory(proc.cgroup_id, reserved.saturating_sub(released));
+            cgroup::commit_memory_peak(proc.cgroup_id);
+        }
         commit_dontneed_anon_slot(&mut mm, vma_base, vma_len, clip_start, clip_len, old_flags);
         if (old_flags & MMAP_REGION_FLAG_LAZY_ANON) != 0 && removed_leaf_count > 0 {
             mm.lazy_anon_resident_bytes = mm

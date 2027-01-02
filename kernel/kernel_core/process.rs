@@ -4441,7 +4441,7 @@ impl SavedAuxv {
     }
 }
 
-/// Sentinel for `MmState::lazy_anon_region_count` marking the lazy-anon VMA
+/// Sentinel for `MmState::lazy_pt_bound_slots` marking the lazy-anon VMA
 /// cache invalid (eliminates a separate `bool` field so `MmState` stays within
 /// the 888-byte 1x boot `CoreProcess` budget alongside `uffd_inhibit` and
 /// `elf_unfaulted_pages`).
@@ -4718,9 +4718,9 @@ pub struct MmState {
     /// Next auto-allocated mmap start address
     pub next_mmap_addr: usize,
 
-    /// Cgroup memory bytes charged via sys_mmap / sys_brk.
-    /// Under shared MmState, this is per-address-space (not per-task).
-    /// Non-last CLONE_VM exit must NOT uncharge; last exit uncharges all.
+    /// Virtual bytes reserved by sys_mmap / sys_brk, including the part
+    /// transferred to memory.swap.current. Only the last CLONE_VM owner
+    /// releases the remaining charges on exit.
     pub vm_charged_bytes: u64,
 
     /// Resident physical bytes actually faulted into lazy private-anonymous VMAs
@@ -4999,15 +4999,14 @@ pub struct MmState {
     ///   `munmap`/`MREMAP_FIXED` no-overlap invariants.
     pub(crate) uffd_inhibit: u8,
 
-    /// Cached count and upper-bound PT slot total of live non-PROT_NONE,
-    /// non-shared lazy-anon VMAs in `mmap_regions` so `reserve_shared_fault_pt`
-    /// and `reclaim_empty_shared_fault_pt_capacity` run in O(1) on hot
-    /// `mmap`/`munmap` loops instead of scanning `mmap_regions`.
-    /// `LAZY_ANON_CACHE_INVALID` (`u32::MAX`) marks the cache invalid so no
-    /// separate `bool` field is needed and `MmState` stays within the 888-byte
-    /// 1x boot `CoreProcess` budget. Stored as `u32` (48-bit x86-64 user VA
-    /// spans at most ~64M PT frames).
-    pub(crate) lazy_anon_region_count: u32,
+    /// Each Swap PTE owns one page of memory.swap.current even when
+    /// fork shares a slot. I/O pins and CLONE_VM add no PTEs. At most
+    /// 32 areas of 2^20 slots can be mapped in any one address space.
+    pub(crate) swapped_anon_pages: u32,
+    /// Cached upper bound on PT slots for live private lazy-anon VMAs.
+    /// Each nonempty VMA contributes at least three slots, so zero also
+    /// means empty. Reusing the old count word above keeps MmState at 888 B.
+    /// LAZY_ANON_CACHE_INVALID requests a rebuild on the next reservation.
     pub(crate) lazy_pt_bound_slots: u32,
 
     /// Linux 6.3+ `prctl(PR_SET_MDWE)` / `prctl(PR_GET_MDWE)` address-space
@@ -7016,7 +7015,7 @@ impl MmState {
             fork_inhibit: 0,
             fork_waiters: 0,
             uffd_inhibit: 0,
-            lazy_anon_region_count: 0,
+            swapped_anon_pages: 0,
             lazy_pt_bound_slots: 0,
             mdwe_flags: 0,
         }
@@ -7237,19 +7236,75 @@ impl MmState {
         self.reserve_shared_fault_pt_extra(new_region, 0)
     }
 
+    pub(crate) fn swapped_anon_bytes(&self) -> u64 {
+        u64::from(self.swapped_anon_pages) * PAGE_SIZE
+    }
+
+    /// Called under the MM lock after the swap PTE commits. Keep the
+    /// origin pinned throughout the resident-to-swap transfer. Virtual
+    /// reservations (vm_charged_bytes) survive eviction.
+    pub(crate) fn account_swap_out(&mut self, cgroup_id: u64, lazy: bool) {
+        self.swapped_anon_pages += 1;
+        if lazy {
+            self.lazy_anon_resident_bytes = self.lazy_anon_resident_bytes.saturating_sub(PAGE_SIZE);
+        }
+        crate::cgroup::charge_swap(cgroup_id, PAGE_SIZE);
+        crate::cgroup::uncharge_memory(cgroup_id, PAGE_SIZE);
+    }
+
+    /// Retire logical PTE ownership independently of swap-slot refcounts.
+    /// Return bytes to exclude from the normal VMA memory.current release.
+    pub(crate) fn remove_swap_charges(&mut self, cgroup_id: u64, pages: usize) -> u64 {
+        debug_assert!(pages <= self.swapped_anon_pages as usize);
+        let pages = pages.min(self.swapped_anon_pages as usize) as u32;
+        self.swapped_anon_pages -= pages;
+        let bytes = u64::from(pages) * PAGE_SIZE;
+        crate::cgroup::uncharge_swap(cgroup_id, bytes);
+        bytes
+    }
+
+    /// Unmapping discards the whole virtual reservation. Only the portion
+    /// that still belongs to memory.current may be released from it.
+    pub(crate) fn take_mapping_charge(
+        &mut self,
+        cgroup_id: u64,
+        bytes: u64,
+        swapped: usize,
+    ) -> u64 {
+        bytes.saturating_sub(self.remove_swap_charges(cgroup_id, swapped))
+    }
+
+    fn private_mapping_bytes(&self) -> u64 {
+        self.mmap_regions
+            .values()
+            .filter(|entry| !entry.is_prot_none() && !entry.is_shared())
+            .map(|entry| entry.len() as u64)
+            .sum::<u64>()
+            .saturating_sub(self.mremap_uncharged_reserve_bytes)
+    }
+
+    /// Last MM owner only. Page-table teardown releases the physical slot
+    /// references later and must not uncharge the logical PTEs again.
+    pub(crate) fn take_private_mapping_charge(&mut self, cgroup_id: u64) -> u64 {
+        self.take_mapping_charge(
+            cgroup_id,
+            self.private_mapping_bytes(),
+            self.swapped_anon_pages as usize,
+        )
+    }
+
     #[inline]
     fn is_lazy_anon_cache_valid(&self) -> bool {
-        self.lazy_anon_region_count != LAZY_ANON_CACHE_INVALID
+        self.lazy_pt_bound_slots != LAZY_ANON_CACHE_INVALID
     }
 
     #[inline]
     pub(crate) fn invalidate_lazy_anon_cache(&mut self) {
-        self.lazy_anon_region_count = LAZY_ANON_CACHE_INVALID;
+        self.lazy_pt_bound_slots = LAZY_ANON_CACHE_INVALID;
     }
 
     #[inline]
     pub(crate) fn reset_lazy_anon_cache_empty(&mut self) {
-        self.lazy_anon_region_count = 0;
         self.lazy_pt_bound_slots = 0;
     }
 
@@ -7262,13 +7317,11 @@ impl MmState {
             if let Some(bound) =
                 Self::shared_pt_bound(base, length).and_then(|b| u32::try_from(b).ok())
             {
-                if let (Some(next_count), Some(next_slots)) = (
-                    self.lazy_anon_region_count
-                        .checked_add(1)
-                        .filter(|&n| n != LAZY_ANON_CACHE_INVALID),
-                    self.lazy_pt_bound_slots.checked_add(bound),
-                ) {
-                    self.lazy_anon_region_count = next_count;
+                if let Some(next_slots) = self
+                    .lazy_pt_bound_slots
+                    .checked_add(bound)
+                    .filter(|&n| n != LAZY_ANON_CACHE_INVALID)
+                {
                     self.lazy_pt_bound_slots = next_slots;
                     return;
                 }
@@ -7286,8 +7339,7 @@ impl MmState {
             if let Some(bound) =
                 Self::shared_pt_bound(base, length).and_then(|b| u32::try_from(b).ok())
             {
-                if self.lazy_anon_region_count > 0 && self.lazy_pt_bound_slots >= bound {
-                    self.lazy_anon_region_count -= 1;
+                if self.lazy_pt_bound_slots >= bound {
                     self.lazy_pt_bound_slots -= bound;
                     return;
                 }
@@ -7300,7 +7352,6 @@ impl MmState {
         if self.is_lazy_anon_cache_valid() {
             return Ok(());
         }
-        let mut count = 0u32;
         let mut slots = 0u32;
         for (&base, &entry) in self.mmap_regions.iter() {
             if entry.is_lazy_anon() && !entry.is_prot_none() && !entry.is_shared() {
@@ -7308,15 +7359,13 @@ impl MmState {
                 if length > 0 {
                     let bound = u32::try_from(Self::shared_pt_bound(base, length).ok_or(())?)
                         .map_err(|_| ())?;
-                    slots = slots.checked_add(bound).ok_or(())?;
-                    count = count
-                        .checked_add(1)
+                    slots = slots
+                        .checked_add(bound)
                         .filter(|&n| n != LAZY_ANON_CACHE_INVALID)
                         .ok_or(())?;
                 }
             }
         }
-        self.lazy_anon_region_count = count;
         self.lazy_pt_bound_slots = slots;
         Ok(())
     }
@@ -7475,7 +7524,7 @@ impl MmState {
             return;
         }
         let no_lazy_regions = if self.is_lazy_anon_cache_valid() {
-            self.lazy_anon_region_count == 0
+            self.lazy_pt_bound_slots == 0
         } else {
             !self
                 .mmap_regions
@@ -22620,17 +22669,24 @@ pub(crate) fn find_live_process_by_memory_space_and_mm(
 /// `kcompactd0` never block on a contended process lock while resolving an `rmap` owner.
 /// Call with NO process/mm lock held (acquires `PROCESS_TABLE` only).
 pub(crate) fn find_live_process_by_memory_space(memory_space: usize) -> Option<ProcessArc> {
+    find_live_memory_owner(memory_space).map(|(owner, _)| owner)
+}
+
+/// Snapshot the owner and its cgroup in the same try-lock. Callers must
+/// revalidate both under the PCB lock before changing a mapping.
+pub(crate) fn find_live_memory_owner(memory_space: usize) -> Option<(ProcessArc, u64)> {
     if memory_space == 0 {
         return None;
     }
     let table = PROCESS_TABLE.read();
     for slot in table.iter().flatten() {
-        let matched = slot.try_lock().is_some_and(|proc| {
-            !matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
-                && proc.memory_space == memory_space
-        });
-        if matched {
-            return Some(Arc::clone(slot));
+        let Some(proc) = slot.try_lock() else {
+            continue;
+        };
+        if !matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
+            && proc.memory_space == memory_space
+        {
+            return Some((Arc::clone(slot), proc.cgroup_id));
         }
     }
     None
@@ -43159,15 +43215,7 @@ fn detach_sole_owner_mm_for_exit(
     ));
     mm.uffd_ranges.clear();
 
-    let mut total_uncharge: u64 = 0;
-    for (_base, len_with_flags) in mm.mmap_regions.iter() {
-        let len_with_flags: &crate::syscall::MmapEntry = len_with_flags;
-        if len_with_flags.is_prot_none() || len_with_flags.is_shared() {
-            continue;
-        }
-        let len = crate::syscall::mmap_region_len(*len_with_flags) as u64;
-        total_uncharge = total_uncharge.saturating_add(len);
-    }
+    let mut total_uncharge = mm.take_private_mapping_charge(proc.cgroup_id);
 
     const PAGE_SIZE: usize = 0x1000;
     let brk_aligned = (mm.brk + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
@@ -43291,16 +43339,7 @@ fn free_process_resources(proc: &mut Process, keep_address_space: bool) -> Defer
             mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
         ));
         mm.uffd_ranges.clear();
-        let mut total_uncharge: u64 = 0;
-        for (_base, len_with_flags) in mm.mmap_regions.iter() {
-            // Annotate value type (opaque iter() + Borrow-generic map).
-            let len_with_flags: &crate::syscall::MmapEntry = len_with_flags;
-            if len_with_flags.is_prot_none() || len_with_flags.is_shared() {
-                continue;
-            }
-            let len = crate::syscall::mmap_region_len(*len_with_flags) as u64;
-            total_uncharge = total_uncharge.saturating_add(len);
-        }
+        let mut total_uncharge = mm.take_private_mapping_charge(cgroup_id);
 
         // Uncharge brk heap allocations from cgroup as well.
         let heap_bytes = {
@@ -44039,41 +44078,18 @@ pub fn get_process_stats() -> ProcessStats {
     stats
 }
 
-/// Computes the total cgroup-charged memory bytes for a process.
-///
-/// Used by cgroup migration to transfer memory charges from
-/// source to destination cgroup. Sums:
-/// 1. mmap_regions (excluding PROT_NONE reservations which never charged)
-/// 2. brk heap (page-aligned brk - brk_start)
-/// 3. elf_charged_bytes (PT_LOAD segments + user stack from ELF loader)
-/// 4. mprotect_pending_bytes (R147-1 FIX: in-flight PROT_NONE→real charges)
-///
-/// This mirrors the uncharge logic in `free_process_resources()`.
+/// Process contribution to memory.current. Includes page tables, the ELF
+/// image and stack, heap, pending reservations, and private mappings after
+/// excluding PROT_NONE and swapped pages. Mirrors last-owner teardown.
 pub fn compute_cgroup_charged_bytes(proc: &Process) -> u64 {
-    // Lock the shared MmState to read mmap/brk metadata.
-    let mm = proc.mm.lock();
+    compute_cgroup_charges(proc).0
+}
 
-    // Sum mmap region charges, skipping PROT_NONE reservations (never charged).
-    let mmap_bytes: u64 = mm
-        .mmap_regions
-        .iter()
-        .filter_map(
-            |(_base, len_with_flags): (&usize, &crate::syscall::MmapEntry)| {
-                if len_with_flags.is_prot_none() || len_with_flags.is_shared() {
-                    return None;
-                }
-                let len = crate::syscall::mmap_region_len(*len_with_flags) as u64;
-                if len > 0 {
-                    Some(len)
-                } else {
-                    None
-                }
-            },
-        )
-        .sum();
-    // LEAD-MREMAP-MIGRATE-1 FIX: an in-flight mremap's reservation and claimed
-    // source overstate what it charged; count only the charged bytes.
-    let mmap_bytes = mmap_bytes.saturating_sub(mm.mremap_uncharged_reserve_bytes);
+/// Snapshot both counters under one MM lock for cgroup migration.
+pub fn compute_cgroup_charges(proc: &Process) -> (u64, u64) {
+    let mm = proc.mm.lock();
+    let swapped = mm.swapped_anon_bytes();
+    let mmap_bytes = mm.private_mapping_bytes().saturating_sub(swapped);
 
     // Compute brk heap charge (page-aligned).
     const PAGE_SIZE: usize = 0x1000;
@@ -44112,14 +44128,15 @@ pub fn compute_cgroup_charged_bytes(proc: &Process) -> u64 {
     // migration is Process-lock-atomic, see sys_cgroup_attach R155-5).
     let pt_bytes = mm.pt_charged_bytes;
 
-    mmap_bytes
+    let current = mmap_bytes
         .saturating_add(heap_bytes)
         .saturating_add(pending_brk)
         .saturating_add(pending_mprotect)
         .saturating_add(pending_exec)
         .saturating_add(pending_stack)
         .saturating_add(elf_bytes)
-        .saturating_add(pt_bytes)
+        .saturating_add(pt_bytes);
+    (current, swapped)
 }
 
 /// Reconcile the per-AS page-table provenance ledger
@@ -45134,6 +45151,71 @@ fn oom_counts_heap_image_and_page_tables() {
         }
     }
     *OOM_EXIT_GRACE.lock() = saved_grace;
+}
+
+#[cfg(test)]
+#[test]
+fn mixed_swap_munmap_migration_and_last_owner_exit_preserve_unrelated_charges() {
+    use crate::cgroup::{self, CgroupControllers};
+    use crate::syscall::{MmapEntry, MMAP_REGION_FLAG_PROT_READ};
+    let _context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+    let _cg_reg = cgroup::THROTTLE_TEST_LOCK.lock();
+    mm::publish_heap_budgets();
+    const PAGE: u64 = 4096;
+    for deferred in [false, true] {
+        let source = cgroup::create_cgroup(0, CgroupControllers::MEMORY).unwrap();
+        let dest = cgroup::create_cgroup(0, CgroupControllers::MEMORY).unwrap();
+        let task =
+            Process::try_new_pcb(9234, 1, ProcessNameSnapshot::from_parts("swap", ""), 10).unwrap();
+        let mut proc = task.lock();
+        proc.set_cgroup_id(source.id());
+        // Synthetic root for the metadata teardown only. No leaf walk on host.
+        proc.memory_space = 0x1000;
+        cgroup::try_charge_memory(source.id(), 5 * PAGE).unwrap();
+        {
+            let mut state = proc.mm.lock();
+            for (base, pages) in [(0x4000, 2), (0x8000, 3)] {
+                state
+                    .mmap_regions
+                    .try_insert(
+                        base,
+                        MmapEntry::from_len_flags(pages * 4096, MMAP_REGION_FLAG_PROT_READ),
+                    )
+                    .unwrap();
+            }
+            state.account_swap_out(source.id(), false);
+            state.account_swap_out(source.id(), false);
+            state.mmap_regions.remove(&0x4000);
+            let release = state.take_mapping_charge(source.id(), 2 * PAGE, 1);
+            assert_eq!(release, PAGE);
+            cgroup::uncharge_memory(source.id(), release);
+        }
+        let (resident, swapped) = compute_cgroup_charges(&proc);
+        assert_eq!((resident, swapped), (2 * PAGE, PAGE));
+        // An unrelated page exposes any double uncharge masked by saturation.
+        cgroup::try_charge_memory(dest.id(), resident + PAGE).unwrap();
+        cgroup::uncharge_memory(source.id(), resident);
+        cgroup::move_swap_charge(source.id(), dest.id(), swapped);
+        proc.set_cgroup_id(dest.id());
+        assert_eq!(source.get_stats().memory_current, 0);
+        assert_eq!(source.get_stats().memory_swap_current, 0);
+        assert_eq!(dest.get_stats().memory_swap_current, PAGE);
+        if deferred {
+            let (_resources, release) = detach_sole_owner_mm_for_exit(&mut proc, true).unwrap();
+            assert_eq!(release, resident);
+            cgroup::uncharge_memory(dest.id(), release);
+        } else {
+            let _resources = free_process_resources(&mut proc, false);
+        }
+        assert_eq!(proc.mm.lock().swapped_anon_pages, 0);
+        assert_eq!(dest.get_stats().memory_current, PAGE);
+        assert_eq!(dest.get_stats().memory_swap_current, 0);
+        drop(proc);
+        drop(task);
+        cgroup::uncharge_memory(dest.id(), PAGE);
+        cgroup::delete_cgroup(dest.id()).unwrap();
+        cgroup::delete_cgroup(source.id()).unwrap();
+    }
 }
 
 #[cfg(test)]

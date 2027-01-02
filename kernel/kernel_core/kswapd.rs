@@ -1016,6 +1016,7 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
     let mut proactive_trim_zero_wakes: u8 = 0;
     let mut proactive_trim_backoff_until_ms: u64 = 0;
     let mut sweep_budget = KswapdSweepBudget::default();
+    let mut high_retries = crate::cgroup::HighReclaimRetries::default();
     let mut sweep_zero_debit_retries: u8 = 0;
     let mut anon_stalled_file_fallback = false;
     let mut file_low_state = KswapdFileLowState::default();
@@ -1028,8 +1029,9 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
         let epoch = waitq.wake_epoch();
         let wake_requested = KSWAPD_WAKE_PENDING.swap(false, Ordering::AcqRel);
         let _cache_wake_requested = KSWAPD_CACHE_WAKE_PENDING.swap(false, Ordering::AcqRel);
-        if crate::cgroup::has_pending_high_reclaim() {
-            let high_freed = crate::cgroup::drain_pending_high_reclaim_cgroups();
+        if !high_retries.is_empty() || crate::cgroup::has_pending_high_reclaim() {
+            let high_freed =
+                crate::cgroup::drain_pending_high_reclaim_cgroups_with(&mut high_retries);
             if high_freed > 0 {
                 KSWAPD_PAGES_RECLAIMED.fetch_add(high_freed as u64, Ordering::Relaxed);
             }
@@ -1143,6 +1145,12 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                     .clamp(1_000_000, KSWAPD_BACKOFF_TIMEOUT_NS);
                 until_ms
             } else {
+                // A busy charging task can still hold its PCB across a
+                // local yield. Allow one normal backoff interval before
+                // retrying its shortfall, or resume on an earlier wake.
+                if !high_retries.is_empty() {
+                    timeout_ns = timeout_ns.min(KSWAPD_BACKOFF_TIMEOUT_NS);
+                }
                 // Clamp idle sleep to a pending proactive-trim retry deadline
                 // so an active trim cycle retries at 100 ms instead of waiting
                 // a full 500 ms idle timeout (while physical-pressure wakes
@@ -1195,7 +1203,7 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
             let (actual_act, actual_inact, pre_unev) = mm::page_cache::lru_list_counts();
             let (anon_act, anon_inact) =
                 if crate::swap::has_active_swap() && mm::reclaim::swappiness() > 0 {
-                    mm::reclaim::active_inactive_tracked_node_counts()
+                    mm::reclaim::anon_sweep_counts()
                 } else {
                     (0, 0)
                 };
@@ -1278,21 +1286,18 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                 let mut anon_cands = [0u64; KSWAPD_ANON_SWAP_BATCH_CAP];
                 let mut anon_cand_len = 0usize;
                 if effective_has_swap && swappiness > 0 && anon_evict_budget > 0 {
-                    let scan = mm::reclaim::lru_scan_inactive_anon_candidates(
-                        anon_evict_budget,
-                        &mut anon_cands,
-                    );
+                    let scan =
+                        crate::swap::scan_swap_candidates(anon_evict_budget, &mut anon_cands, None);
                     anon_evict_scanned = scan.scanned;
                     anon_promoted = scan.promoted;
                     anon_cand_len = scan.candidates;
                     anon_more_work = !scan.exhausted || scan.promoted > 0;
                     if anon_cand_len > 0 {
-                        let (_attempted, swapped, low_sk) =
-                            crate::swap::swap_out_inactive_anon_candidates_with_low(
-                                &anon_cands[..anon_cand_len],
-                                target,
-                                false,
-                            );
+                        let (_attempted, swapped, low_sk) = crate::swap::swap_out_kswapd_anon(
+                            &anon_cands[..anon_cand_len],
+                            target,
+                            false,
+                        );
                         anon_low_skipped = low_sk;
                         if swapped > 0 {
                             lru_stolen = lru_stolen.saturating_add(swapped);
@@ -1412,7 +1417,7 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                 let mut shmem_low_skipped = 0usize;
                 if freed < target && has_swap && swappiness > 0 {
                     let (shmem_swapped, s_low) =
-                        crate::swap::reclaim_shmem_pages(None, target - freed, false);
+                        crate::swap::reclaim_kswapd_shmem(target - freed, false);
                     shmem_low_skipped = s_low;
                     if shmem_swapped > 0 {
                         lru_stolen = lru_stolen.saturating_add(shmem_swapped);
@@ -1454,12 +1459,11 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                         );
                     }
                     if freed < target && anon_low_skipped > 0 && anon_cand_len > 0 {
-                        let (_att2, swapped2, _) =
-                            crate::swap::swap_out_inactive_anon_candidates_with_low(
-                                &anon_cands[..anon_cand_len],
-                                target - freed,
-                                true,
-                            );
+                        let (_att2, swapped2, _) = crate::swap::swap_out_kswapd_anon(
+                            &anon_cands[..anon_cand_len],
+                            target - freed,
+                            true,
+                        );
                         if swapped2 > 0 {
                             lru_stolen = lru_stolen.saturating_add(swapped2);
                             freed = freed.saturating_add(swapped2);
@@ -1468,7 +1472,7 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                     }
                     if freed < target && shmem_low_skipped > 0 && has_swap && swappiness > 0 {
                         let (shmem_swapped2, _) =
-                            crate::swap::reclaim_shmem_pages(None, target - freed, true);
+                            crate::swap::reclaim_kswapd_shmem(target - freed, true);
                         if shmem_swapped2 > 0 {
                             lru_stolen = lru_stolen.saturating_add(shmem_swapped2);
                             freed = freed.saturating_add(shmem_swapped2);
@@ -1557,7 +1561,7 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
                     let (actual_act, actual_inact, pre_unev) = mm::page_cache::lru_list_counts();
                     let (anon_act, anon_inact) =
                         if crate::swap::has_active_swap() && mm::reclaim::swappiness() > 0 {
-                            mm::reclaim::active_inactive_tracked_node_counts()
+                            mm::reclaim::anon_sweep_counts()
                         } else {
                             (0, 0)
                         };
@@ -1591,7 +1595,7 @@ fn kswapd_thread_fn(gen: usize) -> i32 {
             let (live_act, live_inact, live_unev) = mm::page_cache::lru_list_counts();
             let (live_anon_act, live_anon_inact) =
                 if crate::swap::has_active_swap() && mm::reclaim::swappiness() > 0 {
-                    mm::reclaim::active_inactive_tracked_node_counts()
+                    mm::reclaim::anon_sweep_counts()
                 } else {
                     (0, 0)
                 };
@@ -1671,9 +1675,9 @@ mod tests {
     #[test]
     fn kswapd_reclaim_cycle_balances_to_high_watermark_and_stops_early() {
         use core::cell::Cell;
-        // Total = 6400 pages -> min = 100, low = 125, high = 150.
+        // Total = 3200 pages -> min = 50, low = 100, high = 150.
         let free = Cell::new(90usize);
-        let total = 6400usize;
+        let total = 3200usize;
         let mut yields = 0usize;
 
         let cycle = run_kswapd_reclaim_cycle(

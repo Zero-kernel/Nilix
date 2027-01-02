@@ -15,6 +15,7 @@
 //! - `memory.max` - Memory hard limit
 //! - `memory.high` - Memory soft limit
 //! - `memory.current` - Current memory usage (read-only)
+//! - `memory.swap.current` - Current swap usage (read-only)
 //! - `pids.max` - Maximum PIDs
 //! - `pids.current` - Current PID count (read-only)
 //! - `io.max` - I/O bandwidth/IOPS limits
@@ -345,6 +346,8 @@ enum CtrlKind {
     CpuWeightNice,
     /// memory.reclaim - Proactive hierarchical memory reclaim (write-only byte count)
     MemoryReclaim,
+    /// memory.swap.current - Current swap usage (read-only)
+    MemorySwapCurrent,
 }
 
 impl CtrlKind {
@@ -359,6 +362,7 @@ impl CtrlKind {
             CtrlKind::MemoryMax => "memory.max",
             CtrlKind::MemoryHigh => "memory.high",
             CtrlKind::MemoryCurrent => "memory.current",
+            CtrlKind::MemorySwapCurrent => "memory.swap.current",
             CtrlKind::PidsMax => "pids.max",
             CtrlKind::PidsCurrent => "pids.current",
             CtrlKind::IoMax => "io.max",
@@ -426,6 +430,7 @@ impl CtrlKind {
             CtrlKind::Controllers
                 | CtrlKind::SubtreeControl
                 | CtrlKind::MemoryCurrent
+                | CtrlKind::MemorySwapCurrent
                 | CtrlKind::PidsCurrent
                 | CtrlKind::IoStat
                 | CtrlKind::FilesCurrent
@@ -461,6 +466,7 @@ impl CtrlKind {
             | CtrlKind::MemoryLow
             | CtrlKind::MemoryOomGroup
             | CtrlKind::MemoryCurrent
+            | CtrlKind::MemorySwapCurrent
             | CtrlKind::MemoryPeak
             | CtrlKind::MemoryStat
             | CtrlKind::MemoryEvents
@@ -525,6 +531,7 @@ impl CtrlKind {
             CtrlKind::PidsPeak,
             CtrlKind::CpuWeightNice,
             CtrlKind::MemoryReclaim,
+            CtrlKind::MemorySwapCurrent,
         ]
     }
 
@@ -544,6 +551,7 @@ impl CtrlKind {
             "memory.max" => Some(CtrlKind::MemoryMax),
             "memory.high" => Some(CtrlKind::MemoryHigh),
             "memory.current" => Some(CtrlKind::MemoryCurrent),
+            "memory.swap.current" => Some(CtrlKind::MemorySwapCurrent),
             "pids.max" => Some(CtrlKind::PidsMax),
             "pids.current" => Some(CtrlKind::PidsCurrent),
             "io.max" => Some(CtrlKind::IoMax),
@@ -1531,6 +1539,11 @@ impl CgroupCtrlInode {
                 }
                 Some(w.len)
             }
+            CtrlKind::MemorySwapCurrent => {
+                let stats = cgroup.get_stats();
+                let _ = core::fmt::write(&mut w, format_args!("{}\n", stats.memory_swap_current));
+                Some(w.len)
+            }
             CtrlKind::MemoryCurrent => {
                 let stats = cgroup.get_stats();
                 let _ = core::fmt::write(&mut w, format_args!("{}\n", stats.memory_current));
@@ -1881,7 +1894,8 @@ impl CgroupCtrlInode {
                     return Err(FsError::Busy);
                 }
 
-                let total_charged_bytes = process::compute_cgroup_charged_bytes(&proc_guard);
+                let (total_charged_bytes, swapped_bytes) =
+                    process::compute_cgroup_charges(&proc_guard);
                 let fd_count = proc_guard.total_fd_charge_count();
 
                 // Precharge destination FD + memory accounting before
@@ -1968,6 +1982,7 @@ impl CgroupCtrlInode {
                 // Membership is committed; release source copies FIRST so shared
                 // ancestors settle before updating destination `memory.peak` (no 2x spike).
                 cgroup::uncharge_memory(from_id, total_charged_bytes);
+                cgroup::move_swap_charge(from_id, self.cgroup_id, swapped_bytes);
                 cgroup::commit_memory_peak(self.cgroup_id);
                 cgroup::uncharge_fds(from_id, fd_count);
 
@@ -3994,6 +4009,22 @@ mod tests {
         assert_eq!(CtrlKind::Procs.filename(), "cgroup.procs");
         assert_eq!(CtrlKind::CpuWeight.filename(), "cpu.weight");
         assert_eq!(CtrlKind::MemoryCurrent.filename(), "memory.current");
+        assert_eq!(
+            CtrlKind::MemorySwapCurrent.filename(),
+            "memory.swap.current"
+        );
+        assert_eq!(
+            CtrlKind::from_filename("memory.swap.current"),
+            Some(CtrlKind::MemorySwapCurrent)
+        );
+        assert_eq!(
+            CtrlKind::MemorySwapCurrent.required_controller(),
+            Some(CgroupControllers::MEMORY)
+        );
+        assert_eq!(
+            CtrlKind::MemorySwapCurrent.index(),
+            CtrlKind::MemoryReclaim.index() + 1
+        );
         // J.2 control files.
         assert_eq!(CtrlKind::FilesMax.filename(), "files.max");
         assert_eq!(CtrlKind::PortsMax.filename(), "ports.max");
@@ -4006,6 +4037,7 @@ mod tests {
         assert!(!CtrlKind::Procs.is_readonly());
         assert!(CtrlKind::Controllers.is_readonly());
         assert!(CtrlKind::MemoryCurrent.is_readonly());
+        assert!(CtrlKind::MemorySwapCurrent.is_readonly());
         assert!(CtrlKind::PidsCurrent.is_readonly());
         assert!(CtrlKind::IoStat.is_readonly());
         assert!(CtrlKind::CpuStat.is_readonly());
