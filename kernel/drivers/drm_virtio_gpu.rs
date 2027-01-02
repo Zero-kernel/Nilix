@@ -73,6 +73,16 @@ impl VirtioGpuCtrlHdr {
         out
     }
 
+    /// A fenced request with no response payload can succeed or explicitly
+    /// fail. An unrelated or malformed reply says nothing about DMA ownership.
+    pub fn nodata_result(&self) -> Option<bool> {
+        match self.cmd_type {
+            VIRTIO_GPU_RESP_OK_NODATA => Some(true),
+            0x1200..=0x1205 => Some(false), // RESP_ERR_UNSPEC .. RESP_ERR_INVALID_PARAMETER
+            _ => None,
+        }
+    }
+
     pub fn decode(raw: &[u8]) -> Option<Self> {
         if raw.len() < 24 {
             return None;
@@ -127,6 +137,17 @@ pub fn encode_gpu_get_display_info() -> [u8; 24] {
     VirtioGpuCtrlHdr::new(VIRTIO_GPU_CMD_GET_DISPLAY_INFO, 0).encode()
 }
 
+/// Buddy orders 0..=10 cover up to 1024 contiguous 4 KiB pages.
+const GPU_SEGMENT_BYTES: usize = 4096 << 10;
+const GPU_MAX_SEGMENTS: usize = 4;
+pub const GPU_MAX_SCANOUT_BYTES: usize = GPU_MAX_SEGMENTS * GPU_SEGMENT_BYTES;
+
+fn supported_gpu_mode(width: u32, height: u32) -> bool {
+    (320..=DrmKmsDevice::MAX_DIM).contains(&width)
+        && (200..=DrmKmsDevice::MAX_DIM).contains(&height)
+        && u64::from(width) * u64::from(height) <= (GPU_MAX_SCANOUT_BYTES / 4) as u64
+}
+
 /// Decode scanout 0 `(width, height)` from a `VIRTIO_GPU_RESP_OK_DISPLAY_INFO` response.
 pub fn decode_gpu_display_info(resp: &[u8]) -> Option<(u32, u32)> {
     let hdr = VirtioGpuCtrlHdr::decode(resp)?;
@@ -137,33 +158,108 @@ pub fn decode_gpu_display_info(resp: &[u8]) -> Option<(u32, u32)> {
     let w = u32::from_le_bytes(resp[32..36].try_into().ok()?);
     let h = u32::from_le_bytes(resp[36..40].try_into().ok()?);
     let enabled = u32::from_le_bytes(resp[40..44].try_into().ok()?);
-    if enabled != 0
-        && w >= 320
-        && h >= 200
-        && w <= DrmKmsDevice::MAX_DIM
-        && h <= DrmKmsDevice::MAX_DIM
-    {
-        Some((w, h))
-    } else {
-        None
+    (enabled != 0 && supported_gpu_mode(w, h)).then_some((w, h))
+}
+
+/// The owner of each buddy allocation is kept separately from its wire
+/// length. Dropping a partially built backing releases every acquired block.
+pub struct GpuBacking<S> {
+    segments: [Option<S>; GPU_MAX_SEGMENTS],
+    entries: [(u64, u32); GPU_MAX_SEGMENTS],
+    count: usize,
+}
+
+impl<S> GpuBacking<S> {
+    /// Allocate power-of-two page counts, advertising only the pixel bytes.
+    pub fn try_new(
+        mut bytes: usize,
+        mut alloc_seg: impl FnMut(usize) -> Option<(u64, S)>,
+    ) -> Option<Self> {
+        if !(1..=GPU_MAX_SCANOUT_BYTES).contains(&bytes) {
+            return None;
+        }
+        let mut backing = Self {
+            segments: core::array::from_fn(|_| None),
+            entries: [(0, 0); GPU_MAX_SEGMENTS],
+            count: 0,
+        };
+        while bytes != 0 {
+            let len = bytes.min(GPU_SEGMENT_BYTES);
+            let pages = len.div_ceil(4096).next_power_of_two();
+            let (phys, segment) = alloc_seg(pages)?;
+            backing.segments[backing.count] = Some(segment);
+            backing.entries[backing.count] = (phys, len as u32);
+            backing.count += 1;
+            bytes -= len;
+        }
+        Some(backing)
+    }
+
+    pub fn entries(&self) -> &[(u64, u32)] {
+        &self.entries[..self.count]
     }
 }
 
-/// Encode `VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING` with 1 contiguous DMA mem entry (48 bytes).
+impl<S: AsMut<[u8]>> GpuBacking<S> {
+    /// Repack pitched source rows, including rows split across two segments.
+    /// The source callback must fill each requested chunk before publication.
+    pub fn copy_pixels(
+        &mut self,
+        row_bytes: usize,
+        pitch: usize,
+        read_at: &mut dyn FnMut(usize, &mut [u8]) -> usize,
+    ) -> bool {
+        if row_bytes == 0 || pitch < row_bytes {
+            return false;
+        }
+        let mut offset = 0usize;
+        for (segment, &(_, len)) in self.segments.iter_mut().flatten().zip(&self.entries) {
+            let Some(mut dst) = segment.as_mut().get_mut(..len as usize) else {
+                return false;
+            };
+            while !dst.is_empty() {
+                let x = offset % row_bytes;
+                let Some(src) = (offset / row_bytes)
+                    .checked_mul(pitch)
+                    .and_then(|y| y.checked_add(x))
+                else {
+                    return false;
+                };
+                let n = dst.len().min(row_bytes - x);
+                if read_at(src, &mut dst[..n]) != n {
+                    return false;
+                }
+                dst = &mut dst[n..];
+                offset += n;
+            }
+        }
+        true
+    }
+}
+
+/// Encode a bounded scatter-gather RESOURCE_ATTACH_BACKING request without
+/// allocating. Only the returned prefix belongs in the control descriptor.
 pub fn encode_gpu_resource_attach_backing(
     resource_id: u32,
-    phys_addr: u64,
-    byte_len: u32,
-) -> [u8; 48] {
-    let mut out = [0u8; 48];
+    entries: &[(u64, u32)],
+) -> Option<([u8; 32 + 16 * GPU_MAX_SEGMENTS], usize)> {
+    if entries.is_empty() || entries.len() > GPU_MAX_SEGMENTS {
+        return None;
+    }
+    let mut out = [0u8; 32 + 16 * GPU_MAX_SEGMENTS];
     out[0..24].copy_from_slice(
         &VirtioGpuCtrlHdr::new(VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING, 0).encode(),
     );
     out[24..28].copy_from_slice(&resource_id.to_le_bytes());
-    out[28..32].copy_from_slice(&1u32.to_le_bytes()); // nr_entries = 1
-    out[32..40].copy_from_slice(&phys_addr.to_le_bytes());
-    out[40..44].copy_from_slice(&byte_len.to_le_bytes());
-    out
+    out[28..32].copy_from_slice(&(entries.len() as u32).to_le_bytes());
+    for (slot, &(addr, len)) in out[32..].chunks_exact_mut(16).zip(entries) {
+        if len == 0 || addr.checked_add(u64::from(len)).is_none() {
+            return None;
+        }
+        slot[..8].copy_from_slice(&addr.to_le_bytes());
+        slot[8..12].copy_from_slice(&len.to_le_bytes());
+    }
+    Some((out, 32 + entries.len() * 16))
 }
 
 /// Encode `VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D` (56 bytes).
@@ -2277,7 +2373,7 @@ impl DrmKmsDevice {
     }
 
     pub fn set_preferred_mode(&mut self, width: u32, height: u32) {
-        if width < 320 || height < 200 || width > Self::MAX_DIM || height > Self::MAX_DIM {
+        if !supported_gpu_mode(width, height) {
             return;
         }
         let mode = DrmModeInfo {
@@ -2379,6 +2475,7 @@ pub fn init_drm_subsystem() -> DrmInitReport {
 
     let (width, height) = crate::framebuffer::fb_info_snapshot()
         .map(|fb| (fb.width, fb.height))
+        .filter(|&(w, h)| pci_bdf.is_none() || supported_gpu_mode(w, h))
         .unwrap_or((1280, 720));
 
     let mut drm = DrmKmsDevice::new(width, height);
@@ -2792,6 +2889,152 @@ mod tests {
     static DRM_TEST_SERIAL: Mutex<()> = Mutex::new(());
 
     #[test]
+    fn gpu_attach_distinguishes_rejection_from_unknown_dma_ownership() {
+        let result = |kind| VirtioGpuCtrlHdr::new(kind, 17).nodata_result();
+        assert_eq!(result(VIRTIO_GPU_RESP_OK_NODATA), Some(true));
+        for kind in 0x1200..=0x1205 {
+            assert_eq!(result(kind), Some(false));
+        }
+        for kind in [0, VIRTIO_GPU_RESP_OK_DISPLAY_INFO, 0x1206, u32::MAX] {
+            assert_eq!(result(kind), None);
+        }
+    }
+
+    #[test]
+    fn gpu_attach_encodes_each_segment_with_exact_length_and_zero_padding() {
+        let entries = [(0x1_0000_1000, 4_194_304), (0x9_8765_4000, 2048)];
+        let (bytes, len) = encode_gpu_resource_attach_backing(7, &entries).unwrap();
+        assert_eq!(len, 64);
+        assert_eq!(&bytes[24..28], &7u32.to_le_bytes());
+        assert_eq!(&bytes[28..32], &2u32.to_le_bytes());
+        for (raw, (addr, len)) in bytes[32..len].chunks_exact(16).zip(entries) {
+            assert_eq!(raw[..8], addr.to_le_bytes());
+            assert_eq!(raw[8..12], len.to_le_bytes());
+            assert_eq!(raw[12..], [0; 4]);
+        }
+        assert!(encode_gpu_resource_attach_backing(7, &[]).is_none());
+        assert!(encode_gpu_resource_attach_backing(7, &[(1, 0)]).is_none());
+        assert!(encode_gpu_resource_attach_backing(7, &[(u64::MAX, 2)]).is_none());
+        assert!(encode_gpu_resource_attach_backing(7, &[(1, 1); 5]).is_none());
+    }
+
+    #[test]
+    fn gpu_backing_plans_order_ten_or_smaller_for_every_mode() {
+        for (w, h, pages) in [
+            (1024, 1024, &[1024][..]),
+            (1366, 768, &[1024, 1]),
+            (1280, 1024, &[1024, 256]),
+            (1920, 1080, &[1024, 1024]),
+            (2048, 2048, &[1024; 4]),
+        ] {
+            let mut requested = Vec::new();
+            let bytes = w * h * 4;
+            let backing = GpuBacking::try_new(bytes, |n| {
+                requested.push(n);
+                Some((requested.len() as u64 * 0x100_0000, ()))
+            })
+            .unwrap();
+            assert_eq!(requested, pages);
+            let entries = backing.entries();
+            assert_eq!(entries.len(), pages.len());
+            assert_eq!(
+                entries.iter().map(|&(_, n)| n as usize).sum::<usize>(),
+                bytes
+            );
+            assert_eq!(
+                encode_gpu_resource_attach_backing(7, entries).unwrap().1,
+                32 + 16 * pages.len()
+            );
+        }
+    }
+
+    #[test]
+    fn gpu_backing_rolls_back_every_partial_allocation_and_releases_on_drop() {
+        use core::cell::Cell;
+        struct Block<'a>(&'a Cell<usize>);
+        impl Drop for Block<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() - 1);
+            }
+        }
+        for fail_at in 0..=4 {
+            let live = Cell::new(0);
+            let backing = GpuBacking::try_new(GPU_MAX_SCANOUT_BYTES, |pages| {
+                assert_eq!(pages, 1024);
+                if live.get() == fail_at {
+                    return None;
+                }
+                live.set(live.get() + 1);
+                Some((live.get() as u64 * 0x800_000, Block(&live)))
+            });
+            assert_eq!(backing.is_some(), fail_at == 4);
+            assert_eq!(live.get(), if fail_at == 4 { 4 } else { 0 });
+            drop(backing);
+            assert_eq!(live.get(), 0);
+        }
+        for size in [0, GPU_MAX_SCANOUT_BYTES + 1, usize::MAX] {
+            assert!(GpuBacking::<()>::try_new(size, |_| panic!("oversize allocation")).is_none());
+        }
+    }
+
+    #[test]
+    fn gpu_backing_repacks_padded_rows_across_four_mib_boundary() {
+        let row = 1366 * 4;
+        let pitch = row + 24;
+        let mut backing = GpuBacking::try_new(row * 768, |pages| {
+            Some((0, alloc::vec![0xcc; pages * 4096]))
+        })
+        .unwrap();
+        let mut copied = 0usize;
+        assert!(backing.copy_pixels(row, pitch, &mut |src, dst| {
+            assert_eq!(src, copied / row * pitch + copied % row);
+            assert!(src % pitch + dst.len() <= row);
+            dst.fill((src / pitch) as u8);
+            copied += dst.len();
+            dst.len()
+        }));
+        assert_eq!(copied, row * 768);
+        let first = backing.segments[0].as_ref().unwrap();
+        let tail = backing.segments[1].as_ref().unwrap();
+        assert_eq!(first[GPU_SEGMENT_BYTES - 1], 255);
+        assert_eq!(&tail[..2048], &[255; 2048]);
+        assert!(tail[2048..].iter().all(|&b| b == 0xcc));
+        assert!(!backing.copy_pixels(row, pitch, &mut |_, dst| dst.len() - 1));
+    }
+
+    #[test]
+    fn gpu_mode_limit_applies_to_display_info_and_preferred_modes() {
+        let mut drm = DrmKmsDevice::new(1280, 720);
+        let mut resp = [0; 48];
+        resp[..24]
+            .copy_from_slice(&VirtioGpuCtrlHdr::new(VIRTIO_GPU_RESP_OK_DISPLAY_INFO, 0).encode());
+        resp[40..44].copy_from_slice(&1u32.to_le_bytes());
+        for (w, h, valid) in [
+            (1920u32, 1080u32, true),
+            (2048, 2048, true),
+            (2048, 2049, false),
+            (3840, 2160, false),
+            (65536, 65536, false),
+            (u32::MAX, u32::MAX, false),
+        ] {
+            resp[32..36].copy_from_slice(&w.to_le_bytes());
+            resp[36..40].copy_from_slice(&h.to_le_bytes());
+            assert_eq!(decode_gpu_display_info(&resp), valid.then_some((w, h)));
+            let prev = drm.active_mode();
+            drm.set_preferred_mode(w, h);
+            assert_eq!(
+                drm.modes()
+                    .iter()
+                    .any(|mode| (mode.width, mode.height) == (w, h)),
+                valid
+            );
+            if !valid {
+                assert_eq!(drm.active_mode(), prev);
+            }
+        }
+    }
+
+    #[test]
     fn drm_kms_dumb_buffer_and_virtio_gpu_2d_protocol() {
         let _serial = DRM_TEST_SERIAL.lock();
         let mut drm = DrmKmsDevice::new(1280, 720);
@@ -2808,7 +3051,10 @@ mod tests {
         let hdr = VirtioGpuCtrlHdr::decode(&create_cmd).unwrap();
         assert_eq!(hdr.cmd_type, VIRTIO_GPU_CMD_RESOURCE_CREATE_2D);
 
-        let attach_cmd = encode_gpu_resource_attach_backing(fb.resource_id, 0x1000_0000, 4096);
+        let (attach_cmd, len) =
+            encode_gpu_resource_attach_backing(fb.resource_id, &[(0x1000_0000, 4096)]).unwrap();
+        assert_eq!(len, 48);
+        assert_eq!(attach_cmd[28..32], 1u32.to_le_bytes());
         assert_eq!(
             VirtioGpuCtrlHdr::decode(&attach_cmd).unwrap().cmd_type,
             VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING

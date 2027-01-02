@@ -44,6 +44,19 @@ impl<F: FnMut(u64), const N: usize> DmaPageRollbackGuard<F, N> {
         }
     }
 
+    /// Track a newly allocated page before returning its mapping to the caller.
+    pub fn alloc_page(
+        &mut self,
+        alloc: impl FnOnce() -> Option<(u64, *mut u8)>,
+    ) -> Option<(u64, *mut u8)> {
+        if self.len == N {
+            return None;
+        }
+        let page = alloc()?;
+        self.record(page.0);
+        Some(page)
+    }
+
     pub fn disarm(&mut self) {
         self.armed = false;
     }
@@ -57,6 +70,17 @@ impl<F: FnMut(u64), const N: usize> Drop for DmaPageRollbackGuard<F, N> {
             }
         }
     }
+}
+
+/// PO_CR.RR is self-clearing. Never install a BDL while reset is pending.
+pub fn ac97_reset_complete(mut read_cr: impl FnMut() -> u8) -> bool {
+    for _ in 0..10_000 {
+        if read_cr() & 0x02 == 0 {
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+    false
 }
 
 /// Allocate and populate the AC97 32-entry BDL page and 32 PCM slot pages
@@ -109,6 +133,56 @@ mod tests {
     extern crate alloc;
     use alloc::vec::Vec;
     use core::cell::RefCell;
+
+    #[test]
+    fn ac97_po_cr_rr_timeout_fails_closed_and_last_poll_can_succeed() {
+        for clear_at in [1, 10_000, 10_001] {
+            let mut reads = 0;
+            let ready = ac97_reset_complete(|| {
+                reads += 1;
+                if reads < clear_at {
+                    0x03
+                } else {
+                    0x01
+                }
+            });
+            assert_eq!(ready, clear_at <= 10_000);
+            assert_eq!(reads, clear_at.min(10_000));
+        }
+    }
+
+    #[test]
+    fn xhci_dma_rollback_covers_core_array_scratchpads_and_late_start_failure() {
+        const PAGES: usize = 4 + 1 + 512;
+        // Include a failed start after every page succeeded.
+        for fail_at in 0..=PAGES {
+            let mut freed = Vec::new();
+            let mut guard = DmaPageRollbackGuard::<_, PAGES>::new(|p| freed.push(p));
+            for i in 0..PAGES {
+                let page = guard.alloc_page(|| {
+                    (i != fail_at).then_some(((i + 1) as u64 * 4096, ptr::null_mut()))
+                });
+                if page.is_none() {
+                    assert_eq!(i, fail_at);
+                    break;
+                }
+            }
+            drop(guard);
+            assert_eq!(freed.len(), fail_at);
+            assert!(freed
+                .into_iter()
+                .eq((1..=fail_at as u64).rev().map(|i| i * 4096)));
+        }
+        let mut published =
+            DmaPageRollbackGuard::<_, PAGES>::new(|_| panic!("published page freed"));
+        for i in 1..=PAGES {
+            published
+                .alloc_page(|| Some((i as u64 * 4096, ptr::null_mut())))
+                .unwrap();
+        }
+        assert!(published.alloc_page(|| panic!("guard full")).is_none());
+        published.disarm();
+    }
 
     #[test]
     fn ac97_dma_ring_success_populates_all_32_bdl_entries_and_disarms_rollback() {
