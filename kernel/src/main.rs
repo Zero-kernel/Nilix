@@ -803,6 +803,7 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     // Compliance: Use HardeningProfile to configure security settings
     klog_always!("[2.6/3] Applying security hardening...");
     let pending_security;
+    let cpu_status;
     {
         let mut frame_allocator = mm::memory::FrameAllocator::new();
 
@@ -858,6 +859,10 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
             }
         }
 
+        // Secure boot tests CR4.SMEP and CR4.SMAP in security::init().
+        // Enable and verify them before running those checks.
+        cpu_status = arch::cpu_protection::enable_protections();
+        arch::cpu_protection::require_supported_protections(cpu_status);
         match security::init(sec_config, &mut frame_allocator) {
             Ok(report) => {
                 klog_always!("      ✓ Security hardening applied");
@@ -1080,14 +1085,9 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     // Cache INVPCID capability for TLB shootdowns (uses CPUID + PCID state)
     mm::tlb_shootdown::init_invpcid_support();
 
-    // CPU 硬件保护特性启用 (SMEP/SMAP/UMIP)
-    klog_always!("[2.7/3] Enabling CPU protection features...");
+    // CPU 硬件保护特性 (SMEP/SMAP/UMIP)
+    klog_always!("[2.7/3] CPU protection features...");
     {
-        let cpu_status = arch::cpu_protection::enable_protections();
-        // A supported protection that remains disabled is an
-        // initialization failure, not a warning.  Unsupported CPUs are still
-        // handled explicitly by the helper.
-        arch::cpu_protection::require_supported_protections(cpu_status);
         // Issue #109 §4.2: publish the latched CR4.SMAP state once for
         // `UserAccessGuard` (verified on every AP before online publication).
         kernel_core::publish_smap_enabled(cpu_status.smap_enabled);
@@ -1640,23 +1640,35 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
 
     // Phase C: PCIe ECAM, MSI/MSI-X, and Block Layer
     klog_always!("[7.55/8] Initializing Block Layer...");
-    if let Some(mcfg_bytes) = arch::smp::find_acpi_table(b"MCFG") {
-        match block::pcie::init_ecam_from_mcfg(mcfg_bytes) {
-            Ok(seg_count) => {
-                klog_always!(
-                    "      ✓ PCIe ECAM initialized from ACPI MCFG ({} segment(s))",
-                    seg_count
-                );
-            }
-            Err(err) => {
-                klog!(
-                    Warn,
-                    "      ! ACPI MCFG invalid ({:?}); using legacy PCI CF8/CFC",
-                    err
-                );
+    let pci_quiesce_ready = match arch::smp::probe_acpi_table(b"MCFG") {
+        arch::smp::AcpiTableProbe::Found(mcfg_bytes) => {
+            match block::pcie::init_ecam_from_mcfg(mcfg_bytes) {
+                Ok(seg_count) => {
+                    klog_always!(
+                        "      ✓ PCIe ECAM initialized from ACPI MCFG ({} segment(s))",
+                        seg_count
+                    );
+                    block::pcie::ecam_windows_ready()
+                }
+                Err(err) => {
+                    klog!(
+                        Warn,
+                        "      ! ACPI MCFG invalid ({:?}); using legacy PCI CF8/CFC",
+                        err
+                    );
+                    false
+                }
             }
         }
-    }
+        arch::smp::AcpiTableProbe::Absent => true, // Verified absent MCFG: scan legacy segment zero.
+        arch::smp::AcpiTableProbe::Invalid => {
+            klog!(
+                Warn,
+                "      ! ACPI MCFG discovery or validation failed; disabling kexec"
+            );
+            false
+        }
+    };
     // Parse ACPI FADT + DSDT \_S5/_S3 AFTER HPET/MADT/DMAR/MCFG so critical boot
     // tables always get first claim on the firmware arena, then wire sys_reboot(2).
     let _ = arch::acpi::init();
@@ -1749,7 +1761,17 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
         reboot: arch::reboot,
         power_off: arch::shutdown,
     });
-    kernel_core::kexec::register_machine_kexec_hooks(arch::kexec::machine_kexec_hooks());
+    let kexec_dma_quiesce_ready = pci_quiesce_ready
+        && iommu::kexec_prepare_ecam_segments(block::pcie::ecam_segment_fully_mapped);
+    if kexec_dma_quiesce_ready {
+        arch::kexec::register_pci_quiesce_hook(block::pcie::quiesce_pci_bus_masters);
+        kernel_core::kexec::register_machine_kexec_hooks(arch::kexec::machine_kexec_hooks());
+    } else {
+        klog!(
+            Warn,
+            "      ! Incomplete PCI ECAM or IOMMU kexec quiescence coverage, disabling kexec"
+        );
+    }
     block::register_monotonic_ns_clock(kernel_core::time::monotonic_ns);
     block::register_cpu_topology_hooks(arch::num_online_cpus, arch::current_cpu_id);
     security::rng::register_monotonic_ns_clock(kernel_core::time::monotonic_ns);

@@ -744,8 +744,11 @@ fn read_uefi_load_options(handle: Handle, system_table: &SystemTable<Boot>) -> (
 /// Read UEFI load options (boot command line) into a fixed-size ASCII buffer,
 /// falling back to `\cmdline.txt` on the boot volume when no explicit options
 /// were provided.
-fn read_uefi_cmdline(handle: Handle, system_table: &SystemTable<Boot>) -> (usize, [u8; 256]) {
-    let (mut cmdline_len, mut cmdline) = read_uefi_load_options(handle, system_table);
+fn read_uefi_cmdline(
+    handle: Handle,
+    system_table: &SystemTable<Boot>,
+    (mut cmdline_len, mut cmdline): (usize, [u8; 256]),
+) -> (usize, [u8; 256]) {
     let boot_services = system_table.boot_services();
 
     // Fallback: if UEFI LoadOptions is empty, check optional `\cmdline.txt` on ESP
@@ -2753,7 +2756,7 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
         }
     }
 
-    let (candidates, has_boot_cfg): (Vec<BootCandidate>, bool) = if let Some(ref cfg) = boot_cfg {
+    let (candidates, legacy_cmdline) = if let Some(ref cfg) = boot_cfg {
         let (idx, cmd, cmd_truncated) = run_boot_menu(&mut system_table, cfg, max_menu_bytes);
         if let Err(err) = system_table
             .boot_services()
@@ -2906,7 +2909,7 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
             }
         }
 
-        (list, true)
+        (list, None)
     } else {
         (
             alloc::vec![BootCandidate {
@@ -2922,9 +2925,20 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
                 prune_ids: Vec::new(),
                 fallback_policy: None,
             }],
-            false,
+            Some(read_uefi_cmdline(
+                handle,
+                &system_table,
+                (uefi_extra_len, uefi_extra_buf),
+            )),
         )
     };
+
+    // A legacy volume may supply profile= via cmdline.txt. Check the same
+    // bytes that will be passed to the kernel, before loading any payload.
+    let legacy_options = legacy_cmdline
+        .as_ref()
+        .map(|(len, bytes)| String::from_utf8_lossy(&bytes[..*len]));
+    let load_options = legacy_options.as_deref().unwrap_or(load_options);
 
     // Load & verify kernel + optional initramfs across candidates (automatic
     // failover to `known_good` / emergency fallback on read, ELF, or SHA-256 error).
@@ -2951,18 +2965,20 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
                 );
                 continue;
             }
-            if let Some(policy) = cand.fallback_policy {
-                if !policy.allows(
-                    cand.cmdline.as_deref().unwrap_or(""),
-                    load_options,
-                    cand.kernel_sha256,
-                ) {
-                    error!(
-                        "Refusing automatic fallback '{}': missing required kernel SHA-256",
-                        cand.label
-                    );
-                    continue;
-                }
+            if !cand.fallback_policy.unwrap_or_default().allows(
+                cand.cmdline.as_deref().unwrap_or(""),
+                load_options,
+                cand.kernel_sha256,
+                cand.initramfs_path.is_some(),
+                cand.initramfs_sha256,
+            ) {
+                error!(
+                    "Refusing boot candidate '{}': missing required kernel or initramfs SHA-256",
+                    cand.label
+                );
+                continue;
+            }
+            if cand.fallback_policy.is_some() {
                 warn!(
                     "P0 fail-safe rollback: attempting {} (\\{})",
                     cand.label, cand.kernel_path
@@ -3393,14 +3409,14 @@ fn efi_main(handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
     // When `\loader\nilix.cfg` is active, combine the selected entry's cmdline
     // with any explicit UEFI LoadOptions; otherwise keep the legacy fallback
     // (`LoadOptions` -> `\cmdline.txt`).
-    let (cmdline_len, cmdline) = if has_boot_cfg {
+    let (cmdline_len, cmdline) = if let Some(legacy) = legacy_cmdline {
+        legacy
+    } else {
         compose_cmdline(
             menu_cmdline.as_deref().unwrap_or(""),
             &uefi_extra_buf[..uefi_extra_len],
             menu_cmdline_truncated,
         )
-    } else {
-        read_uefi_cmdline(handle, &system_table)
     };
     if cmdline_len > 0 {
         info!(

@@ -65,9 +65,9 @@ pub const KEXEC_MAX_CMDLINE_LEN: usize = 4096;
 pub const KEXEC_PAGE_SIZE: usize = 4096;
 /// Number of 64-bit indirection entries per 4 KiB indirection page.
 pub const IND_ENTRIES_PER_PAGE: usize = KEXEC_PAGE_SIZE / core::mem::size_of::<u64>();
-/// Maximum position-independent trampoline code bytes copied into the 4 KiB
-/// control page (leaves at least 2048 bytes at the top of the page for stack).
-pub const KEXEC_CONTROL_CODE_MAX: usize = 2048;
+/// The copied blob includes its RIP-relative boot GDT and null IDTR. Keep
+/// the upper half separate for GDTR construction, far return and flags.
+pub const KEXEC_CONTROL_CODE_MAX: usize = KEXEC_PAGE_SIZE / 2;
 /// Upper bound of canonical lower-half 4-level identity-mapped physical RAM (128 TiB).
 pub const KEXEC_MAX_IDENTITY_PHYS: u64 = 0x0000_8000_0000_0000;
 
@@ -129,8 +129,8 @@ pub struct MachineKexecHooks {
     pub switch_stub_va_range: fn() -> (u64, u64),
     /// Quiesces peer CPUs with explicit halt acknowledgement, masks interrupts,
     /// flushes serial output, switches to `pml4_phys`, and jumps to
-    /// `control_page_phys`. Returns an error only if peer-CPU halt times out
-    /// before relocation; on success never returns.
+    /// `control_page_phys`. Crash handoff may return an error if peers, PCI
+    /// bus masters or the IOMMU cannot be stopped. Success never returns.
     pub execute: unsafe fn(
         pml4_phys: u64,
         control_page_phys: u64,
@@ -1860,7 +1860,8 @@ mod machine {
         // `rejected` frees them cleanly on both success and failure.
         let mut rejected = RejectedFramesGuard::new();
 
-        // 1. Allocate control page (trampoline code at offset 0, stack at top).
+        // 1. Copy the entire position-independent blob at offset zero. Its
+        // embedded GDT must remain identity mapped throughout relocation.
         let control_page = alloc_non_overlapping_frame(&alloc_avoid_ranges, &mut rejected)?;
         unsafe {
             zero_phys_frame(control_page);

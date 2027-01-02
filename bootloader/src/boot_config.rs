@@ -151,13 +151,16 @@ pub fn should_add_emergency_candidate<'a>(
     fb_digest: Option<[u8; 32]>,
 ) -> bool {
     !existing_boot_volume.into_iter().any(|c| {
-        let policy_allowed = c
-            .fallback_policy
-            .is_none_or(|p| p.allows(c.cmdline, load_options, c.kernel_sha256));
         !c.cmdline_truncated
             && !c.has_initramfs
             && !c.requires_tries_persistence
-            && policy_allowed
+            && c.fallback_policy.unwrap_or_default().allows(
+                c.cmdline,
+                load_options,
+                c.kernel_sha256,
+                false,
+                None,
+            )
             && fat_paths_eq(c.kernel_path, fb_path)
             && (c.kernel_sha256 == fb_digest || fb_digest.is_none())
     })
@@ -179,9 +182,18 @@ impl FallbackPolicy {
         }
     }
 
-    pub fn allows(self, cmdline: &str, load_options: &str, digest: Option<[u8; 32]>) -> bool {
-        digest.is_some()
-            || !(self.require_digest || effective_requires_secure_digest(cmdline, load_options))
+    /// Apply the effective profile even to a primary candidate without an
+    /// inherited policy. Each payload must have its own pin when required.
+    pub fn allows(
+        self,
+        cmdline: &str,
+        load_options: &str,
+        kernel_sha256: Option<[u8; 32]>,
+        has_initramfs: bool,
+        initramfs_sha256: Option<[u8; 32]>,
+    ) -> bool {
+        !(self.require_digest || effective_requires_secure_digest(cmdline, load_options))
+            || (kernel_sha256.is_some() && (!has_initramfs || initramfs_sha256.is_some()))
     }
 }
 
@@ -1020,11 +1032,33 @@ mod tests {
     }
 
     #[test]
+    fn secure_primary_and_pinned_rollback_require_each_loaded_digest() {
+        let primary = FallbackPolicy::default();
+        let pinned = primary.after_failure("quiet", "", true);
+        let kernel = Some([0x12; 32]);
+        let initrd = Some([0x34; 32]);
+        for (policy, cmdline, options) in [
+            (primary, "profile=secure", ""),
+            (primary, "profile=normal", "PROFILE=Strict"),
+            (primary, "profile=bogus", "profile=balanced"),
+            (pinned, "profile=balanced", ""),
+            (pinned.after_failure("quiet", "", false), "", "profile=fast"),
+        ] {
+            assert!(!policy.allows(cmdline, options, None, true, initrd));
+            assert!(!policy.allows(cmdline, options, kernel, true, None));
+            assert!(policy.allows(cmdline, options, kernel, true, initrd));
+            assert!(policy.allows(cmdline, options, kernel, false, None));
+        }
+        assert!(primary.allows("", "", None, true, None));
+        assert!(primary.allows("profile=secure", "profile=normal", kernel, true, None));
+    }
+
+    #[test]
     fn automatic_fallback_requires_its_own_digest_for_secure_or_pinned_selection() {
         let recovery = FallbackPolicy::default();
-        assert!(recovery.allows(RECOVERY_CMDLINE, "", None));
-        assert!(!recovery.allows(RECOVERY_CMDLINE, "PROFILE=Secure", None));
-        assert!(!recovery.allows("profile=secure", "", None));
+        assert!(recovery.allows(RECOVERY_CMDLINE, "", None, false, None));
+        assert!(!recovery.allows(RECOVERY_CMDLINE, "PROFILE=Secure", None, false, None));
+        assert!(!recovery.allows("profile=secure", "", None, false, None));
         for (selected, pinned) in [
             ("profile=secure", false),
             ("PROFILE=Strict", false),
@@ -1033,22 +1067,32 @@ mod tests {
             ("profile=bogus profile=balanced", false),
         ] {
             let policy = recovery.after_failure(selected, "", pinned);
-            assert!(!policy.allows(RECOVERY_CMDLINE, "", None));
-            assert!(policy.allows(RECOVERY_CMDLINE, "", Some([42; 32])));
-            assert!(!policy
-                .after_failure("quiet", "", false)
-                .allows(RECOVERY_CMDLINE, "", None));
+            assert!(!policy.allows(RECOVERY_CMDLINE, "", None, false, None));
+            assert!(policy.allows(RECOVERY_CMDLINE, "", Some([42; 32]), false, None));
+            assert!(!policy.after_failure("quiet", "", false).allows(
+                RECOVERY_CMDLINE,
+                "",
+                None,
+                false,
+                None
+            ));
         }
 
         // Last valid profile token wins across cmdline + firmware LoadOptions.
         let overridden_in_cmdline =
             recovery.after_failure("profile=secure profile=balanced", "", false);
-        assert!(overridden_in_cmdline.allows(RECOVERY_CMDLINE, "", None));
+        assert!(overridden_in_cmdline.allows(RECOVERY_CMDLINE, "", None, false, None));
 
         let overridden_by_load_options =
             recovery.after_failure("profile=secure", "PROFILE=Balanced", false);
-        assert!(overridden_by_load_options.allows(RECOVERY_CMDLINE, "PROFILE=Balanced", None));
-        assert!(recovery.allows("profile=secure", "profile=balanced", None));
+        assert!(overridden_by_load_options.allows(
+            RECOVERY_CMDLINE,
+            "PROFILE=Balanced",
+            None,
+            false,
+            None
+        ));
+        assert!(recovery.allows("profile=secure", "profile=balanced", None, false, None));
     }
 
     #[test]
@@ -1064,10 +1108,13 @@ mod tests {
         let kg = &cfg.entries[cfg.default_index];
         assert_eq!(kg.cmdline, "root=ok profile=secure nilix.rollback_from=new");
         assert_eq!(kg.base_cmdline, "root=ok profile=balanced");
-        assert!(!kg
-            .inherited_policy
-            .unwrap()
-            .allows(&kg.cmdline, "", kg.kernel_sha256));
+        assert!(!kg.inherited_policy.unwrap().allows(
+            &kg.cmdline,
+            "",
+            kg.kernel_sha256,
+            kg.initramfs.is_some(),
+            kg.initramfs_sha256
+        ));
 
         // Manually selecting `Manual` (no explicit profile) and rolling back
         // to `known_good` must inherit from `base_cmdline`, NOT `profile=secure`.
@@ -1075,7 +1122,7 @@ mod tests {
         let manual_rollback_cmd = fallback_cmdline(&manual.cmdline, &kg.base_cmdline);
         assert_eq!(manual_rollback_cmd, "root=ok profile=balanced");
         let manual_policy = FallbackPolicy::default().after_failure(&manual.cmdline, "", false);
-        assert!(manual_policy.allows(&manual_rollback_cmd, "", None));
+        assert!(manual_policy.allows(&manual_rollback_cmd, "", None, false, None));
     }
 
     #[test]
@@ -1233,6 +1280,22 @@ mod tests {
                 false,
                 false,
                 Some(FallbackPolicy::default())
+            )],
+            "",
+            "kernel.elf",
+            None
+        ));
+        // An unpinned primary has no inherited policy, but its own Secure
+        // profile still makes it ineligible for emergency deduplication.
+        assert!(should_add_emergency_candidate(
+            [view(
+                "kernel.elf",
+                None,
+                "profile=secure",
+                false,
+                false,
+                false,
+                None
             )],
             "",
             "kernel.elf",

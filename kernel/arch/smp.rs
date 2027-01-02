@@ -2044,9 +2044,16 @@ pub(crate) unsafe fn find_rsdp() -> Option<(u64, u64)> {
     None
 }
 
-/// Validate RSDP at a specific physical address and extract RSDT/XSDT addresses.
-unsafe fn validate_rsdp_at(phys: u64) -> Option<(u64, u64)> {
-    let slice = phys_slice(phys, core::mem::size_of::<RsdpV1>())?;
+/// Validate RSDP at a specific physical address using `read` and extract
+/// `(rsdt_address, xsdt_address)`.
+///
+/// ACPI 2.0+ (`revision >= 2`) must declare `length >= size_of::<RsdpV2>()`
+/// so `xsdt_address` is guaranteed covered by the extended checksum.
+unsafe fn validate_rsdp_at_with<'a, F>(phys: u64, read: &F) -> Option<(u64, u64)>
+where
+    F: Fn(u64, usize) -> Option<&'a [u8]>,
+{
+    let slice = read(phys, core::mem::size_of::<RsdpV1>())?;
 
     // Check signature
     if &slice[0..8] != b"RSD PTR " {
@@ -2058,29 +2065,32 @@ unsafe fn validate_rsdp_at(phys: u64) -> Option<(u64, u64)> {
         return None;
     }
 
-    let v1 = &*(slice.as_ptr() as *const RsdpV1);
+    let v1 = ptr::read_unaligned(slice.as_ptr() as *const RsdpV1);
 
     // ACPI 1.0
     if v1.revision < 2 {
         return Some((v1.rsdt_address as u64, 0));
     }
 
-    // ACPI 2.0+
-    let slice2 = phys_slice(phys, core::mem::size_of::<RsdpV2>())?;
-    let v2 = &*(slice2.as_ptr() as *const RsdpV2);
-
-    // Bounds check before checksum validation
+    // ACPI 2.0+: require the complete v2 structure (including xsdt_address)
+    // to fall inside the checksummed length.
+    let slice2 = read(phys, core::mem::size_of::<RsdpV2>())?;
+    let v2 = ptr::read_unaligned(slice2.as_ptr() as *const RsdpV2);
     let v2_len = v2.length as usize;
-    if v2_len > slice2.len() || v2_len < core::mem::size_of::<RsdpV1>() {
+    if v2_len < core::mem::size_of::<RsdpV2>() || v2_len > MAX_ACPI_CHILD_TABLE_BYTES {
         return None;
     }
-
-    // Validate extended checksum
-    if !validate_checksum(&slice2[..v2_len]) {
+    let full = read(phys, v2_len)?;
+    if !validate_checksum(full) {
         return None;
     }
 
     Some((v2.v1.rsdt_address as u64, v2.xsdt_address))
+}
+
+/// Validate RSDP at a specific physical address and extract RSDT/XSDT addresses.
+unsafe fn validate_rsdp_at(phys: u64) -> Option<(u64, u64)> {
+    validate_rsdp_at_with(phys, &phys_slice)
 }
 
 /// Find a table in RSDT by signature.
@@ -2169,6 +2179,206 @@ pub(crate) fn read_sdt_header(phys: u64) -> Option<SdtHeader> {
 /// `mm::read_firmware_bytes`; `None` still means unreadable.
 pub(crate) fn phys_slice(phys: u64, len: usize) -> Option<&'static [u8]> {
     mm::read_firmware_bytes(phys, len)
+}
+
+/// Result of strictly probing ACPI root tables (RSDP -> XSDT/RSDT) for a table.
+///
+/// Unlike `find_acpi_table` (which collapses missing tables and firmware
+/// validation errors into `None`), `probe_acpi_table` only reports `Absent`
+/// when RSDP and the root SDT(s) validated cleanly and every entry header was
+/// readable without matching `sig`. Any discovery, unreadable entry, bounds, or
+/// checksum error returns `Invalid` so kexec fails closed instead of falling
+/// back to segment-0 legacy PCI quiescence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcpiTableProbe<'a> {
+    Found(&'a [u8]),
+    Absent,
+    Invalid,
+}
+
+/// Stream-validate an ACPI table's byte checksum in bounded 256-byte chunks
+/// via `copy` so large non-target tables (e.g. SSDTs) never consume the
+/// permanent 64 KiB firmware arena.
+fn validate_firmware_checksum_with<C>(phys: u64, total_len: usize, copy: &C) -> bool
+where
+    C: Fn(u64, &mut [u8]) -> bool,
+{
+    let mut buf = [0u8; 256];
+    let mut offset = 0usize;
+    let mut sum = 0u8;
+    while offset < total_len {
+        let Some(addr) = phys.checked_add(offset as u64) else {
+            return false;
+        };
+        let n = (total_len - offset).min(buf.len());
+        if !copy(addr, &mut buf[..n]) {
+            return false;
+        }
+        for &b in &buf[..n] {
+            sum = sum.wrapping_add(b);
+        }
+        offset += n;
+    }
+    sum == 0
+}
+
+fn copy_sdt_header_with<C>(phys: u64, copy: &C) -> Option<SdtHeader>
+where
+    C: Fn(u64, &mut [u8]) -> bool,
+{
+    let mut buf = [0u8; core::mem::size_of::<SdtHeader>()];
+    if !copy(phys, &mut buf) {
+        return None;
+    }
+    Some(unsafe { ptr::read_unaligned(buf.as_ptr() as *const SdtHeader) })
+}
+
+fn copy_root_entry_phys_with<C>(
+    root_phys: u64,
+    entry_index: usize,
+    entry_size: usize,
+    copy: &C,
+) -> Option<u64>
+where
+    C: Fn(u64, &mut [u8]) -> bool,
+{
+    let off =
+        core::mem::size_of::<SdtHeader>().checked_add(entry_index.checked_mul(entry_size)?)?;
+    let addr = root_phys.checked_add(off as u64)?;
+    if entry_size == 8 {
+        let mut raw = [0u8; 8];
+        if !copy(addr, &mut raw) {
+            return None;
+        }
+        Some(u64::from_le_bytes(raw))
+    } else {
+        let mut raw = [0u8; 4];
+        if !copy(addr, &mut raw) {
+            return None;
+        }
+        Some(u32::from_le_bytes(raw) as u64)
+    }
+}
+
+fn probe_acpi_root_with<'a, C, R>(
+    root_phys: u64,
+    expected_sig: &[u8; 4],
+    entry_size: usize,
+    target_sig: &[u8; 4],
+    copy: &C,
+    read_retained: &R,
+) -> AcpiTableProbe<'a>
+where
+    C: Fn(u64, &mut [u8]) -> bool,
+    R: Fn(u64, usize) -> Option<&'a [u8]>,
+{
+    let header_len = core::mem::size_of::<SdtHeader>();
+    let Some(header) = copy_sdt_header_with(root_phys, copy) else {
+        return AcpiTableProbe::Invalid;
+    };
+    if &header.signature != expected_sig {
+        return AcpiTableProbe::Invalid;
+    }
+    let total_len = header.length as usize;
+    if total_len < header_len || total_len > MAX_ACPI_ROOT_TABLE_BYTES {
+        return AcpiTableProbe::Invalid;
+    }
+    let body_len = total_len - header_len;
+    if body_len % entry_size != 0 {
+        return AcpiTableProbe::Invalid;
+    }
+    if !validate_firmware_checksum_with(root_phys, total_len, copy) {
+        return AcpiTableProbe::Invalid;
+    }
+    let entries = body_len / entry_size;
+
+    // Pass 1: locate `target_sig` using transient copies (zero arena usage).
+    // Only the matched target table is copied into the permanent firmware arena.
+    for i in 0..entries {
+        let Some(entry_phys) = copy_root_entry_phys_with(root_phys, i, entry_size, copy) else {
+            return AcpiTableProbe::Invalid;
+        };
+        if entry_phys == 0 {
+            return AcpiTableProbe::Invalid;
+        }
+        let Some(child_hdr) = copy_sdt_header_with(entry_phys, copy) else {
+            return AcpiTableProbe::Invalid;
+        };
+        if &child_hdr.signature != target_sig {
+            continue;
+        }
+        let child_len = child_hdr.length as usize;
+        if child_len < header_len || child_len > MAX_ACPI_CHILD_TABLE_BYTES {
+            return AcpiTableProbe::Invalid;
+        }
+        let Some(bytes) = read_retained(entry_phys, child_len) else {
+            return AcpiTableProbe::Invalid;
+        };
+        if !validate_checksum(bytes) {
+            return AcpiTableProbe::Invalid;
+        }
+        return AcpiTableProbe::Found(bytes);
+    }
+
+    // Pass 2: no entry matched `target_sig`. Stream-validate every child's
+    // length, readability, and checksum via transient copies (zero arena usage)
+    // before concluding `Absent` so a corrupted target signature fails closed.
+    for i in 0..entries {
+        let Some(entry_phys) = copy_root_entry_phys_with(root_phys, i, entry_size, copy) else {
+            return AcpiTableProbe::Invalid;
+        };
+        let Some(child_hdr) = copy_sdt_header_with(entry_phys, copy) else {
+            return AcpiTableProbe::Invalid;
+        };
+        let child_len = child_hdr.length as usize;
+        if child_len < header_len || child_len > MAX_ACPI_ROOT_TABLE_BYTES {
+            return AcpiTableProbe::Invalid;
+        }
+        if !validate_firmware_checksum_with(entry_phys, child_len, copy) {
+            return AcpiTableProbe::Invalid;
+        }
+    }
+    AcpiTableProbe::Absent
+}
+
+fn probe_acpi_table_with<'a, C, R>(
+    rsdp: Option<(u64, u64)>,
+    sig: &[u8; 4],
+    copy: C,
+    read_retained: R,
+) -> AcpiTableProbe<'a>
+where
+    C: Fn(u64, &mut [u8]) -> bool,
+    R: Fn(u64, usize) -> Option<&'a [u8]>,
+{
+    let Some((rsdt_phys, xsdt_phys)) = rsdp else {
+        return AcpiTableProbe::Invalid;
+    };
+    if xsdt_phys != 0 {
+        match probe_acpi_root_with(xsdt_phys, b"XSDT", 8, sig, &copy, &read_retained) {
+            AcpiTableProbe::Found(bytes) => AcpiTableProbe::Found(bytes),
+            AcpiTableProbe::Invalid => AcpiTableProbe::Invalid,
+            AcpiTableProbe::Absent => {
+                if rsdt_phys != 0 {
+                    probe_acpi_root_with(rsdt_phys, b"RSDT", 4, sig, &copy, &read_retained)
+                } else {
+                    AcpiTableProbe::Absent
+                }
+            }
+        }
+    } else if rsdt_phys != 0 {
+        probe_acpi_root_with(rsdt_phys, b"RSDT", 4, sig, &copy, &read_retained)
+    } else {
+        AcpiTableProbe::Invalid
+    }
+}
+
+/// Strictly probe ACPI root tables for `sig`, distinguishing verified absence
+/// from discovery, readability, bounds, or checksum failures without consuming
+/// the permanent firmware arena for root or non-target tables.
+pub fn probe_acpi_table(sig: &[u8; 4]) -> AcpiTableProbe<'static> {
+    let rsdp = unsafe { find_rsdp() };
+    probe_acpi_table_with(rsdp, sig, mm::copy_firmware_bytes, phys_slice)
 }
 
 /// Locate an ACPI SDT table by 4-byte signature (e.g., `b"MCFG"`), validate its
@@ -2433,5 +2643,158 @@ mod topology_tests {
         assert_eq!(code[0xC1], 0xBB);
         let data_virt = u64::from_le_bytes(code[0xC2..0xCA].try_into().unwrap());
         assert_eq!(data_virt, super::TRAMPOLINE_DATA_PHYS);
+    }
+
+    fn make_sdt(sig: &[u8; 4], payload: &[u8]) -> alloc::vec::Vec<u8> {
+        let len = core::mem::size_of::<super::SdtHeader>() + payload.len();
+        let mut buf = alloc::vec![0u8; len];
+        buf[0..4].copy_from_slice(sig);
+        buf[4..8].copy_from_slice(&(len as u32).to_le_bytes());
+        buf[core::mem::size_of::<super::SdtHeader>()..].copy_from_slice(payload);
+        let sum = buf.iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
+        buf[9] = 0u8.wrapping_sub(sum);
+        buf
+    }
+
+    #[test]
+    fn probe_acpi_table_distinguishes_absent_from_corrupt_or_unreadable() {
+        let fadt = make_sdt(b"FACP", &[1, 2, 3, 4]);
+        let large_ssdt = make_sdt(b"SSDT", &alloc::vec![0x55u8; 80 * 1024]);
+        let mcfg_ok = make_sdt(b"MCFG", &[0u8; 24]);
+        let mut mcfg_bad_cksum = mcfg_ok.clone();
+        mcfg_bad_cksum[9] ^= 0xff;
+        let mut mcfg_bad_len = mcfg_ok.clone();
+        mcfg_bad_len[4..8].copy_from_slice(&12u32.to_le_bytes()); // < SdtHeader
+
+        let mut mcfg_bad_sig = mcfg_ok.clone();
+        mcfg_bad_sig[0] = b'X'; // Flipped signature breaks checksum too.
+        let xsdt_absent = make_sdt(b"XSDT", &0x1000u64.to_le_bytes());
+        let mut ssdt_then_mcfg = alloc::vec::Vec::new();
+        ssdt_then_mcfg.extend_from_slice(&0x10_0000u64.to_le_bytes());
+        ssdt_then_mcfg.extend_from_slice(&0x2000u64.to_le_bytes());
+        let xsdt_found_after_large_ssdt = make_sdt(b"XSDT", &ssdt_then_mcfg);
+        let xsdt_absent_large_ssdt = make_sdt(b"XSDT", &0x10_0000u64.to_le_bytes());
+        let xsdt_bad_cksum = make_sdt(b"XSDT", &0x3000u64.to_le_bytes());
+        let xsdt_bad_len = make_sdt(b"XSDT", &0x4000u64.to_le_bytes());
+        let xsdt_unreadable_child = make_sdt(b"XSDT", &0x5000u64.to_le_bytes());
+        let xsdt_corrupt_sig = make_sdt(b"XSDT", &0x6000u64.to_le_bytes());
+        let mut xsdt_corrupt = xsdt_absent.clone();
+        xsdt_corrupt[9] ^= 1;
+
+        let tables: &[(u64, &[u8])] = &[
+            (0x1000, &fadt),
+            (0x2000, &mcfg_ok),
+            (0x3000, &mcfg_bad_cksum),
+            (0x4000, &mcfg_bad_len),
+            (0x6000, &mcfg_bad_sig),
+            (0x10_0000, &large_ssdt),
+            (0x1_0000, &xsdt_absent),
+            (0x2_0000, &xsdt_found_after_large_ssdt),
+            (0x3_0000, &xsdt_bad_cksum),
+            (0x4_0000, &xsdt_bad_len),
+            (0x5_0000, &xsdt_unreadable_child),
+            (0x6_0000, &xsdt_corrupt),
+            (0x7_0000, &xsdt_corrupt_sig),
+            (0x8_0000, &xsdt_absent_large_ssdt),
+        ];
+
+        let copy = |phys: u64, dst: &mut [u8]| -> bool {
+            for &(base, bytes) in tables {
+                if phys >= base {
+                    let off = (phys - base) as usize;
+                    if off < bytes.len() && dst.len() <= bytes.len() - off {
+                        dst.copy_from_slice(&bytes[off..off + dst.len()]);
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+        let retained_bytes = core::sync::atomic::AtomicUsize::new(0);
+        let read_retained = |phys: u64, len: usize| -> Option<&[u8]> {
+            for &(base, bytes) in tables {
+                if phys == base && len <= bytes.len() {
+                    retained_bytes.fetch_add(len, core::sync::atomic::Ordering::Relaxed);
+                    return Some(&bytes[..len]);
+                }
+            }
+            None
+        };
+
+        // Missing RSDP or zero root pointers fail closed.
+        assert_eq!(
+            super::probe_acpi_table_with(None, b"MCFG", copy, read_retained),
+            super::AcpiTableProbe::Invalid
+        );
+        assert_eq!(
+            super::probe_acpi_table_with(Some((0, 0)), b"MCFG", copy, read_retained),
+            super::AcpiTableProbe::Invalid
+        );
+        // Valid XSDT with only FACP or an 80 KiB SSDT (> 64 KiB arena) reports
+        // verified Absent while consuming ZERO permanent arena bytes.
+        assert_eq!(
+            super::probe_acpi_table_with(Some((0, 0x1_0000)), b"MCFG", copy, read_retained),
+            super::AcpiTableProbe::Absent
+        );
+        assert_eq!(
+            super::probe_acpi_table_with(Some((0, 0x8_0000)), b"MCFG", copy, read_retained),
+            super::AcpiTableProbe::Absent
+        );
+        assert_eq!(
+            retained_bytes.load(core::sync::atomic::Ordering::Relaxed),
+            0
+        );
+
+        // Valid MCFG preceded by an 80 KiB SSDT succeeds and retains ONLY MCFG.
+        assert_eq!(
+            super::probe_acpi_table_with(Some((0, 0x2_0000)), b"MCFG", copy, read_retained),
+            super::AcpiTableProbe::Found(mcfg_ok.as_slice())
+        );
+        assert_eq!(
+            retained_bytes.load(core::sync::atomic::Ordering::Relaxed),
+            mcfg_ok.len()
+        );
+
+        // Bad MCFG checksum, bad MCFG length, unreadable child, corrupt XSDT,
+        // or corrupted signature on a child table must all report Invalid.
+        for bad_xsdt in [0x3_0000, 0x4_0000, 0x5_0000, 0x6_0000, 0x7_0000] {
+            assert_eq!(
+                super::probe_acpi_table_with(Some((0, bad_xsdt)), b"MCFG", copy, read_retained),
+                super::AcpiTableProbe::Invalid
+            );
+        }
+
+        // ACPI 2.0 RSDP declaring length 20 leaves xsdt_address outside the
+        // extended checksum and must be rejected; full 36-byte RSDP passes.
+        let mut rsdp_v2 = [0u8; core::mem::size_of::<super::RsdpV2>()];
+        rsdp_v2[0..8].copy_from_slice(b"RSD PTR ");
+        rsdp_v2[15] = 2; // revision 2
+        rsdp_v2[24..32].copy_from_slice(&0x1_0000u64.to_le_bytes()); // xsdt_address
+        let v1_sum = rsdp_v2[..20].iter().fold(0u8, |a, &b| a.wrapping_add(b));
+        rsdp_v2[8] = 0u8.wrapping_sub(v1_sum);
+        // Truncated length = 20 (even with valid v1 checksum over first 20 bytes)
+        let mut rsdp_short = rsdp_v2;
+        rsdp_short[20..24].copy_from_slice(&20u32.to_le_bytes());
+        assert_eq!(
+            unsafe {
+                super::validate_rsdp_at_with(0x8000, &|p, l| {
+                    (p == 0x8000 && l <= rsdp_short.len()).then_some(&rsdp_short[..l])
+                })
+            },
+            None
+        );
+        // Full 36-byte length with valid extended checksum succeeds.
+        let rsdp_v2_len = rsdp_v2.len() as u32;
+        rsdp_v2[20..24].copy_from_slice(&rsdp_v2_len.to_le_bytes());
+        let v2_sum = rsdp_v2.iter().fold(0u8, |a, &b| a.wrapping_add(b));
+        rsdp_v2[32] = 0u8.wrapping_sub(v2_sum);
+        assert_eq!(
+            unsafe {
+                super::validate_rsdp_at_with(0x8000, &|p, l| {
+                    (p == 0x8000 && l <= rsdp_v2.len()).then_some(&rsdp_v2[..l])
+                })
+            },
+            Some((0, 0x1_0000))
+        );
     }
 }

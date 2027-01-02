@@ -65,6 +65,7 @@ fn mock_unit(regs: &mut [u64; 512]) -> VtdUnit {
         cmd_lock: Mutex::new(()),
         gcmd_in_flight: AtomicBool::new(false),
         gcmd_ambiguous: AtomicBool::new(false),
+        ecam_segment_quiesceable: AtomicBool::new(false),
         _arc_heap_charge: None,
     }
 }
@@ -145,16 +146,24 @@ fn shutdown_rejects_unowned_inherited_qi_and_nonzero_active_segment() {
     assert!(!unit.shutdown());
 
     // 2. Nonzero PCI segment with active TE/IRE cannot be verified via legacy
-    //    PCI config quiescence and must fail shutdown without disabling TE.
+    //    PCI config quiescence and must fail shutdown without disabling TE,
+    //    unless boot preflight explicitly armed full permanent ECAM coverage.
     let mut regs_seg1 = [0; 512];
     let mut unit_seg1 = mock_unit(&mut regs_seg1);
     unit_seg1.segment = 1;
+    // Clear mock_unit's inherited QIES bit so the baseline unit is cleanly quiesceable.
+    unsafe { VtdUnit::write_reg32(unit_seg1.reg_base, VTD_REG_GSTS, 0) };
     unsafe { VtdUnit::write_reg32(unit_seg1.reg_base, VTD_REG_GSTS, GSTS_TES) };
     assert!(!unit_seg1.shutdown());
     assert_eq!(
         unsafe { VtdUnit::read_reg32(unit_seg1.reg_base, VTD_REG_GSTS) },
         GSTS_TES
     );
+    unit_seg1.allow_kexec_nonzero_segment_shutdown();
+    // With TE cleared by mock ack (or GSTS cleared after write), shutdown is
+    // permitted to proceed past the nonzero-segment guard instead of aborting.
+    unsafe { VtdUnit::write_reg32(unit_seg1.reg_base, VTD_REG_GSTS, 0) };
+    assert!(unit_seg1.shutdown());
 
     // 3. Outstanding or ambiguous GCMD transaction from a halted peer or prior
     //    timeout must fail shutdown without issuing another GCMD write (VT-d §6.9).
@@ -192,6 +201,54 @@ fn shutdown_fails_closed_when_init_failed_before_unit_publication() {
     // No units were published before early init failure; shutdown must report
     // false rather than falsely claiming inherited hardware is quiesced.
     assert!(!unsafe { crate::shutdown() });
+    assert!(!crate::kexec_prepare_ecam_segments(|_| true));
+}
+
+#[test]
+fn kexec_prepare_ecam_segments_requires_full_nonzero_coverage() {
+    let _global = SHUTDOWN_TEST_LOCK.lock();
+    let mut regs_seg1 = [0; 512];
+    let mut unit_seg1 = mock_unit(&mut regs_seg1);
+    unit_seg1.segment = 1;
+    // Clear mock_unit's inherited QIES bit so the baseline unit is cleanly quiesceable.
+    unsafe { VtdUnit::write_reg32(unit_seg1.reg_base, VTD_REG_GSTS, 0) };
+    struct UnitSlotGuard;
+    impl Drop for UnitSlotGuard {
+        fn drop(&mut self) {
+            crate::SHUTDOWN_UNIT_PTRS[0].store(core::ptr::null_mut(), Ordering::Release);
+            crate::SHUTDOWN_UNITS_COMPLETE.store(false, Ordering::Release);
+        }
+    }
+    let _guard = UnitSlotGuard;
+    crate::SHUTDOWN_UNIT_PTRS[0].store(
+        core::ptr::from_ref(&unit_seg1).cast_mut(),
+        Ordering::Release,
+    );
+    crate::SHUTDOWN_UNITS_COMPLETE.store(true, Ordering::Release);
+
+    // Without full ECAM coverage for segment 1, preflight rejects kexec and
+    // leaves the nonzero-segment shutdown guard disarmed.
+    assert!(!crate::kexec_prepare_ecam_segments(|seg| seg == 0));
+    assert!(!unit_seg1.ecam_segment_quiesceable.load(Ordering::Acquire));
+
+    // With full ECAM coverage for segment 1, preflight passes and arms it.
+    assert!(crate::kexec_prepare_ecam_segments(|seg| seg == 1));
+    assert!(unit_seg1.ecam_segment_quiesceable.load(Ordering::Acquire));
+
+    // Inherited active QI without driver-owned status storage must fail preflight.
+    unit_seg1
+        .ecam_segment_quiesceable
+        .store(false, Ordering::Release);
+    unsafe { VtdUnit::write_reg32(unit_seg1.reg_base, VTD_REG_GSTS, GSTS_QIES) };
+    assert!(!crate::kexec_prepare_ecam_segments(|_| true));
+    assert!(!unit_seg1.ecam_segment_quiesceable.load(Ordering::Acquire));
+    unsafe { VtdUnit::write_reg32(unit_seg1.reg_base, VTD_REG_GSTS, 0) };
+
+    // Failed IOMMU initialization must fail preflight even after unit publication.
+    crate::IOMMU_INIT_FAILED.store(true, Ordering::Release);
+    assert!(!crate::kexec_prepare_ecam_segments(|_| true));
+    assert!(!unit_seg1.ecam_segment_quiesceable.load(Ordering::Acquire));
+    crate::IOMMU_INIT_FAILED.store(false, Ordering::Release);
 }
 
 #[test]

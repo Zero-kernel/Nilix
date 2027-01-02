@@ -3087,6 +3087,11 @@ pub struct VtdUnit {
     gcmd_in_flight: AtomicBool,
     gcmd_ambiguous: AtomicBool,
 
+    /// Armed at boot once kexec preflight proves this unit's nonzero PCI segment
+    /// has full permanent ECAM coverage (`0..=255`) so `quiesce_pci_bus_masters()`
+    /// stops all DMA on `self.segment` before terminal VT-d shutdown runs.
+    pub(crate) ecam_segment_quiesceable: AtomicBool,
+
     /// Whole-heap charge for the production `Arc<VtdUnit>` allocation.
     _arc_heap_charge: Option<HeapCharge>,
 }
@@ -3235,6 +3240,7 @@ impl VtdUnit {
             cmd_lock: Mutex::new(()),
             gcmd_in_flight: AtomicBool::new(false),
             gcmd_ambiguous: AtomicBool::new(false),
+            ecam_segment_quiesceable: AtomicBool::new(false),
             _arc_heap_charge: None,
         })
     }
@@ -3255,6 +3261,29 @@ impl VtdUnit {
     #[inline]
     pub fn segment(&self) -> u16 {
         self.segment
+    }
+
+    /// Record that boot preflight verified permanent full-bus ECAM coverage for
+    /// this nonzero PCI segment, so terminal kexec `shutdown()` (called strictly
+    /// after `quiesce_pci_bus_masters()` succeeds) may disable translation/IR.
+    #[inline]
+    pub(crate) fn allow_kexec_nonzero_segment_shutdown(&self) {
+        self.ecam_segment_quiesceable.store(true, Ordering::Release);
+    }
+
+    /// True if a prior GCMD command timed out ambiguously (VT-d §6.9).
+    #[inline]
+    pub(crate) fn is_gcmd_ambiguous(&self) -> bool {
+        self.gcmd_ambiguous.load(Ordering::Acquire)
+    }
+
+    /// True if hardware reports Queued Invalidation active (`GSTS.QIES`) while
+    /// this driver does not own the QI status page (e.g., inherited QI after a
+    /// failed takeover), which would force terminal `shutdown()` to fail.
+    #[inline]
+    pub(crate) fn has_unowned_active_qi(&self) -> bool {
+        let status = unsafe { Self::read_reg32(self.reg_base, VTD_REG_GSTS) };
+        (status & GSTS_QIES) != 0 && self.qi_status_ptr.load(Ordering::Acquire).is_null()
     }
 
     /// Whether this unit is an `INCLUDE_PCI_ALL` catch-all DRHD.
@@ -3992,8 +4021,12 @@ impl VtdUnit {
 
         let status = unsafe { Self::read_reg32(self.reg_base, VTD_REG_GSTS) };
         // Legacy PCI config quiescence only covers segment 0; never disable
-        // translation or IR on a nonzero segment whose DMA was not quiesced.
-        if self.segment != 0 && (status & (GSTS_TES | GSTS_IRES)) != 0 {
+        // translation or IR on a nonzero segment unless boot preflight verified
+        // full permanent ECAM coverage (quiesced before `shutdown()` runs).
+        if self.segment != 0
+            && !self.ecam_segment_quiesceable.load(Ordering::Acquire)
+            && (status & (GSTS_TES | GSTS_IRES)) != 0
+        {
             return false;
         }
         // Wait for any in-flight write-buffer flush before issuing GCMD writes.
