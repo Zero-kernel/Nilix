@@ -810,6 +810,15 @@ struct CommittedErrorOutcome {
     dest_linked: bool,
 }
 
+/// A copy-up retry is safe only before any namespace change. Even EAGAIN
+/// must reconcile a committed move or a partially published overwrite.
+fn rename_can_retry(mutation: &topology::MutationContext<'_>) -> bool {
+    !mutation.target_removed()
+        && !mutation.source_removed()
+        && !mutation.rename_committed()
+        && mutation.created_nodeid().is_none()
+}
+
 /// Optional coverage metadata installed on a newly created `Mount` strictly
 /// BEFORE `MountView::recompute_covered_bloom()` so foreign unlink/rename
 /// fast paths never observe a missing bloom bit for newly attached mounts.
@@ -17120,7 +17129,7 @@ impl Vfs {
             dest.as_ref().map(|d| d.ino()),
             &mutation,
         ) {
-            if matches!(err, FsError::Again) {
+            if matches!(err, FsError::Again) && rename_can_retry(&mutation) {
                 drop(mutation);
                 drop(topology);
                 foreign_detach.finish_with_shared(self.shared_if_init().map(Arc::as_ref));
@@ -23473,7 +23482,10 @@ impl Vfs {
                 current_dest.as_ref().map(|dest| dest.ino()),
                 &mutation,
             ) {
-                if matches!(err, FsError::Again) && copyup_retries < 4 {
+                if matches!(err, FsError::Again)
+                    && copyup_retries < 4
+                    && rename_can_retry(&mutation)
+                {
                     let prep_src = Arc::clone(&current_source);
                     drop(mutation);
                     drop(topology);
@@ -28847,7 +28859,10 @@ impl Vfs {
                 )
             };
             if let Err(err) = rename_res {
-                if matches!(err, FsError::Again) && copyup_retries < 4 {
+                if matches!(err, FsError::Again)
+                    && copyup_retries < 4
+                    && rename_can_retry(&mutation)
+                {
                     let prep_src = Arc::clone(&current_source);
                     drop(mutation);
                     drop(topology);
@@ -45037,7 +45052,7 @@ mod tests {
         callbacks_unlocked: Arc<core::sync::atomic::AtomicBool>,
         drop_order_log: Option<Arc<spin::Mutex<alloc::vec::Vec<usize>>>>,
         drop_order_tag: usize,
-        fail_rename_after_dest_unlink: core::sync::atomic::AtomicBool,
+        fail_rename_after_dest_unlink: spin::Mutex<Option<FsError>>,
         fail_lookup_nomem: core::sync::atomic::AtomicBool,
         fail_unlink_before_commit: core::sync::atomic::AtomicBool,
         captured_late_cb: spin::Mutex<Option<topology::LateCompletionCallback>>,
@@ -45075,7 +45090,7 @@ mod tests {
                     .unwrap(),
                 drop_order_log: None,
                 drop_order_tag: 0,
-                fail_rename_after_dest_unlink: core::sync::atomic::AtomicBool::new(false),
+                fail_rename_after_dest_unlink: spin::Mutex::new(None),
                 fail_lookup_nomem: core::sync::atomic::AtomicBool::new(false),
                 fail_unlink_before_commit: core::sync::atomic::AtomicBool::new(false),
                 captured_late_cb: spin::Mutex::new(None),
@@ -45109,7 +45124,7 @@ mod tests {
                     .unwrap(),
                 drop_order_log: Some(log),
                 drop_order_tag: tag,
-                fail_rename_after_dest_unlink: core::sync::atomic::AtomicBool::new(false),
+                fail_rename_after_dest_unlink: spin::Mutex::new(None),
                 fail_lookup_nomem: core::sync::atomic::AtomicBool::new(false),
                 fail_unlink_before_commit: core::sync::atomic::AtomicBool::new(false),
                 captured_late_cb: spin::Mutex::new(None),
@@ -45237,10 +45252,7 @@ mod tests {
             if self.blocking && topology::is_write_locked() {
                 self.callbacks_unlocked.store(false, Ordering::Release);
             }
-            if self
-                .fail_rename_after_dest_unlink
-                .swap(false, Ordering::AcqRel)
-            {
+            if let Some(error) = self.fail_rename_after_dest_unlink.lock().take() {
                 if let Some(dest_ino) = expected_dest_ino {
                     self.inner
                         .unlink(new_parent, new_name, dest_ino, Some(false), mutation)?;
@@ -45249,7 +45261,7 @@ mod tests {
                     // reconciliation must rely on `mutation.target_removed()`.
                     self.fail_lookup_nomem.store(true, Ordering::Release);
                 }
-                return Err(FsError::Io);
+                return Err(error);
             }
             self.inner.rename(
                 old_parent,
@@ -45322,6 +45334,69 @@ mod tests {
             // Test-only shutdown_sync counter, never an identity. lint-fetch-add: allow
             self.shutdown_count.fetch_add(1, Ordering::AcqRel);
             Ok(())
+        }
+    }
+
+    #[test]
+    fn rename_eagain_after_target_removal_reconciles_foreign_mounts() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        lsm::init();
+        let vfs = Vfs::new();
+        let (fs, _, _, _) = ForeignDetachTestFs::new(false);
+        vfs.mount_in_namespace(&ROOT_MNT_NAMESPACE, "/", fs.clone())
+            .unwrap();
+        let child = kernel_core::clone_mount_namespace(ROOT_MNT_NAMESPACE.clone()).unwrap();
+        vfs.materialize_namespace(&child).unwrap();
+        let table = vfs.ensure_namespace_table(&child).unwrap();
+        let root_ctx = || vfs.trusted_context(&ROOT_MNT_NAMESPACE).unwrap();
+        vfs.create_trusted("/src", FileMode::regular(0o644))
+            .unwrap();
+        vfs.create_trusted("/cover", FileMode::regular(0o644))
+            .unwrap();
+
+        for path in 0..3 {
+            let victim = vfs
+                .create_trusted("/dst", FileMode::regular(0o644))
+                .unwrap();
+            vfs.mount_syscall_with_context(
+                Some("/cover"),
+                "/dst",
+                None,
+                4096,
+                None,
+                true,
+                Some(vfs.trusted_context(&child).unwrap()),
+            )
+            .unwrap();
+            assert!(table.view.read().covers_inode(victim.fs_id(), victim.ino()));
+            *fs.fail_rename_after_dest_unlink.lock() = Some(FsError::Again);
+            let result = match path {
+                0 => vfs
+                    .fast_rename_abs(
+                        "/src",
+                        "/dst",
+                        false,
+                        0,
+                        0,
+                        kernel_core::process::syscall_slow_event_seq(),
+                    )
+                    .map(|_| ()),
+                1 => vfs.rename_using("/src", "/dst", false, root_ctx()),
+                _ => vfs.rename_at_replace_using(
+                    -100,
+                    "/src",
+                    -100,
+                    "/dst",
+                    false,
+                    false,
+                    root_ctx(),
+                ),
+            };
+            assert_eq!(result, Err(FsError::Again));
+            assert_eq!(fs.rename_calls.load(Ordering::Acquire), path + 1);
+            assert!(!table.view.read().covers_inode(victim.fs_id(), victim.ino()));
+            fs.fail_lookup_nomem.store(false, Ordering::Release);
         }
     }
 
@@ -47085,9 +47160,7 @@ mod tests {
             .view
             .read()
             .covers_entry(pf_dst.fs_id(), pf_dst.ino(), pf_root_ino, "dst"));
-        pfail_probe
-            .fail_rename_after_dest_unlink
-            .store(true, Ordering::Release);
+        *pfail_probe.fail_rename_after_dest_unlink.lock() = Some(FsError::Io);
         let _ = pf_src;
         assert_eq!(
             vfs.rename_using("/pfail/src", "/pfail/dst", false, root_ctx()),
@@ -48053,7 +48126,7 @@ mod tests {
                     context: &topology::MutationContext<'_>,
                 ) -> Result<(), FsError> {
                     if self.inject_partial_overwrite.load(Ordering::Acquire) {
-                        // Simulate Ext2 cross-dir overwrite where old dest was removed
+                        // Simulate a partial overwrite where old dest was removed
                         // AND new hardlink to source committed before an error occurred.
                         if let Some(dst_ino) = expected_dest_ino {
                             self.inner.unlink(

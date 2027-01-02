@@ -2971,40 +2971,77 @@ impl Drop for FanotifyFile {
 // MqFile (POSIX Message Queue FD with FileOps + OwnedPollProbe)
 // ============================================================================
 
+static NEXT_MQ_OPEN_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
+/// Shared per-open-file-description identity for a POSIX message queue
+/// (`mq_open(2)`). Cloned across `dup`, `fork`, and `FileOps::clone_box` so
+/// epoll watches detach unconditionally when the last reference to this open
+/// description closes, regardless of whether the queue has been `mq_unlink`ed.
+pub struct MqOpenDesc {
+    mq_id: core::sync::atomic::AtomicU64,
+    pub open_id: u64,
+}
+
+impl MqOpenDesc {
+    pub fn try_prepare() -> Result<alloc::sync::Arc<Self>, SyscallError> {
+        // lint-fetch-add: allow (64-bit monotone POSIX MQ open-description ID)
+        let open_id = NEXT_MQ_OPEN_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        alloc::sync::Arc::try_new(Self {
+            mq_id: core::sync::atomic::AtomicU64::new(0),
+            open_id,
+        })
+        .map_err(|_| SyscallError::ENOMEM)
+    }
+
+    #[inline]
+    pub fn arm(&self, mq_id: u64) {
+        self.mq_id
+            .store(mq_id, core::sync::atomic::Ordering::Release);
+    }
+}
+
+impl Drop for MqOpenDesc {
+    fn drop(&mut self) {
+        let mq_id = self.mq_id.load(core::sync::atomic::Ordering::Acquire);
+        if mq_id != 0 {
+            crate::epoll::detach_watches_for_posix_mq(mq_id, self.open_id);
+        }
+    }
+}
+
 /// Open file description for a POSIX message queue (`mq_open(2)`).
 pub struct MqFile {
     pub mq_id: u64,
     pub mq: Option<alloc::sync::Arc<crate::ipc_sysv::PosixMq>>,
+    open_desc: alloc::sync::Arc<MqOpenDesc>,
     pub readable: bool,
     pub writable: bool,
     nonblock: core::sync::atomic::AtomicBool,
 }
 
 impl MqFile {
-    pub fn new(mq_id: u64, readable: bool, writable: bool, nonblock: bool) -> Self {
+    pub fn from_arc_with_desc(
+        mq_id: u64,
+        mq: alloc::sync::Arc<crate::ipc_sysv::PosixMq>,
+        open_desc: alloc::sync::Arc<MqOpenDesc>,
+        readable: bool,
+        writable: bool,
+        nonblock: bool,
+    ) -> Self {
+        open_desc.arm(mq_id);
         Self {
             mq_id,
-            mq: crate::ipc_sysv::get_mq(mq_id),
+            mq: Some(mq),
+            open_desc,
             readable,
             writable,
             nonblock: core::sync::atomic::AtomicBool::new(nonblock),
         }
     }
 
-    pub fn from_arc(
-        mq_id: u64,
-        mq: alloc::sync::Arc<crate::ipc_sysv::PosixMq>,
-        readable: bool,
-        writable: bool,
-        nonblock: bool,
-    ) -> Self {
-        Self {
-            mq_id,
-            mq: Some(mq),
-            readable,
-            writable,
-            nonblock: core::sync::atomic::AtomicBool::new(nonblock),
-        }
+    #[inline]
+    pub fn open_id(&self) -> u64 {
+        self.open_desc.open_id
     }
 
     #[inline]
@@ -3032,6 +3069,7 @@ impl crate::process::FileOps for MqFile {
         Ok(prepared.finalize(Self {
             mq_id: self.mq_id,
             mq: self.mq.clone(),
+            open_desc: alloc::sync::Arc::clone(&self.open_desc),
             readable: self.readable,
             writable: self.writable,
             nonblock: core::sync::atomic::AtomicBool::new(self.is_nonblock()),
@@ -3070,7 +3108,11 @@ impl crate::process::FileOps for MqFile {
     }
 
     fn poll_arm(&self) -> crate::poll::PollArm {
-        let Some(mq) = crate::ipc_sysv::get_mq(self.mq_id) else {
+        let Some(mq) = self
+            .mq
+            .clone()
+            .or_else(|| crate::ipc_sysv::get_mq(self.mq_id))
+        else {
             return crate::poll::PollArm::AlwaysReady;
         };
         let Ok(owner) = alloc::sync::Arc::try_new(MqPollOwner {
@@ -3106,10 +3148,10 @@ impl crate::process::FileOps for MqFile {
                 drop_owner,
             )
         };
-        crate::poll::PollArm::Dyn {
+        crate::poll::PollArm::PosixMq {
             probe,
-            write_end: false,
-            wait_key: Some(crate::wait_key::WaitKey::PosixMq(self.mq_id)),
+            mq_id: self.mq_id,
+            open_id: self.open_desc.open_id,
         }
     }
 

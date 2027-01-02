@@ -26,8 +26,15 @@ def symbol(name, base, lines):
     return "\n".join(output)
 
 
-def fixture():
+def v35_fixture():
     return (Path(__file__).resolve().parents[1] / "fixtures/mitigation-v35-entry-disassembly.txt").read_text(encoding="utf-8")
+
+
+def fixture():
+    # Preserve the original capture as a negative case. Only the four-byte
+    # stack adjustment before syscall_bad_return differs in this fixture.
+    return re.sub(r"(?m)^ffffffff8011c36f: 48 83 ec 08\s+sub\s+rsp, 0x8$",
+                  "ffffffff8011c36f: 48 83 e4 f0 and rsp, -0x10", v35_fixture())
 
 
 def mapping(kernel=0x1000, user=0x2000):
@@ -106,6 +113,10 @@ class CPURegisterSocket(FakeSocket):
 
 
 class GeneratedProofTests(unittest.TestCase):
+    def test_misaligned_syscall_bad_return_is_rejected(self):
+        with self.assertRaisesRegex(proof.ProofFailure, "bad user return"):
+            proof.verify_generated(proof.parse_disassembly(v35_fixture()))
+
     def test_five_actual_generated_sites_and_control_flow_mutations(self):
         symbols = proof.parse_disassembly(fixture())
         scope = {}

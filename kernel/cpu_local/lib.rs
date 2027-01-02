@@ -47,6 +47,17 @@ const INVALID_LAPIC_ID: u32 = u32::MAX;
 /// Invalid CPU ID marker for reverse mapping
 const INVALID_CPU_ID: usize = usize::MAX;
 
+/// The all-ones physical destination is broadcast at the active ICR width.
+/// x2APIC ID 255 is unicast, even though xAPIC reserves that byte.
+#[inline]
+pub const fn is_unicast_lapic_id(id: u32, x2apic: bool) -> bool {
+    if x2apic {
+        id != u32::MAX
+    } else {
+        id < 0xff
+    }
+}
+
 /// Size of LAPIC ID reverse mapping table (covers all 8-bit LAPIC IDs)
 pub const LAPIC_ID_REVERSE_MAP_SIZE: usize = 256;
 
@@ -132,8 +143,7 @@ static LAPIC_MMIO_BASE: AtomicU64 = AtomicU64::new(LAPIC_MMIO_DEFAULT_BASE as u6
 ///
 /// Published by `arch::apic` at LAPIC init. When set, hardware LAPIC ID reads
 /// use MSR `0x802` (`IA32_X2APIC_APICID`, full 32-bit ID) instead of the xAPIC
-/// MMIO window (`base + 0x20`). IDs `>= LAPIC_ID_REVERSE_MAP_SIZE` (256)
-/// still fail closed in `lapic_cpu_lookup()` and `register_cpu_id()`.
+/// MMIO window (`base + 0x20`).
 static X2APIC_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Read the authoritative LAPIC MMIO base (see [`LAPIC_MMIO_BASE`]).
@@ -220,6 +230,26 @@ static LAPIC_ID_REVERSE_MAP: [AtomicUsize; LAPIC_ID_REVERSE_MAP_SIZE] = {
     const INIT: AtomicUsize = AtomicUsize::new(usize::MAX);
     [INIT; LAPIC_ID_REVERSE_MAP_SIZE]
 };
+
+/// Sparse reverse entries for x2APIC IDs above the byte-indexed table.
+/// Each CPU can own one ID. Scanning only these IDs on a hardware lookup
+/// bounds the work by MAX_CPUS without allocating from a firmware ID.
+static WIDE_LAPIC_IDS: [AtomicU32; MAX_CPUS] =
+    [const { AtomicU32::new(INVALID_LAPIC_ID) }; MAX_CPUS];
+
+#[inline]
+fn lapic_owner(lapic_id: u32) -> usize {
+    if let Some(slot) = LAPIC_ID_REVERSE_MAP.get(lapic_id as usize) {
+        return slot.load(Ordering::Acquire);
+    }
+    if lapic_id == INVALID_LAPIC_ID {
+        return INVALID_CPU_ID;
+    }
+    WIDE_LAPIC_IDS
+        .iter()
+        .position(|id| id.load(Ordering::Acquire) == lapic_id)
+        .unwrap_or(INVALID_CPU_ID)
+}
 
 /// Serializes LAPIC-ID registration so the forward and reverse maps remain a
 /// bijection while AP topology is being admitted. Registration runs only
@@ -1460,8 +1490,8 @@ impl<T> CpuLocal<T> {
 /// 1. After SMP bring-up, if every CPU published its id (C3 repair 2): read
 ///    IA32_TSC_AUX with RDPID or RDTSCP, and accept the CPU it names if that
 ///    CPU is registered. No MMIO.
-/// 2. Otherwise read the LAPIC ID from hardware (0xFEE00020, bits 31:24)
-/// 3. O(1) lookup in LAPIC_ID_REVERSE_MAP
+/// 2. Otherwise read the hardware LAPIC ID using MMIO or the x2APIC MSR.
+/// 3. Direct reverse lookup for byte IDs, bounded scan for wider x2APIC IDs.
 /// 4. Fallback to CPU 0 only during early boot (before registration)
 ///
 /// # Panics
@@ -1594,13 +1624,7 @@ fn read_lapic_id_register() -> u32 {
 fn lapic_cpu_lookup() -> CurrentCpuLookup {
     let apic_id = read_lapic_id_register();
 
-    // O(1) reverse lookup instead of linear search.
-    // Bounds check ensures any >8-bit x2APIC ID fails closed as Unregistered.
-    let cpu_idx = if (apic_id as usize) < LAPIC_ID_REVERSE_MAP_SIZE {
-        LAPIC_ID_REVERSE_MAP[apic_id as usize].load(Ordering::Acquire)
-    } else {
-        INVALID_CPU_ID
-    };
+    let cpu_idx = lapic_owner(apic_id);
 
     // A valid reverse entry must also agree with the forward map.
     // This rejects stale/reassigned LAPIC mappings instead of aliasing their
@@ -1917,7 +1941,7 @@ fn current_cpu_id_impl() -> usize {
 ///
 /// # R67-8 FIX
 ///
-/// Also populates the reverse mapping table for O(1) lookup in syscall entry.
+/// Also publishes the reverse mapping used to verify the CPU identity.
 ///
 /// # Arguments
 ///
@@ -1926,12 +1950,13 @@ fn current_cpu_id_impl() -> usize {
 ///
 /// # Panics
 ///
-/// Panics if `cpu_id` is out of range.
+/// Panics for an invalid CPU index, a broadcast or unrepresentable LAPIC ID,
+/// or a conflicting registration.
 pub fn register_cpu_id(cpu_id: usize, lapic_id: u32) {
     assert!(cpu_id < MAX_CPUS, "CPU ID {} out of range", cpu_id);
     assert!(
-        (lapic_id as usize) < LAPIC_ID_REVERSE_MAP_SIZE,
-        "LAPIC ID {} exceeds the xAPIC reverse-map capacity",
+        is_unicast_lapic_id(lapic_id, x2apic_active()),
+        "invalid physical LAPIC unicast ID {}",
         lapic_id
     );
 
@@ -1944,7 +1969,7 @@ pub fn register_cpu_id(cpu_id: usize, lapic_id: u32) {
         previous_lapic,
         lapic_id
     );
-    let claimed_by = LAPIC_ID_REVERSE_MAP[lapic_id as usize].load(Ordering::Acquire);
+    let claimed_by = lapic_owner(lapic_id);
     assert!(
         claimed_by == INVALID_CPU_ID || claimed_by == cpu_id,
         "LAPIC ID {} is already registered to CPU {}",
@@ -1959,26 +1984,28 @@ pub fn register_cpu_id(cpu_id: usize, lapic_id: u32) {
     );
 
     if previous_lapic != INVALID_LAPIC_ID && previous_lapic != lapic_id {
-        assert!(
-            (previous_lapic as usize) < LAPIC_ID_REVERSE_MAP_SIZE,
-            "CPU {} had an out-of-range prior LAPIC ID {}",
-            cpu_id,
-            previous_lapic
-        );
-        let old_owner = LAPIC_ID_REVERSE_MAP[previous_lapic as usize].load(Ordering::Acquire);
+        let old_owner = lapic_owner(previous_lapic);
         assert_eq!(
             old_owner, cpu_id,
             "CPU {} had a non-bijective LAPIC mapping for ID {}",
             cpu_id, previous_lapic
         );
-        LAPIC_ID_REVERSE_MAP[previous_lapic as usize].store(INVALID_CPU_ID, Ordering::Release);
+        if let Some(slot) = LAPIC_ID_REVERSE_MAP.get(previous_lapic as usize) {
+            slot.store(INVALID_CPU_ID, Ordering::Release);
+        } else {
+            WIDE_LAPIC_IDS[cpu_id].store(INVALID_LAPIC_ID, Ordering::Release);
+        }
     }
 
     // Publish forward first, reverse second, and presence bit last while still
     // holding `CPU_ID_REGISTRATION_LOCK` so readers never observe a present CPU
     // with an incomplete or rejected registration.
     LAPIC_ID_MAP[cpu_id].store(lapic_id, Ordering::Release);
-    LAPIC_ID_REVERSE_MAP[lapic_id as usize].store(cpu_id, Ordering::Release);
+    if let Some(slot) = LAPIC_ID_REVERSE_MAP.get(lapic_id as usize) {
+        slot.store(cpu_id, Ordering::Release);
+    } else {
+        WIDE_LAPIC_IDS[cpu_id].store(lapic_id, Ordering::Release);
+    }
     PRESENT_CPU_MASK.fetch_or(1u64 << cpu_id, Ordering::Release);
 }
 
@@ -2002,16 +2029,14 @@ pub fn lapic_id_for_cpu(cpu_id: usize) -> Option<u32> {
         return None;
     }
     let lapic_id = LAPIC_ID_MAP[cpu_id].load(Ordering::Acquire);
-    if lapic_id == INVALID_LAPIC_ID || (lapic_id as usize) >= LAPIC_ID_REVERSE_MAP_SIZE {
-        None
-    } else if LAPIC_ID_REVERSE_MAP[lapic_id as usize].load(Ordering::Acquire) == cpu_id {
-        Some(lapic_id)
+    // Verify the reciprocal entry in O(1) even for wide IDs. A forward
+    // entry alone could target a reassigned LAPIC during topology changes.
+    let reciprocal = if let Some(slot) = LAPIC_ID_REVERSE_MAP.get(lapic_id as usize) {
+        slot.load(Ordering::Acquire) == cpu_id
     } else {
-        // Registration publishes a forward/reverse pair. Returning a forward
-        // entry without its reciprocal reverse entry could target a stale or
-        // reassigned LAPIC during AP topology changes, so fail closed.
-        None
-    }
+        lapic_id != INVALID_LAPIC_ID && WIDE_LAPIC_IDS[cpu_id].load(Ordering::Acquire) == lapic_id
+    };
+    reciprocal.then_some(lapic_id)
 }
 
 // ============================================================================
@@ -2549,11 +2574,8 @@ pub fn mark_cpu_online() {
 pub fn mark_cpu_online_with_id(cpu_id: usize) {
     assert!(cpu_id < MAX_CPUS, "CPU ID {} out of range", cpu_id);
     let _registration = CPU_ID_REGISTRATION_LOCK.lock();
-    let lapic_id = LAPIC_ID_MAP[cpu_id].load(Ordering::Acquire);
     assert!(
-        lapic_id != INVALID_LAPIC_ID
-            && (lapic_id as usize) < LAPIC_ID_REVERSE_MAP_SIZE
-            && LAPIC_ID_REVERSE_MAP[lapic_id as usize].load(Ordering::Acquire) == cpu_id,
+        lapic_id_for_cpu(cpu_id).is_some(),
         "CPU {} cannot become online before reciprocal LAPIC registration",
         cpu_id
     );
@@ -2798,6 +2820,37 @@ mod host_harness_tests {
         assert_eq!(slot.cpu_id.load(Ordering::Acquire), ap_cpu);
         assert_eq!(slot.lapic_id.load(Ordering::Acquire), ap_lapic);
         assert_eq!(slot.kernel_stack_top.load(Ordering::Acquire), 0x1111_0000);
+    }
+
+    #[test]
+    fn registration_reserves_ff_only_in_xapic_mode() {
+        let _serial = TOPOLOGY_TEST_LOCK.lock();
+        let cpu = super::MAX_CPUS - 7;
+        assert!(!super::x2apic_active());
+        super::register_cpu_id(cpu, 0xfe);
+        for id in [0xff, 0x100] {
+            assert!(std::panic::catch_unwind(|| super::register_cpu_id(cpu, id)).is_err());
+            assert_eq!(super::lapic_id_for_cpu(cpu), Some(0xfe));
+        }
+
+        super::set_x2apic_active(true);
+        let result = std::panic::catch_unwind(|| {
+            for id in [0xff, 0x100, 0x1234_56ff, u32::MAX - 1] {
+                super::register_cpu_id(cpu, id);
+                assert_eq!(super::lapic_owner(id), cpu);
+                assert_eq!(super::lapic_id_for_cpu(cpu), Some(id));
+            }
+            assert_eq!(super::lapic_owner(0xff), super::INVALID_CPU_ID);
+            assert_eq!(super::lapic_owner(0x1234_56ff), super::INVALID_CPU_ID);
+            for (slot, id) in [(cpu, u32::MAX), (cpu - 1, u32::MAX - 1)] {
+                assert!(std::panic::catch_unwind(|| super::register_cpu_id(slot, id)).is_err());
+            }
+            assert_eq!(super::lapic_id_for_cpu(cpu), Some(u32::MAX - 1));
+            super::register_cpu_id(cpu, 0xfe);
+            assert_eq!(super::lapic_owner(u32::MAX - 1), super::INVALID_CPU_ID);
+        });
+        super::set_x2apic_active(false);
+        result.unwrap();
     }
 
     #[test]

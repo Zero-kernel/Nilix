@@ -505,6 +505,8 @@ static NEXT_NET_NS_ID: AtomicU64 = AtomicU64::new(1);
 // Network Namespace
 // ============================================================================
 
+pub use net::{runtime_netns_config_budget_bytes, NETNS_CONFIG_BUDGET_BYTES};
+
 /// A network namespace providing isolated network stack.
 ///
 /// Each namespace has its own:
@@ -514,34 +516,6 @@ static NEXT_NET_NS_ID: AtomicU64 = AtomicU64::new(1);
 /// - Socket bindings (same port can be used in different namespaces)
 /// - Firewall rules
 /// - D3-NETNS-DATAPLANE: Per-namespace ARP cache
-/// D3 NETNS-SUBBUDGET-1: per-namespace byte ceiling for dataplane CONFIG
-/// state charged to `HeapClass::NetnsConfig`.
-///
-/// Sizing: the only consumer today is the per-ns ARP cache (256 entries of
-/// ~24 bytes). Its worst transient is the final doubling, where the old
-/// 128-entry backing and the new 256-entry backing coexist until the retired
-/// owner drops: 128*24 + 256*24 = 9216 bytes. 16 KiB covers that peak with
-/// ~70% slack for entry-layout drift. The limit is a CEILING, not an
-/// entitlement — the shared 512 KiB class can exhaust first (by design:
-/// budgets bound per-ns blast radius, they do not guarantee availability).
-pub const NETNS_CONFIG_BUDGET_BYTES: usize = 16 * 1024;
-
-/// Effective per-namespace `NetnsConfig` byte ceiling, scaled in lockstep with
-/// `net::arp::runtime_cache_max_entries()` (`16 KiB` @ 1x for 256 entries,
-/// `32 KiB` @ 2x..3x for 512 entries, `64 KiB` @ 4x+ for 1024 entries) so
-/// `AdmittedVec` doubling always fits before LRU eviction engages.
-#[inline]
-pub fn runtime_netns_config_budget_bytes() -> usize {
-    let scale = mm::heap_admission::admission_scale();
-    if scale >= 4 {
-        NETNS_CONFIG_BUDGET_BYTES * 4
-    } else if scale >= 2 {
-        NETNS_CONFIG_BUDGET_BYTES * 2
-    } else {
-        NETNS_CONFIG_BUDGET_BYTES
-    }
-}
-
 pub struct NetNamespace {
     /// Unique namespace identifier
     id: NamespaceId,
@@ -587,7 +561,7 @@ pub struct NetNamespace {
 
     /// D3 NETNS-SUBBUDGET-1: this namespace's config byte budget, shared as
     /// a capability — every allocation-owning object charged against it
-    /// (today: `arp_cache`'s entry storage) holds an `Arc` clone and takes a
+    /// (ARP entries and firewall rules) holds an `Arc` clone and takes a
     /// dual lease (shared class + this budget) on growth. Root is NOT
     /// exempt. `Drop` closes it to NEW leases; usage is never zeroed —
     /// orphaned allocations release when they really drop.
@@ -678,7 +652,8 @@ impl NetNamespace {
     fn new_root() -> Self {
         // D3 NETNS-SUBBUDGET-1: root gets the same ceiling as children —
         // no exemption, so a root-ns dataplane leak is bounded identically.
-        let config_budget = Arc::new(mm::NsByteBudget::new(runtime_netns_config_budget_bytes()));
+        let config_budget =
+            net::try_root_netns_config_budget().expect("root network config budget");
         Self {
             id: NamespaceId::new(0),
             parent: None,
@@ -858,7 +833,7 @@ impl NetNamespace {
         // Eagerly create this namespace's firewall table before publishing the
         // namespace so packet paths only perform pure lookups and can never
         // re-create a table for a dying/destroyed namespace (#457 net-filter-l2l3-12).
-        net::firewall::firewall_create_ns(id).ok_or(NetNsError::OutOfMemory)?;
+        net::firewall_create_ns(id, child.config_budget()).ok_or(NetNsError::OutOfMemory)?;
 
         // Publish the id -> namespace row consumed
         // by the TX device-ownership gate. Weak: the registry must never keep a
@@ -3241,6 +3216,43 @@ mod tests {
             net::try_firewall_table_for_ns(child_id).is_none(),
             "dropping child NetNamespace must remove its firewall table without lazy re-creation"
         );
+    }
+
+    #[test]
+    fn firewall_shares_config_budget_and_releases_on_last_handle() {
+        assert!(Arc::ptr_eq(
+            &ROOT_NET_NAMESPACE.config_budget(),
+            &net::try_root_netns_config_budget().unwrap()
+        ));
+        let child = clone_net_namespace(ROOT_NET_NAMESPACE.clone()).unwrap();
+        let budget = child.config_budget();
+        let fw = net::try_firewall_table_for_ns(child.id().raw()).unwrap();
+        let before = budget.snapshot();
+        assert_eq!(
+            before.used_bytes,
+            mm::vec_charge_bytes::<net::FirewallRule>(3).unwrap()
+        );
+        let hold = budget
+            .try_lease(before.limit_bytes - before.used_bytes)
+            .unwrap();
+        assert_eq!(
+            fw.apply_control_command("allow icmp"),
+            Err(net::FirewallControlError::OutOfMemory)
+        );
+        assert_eq!(fw.rule_count(), 3);
+        drop(hold);
+        fw.apply_control_command("allow icmp").unwrap();
+        let used = budget.snapshot().used_bytes;
+        assert!(used > before.used_bytes);
+        drop(child);
+        assert!(budget.snapshot().closed);
+        assert_eq!(budget.snapshot().used_bytes, used);
+        assert_eq!(
+            fw.replace_rules(net::firewall_default_rules()),
+            Err(net::FirewallError::OutOfMemory)
+        );
+        drop(fw);
+        assert_eq!(budget.snapshot().used_bytes, 0);
     }
 
     #[test]

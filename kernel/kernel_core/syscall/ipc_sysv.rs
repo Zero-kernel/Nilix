@@ -781,6 +781,7 @@ pub(super) fn sys_mq_open(
     let proc_arc = get_process(auth.pid).ok_or(SyscallError::ESRCH)?;
     let descriptor = crate::process::FileDescriptor::try_prepare(mm::HeapClass::CoreProcess)
         .map_err(|_| SyscallError::ENOMEM)?;
+    let open_desc = super::abi::MqOpenDesc::try_prepare()?;
     let fd_reservation = FdPublicationReservation::try_new(proc_arc, cloexec)?;
 
     let (mq_id, mq_arc) = with_user_path_str(name, |name_str| {
@@ -800,8 +801,8 @@ pub(super) fn sys_mq_open(
         )
     })?;
 
-    let desc = descriptor.finalize(MqFile::from_arc(
-        mq_id, mq_arc, readable, writable, nonblock,
+    let desc = descriptor.finalize(MqFile::from_arc_with_desc(
+        mq_id, mq_arc, open_desc, readable, writable, nonblock,
     ));
     match fd_reservation.install(desc) {
         Ok(fd) => Ok(fd as usize),
@@ -1126,6 +1127,10 @@ pub(super) fn sys_mq_open_fast_on_cpu(
         Ok(d) => d,
         Err(_) => return Some(Err(SyscallError::ENOMEM)),
     };
+    let open_desc = match super::abi::MqOpenDesc::try_prepare() {
+        Ok(d) => d,
+        Err(e) => return Some(Err(e)),
+    };
     let (mq_id, mq_arc) = match ipc_sysv::mq_open_arc(
         ipc_ns_id,
         name_str,
@@ -1140,8 +1145,8 @@ pub(super) fn sys_mq_open_fast_on_cpu(
         Ok(v) => v,
         Err(e) => return Some(Err(e)),
     };
-    let desc = descriptor.finalize(MqFile::from_arc(
-        mq_id, mq_arc, readable, writable, nonblock,
+    let desc = descriptor.finalize(MqFile::from_arc_with_desc(
+        mq_id, mq_arc, open_desc, readable, writable, nonblock,
     ));
     let limit = (rlim_nofile_cur.min(crate::process::MAX_FD as u32)) as i32;
     let res = unsafe {

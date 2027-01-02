@@ -4,7 +4,7 @@
 //! buddy allocator is published. Small allocations (`<= 4032 B`) are served
 //! from 15 per-size-class 4 KiB slabs backed by buddy pages mapped via the
 //! `PML4[273]` linear direct map; larger allocations route directly to
-//! power-of-two buddy blocks (up to 4 MiB, order 10).
+//! power-of-two buddy blocks (4 MiB layouts plus any alignment padding).
 //!
 //! # Locking & IRQ Safety
 //!
@@ -48,8 +48,8 @@ use spin::Mutex;
 /// Base page size (4 KiB).
 pub const SLAB_PAGE_SIZE: usize = 4096;
 
-/// Maximum contiguous buddy block order supported by the large-page path
-/// (`2^10 * 4 KiB = 4 MiB`, matching `buddy_allocator::ORDER_COUNT - 1`).
+/// Maximum logical request order. Over-alignment may need one extra
+/// backing order, without increasing the 4 MiB request limit.
 pub const MAX_LARGE_BUDDY_ORDER: usize = 10;
 pub const MAX_LARGE_BUDDY_PAGES: usize = 1 << MAX_LARGE_BUDDY_ORDER;
 
@@ -206,9 +206,8 @@ pub const fn slab_class_index(layout: Layout) -> Option<usize> {
     None
 }
 
-/// Compute `(requested_pages, buddy_pages)` for a large allocation (`> 2016 B`
-/// or alignment exceeding slab classes), returning `None` if it exceeds buddy
-/// `MAX_ORDER`.
+/// Compute `(requested_pages, buddy_pages)` for a large allocation, returning
+/// `None` if the size or alignment exceeds the logical request limit.
 ///
 /// `requested_pages` is the exact 4 KiB page count needed for the layout (used
 /// for logical `live_bytes` accounting so power-of-two buddy order rounding
@@ -226,16 +225,30 @@ pub const fn large_alloc_pages(layout: Layout) -> Option<(usize, usize)> {
     if raw_pages == 0 || raw_pages > MAX_LARGE_BUDDY_PAGES {
         return None;
     }
-    let buddy_pages = raw_pages.next_power_of_two();
-    if buddy_pages > MAX_LARGE_BUDDY_PAGES {
-        return None;
-    }
-    Some((raw_pages, buddy_pages))
+    // A buddy block is aligned relative to its zone. For over-aligned layouts
+    // leave room for the next *strictly* aligned address and a base pointer
+    // immediately before it. Both size and align are now bounded by 4 MiB.
+    let backing_pages = if align > SLAB_PAGE_SIZE {
+        (size + align).div_ceil(SLAB_PAGE_SIZE)
+    } else {
+        raw_pages
+    };
+    Some((raw_pages, backing_pages.next_power_of_two()))
 }
 
 /// Backing page allocator abstraction (buddy in production, `std::alloc` in host tests).
-pub trait PageBackend: Sync {
-    /// Allocate `pages` (power of two) contiguous pages aligned to `pages * 4096`.
+///
+/// # Safety
+/// Every `Some(ptr)` returned by [`Self::alloc_pages`] or [`Self::alloc_pages_no_oom`]
+/// for a power-of-two `pages >= 1` MUST point to a uniquely owned, writable
+/// contiguous region of at least `pages * SLAB_PAGE_SIZE` bytes aligned to at
+/// least `SLAB_PAGE_SIZE` (4 KiB), remaining valid and unaliased until passed
+/// back to [`Self::free_pages`] with the identical `(ptr, pages)` pair.
+/// `SlabHeap` relies on these guarantees for slab metadata headers and
+/// over-aligned large-block base-pointer back-links written immediately before
+/// the aligned sub-pointer.
+pub unsafe trait PageBackend: Sync {
+    /// Allocate `pages` (power of two) contiguous, 4 KiB-aligned pages.
     fn alloc_pages(&self, pages: usize) -> Option<NonNull<u8>>;
     /// Non-OOM variant that attempts page allocation without invoking the
     /// global OOM killer, allowing callers to recover cached same-class slab
@@ -250,21 +263,35 @@ pub trait PageBackend: Sync {
 /// Production backend backed by the multi-zone buddy allocator via `PML4[273]`.
 pub struct BuddyPageBackend;
 
-impl PageBackend for BuddyPageBackend {
+impl BuddyPageBackend {
+    fn map_pages(
+        frame: x86_64::structures::paging::PhysFrame,
+        pages: usize,
+    ) -> Option<NonNull<u8>> {
+        let len = (pages * SLAB_PAGE_SIZE) as u64;
+        let ptr = crate::page_table::try_phys_to_virt(frame.start_address(), len)
+            .and_then(|virt| NonNull::new(virt.as_mut_ptr()));
+        if ptr.is_none() {
+            crate::buddy_allocator::free_physical_pages(frame, pages);
+        }
+        ptr
+    }
+}
+
+// SAFETY: `BuddyPageBackend` allocates power-of-two 4 KiB-aligned physical
+// buddy blocks and maps their full `pages * SLAB_PAGE_SIZE` extent via the
+// direct map, keeping each block exclusively owned until `free_pages`.
+unsafe impl PageBackend for BuddyPageBackend {
     fn alloc_pages(&self, pages: usize) -> Option<NonNull<u8>> {
         debug_assert!(pages > 0 && pages.is_power_of_two());
         let frame = crate::buddy_allocator::alloc_physical_pages(pages)?;
-        let len = (pages * SLAB_PAGE_SIZE) as u64;
-        let virt = crate::page_table::try_phys_to_virt(frame.start_address(), len)?;
-        NonNull::new(virt.as_mut_ptr())
+        Self::map_pages(frame, pages)
     }
 
     fn alloc_pages_no_oom(&self, pages: usize) -> Option<NonNull<u8>> {
         debug_assert!(pages > 0 && pages.is_power_of_two());
         let frame = crate::buddy_allocator::alloc_physical_pages_no_oom(pages)?;
-        let len = (pages * SLAB_PAGE_SIZE) as u64;
-        let virt = crate::page_table::try_phys_to_virt(frame.start_address(), len)?;
-        NonNull::new(virt.as_mut_ptr())
+        Self::map_pages(frame, pages)
     }
 
     unsafe fn free_pages(&self, ptr: NonNull<u8>, pages: usize) {
@@ -1862,6 +1889,29 @@ impl<B: PageBackend> SlabHeap<B> {
         }
     }
 
+    fn alloc_large(&self, layout: Layout, buddy_pages: usize) -> Option<NonNull<u8>> {
+        let base = self.backend.alloc_pages(buddy_pages)?;
+        let align = layout.align();
+        if align <= SLAB_PAGE_SIZE {
+            return Some(base);
+        }
+        // The direct-map offset preserves every supported physical alignment.
+        const _: () = assert!(
+            crate::page_table::PHYSICAL_MEMORY_OFFSET
+                % (MAX_LARGE_BUDDY_PAGES * SLAB_PAGE_SIZE) as u64
+                == 0
+        );
+        let offset = align - (base.as_ptr().addr() & (align - 1));
+        // SAFETY: base is page-aligned, so the prefix is at least one page
+        // and at most align bytes. large_alloc_pages reserved that prefix
+        // plus the full payload. The header is outside the caller's layout.
+        unsafe {
+            let ptr = base.add(offset);
+            ptr.cast::<NonNull<u8>>().sub(1).write(base);
+            Some(ptr)
+        }
+    }
+
     /// Allocate `layout` from either a slab class (per-CPU active slab fast
     /// path -> global bin -> buddy refill) or the large-page buddy path,
     /// refreshing `early_used` inside the serialized slow accounting path.
@@ -1946,7 +1996,7 @@ impl<B: PageBackend> SlabHeap<B> {
                 if !self.try_reserve_small_or_chunk(logical_bytes, early_used) {
                     return None;
                 }
-                let Some(ptr) = self.backend.alloc_pages(buddy_pages) else {
+                let Some(ptr) = self.alloc_large(layout, buddy_pages) else {
                     self.release_live(logical_bytes);
                     return None;
                 };
@@ -1959,7 +2009,7 @@ impl<B: PageBackend> SlabHeap<B> {
             if !self.reserve_pending_large(logical_bytes, early_used) {
                 return None;
             }
-            let Some(ptr) = self.backend.alloc_pages(buddy_pages) else {
+            let Some(ptr) = self.alloc_large(layout, buddy_pages) else {
                 // Roll back the uncommitted pending reservation so failed
                 // >16 KiB requests never raise `peak_reserved_bytes` or surface
                 // in `live_bytes()`, even when overlapping with concurrent
@@ -2075,7 +2125,14 @@ impl<B: PageBackend> SlabHeap<B> {
                 large_alloc_pages(layout).expect("N3.1b slab: invalid large layout on dealloc");
             let logical_bytes = raw_pages * SLAB_PAGE_SIZE;
             let nn = NonNull::new(ptr).expect("N3.1b slab: null pointer on large dealloc");
-            self.backend.free_pages(nn, buddy_pages);
+            let base = if layout.align() > SLAB_PAGE_SIZE {
+                // SAFETY: the matching layout selects exactly the allocations
+                // for which alloc_large stored the original block in the prefix.
+                unsafe { nn.cast::<NonNull<u8>>().sub(1).read() }
+            } else {
+                nn
+            };
+            self.backend.free_pages(base, buddy_pages);
             self.backing_pages.fetch_sub(buddy_pages, Ordering::Relaxed);
             self.large_live_bytes
                 .fetch_sub(logical_bytes, Ordering::Relaxed);
@@ -2359,8 +2416,11 @@ impl HostPageBackend {
     }
 }
 
+// SAFETY: `HostPageBackend` allocates `pages * SLAB_PAGE_SIZE` bytes via
+// `std::alloc::alloc` with alignment `pages * SLAB_PAGE_SIZE >= SLAB_PAGE_SIZE`,
+// remaining exclusively owned until freed with the identical layout.
 #[cfg(all(test, feature = "host_harness"))]
-impl PageBackend for HostPageBackend {
+unsafe impl PageBackend for HostPageBackend {
     fn alloc_pages(&self, pages: usize) -> Option<NonNull<u8>> {
         self.oom_calls.fetch_add(1, Ordering::Relaxed);
         self.alloc_pages_inner(pages)
@@ -2405,7 +2465,9 @@ mod tests {
         }
     }
 
-    impl PageBackend for HookPageBackend {
+    // SAFETY: `HookPageBackend` delegates all allocations and frees directly to
+    // `HostPageBackend`, preserving its alignment, extent, and exclusivity contract.
+    unsafe impl PageBackend for HookPageBackend {
         fn alloc_pages(&self, pages: usize) -> Option<NonNull<u8>> {
             let maybe_hook = self.hook.lock().take();
             if let Some(mut f) = maybe_hook {
@@ -2578,6 +2640,83 @@ mod tests {
         assert!(flushed > 0);
         assert_eq!(heap.backing_pages(), 0);
         assert_eq!(heap.backend.allocated_pages.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn slab_overaligned_layouts_round_trip_on_zone_relative_buddy_blocks() {
+        use crate::buddy_allocator::BuddyAllocator;
+        use x86_64::{structures::paging::PhysFrame, PhysAddr};
+
+        struct Zone(Mutex<BuddyAllocator>);
+
+        // SAFETY: `Zone` allocates power-of-two page-aligned spans from an
+        // owned heap-backed `BuddyAllocator` region and frees the exact
+        // returned `(frame, order)` without aliasing.
+        unsafe impl PageBackend for Zone {
+            fn alloc_pages(&self, pages: usize) -> Option<NonNull<u8>> {
+                let frame = self.0.lock().alloc_pages(pages.ilog2() as usize)?;
+                NonNull::new(frame.start_address().as_u64() as *mut u8)
+            }
+
+            unsafe fn free_pages(&self, ptr: NonNull<u8>, pages: usize) {
+                let frame = PhysFrame::from_start_address(PhysAddr::new(ptr.as_ptr() as u64))
+                    .expect("page-aligned block");
+                self.0
+                    .lock()
+                    .try_free_pages(frame, pages.ilog2() as usize)
+                    .expect("exact buddy-relative base and order");
+            }
+        }
+
+        const MIB: usize = 1024 * 1024;
+        const ZONE_SIZE: usize = 8 * MIB;
+        // Use real buddy metadata over a live hosted allocation. Offset the
+        // zone from a known boundary so host malloc cannot mask the bug.
+        let mut arena = Vec::<u8>::with_capacity(ZONE_SIZE + 8 * MIB);
+        let start = (arena.as_mut_ptr() as usize).next_multiple_of(4 * MIB);
+        for (skew, zone_size) in [
+            (SLAB_PAGE_SIZE, 3 * MIB),
+            (SLAB_PAGE_SIZE, ZONE_SIZE),
+            (2 * MIB, ZONE_SIZE),
+            (0, ZONE_SIZE),
+        ] {
+            let base = PhysAddr::new((start + skew) as u64);
+            let zone = BuddyAllocator::new(base, zone_size).unwrap();
+            let heap = SlabHeap::new(Zone(Mutex::new(zone)));
+            heap.activate(zone_size);
+            for align in [8192, 65536, 2 * MIB, 4 * MIB] {
+                for size in [1, 4096, 12289, align - 1, align] {
+                    let layout = Layout::from_size_align(size, align).unwrap();
+                    if 2 * align > zone_size {
+                        // The small zone cannot satisfy the padded order.
+                        assert!(heap.alloc(layout, 0).is_none());
+                        assert_eq!(heap.live_bytes(), 0);
+                        assert_eq!(heap.backend.0.lock().stats().used_pages, 0);
+                        continue;
+                    }
+                    let ptr = heap.alloc(layout, 0).expect("over-aligned layout");
+                    assert_eq!(ptr.as_ptr().addr() % align, 0);
+                    assert!(ptr.as_ptr().addr() >= start + skew);
+                    assert!(ptr.as_ptr().addr() + size <= start + skew + zone_size);
+                    assert_eq!(
+                        heap.backend.0.lock().stats().used_pages,
+                        heap.backing_pages()
+                    );
+                    // SAFETY: the entire layout is live and exclusively owned,
+                    // and deallocation uses the exact original layout.
+                    unsafe {
+                        ptr.as_ptr().write_bytes(0xab, size);
+                        heap.dealloc(ptr.as_ptr(), layout);
+                    }
+                    assert_eq!(heap.backend.0.lock().stats().used_pages, 0);
+                    assert_eq!(heap.backing_pages(), 0);
+                    assert_eq!(heap.live_bytes(), 0);
+                }
+            }
+            let oversized = Layout::from_size_align(1, 8 * MIB).unwrap();
+            assert!(heap.alloc(oversized, 0).is_none());
+            assert_eq!(heap.backend.0.lock().stats().used_pages, 0);
+        }
     }
 
     #[test]

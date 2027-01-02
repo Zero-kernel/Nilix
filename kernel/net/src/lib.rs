@@ -114,6 +114,26 @@ pub mod veth;
 pub mod virtio_net;
 pub mod vlan;
 
+/// Shared per-namespace ceiling for ARP entries and firewall rules, including
+/// both buffers during growth. A busy namespace can hit this before either
+/// table's entry limit. The system-wide NetnsConfig cap applies independently.
+pub const NETNS_CONFIG_BUDGET_BYTES: usize = 16 * 1024;
+
+#[inline]
+pub fn runtime_netns_config_budget_bytes() -> usize {
+    NETNS_CONFIG_BUDGET_BYTES * arp::runtime_cache_max_entries() / arp::DEFAULT_CACHE_MAX_ENTRIES
+}
+
+/// The root firewall can be looked up before kernel-core initializes the root
+/// namespace. Whichever comes first creates the same budget, retrying on OOM.
+pub fn try_root_netns_config_budget() -> Option<Arc<mm::NsByteBudget>> {
+    static ROOT_BUDGET: Once<Arc<mm::NsByteBudget>> = Once::new();
+    ROOT_BUDGET
+        .try_call_once(|| Arc::try_new(mm::NsByteBudget::new(runtime_netns_config_budget_bytes())))
+        .ok()
+        .cloned()
+}
+
 /// Serializes control-plane create/delete/move/enslave mutations across
 /// `veth`, `bridge`, `vlan`, and `tuntap` registries so interface names are
 /// globally unique within every network namespace without nesting registry
@@ -125,6 +145,34 @@ pub(crate) static VIRTUAL_IFACE_ADMIN_LOCK: Mutex<()> = Mutex::new(());
 /// send/OOO queues) so default-parallel `cargo test` runs remain deterministic.
 #[cfg(test)]
 pub(crate) static SOCKET_PAYLOAD_HEAVY_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+/// Hosted syscall context with a dedicated UID. Reset the thread-local owner
+/// on unwind as well as on success so parallel tests remain independent.
+#[cfg(test)]
+pub(crate) struct TestHeapOwner(Arc<mm::heap_admission::HeapOwner>);
+
+#[cfg(test)]
+impl TestHeapOwner {
+    fn enter(uid: u32) -> Self {
+        let owner = Self(mm::heap_admission::HeapOwner::try_new_for_uid(uid).unwrap());
+        mm::heap_admission::set_current_owner(Some(Arc::clone(&owner.0)));
+        assert_eq!(mm::heap_admission::current_host_uid(), Some(uid));
+        owner.assert_bytes(0);
+        owner
+    }
+
+    fn assert_bytes(&self, expected: usize) {
+        assert_eq!(self.0.snapshot().used_bytes, expected);
+        assert_eq!(self.0.uid_snapshot().unwrap().used_bytes, expected);
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestHeapOwner {
+    fn drop(&mut self) {
+        mm::heap_admission::set_current_owner(None);
+    }
+}
 
 /// Execute `f` while holding the virtual-interface control-plane admin lock.
 ///
@@ -629,11 +677,10 @@ pub use ethernet::{
     ETHERTYPE_IPV4, ETHERTYPE_IPV6, ETHERTYPE_VLAN, ETH_VLAN_TAG_LEN, VLAN_ID_MAX, VLAN_ID_MIN,
 };
 pub use firewall::{
-    firewall_create_ns, firewall_default_rules, firewall_remove_ns, firewall_table,
-    firewall_table_for_ns, log_match, try_firewall_table_for_ns, CtStateMask, FirewallAction,
-    FirewallControlError, FirewallError, FirewallPacket, FirewallRule, FirewallRuleBuilder,
-    FirewallStats, FirewallStatsSnapshot, FirewallTable, FirewallVerdict, IpCidrMatch, PortRange,
-    MAX_FIREWALL_RULES,
+    firewall_create_ns, firewall_default_rules, firewall_remove_ns, log_match,
+    try_firewall_table_for_ns, CtStateMask, FirewallAction, FirewallControlError, FirewallError,
+    FirewallPacket, FirewallRule, FirewallRuleBuilder, FirewallStats, FirewallStatsSnapshot,
+    FirewallTable, FirewallVerdict, IpCidrMatch, PortRange, MAX_FIREWALL_RULES,
 };
 pub use fragment::{
     cleanup_expired_fragments, fragment_cache, process_fragment, FragmentCache, FragmentDropReason,

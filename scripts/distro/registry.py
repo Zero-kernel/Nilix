@@ -167,6 +167,22 @@ class SubstrateSpec:
     exclude_packages: frozenset[str]
     trim_globs: tuple[str, ...]
     source_path: Path
+    index_key: str | None = None
+    index_key_sha256: str | None = None
+    index_signer: str | None = None
+
+    def read_index_key(self) -> bytes:
+        """Read only the public key material pinned by the local substrate."""
+        if not self.index_key or not self.index_key_sha256:
+            raise RuntimeError(f"{self.id}: no pinned index verification key")
+        path = self.source_path.parents[1] / "keys/upstream" / self.index_key
+        try:
+            data = path.read_bytes()
+        except OSError as exc:
+            raise RuntimeError(f"{self.id}: cannot read pinned index key {path}") from exc
+        if _sha256_bytes(data) != self.index_key_sha256:
+            raise RuntimeError(f"{self.id}: index key SHA-256 mismatch for {path}")
+        return data
 
 
 @dataclass(frozen=True)
@@ -342,6 +358,18 @@ class DistroRegistry:
             if idx_sha is not None:
                 if not isinstance(idx_sha, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", idx_sha):
                     raise ValueError(f"{path}: upstream.index_sha256 must be 64-hex string")
+            key = up.get("index_key")
+            key_sha = up.get("index_key_sha256")
+            signer = up.get("index_signer")
+            if key is not None or key_sha is not None or signer is not None:
+                if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._@+-]*", key):
+                    raise ValueError(f"{path}: upstream.index_key must be a public key filename")
+                if not isinstance(key_sha, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", key_sha):
+                    raise ValueError(f"{path}: upstream.index_key_sha256 must be a 64-hex string")
+                if (pkg_mgr == "deb" or signer is not None) and (
+                    not isinstance(signer, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", signer)
+                ):
+                    raise ValueError(f"{path}: upstream.index_signer must be a 40-hex fingerprint")
 
             spec = SubstrateSpec(
                 id=sid,
@@ -356,6 +384,9 @@ class DistroRegistry:
                 verified_snapshot=_require_str(up, "verified_snapshot", path),
                 index_path=_require_str(up, "index_path", path),
                 index_sha256=idx_sha.lower() if idx_sha else None,
+                index_key=key,
+                index_key_sha256=key_sha.lower() if key_sha else None,
+                index_signer=signer.upper() if signer else None,
                 exclude_packages=frozenset(_require_str_list(pol, "exclude_packages", path)),
                 trim_globs=_validate_trim_globs(_require_str_list(pol, "trim_globs", path), path),
                 source_path=path,
@@ -1228,15 +1259,28 @@ def resolve_active_display_launcher(profile: ResolvedProfile) -> str | None:
     return None
 
 
+def _registry_dir(root: Path, rel: Path) -> Path:
+    """Check every existing ancestor before creating any missing directory."""
+    if rel.is_absolute() or ".." in rel.parts:
+        raise ValueError(f"unsafe registry directory: {rel}")
+    directory = root
+    for part in rel.parts:
+        directory = directory / part
+        if directory.is_symlink():
+            try:
+                directory = directory.resolve(strict=True)
+                directory.relative_to(root)
+            except (ValueError, OSError, RuntimeError) as exc:
+                raise ValueError(f"unsafe symlink in rootfs directory: {rel}") from exc
+    directory.mkdir(parents=True, exist_ok=True)
+    return directory
+
+
 def write_display_launcher_state(rootfs: Path, profile: ResolvedProfile) -> None:
     """Write `/etc/nilix/display-launcher` matching `profile` for `boot-script.sh`."""
-    root_resolved = rootfs.resolve()
-    dst = rootfs / "etc/nilix/display-launcher"
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    dst.parent.resolve().relative_to(root_resolved)
+    dst = _registry_dir(rootfs.resolve(), Path("etc/nilix")) / "display-launcher"
     launcher = resolve_active_display_launcher(profile)
-    if dst.is_symlink() or dst.is_file():
-        dst.unlink()
+    dst.unlink(missing_ok=True)
     dst.write_text(f"{launcher}\n" if launcher else "", encoding="utf-8")
     os.chmod(dst, 0o644)
 
@@ -1245,15 +1289,11 @@ def install_managed_files(rootfs: Path, profile: ResolvedProfile) -> None:
     """Install every declared overlay file in `profile.managed_files` with its declared mode."""
     root_resolved = rootfs.resolve()
     for mf in profile.managed_files:
-        rel = mf.target.lstrip("/")
-        dst = rootfs / rel
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        # Ensure parent path remains confined inside `rootfs` (no symlink traversal escape).
-        dst.parent.resolve().relative_to(root_resolved)
-        if mf.strategy == "create-only" and (dst.exists() or dst.is_symlink()):
+        rel = Path(mf.target.lstrip("/"))
+        dst = _registry_dir(root_resolved, rel.parent) / rel.name
+        if mf.strategy == "create-only" and os.path.lexists(dst):
             continue
-        if dst.is_symlink() or dst.is_file():
-            dst.unlink()
+        dst.unlink(missing_ok=True)
         dst.write_bytes(mf.source_abs.read_bytes())
         os.chmod(dst, int(mf.mode, 8))
     write_display_launcher_state(rootfs, profile)
@@ -1264,15 +1304,14 @@ def stage_registry_tree(
     distro_dir: Path = DEFAULT_DISTRO_DIR,
     dst_rel: str = "usr/share/nilix/registry",
 ) -> None:
-    """Install a self-contained copy of `distro/{substrates,blocks,overlays,presets}` into `rootfs`."""
+    """Install a self-contained registry including substrate trust keys into `rootfs`."""
     src_root = distro_dir.resolve()
     root_resolved = rootfs.resolve()
-    dst_base = rootfs / dst_rel.lstrip("/")
-    dst_base.mkdir(parents=True, exist_ok=True)
-    dst_base.resolve().relative_to(root_resolved)
+    base_rel = Path(dst_rel.lstrip("/"))
+    dst_base = _registry_dir(root_resolved, base_rel)
     os.chmod(dst_base, 0o755)
 
-    for subdir in ("substrates", "blocks", "overlays", "presets"):
+    for subdir in ("substrates", "blocks", "overlays", "presets", "keys/upstream"):
         src_sub = src_root / subdir
         if not src_sub.is_dir():
             continue
@@ -1280,17 +1319,14 @@ def stage_registry_tree(
             dirnames.sort()
             filenames.sort()
             rel_dir = Path(dirpath).relative_to(src_root)
-            out_dir = dst_base / rel_dir
-            out_dir.mkdir(parents=True, exist_ok=True)
-            out_dir.resolve().relative_to(root_resolved)
+            out_dir = _registry_dir(root_resolved, base_rel / rel_dir)
             os.chmod(out_dir, 0o755)
             for fname in filenames:
                 src_file = Path(dirpath) / fname
                 if src_file.is_symlink() or not src_file.is_file():
                     continue
                 out_file = out_dir / fname
-                if out_file.is_symlink() or out_file.is_file():
-                    out_file.unlink()
+                out_file.unlink(missing_ok=True)
                 out_file.write_bytes(src_file.read_bytes())
                 src_mode = src_file.stat().st_mode & 0o777
                 os.chmod(out_file, 0o755 if (src_mode & 0o111) else 0o644)
@@ -1321,25 +1357,28 @@ def seed_declarative_profile(
         keep_generations=keep_generations,
         snapshot=snapshot,
     )
-    etc_nilix = rootfs / "etc/nilix"
-    etc_nilix.mkdir(parents=True, exist_ok=True)
+    root_resolved = rootfs.resolve()
+    etc_nilix = _registry_dir(root_resolved, Path("etc/nilix"))
     os.chmod(etc_nilix, 0o755)
     sys_toml = render_system_toml(profile, keep_generations=keep_generations)
     sys_toml_path = etc_nilix / "system.toml"
+    sys_toml_path.unlink(missing_ok=True)
     sys_toml_path.write_text(sys_toml, encoding="utf-8")
     os.chmod(sys_toml_path, 0o644)
 
-    profiles_root = rootfs / "var/lib/nilix/profiles"
-    prof_dir = profiles_root / profile_id
-    prof_dir.mkdir(parents=True, exist_ok=True)
+    profiles_rel = Path("var/lib/nilix/profiles")
+    profiles_root = _registry_dir(root_resolved, profiles_rel)
+    prof_dir = _registry_dir(root_resolved, profiles_rel / profile_id)
     os.chmod(profiles_root, 0o755)
     os.chmod(prof_dir, 0o755)
 
     snap_toml_path = prof_dir / "system.toml"
+    snap_toml_path.unlink(missing_ok=True)
     snap_toml_path.write_text(sys_toml, encoding="utf-8")
     os.chmod(snap_toml_path, 0o644)
 
     lock_path = prof_dir / "system.lock.json"
+    lock_path.unlink(missing_ok=True)
     lock_path.write_text(json.dumps(lock_doc, indent=2) + "\n", encoding="utf-8")
     os.chmod(lock_path, 0o644)
 

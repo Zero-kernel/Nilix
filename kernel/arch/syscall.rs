@@ -450,7 +450,7 @@ pub const PERCPU_ENCODED_CPU_ID_OFFSET: usize = 80;
 pub const PERCPU_PER_CPU_DATA_PTR_OFFSET: usize = 88;
 /// Offset of `dr_dirty` in SyscallPerCpu (1 = scrub DR0..DR3/DR6/DR7 on next entry/switch).
 pub const PERCPU_DR_DIRTY_OFFSET: usize = 96;
-/// Offset of cached `kernel_rsp0` in SyscallPerCpu (mirror of `PER_CPU_TSS[cpu].rsp0`).
+/// Offset of the cached logical task RSP0, independent of the KPTI entry stack.
 pub const PERCPU_KERNEL_RSP0_OFFSET: usize = 104;
 /// Offset of `hardirq_stack_top` in SyscallPerCpu (Linux `hardirq_stack_ptr` equivalent).
 pub const PERCPU_HARDIRQ_STACK_TOP_OFFSET: usize = 112;
@@ -2013,18 +2013,18 @@ pub unsafe extern "C" fn syscall_entry_stub() -> ! {
         "shl rbx, 16",
         "sar rbx, 16",
         "cmp rbx, rdx",
-        "jne 2f",                                   // 非规范地址，跳转到 IRETQ 回退
+        "jne 2f",                                   // 非规范地址，跳转到 syscall_bad_return
         "bt rdx, 47",
-        "jc 2f",                                    // 高半区地址，跳转到 IRETQ 回退
+        "jc 2f",                                    // 高半区地址，跳转到 syscall_bad_return
 
         "mov rdx, [r12 + {off_rsp}]",               // 用户 RSP
         "mov rbx, rdx",
         "shl rbx, 16",
         "sar rbx, 16",
         "cmp rbx, rdx",
-        "jne 2f",                                   // 非规范地址，跳转到 IRETQ 回退
+        "jne 2f",                                   // 非规范地址，跳转到 syscall_bad_return
         "bt rdx, 47",
-        "jc 2f",                                    // 高半区地址，跳转到 IRETQ 回退
+        "jc 2f",                                    // 高半区地址，跳转到 syscall_bad_return
 
         // 地址检查通过，执行正常 SYSRET 路径
         // RAX 已经是返回值，不需要恢复
@@ -2097,8 +2097,9 @@ pub unsafe extern "C" fn syscall_entry_stub() -> ! {
         "mov rdi, [r12 + {off_rcx}]",               // arg0 = 用户 RIP (用于日志)
         "mov rsi, [r12 + {off_rsp}]",               // arg1 = 用户 RSP (用于日志)
         "mov r12, [r12 + {off_r12}]",               // 恢复 r12 保持 ABI 整洁
-        // 对齐栈：call 后 RSP+8 应为 16B 对齐
-        "sub rsp, 8",                               // 对齐填充
+        // Dispatcher cleanup restored the aligned frame. SysV requires RSP
+        // aligned to 16 before CALL, so RSP + 8 is aligned on handler entry.
+        "and rsp, -16",
         "call {bad_return}",                        // syscall_bad_return() 不返回
 
         // ========================================
@@ -2206,10 +2207,11 @@ pub(crate) extern "C" fn syscall_bad_return(user_rip: u64, user_rsp: u64) -> ! {
         kernel_core::process::terminate_group_with_signal_and_halt(pid, 11);
     }
 
-    // No current PID — should not happen. Force halt as fallback.
+    // The return path disabled interrupts. Allow a timer or IPI to wake us
+    // if there is no current PID and rescheduling returns.
     kernel_core::scheduler_hook::force_reschedule();
     loop {
-        x86_64::instructions::hlt();
+        x86_64::instructions::interrupts::enable_and_hlt();
     }
 }
 
@@ -2221,6 +2223,33 @@ mod tests {
     fn test_msr_helpers() {
         assert_eq!(IA32_STAR, 0xC000_0081);
         assert_eq!(IA32_LSTAR, 0xC000_0082);
+    }
+
+    #[test]
+    fn bad_return_call_preserves_sysv_alignment_and_can_wake() {
+        // The dispatcher removes its stack argument and padding before the
+        // return guards. Only CALL should consume another 8 bytes at label 2.
+        assert_eq!((FPU_SAVE_AREA_SIZE + SYSCALL_FRAME_SIZE) % 16, 0);
+        let source = include_str!("syscall.rs");
+        let stub = source.split_once("fn syscall_entry_stub()").unwrap().1;
+        let fatal = stub.split_once(r#""2:""#).unwrap().1;
+        let before_call = fatal.split_once(r#""call {bad_return}""#).unwrap().0;
+        let last_instruction = before_call
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|line| line.starts_with('"'))
+            .unwrap();
+        assert!(last_instruction.starts_with(r#""and rsp, -16""#));
+
+        let handler = stub
+            .split_once("fn syscall_bad_return(")
+            .unwrap()
+            .1
+            .split_once("\n}")
+            .unwrap()
+            .0;
+        assert!(handler.contains("interrupts::enable_and_hlt()"));
     }
 
     #[test]

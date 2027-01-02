@@ -173,9 +173,14 @@ impl TracePipeState {
         }
 
         let mut line = [0u8; 256];
-        for entry in entries {
+        for (index, entry) in entries.iter().enumerate() {
             if entry.ticket <= self.cursor {
                 continue;
+            }
+            // Only the start of a snapshot may jump over evicted or cleared
+            // tickets. Never permanently consume past a hole inside one.
+            if index != 0 && self.cursor.checked_add(1) != Some(entry.ticket) {
+                break;
             }
             let line_len = format_trace_entry_line(entry, &mut line);
             let avail = buf.len() - written;
@@ -197,6 +202,17 @@ impl TracePipeState {
             }
         }
         written
+    }
+}
+
+fn map_probe_err(e: trace::probes::ProbeError) -> FsError {
+    use trace::probes::ProbeError;
+    match e {
+        ProbeError::NotFound => FsError::NotFound,
+        ProbeError::AlreadyExists => FsError::Exists,
+        ProbeError::TableFull => FsError::NoSpace,
+        ProbeError::InvalidSpec => FsError::Invalid,
+        ProbeError::UnpatchFailed => FsError::Io,
     }
 }
 
@@ -817,24 +833,14 @@ impl Inode for TraceFsFileInode {
             TraceFileKind::KprobeEvents => {
                 let text = core::str::from_utf8(data).map_err(|_| FsError::Invalid)?;
                 for line in text.lines() {
-                    trace::probes::apply_kprobe_event_line(line).map_err(|e| match e {
-                        trace::probes::ProbeError::NotFound => FsError::NotFound,
-                        trace::probes::ProbeError::AlreadyExists => FsError::Exists,
-                        trace::probes::ProbeError::TableFull => FsError::NoSpace,
-                        trace::probes::ProbeError::InvalidSpec => FsError::Invalid,
-                    })?;
+                    trace::probes::apply_kprobe_event_line(line).map_err(map_probe_err)?;
                 }
                 Ok(data.len())
             }
             TraceFileKind::UprobeEvents => {
                 let text = core::str::from_utf8(data).map_err(|_| FsError::Invalid)?;
                 for line in text.lines() {
-                    trace::probes::apply_uprobe_event_line(line).map_err(|e| match e {
-                        trace::probes::ProbeError::NotFound => FsError::NotFound,
-                        trace::probes::ProbeError::AlreadyExists => FsError::Exists,
-                        trace::probes::ProbeError::TableFull => FsError::NoSpace,
-                        trace::probes::ProbeError::InvalidSpec => FsError::Invalid,
-                    })?;
+                    trace::probes::apply_uprobe_event_line(line).map_err(map_probe_err)?;
                 }
                 Ok(data.len())
             }
@@ -865,10 +871,7 @@ impl Inode for TraceFsFileInode {
                 trace::ring::clear_trace_ring();
                 Ok(())
             }
-            TraceFileKind::KprobeEvents => {
-                trace::probes::clear_kprobes();
-                Ok(())
-            }
+            TraceFileKind::KprobeEvents => trace::probes::clear_kprobes().map_err(map_probe_err),
             TraceFileKind::UprobeEvents => {
                 trace::probes::clear_uprobes();
                 Ok(())
@@ -1789,7 +1792,7 @@ mod tests {
         let _serial = crate::HEAP_TEST_LOCK.lock();
         let _ = trace::install_read_guard(|| true);
         // 1. Dynamic kprobe/kretprobe + uprobe/uretprobe registration, dispatch, and formatting.
-        trace::probes::clear_kprobes();
+        trace::probes::clear_kprobes().unwrap();
         trace::probes::clear_uprobes();
         trace::ring::clear_trace_ring();
         trace::ring::set_tracing_on(true);
@@ -2034,5 +2037,16 @@ mod tests {
         assert_eq!(n_full, l2_len);
         assert_eq!(&full[..n_full], &line2_ref[..l2_len]);
         assert_eq!(pipe.read_from_snapshot(&snap, &mut full), 0);
+
+        let mut late = e2;
+        late.ticket += 1;
+        let mut pipe = TracePipeState::new();
+        assert_eq!(pipe.read_from_snapshot(&[e1, late], &mut full), l1_len);
+        assert_eq!(pipe.cursor, e1.ticket);
+        assert_eq!(pipe.read_from_snapshot(&snap, &mut full), l2_len);
+        assert_eq!(pipe.cursor, e2.ticket);
+        late.ticket += 10; // legitimate loss from wrap or clear before the first slot
+        assert_eq!(pipe.read_from_snapshot(&[late], &mut full), l2_len);
+        assert_eq!(pipe.cursor, late.ticket);
     }
 }

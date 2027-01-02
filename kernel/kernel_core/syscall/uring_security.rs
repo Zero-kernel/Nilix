@@ -5230,6 +5230,7 @@ impl Drop for IoUringState {
     fn drop(&mut self) {
         self.closing.store(true, Ordering::Release);
         let _ = IO_URING_RINGS.lock().remove(&self.id);
+        crate::epoll::detach_watches_for_wait_key(crate::wait_key::WaitKey::IoUring(self.id));
         let _ = SQPOLL_ARGS.lock().remove(&self.id);
         if let Some(ref ctrl) = self.sqpoll_ctrl {
             ctrl.closing.store(true, Ordering::Release);
@@ -38718,6 +38719,18 @@ mod uring_wave4_tests {
             .inflight_sqes
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
             .unwrap();
+    }
+
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn issue_908_uring_epoll_watch_ends_at_final_close() {
+        let _wait_key = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let _test_guard = IO_URING_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let state = make_test_io_uring_state(908_001, 4, 4);
+        let key = crate::wait_key::WaitKey::IoUring(state.id);
+        crate::epoll::assert_dynamic_watch_lifetime(IoUringFile { state }, key);
     }
 
     #[cfg(feature = "host_harness")]

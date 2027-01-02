@@ -22157,11 +22157,10 @@ mod tests {
             ns,
             10_000,
         );
+        fw.reset_user_rules();
         let ProcessResult::Reply(reply) = res else {
-            fw.replace_rules(crate::firewall::firewall_default_rules());
             panic!("expected ICMPv6 echo reply");
         };
-        fw.replace_rules(crate::firewall::firewall_default_rules());
         let (r_eth, r_ip6_bytes) = parse_ethernet(reply.as_slice()).expect("parse reply eth");
         assert_eq!(r_eth.ethertype, ETHERTYPE_IPV6);
         assert_eq!(r_eth.dst, peer_mac);

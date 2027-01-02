@@ -24,6 +24,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -31,10 +32,11 @@ USERSPACE_ROOT = REPO_ROOT / "userspace"
 ROOTFS_DIR = USERSPACE_ROOT / "rootfs"
 SYSTEM_DIR = USERSPACE_ROOT / "system"
 
-_DISTRO_SCRIPTS_DIR = REPO_ROOT / "scripts/distro"
-if str(_DISTRO_SCRIPTS_DIR) not in sys.path:
-    sys.path.insert(0, str(_DISTRO_SCRIPTS_DIR))
+for _dir in (REPO_ROOT / "scripts/distro", REPO_ROOT / "scripts/iso"):
+    if str(_dir) not in sys.path:
+        sys.path.insert(0, str(_dir))
 import registry as distro_registry  # noqa: E402
+from rootfs_paths import fresh_file, safe_dest_path  # noqa: E402
 
 _DISTRO_REGISTRY_CACHE: distro_registry.DistroRegistry | None = None
 
@@ -657,20 +659,16 @@ def build_nilix_cfg(
 
 def _set_tree_mtime(root: Path, epoch: int) -> None:
     """Normalize timestamps across a staging tree for deterministic image builds."""
-    for dirpath, dirnames, filenames in os.walk(root, topdown=False, followlinks=False):
-        for name in filenames:
-            p = Path(dirpath) / name
-            if p.is_symlink():
-                os.utime(p, (epoch, epoch), follow_symlinks=False)
-            else:
-                os.utime(p, (epoch, epoch))
-        for name in dirnames:
-            p = Path(dirpath) / name
-            if p.is_symlink():
-                os.utime(p, (epoch, epoch), follow_symlinks=False)
-            else:
-                os.utime(p, (epoch, epoch))
-    os.utime(root, (epoch, epoch))
+    directories = [root]
+    while directories:
+        directory = directories.pop()
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if entry.is_dir(follow_symlinks=False):
+                    directories.append(Path(entry.path))
+                else:
+                    os.utime(entry.path, (epoch, epoch), follow_symlinks=False)
+        os.utime(directory, (epoch, epoch), follow_symlinks=False)
 
 
 def _normalize_fat32_dir_timestamps(efi_img: Path, epoch: int) -> None:
@@ -996,6 +994,74 @@ def _sha256_file_stream(path: Path) -> str:
     return h.hexdigest()
 
 
+def _live_tar_path(name: str) -> str:
+    path = Path(name)
+    if not name or "\0" in name or path.is_absolute() or ".." in path.parts:
+        raise ValueError(f"unsafe tar entry in live desktop rootfs: {name!r}")
+    return path.as_posix()
+
+
+def _extract_live_rootfs(tarball_path: Path, stage: Path) -> int:
+    """Extract regular files and links without ever delegating path lookup to tar."""
+    total_bytes = 0
+    hardlinks: dict[str, str] = {}
+    symlinks: set[str] = set()
+    with tarfile.open(tarball_path, "r:gz") as tf:
+        for member in tf:
+            rel = _live_tar_path(member.name)
+            if member.isdev() or (rel == "." and member.isdir()):
+                continue
+            hardlinks.pop(rel, None)
+            mode = stat.S_IMODE(member.mode) & ~0o6000
+            if member.isdir():
+                dest = safe_dest_path(stage, rel, follow_leaf=True)
+                dest.mkdir(exist_ok=True)
+                os.chmod(dest, mode | 0o700)
+            elif member.isreg():
+                dest = fresh_file(stage, rel)
+                src = tf.extractfile(member)
+                if src is None:
+                    raise ValueError(f"missing tar data for {rel!r}")
+                with src, dest.open("xb") as out:
+                    shutil.copyfileobj(src, out, length=128 * 1024)
+                os.chmod(dest, mode)
+                total_bytes += member.size
+            elif member.issym():
+                if not member.linkname or "\0" in member.linkname:
+                    raise ValueError(f"invalid symlink target for {rel!r}")
+                os.symlink(member.linkname, fresh_file(stage, rel))
+                symlinks.add(rel)
+            elif member.islnk():
+                hardlinks[rel] = _live_tar_path(member.linkname)
+            else:
+                raise ValueError(f"unsupported tar entry in live desktop rootfs: {rel!r}")
+
+    # Check even unused links, including forward references and dangling links.
+    for rel in symlinks:
+        safe_dest_path(stage, rel, follow_leaf=True, create_parents=False)
+
+    # Hardlink names refer to the archive root. Resolve both paths again after
+    # extraction, since later entries may have changed their parent directories.
+    while hardlinks:
+        rel, target_rel = hardlinks.popitem()
+        chain = [rel]
+        while target_rel in hardlinks:
+            chain.append(target_rel)
+            target_rel = hardlinks.pop(target_rel)
+        if target_rel in chain:
+            raise ValueError(f"hardlink cycle in live desktop rootfs: {target_rel!r}")
+        target = safe_dest_path(stage, target_rel, create_parents=False)
+        if not os.path.lexists(target) or not stat.S_ISREG(target.lstat().st_mode):
+            raise ValueError(f"invalid hardlink {rel!r} to {target_rel!r}")
+        for name in reversed(chain):
+            dest = safe_dest_path(stage, name)
+            if dest == target:
+                raise ValueError(f"hardlink to itself: {name!r}")
+            dest.unlink(missing_ok=True)
+            os.link(target, dest, follow_symlinks=False)
+    return total_bytes
+
+
 def build_live_desktop_image(
     tarball_path: Path,
     live_dir: Path,
@@ -1010,8 +1076,6 @@ def build_live_desktop_image(
     if `mksquashfs` is available on PATH (keeping multi-edition ISOs well below
     GitHub Releases' 2.0 GiB asset limit), falling back to `/live/desktop.ext2`.
     """
-    import tarfile
-
     if fmt not in LIVE_DESKTOP_FORMATS:
         raise ValueError(f"unsupported live desktop format {fmt!r}")
 
@@ -1027,33 +1091,18 @@ def build_live_desktop_image(
     with tempfile.TemporaryDirectory(prefix="nilix-live-desktop-stage-") as td:
         stage = Path(td) / "root"
         stage.mkdir()
-        total_bytes = 0
-        with tarfile.open(tarball_path, "r:gz") as tf:
-            for member in tf.getmembers():
-                if member.isdev() or member.isfifo():
-                    continue
-                parts = Path(member.name).parts
-                if member.name.startswith("/") or ".." in parts:
-                    raise ValueError(f"unsafe tar entry in live desktop rootfs: {member.name!r}")
-                if member.isfile():
-                    total_bytes += member.size
-                tf.extract(
-                    member,
-                    path=stage,
-                    set_attrs=True,
-                    numeric_owner=False,
-                    filter="fully_trusted",
-                )
+        total_bytes = _extract_live_rootfs(tarball_path, stage)
+
+        def has_file(rel: str) -> bool:
+            return safe_dest_path(stage, rel, follow_leaf=True, create_parents=False).is_file()
 
         # Strip installed-disk sentinel from Live Desktop image so tools recognize Live mode
-        installed_sentinel = stage / "etc/nilix-installed"
-        if installed_sentinel.exists() or installed_sentinel.is_symlink():
-            installed_sentinel.unlink()
+        safe_dest_path(stage, "etc/nilix-installed", create_parents=False).unlink(missing_ok=True)
 
         # Ensure mountpoints exist inside the read-only lower layer
         for rel in ("dev", "dev/pts", "dev/shm", "proc", "sys", "boot", "run", "run/live-iso", "tmp", "var/log"):
-            d = stage / rel
-            d.mkdir(parents=True, exist_ok=True)
+            d = safe_dest_path(stage, rel, follow_leaf=True)
+            d.mkdir(exist_ok=True)
             os.chmod(d, 0o1777 if rel in ("tmp", "dev/shm") else 0o755)
 
         # Ensure Fedora-style wallpaper, icons, GTK3 dark theme, and Welcome/Installer/Rescue hub
@@ -1063,18 +1112,21 @@ def build_live_desktop_image(
             import generate_desktop_assets  # noqa: E402
 
             generate_desktop_assets.generate_aurora_wallpaper(
-                stage / "usr/share/backgrounds/nilix-aurora.png"
+                fresh_file(stage, "usr/share/backgrounds/nilix-aurora.png")
             )
-            generate_desktop_assets.generate_panel_icons(stage / "usr/share/nilix/icons")
+            # Generate in an empty directory so each destination leaf can be
+            # replaced safely, even when the archive supplied individual links.
+            icons = Path(td) / "icons"
+            generate_desktop_assets.generate_panel_icons(icons)
+            for icon in sorted(icons.iterdir()):
+                shutil.copyfile(icon, fresh_file(stage, f"usr/share/nilix/icons/{icon.name}"))
             hub_src = assets_dir / "nilix_desktop_hub.py"
             if hub_src.is_file():
-                hub_dst = stage / "usr/bin/nilix-desktop-hub"
-                hub_dst.parent.mkdir(parents=True, exist_ok=True)
+                hub_dst = fresh_file(stage, "usr/bin/nilix-desktop-hub")
                 shutil.copyfile(hub_src, hub_dst)
                 os.chmod(hub_dst, 0o755)
 
-        gtk_ini = stage / "etc/gtk-3.0/settings.ini"
-        gtk_ini.parent.mkdir(parents=True, exist_ok=True)
+        gtk_ini = fresh_file(stage, "etc/gtk-3.0/settings.ini")
         gtk_ini.write_text(
             "[Settings]\n"
             "gtk-theme-name=Adwaita-dark\n"
@@ -1086,22 +1138,21 @@ def build_live_desktop_image(
         )
 
         # Build polished GNOME-style top-bar weston.ini with Install, Rescue, and Preinstalled Apps
-        weston_ini = stage / "etc/xdg/weston/weston.ini"
-        weston_ini.parent.mkdir(parents=True, exist_ok=True)
-        has_gtk_hub = (stage / "usr/bin/python3").exists() and (stage / "usr/bin/nilix-desktop-hub").exists()
+        weston_ini = fresh_file(stage, "etc/xdg/weston/weston.ini")
+        has_gtk_hub = has_file("usr/bin/python3") and has_file("usr/bin/nilix-desktop-hub")
         install_cmd = "/usr/bin/nilix-desktop-hub --install" if has_gtk_hub else "/sbin/nilix-install --wayland"
         rescue_cmd = "/usr/bin/nilix-desktop-hub --rescue" if has_gtk_hub else "/usr/bin/foot"
         launchers = [
             ("/usr/share/nilix/icons/install.png", install_cmd),
             ("/usr/share/nilix/icons/rescue.png", rescue_cmd),
         ]
-        if (stage / "usr/bin/pcmanfm").exists():
+        if has_file("usr/bin/pcmanfm"):
             launchers.append(("/usr/share/nilix/icons/files.png", "/usr/bin/pcmanfm"))
-        if (stage / "usr/bin/firefox-nilix").exists():
+        if has_file("usr/bin/firefox-nilix"):
             launchers.append(("/usr/share/nilix/icons/browser.png", "/usr/bin/firefox-nilix"))
-        if (stage / "usr/bin/mousepad").exists():
+        if has_file("usr/bin/mousepad"):
             launchers.append(("/usr/share/nilix/icons/editor.png", "/usr/bin/mousepad"))
-        if (stage / "usr/bin/lxtask").exists():
+        if has_file("usr/bin/lxtask"):
             launchers.append(("/usr/share/nilix/icons/monitor.png", "/usr/bin/lxtask"))
         launchers.append(("/usr/share/nilix/icons/terminal.png", "/usr/bin/foot"))
         wlines = [
@@ -1133,8 +1184,7 @@ def build_live_desktop_image(
         weston_ini.write_text("\n".join(wlines), encoding="utf-8")
 
         # Write Live Desktop launcher script executed inside chroot(/run/live-root)
-        launcher = stage / "usr/bin/start-live-desktop"
-        launcher.parent.mkdir(parents=True, exist_ok=True)
+        launcher = fresh_file(stage, "usr/bin/start-live-desktop")
         launcher.write_text(
             "#!/bin/sh\n"
             "export HOME=/root\n"
@@ -1255,9 +1305,7 @@ def build_live_desktop_image(
         live_dir.mkdir(parents=True, exist_ok=True)
         if use_squashfs:
             assert mksquashfs is not None
-            out_sqfs = live_dir / "desktop.sqfs"
-            if out_sqfs.exists():
-                out_sqfs.unlink()
+            out_sqfs = fresh_file(live_dir, "desktop.sqfs")
             env = {
                 **os.environ,
                 "SOURCE_DATE_EPOCH": str(build_epoch),
@@ -1285,7 +1333,7 @@ def build_live_desktop_image(
             return ("squashfs", out_sqfs)
 
         # Fallback: size Ext2 image conservatively (content + 160 MiB metadata/slack, 4 MiB aligned)
-        out_ext2 = live_dir / "desktop.ext2"
+        out_ext2 = fresh_file(live_dir, "desktop.ext2")
         size_mib = max(256, ((total_bytes // (1024 * 1024)) + 160 + 3) & ~3)
         with out_ext2.open("wb") as f:
             f.truncate(size_mib * 1024 * 1024)

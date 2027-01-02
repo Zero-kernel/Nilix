@@ -785,9 +785,14 @@ impl WaitQueue {
     /// Lock-free check for whether any waiter is queued or arming on this queue.
     /// Safe without an extra fence when the caller holds the condition lock
     /// (e.g., `Pipe::inner`) that serializes `try_prepare_to_wait_with_capacity`.
+    /// Reads `arming` strictly BEFORE `queued_len`: a waiter increments `arming`
+    /// before publishing `queued_len > 0` and decrements `arming` (Release) after
+    /// publishing `queued_len`, so observing `arming == 0` (Acquire) first
+    /// guarantees any waiter that finished arming is already visible in
+    /// `queued_len`.
     #[inline]
     pub fn has_waiters(&self) -> bool {
-        self.queued_len.load(Ordering::Acquire) != 0 || self.arming.load(Ordering::Acquire) != 0
+        self.arming.load(Ordering::Acquire) != 0 || self.queued_len.load(Ordering::Acquire) != 0
     }
 
     fn prepare_queue_capacity_for_pid(
@@ -882,6 +887,20 @@ impl WaitQueue {
         if prepared.retired_empty.is_none() {
             prepared.retired_empty = queue.take_empty_capacity();
         }
+    }
+
+    /// Serialize the final close check with publication. If close already
+    /// drained the queue, no waiter may arm behind its last wake_all.
+    fn lock_open_waiters(
+        &self,
+        capacity: &mut PreparedWaitQueueCapacity,
+    ) -> Result<spin::MutexGuard<'_, AdmittedDeque<WaitQueueEntry>>, WaitOutcome> {
+        let mut queue = self.waiters.lock();
+        if self.closed.load(Ordering::Acquire) {
+            Self::retire_empty_queue_locked(&mut queue, capacity);
+            return Err(WaitOutcome::Closed);
+        }
+        Ok(queue)
     }
 
     fn prepare_transaction_capacity(
@@ -1160,11 +1179,12 @@ impl WaitQueue {
             // blocking SMP TLB shootdown IPIs. Only the leaf `TIMED_WAITERS`
             // critical section below runs under `without_interrupts`.
             let attempt = (|| {
-                if self.closed.load(Ordering::Relaxed) {
-                    return ArmAttempt::Complete(Ok(PrepareWait::Immediate(WaitOutcome::Closed)));
-                }
-
-                let mut queue = self.waiters.lock();
+                let mut queue = match self.lock_open_waiters(&mut capacity.queue) {
+                    Ok(queue) => queue,
+                    Err(outcome) => {
+                        return ArmAttempt::Complete(Ok(PrepareWait::Immediate(outcome)))
+                    }
+                };
                 let queue_pos = WaitQueueEntry::position(queue.iter(), pid);
                 if queue_pos.is_none()
                     && !Self::ensure_queue_capacity_locked(&mut queue, &mut capacity.queue)
@@ -1500,7 +1520,7 @@ impl WaitQueue {
     /// executed a `SeqCst` fence/RMW after publishing the shared wake condition.
     #[inline]
     pub fn wake_one_after_seqcst_with_gen(&self) -> Option<(ProcessId, u64)> {
-        if self.queued_len.load(Ordering::Acquire) == 0 && self.arming.load(Ordering::Acquire) == 0
+        if self.arming.load(Ordering::Acquire) == 0 && self.queued_len.load(Ordering::Acquire) == 0
         {
             return None;
         }
@@ -1537,7 +1557,7 @@ impl WaitQueue {
     /// fence/RMW after publishing the wake condition before relying on `false`.
     #[inline]
     pub fn has_waiters_or_arming(&self) -> bool {
-        self.queued_len.load(Ordering::Acquire) != 0 || self.arming.load(Ordering::Acquire) != 0
+        self.arming.load(Ordering::Acquire) != 0 || self.queued_len.load(Ordering::Acquire) != 0
     }
 
     #[inline(never)]
@@ -1604,7 +1624,7 @@ impl WaitQueue {
     /// `SeqCst` operation strictly after publishing the shared wake condition.
     #[inline]
     pub fn wake_all_after_seqcst(&self) -> usize {
-        if self.queued_len.load(Ordering::Acquire) == 0 && self.arming.load(Ordering::Acquire) == 0
+        if self.arming.load(Ordering::Acquire) == 0 && self.queued_len.load(Ordering::Acquire) == 0
         {
             return 0;
         }
@@ -1614,6 +1634,10 @@ impl WaitQueue {
     #[inline(never)]
     fn wake_all_locked(&self) -> usize {
         let mut waiters = self.waiters.lock();
+        self.wake_all_with_guard(&mut waiters)
+    }
+
+    fn wake_all_with_guard(&self, waiters: &mut AdmittedDeque<WaitQueueEntry>) -> usize {
         let mut woken = 0usize;
 
         while let Some((pid, entry_gen)) = waiters
@@ -1878,11 +1902,9 @@ impl WaitQueue {
 
         let _arming = ArmingGuard::enter(&self.arming);
         let proc_arc = process::get_process(pid);
-        let mut waiters = self.waiters.lock();
-        if self.closed.load(Ordering::Relaxed) {
-            Self::retire_empty_queue_locked(&mut waiters, capacity);
+        let Ok(mut waiters) = self.lock_open_waiters(capacity) else {
             return PrepareToWaitCapacityOutcome::Prepared(false);
-        }
+        };
 
         if let Some(pos) = WaitQueueEntry::position(waiters.iter(), pid) {
             if let Some(proc_arc) = proc_arc {
@@ -2037,8 +2059,9 @@ impl WaitQueue {
     ///
     /// # X-6 安全增强
     pub fn close(&self) {
+        let mut waiters = self.waiters.lock();
         self.closed.store(true, Ordering::Release);
-        self.wake_all();
+        let _ = self.wake_all_with_guard(&mut waiters);
     }
 
     /// Hosted unit-test helper: enable virtual-waiter mode so `wake_one` /
@@ -3280,6 +3303,55 @@ mod wait_queue_tests {
     use super::*;
 
     #[test]
+    fn futex_parity_wait_queue_close_between_preparation_and_arm_retires_backing() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        extern crate std;
+        let [pid] = process::reserve_test_pids();
+        let pcb = process::Process::try_new_pcb(
+            pid,
+            0,
+            process::ProcessNameSnapshot::from_parts("wait-close", ""),
+            120,
+        )
+        .unwrap();
+        pcb.lock().state = ProcessState::Running;
+        process::insert_process_for_test(pid, pcb.clone());
+        let before = mm::heap_class_snapshot(HeapClass::Scheduler);
+        let queue = WaitQueue::try_new_with_capacity(HeapClass::Scheduler, 1).unwrap();
+
+        // Hold the publication lock until the waiter passes its first close
+        // check. With resident capacity it goes straight to this lock.
+        let closed = std::thread::scope(|scope| {
+            let guard = queue.waiters.lock();
+            let waiter = scope.spawn(|| {
+                let previous = process::current_pid();
+                process::set_current_pid(Some(pid));
+                let result = queue.try_prepare_inner(None, || Err(()), false, false);
+                process::set_current_pid(previous);
+                matches!(
+                    result,
+                    Ok(Some(Ok(PrepareWait::Immediate(WaitOutcome::Closed))))
+                )
+            });
+            while queue.wait_generation.load(Ordering::Acquire) == 0 && !waiter.is_finished() {
+                std::thread::yield_now();
+            }
+            // Split close's store and wake_all around the guard. Even if
+            // wake_all wins the lock first, the waiter must never arm.
+            queue.closed.store(true, Ordering::Release);
+            drop(guard);
+            queue.wake_all();
+            waiter.join().unwrap()
+        });
+        process::remove_process_for_test(pid, &pcb);
+        assert!(closed);
+        assert_eq!(queue.queued_len_for_test(), 0);
+        assert_eq!(queue.waiters_capacity_for_test(), 0);
+        assert_eq!(mm::heap_class_snapshot(HeapClass::Scheduler), before);
+    }
+
+    #[test]
     fn futex_parity_wait_queue_distinct_pid_probes_and_fifo() {
         let _serial = crate::HEAP_TEST_LOCK.lock();
         mm::publish_heap_budgets();
@@ -3795,5 +3867,29 @@ mod rwsem_tests {
         }
         let retired = shard.heap.lock().take_empty_capacity();
         drop(retired);
+    }
+
+    #[test]
+    fn waitq_close_serializes_with_lock_open_waiters_and_wakes_under_lock() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let queue = WaitQueue::new(HeapClass::Pipe);
+        queue.enable_virtual_waiters_for_test();
+        queue.push_virtual_waiter_for_test(42);
+        assert!(queue.has_waiters());
+        assert!(queue.has_waiters_or_arming());
+        assert!(!queue.is_closed());
+
+        // `close()` must mark `closed == true` and drain+wake all queued waiters
+        // atomically under `self.waiters.lock()` so a concurrent waiter entering
+        // `lock_open_waiters()` cannot observe `closed == false` after `wake_all`.
+        queue.close();
+        assert!(queue.is_closed());
+        let mut cap = queue.prepare_queue_capacity_for_pid(Some(43)).unwrap();
+        assert!(queue.lock_open_waiters(&mut cap).is_err());
+        assert!(!queue.has_waiters());
+        assert!(!queue.has_waiters_or_arming());
+        assert_eq!(queue.take_virtual_woken_pids_for_test(), alloc::vec![42]);
     }
 }

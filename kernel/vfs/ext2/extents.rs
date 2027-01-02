@@ -654,7 +654,7 @@ impl Ext2Inode {
         keep_size: bool,
     ) -> Result<(), FsError> {
         let quota = Ext2AllocationQuota::capture_for(fs);
-        let mut scratch = Ext2MutationScratch::try_new_admitted(fs.block_size)?;
+        let mut scratch = Ext2MutationScratch::try_new(fs.block_size)?;
         let _writer = self.write_lock.lock();
         self.flush_dirty_holding_write_lock_with_scratch(fs, &mut scratch, None, None)?;
         let mut raw = self.raw.write();
@@ -836,7 +836,7 @@ impl Ext2Fs {
         raw: &Ext2InodeRaw,
         file_block: u32,
         scratch: &mut Ext2MutationScratch,
-        mapping_blocks: &mut Vec<u32>,
+        mapping_blocks: &mut mm::AdmittedVec<u32>,
     ) -> Result<u32, FsError> {
         let first_data = self.superblock.read().first_data_block;
         let root = root_bytes(raw);
@@ -2337,7 +2337,7 @@ impl Ext2Fs {
                                 }
                                 return Err(error);
                             }
-                            if let Err(error) = self.flush_device() {
+                            if let Err(error) = self.flush_internal_barrier() {
                                 self.io_faulted.store(true, Ordering::Release);
                                 return Err(if Self::is_clean_presubmit_error(error) {
                                     FsError::Io
@@ -2401,7 +2401,7 @@ impl Ext2Fs {
                         }
                     }
                     if wrote_any {
-                        if let Err(error) = self.flush_device() {
+                        if let Err(error) = self.flush_internal_barrier() {
                             if !Self::is_clean_presubmit_error(error) {
                                 self.io_faulted.store(true, Ordering::Release);
                             }
@@ -2672,7 +2672,8 @@ impl Ext2Fs {
                 cur_blk = last;
             }
             if publication.pending {
-                self.flush_device().map_err(|e| publication.fail(e))?;
+                self.flush_internal_barrier()
+                    .map_err(|e| publication.fail(e))?;
             }
             let commit_result = tx.commit_staged_inode_outcome(
                 self, journal, inode.ino, raw_guard, &next_raw, None, scratch,
@@ -3123,7 +3124,7 @@ impl Ext2Fs {
         }
         let zeroed_any = zeroed_guard.pending;
         if zeroed_guard.pending {
-            if let Err(error) = self.flush_device() {
+            if let Err(error) = self.flush_internal_barrier() {
                 return Err(if Self::is_clean_presubmit_error(error) {
                     FsError::Io
                 } else {
@@ -4596,7 +4597,7 @@ mod tests {
         // This white-box test mutates `dev.data` directly behind `Ext2Fs`, so
         // disable the post-mount metadata read cache for raw disk injection.
         fs.meta_cache_enabled.store(false, Ordering::Release);
-        let mut scratch = Ext2MutationScratch::try_new_admitted(fs.block_size).unwrap();
+        let mut scratch = Ext2MutationScratch::try_new(fs.block_size).unwrap();
         let journal = fs.journal.lock();
         let journal = journal.as_ref().unwrap();
 

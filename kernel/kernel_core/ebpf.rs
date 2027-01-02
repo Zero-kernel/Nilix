@@ -2799,6 +2799,9 @@ pub type KtimeClockFn = fn() -> u64;
 pub struct BpfExecEnv<'a> {
     pub tail_active: u64,
     pub tail_ret: u64,
+    /// Shared by all native frames of this hop, including nested loop callbacks.
+    /// A negative value means a frame tried to execute past the last instruction.
+    jit_remaining_insns: i64,
     maps: &'a [Arc<dyn BpfMapRuntime>],
     lookup_slots: mm::AdmittedVec<LookupSlot>,
     ringbuf_slots: mm::AdmittedVec<RingbufReserveSlot>,
@@ -2842,6 +2845,7 @@ impl<'a> BpfExecEnv<'a> {
         Self {
             tail_active: 0,
             tail_ret: 0,
+            jit_remaining_insns: BPF_MAX_RUNTIME_INSNS as i64,
             maps,
             lookup_slots: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
             ringbuf_slots: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
@@ -2919,6 +2923,7 @@ impl<'a> BpfExecEnv<'a> {
             (*scratch).reset_slots();
             self.irq_scratch = scratch;
             self.remaining_loop_iters = BPF_IRQ_MAX_LOOPS;
+            self.jit_remaining_insns = BPF_IRQ_RUNTIME_INSNS as i64;
         }
         self
     }
@@ -2926,6 +2931,14 @@ impl<'a> BpfExecEnv<'a> {
     #[inline]
     fn is_irq_safe(&self) -> bool {
         !self.irq_scratch.is_null()
+    }
+
+    fn runtime_insn_limit(&self) -> usize {
+        if self.is_irq_safe() {
+            BPF_IRQ_RUNTIME_INSNS
+        } else {
+            BPF_MAX_RUNTIME_INSNS
+        }
     }
 
     /// Populate per-invocation CPU, cgroup v2 ID, and task comm metadata.
@@ -4020,7 +4033,11 @@ extern "C" fn jit_helper_bpf_loop(
             return 0;
         }
         done += 1;
-        if rc != 0 {
+        // Count the last (possibly partial) iteration just as interpret_ebpf_at
+        // does. The callback itself charged the exact path it executed.
+        // SAFETY: The original execution environment outlives this helper and
+        // the callback has returned, ending any nested borrow.
+        if rc != 0 || unsafe { (*env_typed).jit_remaining_insns } <= 0 {
             break;
         }
     }
@@ -4723,11 +4740,7 @@ pub fn interpret_ebpf_single_hop(
     ctx: &[u8; BPF_STATIC_CTX_SIZE],
     env: &mut BpfExecEnv<'_>,
 ) -> BpfHopOutcome {
-    let mut budget = if env.is_irq_safe() {
-        BPF_IRQ_RUNTIME_INSNS
-    } else {
-        BPF_MAX_RUNTIME_INSNS
-    };
+    let mut budget = env.runtime_insn_limit();
     let ret = interpret_ebpf_at(
         prog,
         0,
@@ -4749,11 +4762,7 @@ pub fn interpret_ebpf(
     ctx: &[u8; BPF_STATIC_CTX_SIZE],
     env: &mut BpfExecEnv<'_>,
 ) -> u64 {
-    let mut budget = if env.is_irq_safe() {
-        BPF_IRQ_RUNTIME_INSNS
-    } else {
-        BPF_MAX_RUNTIME_INSNS
-    };
+    let mut budget = env.runtime_insn_limit();
     let ret = interpret_ebpf_at(
         prog,
         0,
@@ -5220,6 +5229,13 @@ fn jit_compile_x86_64_at(
         return Err(SyscallError::EINVAL);
     }
 
+    // A single forward-only subprogram cannot exceed the smaller budget.
+    // Otherwise meter every dynamic instruction, including calls and exits.
+    let meter = subprog_starts.len() > 1
+        || insns.len() > BPF_IRQ_RUNTIME_INSNS.min(BPF_MAX_RUNTIME_INSNS)
+        || insns
+            .iter()
+            .any(|insn| matches!(insn.code & 0x07, BPF_JMP | BPF_JMP32) && insn.off < 0);
     let mut e = X86Emitter::new();
     let mut insn_offsets: mm::AdmittedVec<Option<usize>> =
         mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
@@ -5321,6 +5337,20 @@ fn jit_compile_x86_64_at(
         let mut i = sub_start;
         while i < sub_end {
             insn_offsets.as_mut_slice()[i] = Some(e.len());
+            if meter {
+                // dec qword ptr [r12 + disp8]; js epilogue. R12 is the same
+                // environment across calls. Back edges land on the charge,
+                // LD_IMM64 is charged once, and an exhausted caller also
+                // unwinds before executing its next instruction. At most
+                // BPF_MAX_CALL_FRAMES decrements can run below zero.
+                const DISP: usize = core::mem::offset_of!(BpfExecEnv<'_>, jit_remaining_insns);
+                const _: () = assert!(DISP <= i8::MAX as usize);
+                e.emit_slice(&[0x49, 0xff, 0x4c, 0x24, DISP as u8])?;
+                let exhausted = e.jcc_rel32_placeholder(0x8)?;
+                exit_fixups
+                    .try_push(exhausted)
+                    .map_err(|_| SyscallError::ENOMEM)?;
+            }
             let insn = insns[i];
             let class = insn.code & 0x07;
             let op = insn.code & 0xf0;
@@ -5695,6 +5725,22 @@ fn jit_compile_x86_64_at(
 // Sealed Executable JIT Image
 // ============================================================================
 
+/// # Safety
+/// `addr` must remain a sealed executable mapping of a verified JIT entry
+/// compiled for this environment and its bound maps throughout the call.
+unsafe fn run_jit_hop(addr: u64, ctx: &[u8; BPF_STATIC_CTX_SIZE], env: &mut BpfExecEnv<'_>) -> u64 {
+    env.jit_remaining_insns = env.runtime_insn_limit() as i64;
+    type JitEntryFn = unsafe extern "C" fn(*const u8, *mut ()) -> u64;
+    // SAFETY: The caller guarantees the entry ABI and mapping lifetime. The
+    // context and exclusive environment remain valid until all frames unwind.
+    let retval = unsafe {
+        let entry: JitEntryFn = core::mem::transmute(addr as usize);
+        entry(ctx.as_ptr(), env as *mut BpfExecEnv<'_> as *mut ())
+    };
+    env.flush_lookup_writebacks();
+    retval
+}
+
 /// A verified eBPF program compiled into a W^X-sealed native x86_64 RX mapping.
 pub struct BpfJitImage {
     region: mm::KernelJitExecRegion,
@@ -5731,20 +5777,16 @@ impl BpfJitImage {
         ctx: &[u8; BPF_STATIC_CTX_SIZE],
         env: &mut BpfExecEnv<'_>,
     ) -> BpfHopOutcome {
-        type JitEntryFn = unsafe extern "C" fn(*const u8, *mut ()) -> u64;
-        let entry: JitEntryFn = unsafe { core::mem::transmute(self.region.entry_addr() as usize) };
-        let retval = unsafe { entry(ctx.as_ptr(), env as *mut BpfExecEnv<'_> as *mut ()) };
-        env.flush_lookup_writebacks();
+        // SAFETY: The image owns the sealed RX mapping for this entire call.
+        let retval = unsafe { run_jit_hop(self.region.entry_addr(), ctx, env) };
         env.into_hop_outcome(retval)
     }
 
     /// Execute the sealed native x86_64 JIT image against `ctx` and `env`
     /// (including an `O(1)`-stack trampoline loop for any chained `bpf_tail_call` transfers).
     pub fn execute(&self, ctx: &[u8; BPF_STATIC_CTX_SIZE], env: &mut BpfExecEnv<'_>) -> u64 {
-        type JitEntryFn = unsafe extern "C" fn(*const u8, *mut ()) -> u64;
-        let entry: JitEntryFn = unsafe { core::mem::transmute(self.region.entry_addr() as usize) };
-        let retval = unsafe { entry(ctx.as_ptr(), env as *mut BpfExecEnv<'_> as *mut ()) };
-        env.flush_lookup_writebacks();
+        // SAFETY: The image owns the sealed RX mapping for this entire call.
+        let retval = unsafe { run_jit_hop(self.region.entry_addr(), ctx, env) };
         env.finish_hop_with_trampoline(retval)
     }
 }
@@ -7084,6 +7126,118 @@ mod tests {
         assert_ne!(r1, r2);
     }
 
+    // The kernel's page-table mapper is unavailable on a hosted target. Test
+    // the actual relocatable image and entry ABI with a private W^X mapping.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn run_hosted_jit(prog: &VerifiedEbpfProgram, env: &mut BpfExecEnv<'_>) -> u64 {
+        unsafe extern "C" {
+            fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64)
+                -> *mut u8;
+            fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
+            fn munmap(addr: *mut u8, len: usize) -> i32;
+        }
+        const RW: i32 = 1 | 2;
+        const RX: i32 = 1 | 4;
+        const PRIVATE_ANON: i32 = 2 | 0x20;
+        let code = jit_compile_x86_64(prog).unwrap();
+        let len = code.len();
+        // SAFETY: mmap returns a fresh page-aligned range covering the code.
+        // After copying, remove write access before calling the verified image.
+        // No pointer into the mapping is used after the synchronous return.
+        unsafe {
+            let addr = mmap(core::ptr::null_mut(), len, RW, PRIVATE_ANON, -1, 0);
+            assert_ne!(addr as isize, -1);
+            core::ptr::copy_nonoverlapping(code.as_slice().as_ptr(), addr, len);
+            assert_eq!(mprotect(addr, len, RX), 0);
+            let ret = run_jit_hop(addr as u64, &[0; BPF_STATIC_CTX_SIZE], env);
+            assert_eq!(munmap(addr, len), 0);
+            ret
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn jit_bpf_loop_matches_irq_and_task_instruction_and_iteration_budgets() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn count_call() -> u64 {
+            // lint-fetch-add: allow (bounded by BPF_MAX_LOOPS per test run)
+            CALLS.fetch_add(1, Ordering::Relaxed);
+            0
+        }
+        // Task-mode interpreter callbacks allocate a fresh CoreProcess frame
+        // each iteration. Keep their CPU/heap context stable across the comparison.
+        let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        for expensive in [true, false] {
+            let mut raw = alloc::vec![
+                insn(BPF_ALU64 | BPF_MOV, 1, 0, 0, BPF_MAX_LOOPS as i32),
+                insn(BPF_LD | BPF_DW, 2, BPF_PSEUDO_FUNC, 0, 6), // callback at pc 8
+                insn(0, 0, 0, 0, 0),
+                insn(BPF_ALU64 | BPF_MOV, 3, 0, 0, 0),
+                insn(BPF_ALU64 | BPF_MOV, 4, 0, 0, 0),
+                insn(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_LOOP),
+                insn(BPF_ALU64 | BPF_ADD, 0, 0, 0, 100_000), // skipped on exhaustion
+                insn(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+            ];
+            if expensive {
+                // A back edge adds 17 executed instructions to the callback.
+                raw.extend([
+                    insn(BPF_ALU64 | BPF_MOV, 1, 0, 0, 0),
+                    insn(BPF_ALU64 | BPF_ADD, 1, 0, 0, 1),
+                    insn(BPF_JMP | BPF_JLT, 1, 0, -2, 8),
+                ]);
+            }
+            raw.extend([
+                insn(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_KTIME_GET_BOOT_NS),
+                insn(BPF_ALU64 | BPF_MOV, 0, 0, 0, 0),
+                insn(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+            ]);
+            let prog = verify_ebpf_program(&raw, |_| Err(SyscallError::EBADF), None).unwrap();
+            for irq in [true, false] {
+                let (limit, iterations) = if irq {
+                    (BPF_IRQ_RUNTIME_INSNS, BPF_IRQ_MAX_LOOPS)
+                } else {
+                    (BPF_MAX_RUNTIME_INSNS, BPF_MAX_LOOPS)
+                };
+                for native in [false, true] {
+                    let mut scratch = Box::new(BpfIrqScratch::empty());
+                    let mut env =
+                        BpfExecEnv::new(&[], 0, 0, 0).with_ktime_clocks(Some(count_call), None);
+                    if irq {
+                        // SAFETY: scratch stays exclusively owned until env drops.
+                        env = unsafe { env.with_irq_scratch(&mut *scratch) };
+                    }
+                    CALLS.store(0, Ordering::Relaxed);
+                    let ret = if native {
+                        run_hosted_jit(&prog, &mut env)
+                    } else {
+                        interpret_ebpf(&prog, &[0; BPF_STATIC_CTX_SIZE], &mut env)
+                    };
+                    let calls = CALLS.load(Ordering::Relaxed) as u64;
+                    if expensive {
+                        // Five main instructions (LD_IMM64 counts once). In both
+                        // modes the final partial iteration stops before its helper.
+                        let attempted = (limit - 5).div_ceil(20) as u64;
+                        assert_eq!(ret, attempted);
+                        assert_eq!(calls, attempted - 1);
+                        assert_eq!(env.remaining_loop_iters, iterations - attempted);
+                    } else {
+                        assert_eq!(ret, iterations + 100_000);
+                        assert_eq!(calls, iterations);
+                        assert_eq!(env.remaining_loop_iters, 0);
+                        if native {
+                            assert_eq!(
+                                env.jit_remaining_insns,
+                                limit as i64 - 7 - 3 * iterations as i64
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn ebpf_bounded_loops_and_bpf_loop_callback_verification_and_exec() {
         mm::publish_heap_budgets();
@@ -7178,6 +7332,8 @@ mod tests {
         assert_eq!(v_loop.subprog_starts.as_slice(), &[0, 12]);
         let _ = jit_compile_x86_64(&v_loop).expect("bpf_loop JIT must compile");
         assert_eq!(interpret_ebpf(&v_loop, &ctx, &mut env), 510);
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        assert_eq!(run_hosted_jit(&v_loop, &mut env), 510);
     }
 
     #[test]

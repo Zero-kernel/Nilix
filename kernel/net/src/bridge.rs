@@ -184,6 +184,30 @@ struct BridgeDevice {
     rx_bytes: AtomicU64,
 }
 
+impl BridgeDevice {
+    /// Called under both the read lock and, after a lock upgrade, the write
+    /// lock. A MAC can be learned into either table first. A fresh FDB hit
+    /// gives the owner directly. On a miss or expiry, an IPv4 hint may still
+    /// be live (including after FDB eviction), so check those bounded rows too.
+    fn accepts_source_mac(&self, port: u32, mac: EthAddr, now_ms: u64) -> bool {
+        let live = |owner: u32, seen: u64| {
+            now_ms.saturating_sub(seen) <= DEFAULT_FDB_AGING_MS && self.ports.contains(&owner)
+        };
+        let conflict = match self.fdb.get(&mac) {
+            Some(entry) if live(entry.port_ifindex, entry.last_seen_ms) => {
+                entry.port_ifindex != port
+            }
+            _ => self.ip_mac.iter().any(|(_, &(other, owner, seen))| {
+                other == mac && owner != port && live(owner, seen)
+            }),
+        };
+        if conflict {
+            self.ip_mac_conflicts.fetch_add(1, Ordering::Relaxed);
+        }
+        !conflict
+    }
+}
+
 struct BridgeRegistry {
     bridges: AdmittedMap<u32, BridgeDevice>,
     /// Reverse index: `port_ifindex -> (net_ns_id, bridge_ifindex, port_link_gen)`
@@ -989,7 +1013,7 @@ pub fn bridge_ip_mac_conflicts(ns_id: u64, bridge_ifindex: u32) -> u64 {
 ///
 /// Returns `false` if the frame must be dropped before FDB learning and
 /// forwarding: either `port_ifindex` has an explicit source-IP allowlist that
-/// rejects `src_ip`, or `src_ip` already has a fresh binding owned by another
+/// rejects `src_ip`, or `src_ip` or `src_mac` has a fresh binding owned by another
 /// still-enslaved port (closing both IP->MAC and FDB cross-port hijacking,
 /// `#457 net-filter-l2l3-7`).
 pub fn bridge_learn_ipv4_mac(
@@ -1054,6 +1078,9 @@ pub fn bridge_learn_ipv4_mac_gen(
                 return false;
             }
         }
+        if !br.accepts_source_mac(port_ifindex, src_mac, now_ms) {
+            return false;
+        }
         if src_ip.is_unspecified()
             || src_ip.is_loopback()
             || src_ip.is_broadcast()
@@ -1113,6 +1140,9 @@ pub fn bridge_learn_ipv4_mac_gen(
             return false;
         }
     }
+    if !br.accepts_source_mac(port_ifindex, src_mac, now_ms) {
+        return false;
+    }
     if src_ip.is_unspecified()
         || src_ip.is_loopback()
         || src_ip.is_broadcast()
@@ -1155,7 +1185,7 @@ pub fn bridge_learn_ipv4_mac_gen(
     }
     let _ = br
         .ip_mac
-        .try_insert(ip_key, (src_mac, port_ifindex, now_ms));
+        .try_insert_unowned(ip_key, (src_mac, port_ifindex, now_ms));
     true
 }
 
@@ -1318,6 +1348,9 @@ pub fn bridge_forward_decision_with_gens(
         }
 
         let needs_fdb_learn = if let Some(port) = checked_ingress {
+            if !br.accepts_source_mac(port, src_mac, now_ms) {
+                return None;
+            }
             if is_unicast_learnable_mac(src_mac) && src_mac != br.mac {
                 match br.fdb.get(&src_mac) {
                     Some(existing) => {
@@ -1454,7 +1487,11 @@ pub fn bridge_forward_decision_with_gens(
 
     // Account RX counters on ingress (TX counters are committed via `record_bridge_tx`
     // only after callers complete MTU and POSTROUTING NAT checks).
-    if ingress_port.is_some() {
+    if let Some(port) = ingress_port {
+        // Revalidate before RX accounting or any change to either table.
+        if !br.accepts_source_mac(port, src_mac, now_ms) {
+            return None;
+        }
         br.rx_packets.fetch_add(1, Ordering::Relaxed);
         br.rx_bytes.fetch_add(frame_bytes as u64, Ordering::Relaxed);
     }
@@ -1477,7 +1514,7 @@ pub fn bridge_forward_decision_with_gens(
                         br.fdb.remove(&old);
                     }
                 }
-                let _ = br.fdb.try_insert(
+                let _ = br.fdb.try_insert_unowned(
                     src_mac,
                     FdbEntry {
                         port_ifindex: port,
@@ -1835,6 +1872,85 @@ mod tests {
             Some(mac_a)
         );
 
+        let _ = bridge_drain_ns(ns);
+        let _ = crate::veth::veth_drain_ns(ns);
+    }
+
+    #[test]
+    fn bridge_source_mac_owner_survives_sibling_frames_until_aging_or_detach() {
+        let ns = 916_301;
+        let br = create_bridge(ns, "br916").unwrap();
+        let (a, _) = crate::veth::create_veth_pair(ns, "va916", ns, "pa916").unwrap();
+        let (b, _) = crate::veth::create_veth_pair(ns, "vb916", ns, "pb916").unwrap();
+        add_bridge_port(ns, br, a).unwrap();
+        add_bridge_port(ns, br, b).unwrap();
+        set_bridge_flags(ns, br, IFF_UP, IFF_UP).unwrap();
+        let ip_a = Ipv4Addr([10, 9, 16, 1]);
+        let ip_b = Ipv4Addr([10, 9, 16, 2]);
+        set_bridge_port_allowed_ipv4(ns, br, b, &[ip_b]).unwrap();
+        let mac = EthAddr([2, 0, 0, 9, 16, 1]);
+        let forward = |port, now| {
+            bridge_forward_decision(ns, br, Some(port), mac, EthAddr::BROADCAST, 64, now)
+        };
+        let t = 1_000;
+
+        // An IPv4 hint alone pins the MAC, even for a sibling using its own
+        // authorized address or sending an L2 frame without IPv4 learning.
+        assert!(bridge_learn_ipv4_mac(ns, br, a, ip_a, mac, t));
+        assert!(!bridge_learn_ipv4_mac(ns, br, b, ip_b, mac, t + 1));
+        assert!(forward(b, t + 1).is_none());
+        assert!(forward(a, t).is_some());
+
+        let boundary = t + DEFAULT_FDB_AGING_MS;
+        assert!(forward(b, boundary).is_none());
+        assert!(!bridge_learn_ipv4_mac(ns, br, b, ip_b, mac, boundary));
+        assert_eq!(bridge_ip_mac_conflicts(ns, br), 4);
+        assert_eq!(bridge_lookup_ipv4_mac(ns, br, ip_b, boundary), None);
+        assert_eq!(bridge_lookup_ipv4_mac(ns, br, ip_a, boundary), Some(mac));
+        let plan = bridge_forward_decision(ns, br, None, EthAddr::ZERO, mac, 64, boundary).unwrap();
+        assert_eq!(plan.egress_slice(), &[a]);
+        assert_eq!(lookup_bridge_by_index(ns, br).unwrap().rx_packets, 1);
+
+        // Rejection did not refresh either timestamp. Learn on B via L2 alone,
+        // then ensure the FDB by itself also blocks cross-port IPv4 learning.
+        let later = boundary + 1;
+        assert!(forward(b, later).is_some());
+        assert!(!bridge_learn_ipv4_mac(ns, br, a, ip_a, mac, later));
+        assert!(forward(a, later).is_none());
+        assert!(bridge_learn_ipv4_mac(ns, br, b, ip_b, mac, later));
+        assert_eq!(bridge_ip_mac_conflicts(ns, br), 6);
+        detach_bridge_port_in_ns(ns, b);
+        assert!(bridge_learn_ipv4_mac(ns, br, a, ip_a, mac, later));
+        assert!(forward(a, later).is_some());
+        assert_eq!(bridge_ip_mac_conflicts(ns, br), 6);
+        let _ = bridge_drain_ns(ns);
+        let _ = crate::veth::veth_drain_ns(ns);
+    }
+
+    #[test]
+    fn bridge_shared_learning_growth_excludes_caller_and_uid() {
+        let ns = 916_302;
+        let br = create_bridge(ns, "brmem916").unwrap();
+        let (port, _) = crate::veth::create_veth_pair(ns, "vmem916", ns, "pmem916").unwrap();
+        add_bridge_port(ns, br, port).unwrap();
+        set_bridge_flags(ns, br, IFF_UP, IFF_UP).unwrap();
+        let owner = crate::TestHeapOwner::enter(ns as u32);
+        for i in 1..=17 {
+            let ip = Ipv4Addr([10, 9, 16, i]);
+            let mac = EthAddr([2, 0, 0, 9, 16, i]);
+            assert!(bridge_learn_ipv4_mac(ns, br, port, ip, mac, 1));
+            assert!(
+                bridge_forward_decision(ns, br, Some(port), mac, EthAddr::BROADCAST, 64, 1)
+                    .is_some()
+            );
+        }
+        {
+            let reg = BRIDGE_REGISTRY.read();
+            let device = reg.bridges.get(&br).unwrap();
+            assert_eq!(device.ip_mac.len(), 17);
+            assert_eq!(device.fdb.len(), 17);
+            owner.assert_bytes(0);
+        }
         let _ = bridge_drain_ns(ns);
         let _ = crate::veth::veth_drain_ns(ns);
     }
