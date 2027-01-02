@@ -3438,7 +3438,7 @@ fn anon_batch_keeps_original_shards_across_topology_replacement() {
     topo.mem_ranges[0] = range(OLD, 2);
     topo.mem_ranges[1] = range(NEW, 15);
     topo.mem_range_count = 2;
-    install_numa_topology(topo);
+    install_numa_topology(topo.clone());
     lru_anon_account_batch_sync(&[OLD], &[], false);
 
     let adds = [NEW, NEW + 4096];
@@ -3469,18 +3469,71 @@ fn anon_batch_keeps_original_shards_across_topology_replacement() {
     assert_eq!(snapshot_all_lru_shard_counts(), (2, 0, 2, 0, 2, 0));
     assert_eq!(snapshot_all_lru_shard_counts_exact(), (2, 0, 2, 0, 2));
 
-    // Subsequent untrack after topology replacement must still find and remove
-    // both tracked LRU nodes from their original shard 15 (even though
-    // `shard_for_phys` now resolves them to shard 3). `resident_anon` stays
-    // accounted until anonymous unmap debits it.
+    // Add an unrelated anonymous page on new shard 3 so we also verify that
+    // subsequent removals of `NEW` / `NEW + 4096` never undercount shard 3.
+    const OTHER_ON_3: u64 = NEW + 0x2000;
+    lru_anon_account_batch_sync(&[OTHER_ON_3], &[], false);
+    with_lru_shard(3, |shard, _, _| {
+        assert_eq!(shard.tracked_nodes(), 1);
+        assert_eq!(shard.resident_anon, 1);
+    });
+
+    // Case 1: direct batch removal after topology replacement must remove both
+    // LRU nodes AND debit `resident_anon` from original shard 15 without
+    // touching `OTHER_ON_3` on shard 3.
+    lru_anon_account_batch_sync(&[], &[NEW, NEW + 4096], false);
+    for (shard_id, expected) in [(0, 0), (2, 0), (3, 1), (15, 0)] {
+        with_lru_shard(shard_id, |shard, _, _| {
+            assert_eq!(shard.tracked_nodes(), expected);
+            assert_eq!(shard.resident_anon, expected);
+        });
+    }
+    assert_eq!(snapshot_all_lru_shard_counts(), (0, 1, 0, 1, 1, 0));
+    assert_eq!(snapshot_all_lru_shard_counts_exact(), (0, 1, 0, 1, 1));
+
+    // Case 2: re-populate shard 15 under old topology, switch topology to
+    // shard 3, untrack FIRST via `lru_untrack_page`, then unmap via batch
+    // removal. Untrack must remove the nodes from shard 15 and transfer their
+    // `resident_anon` credit to shard 3; unmap then debits shard 3 cleanly,
+    // leaving `OTHER_ON_3` intact.
+    install_numa_topology(topo.clone());
+    lru_anon_account_batch_sync(&[NEW, NEW + 4096], &[], false);
+    let mut changed2 = NumaTopology::single_node_default();
+    changed2.online_nodes_mask = 1 | (1 << 3);
+    changed2.mem_ranges[0] = range(NEW, 3);
+    changed2.mem_range_count = 1;
+    install_numa_topology(changed2);
     assert!(lru_untrack_page(NEW));
     assert!(lru_untrack_page(NEW + 4096));
     assert!(!lru_untrack_page(NEW));
     with_lru_shard(15, |shard, _, _| {
         assert_eq!(shard.tracked_nodes(), 0);
-        assert_eq!(shard.resident_anon, 2);
+        assert_eq!(shard.resident_anon, 0);
     });
-    assert_eq!(snapshot_all_lru_shard_counts_exact(), (0, 0, 0, 0, 2));
+    with_lru_shard(3, |shard, _, _| {
+        assert_eq!(shard.tracked_nodes(), 1);
+        assert_eq!(shard.resident_anon, 3);
+    });
+    assert_eq!(snapshot_all_lru_shard_counts_exact(), (0, 1, 0, 1, 3));
+
+    lru_anon_account_batch_sync(&[], &[NEW, NEW + 4096], false);
+    for (shard_id, expected) in [(0, 0), (2, 0), (3, 1), (15, 0)] {
+        with_lru_shard(shard_id, |shard, _, _| {
+            assert_eq!(shard.tracked_nodes(), expected);
+            assert_eq!(shard.resident_anon, expected);
+        });
+    }
+    assert_eq!(snapshot_all_lru_shard_counts_exact(), (0, 1, 0, 1, 1));
+
+    lru_anon_account_batch_sync(&[], &[OTHER_ON_3], false);
+    for shard_id in [0, 2, 3, 15] {
+        with_lru_shard(shard_id, |shard, _, _| {
+            assert_eq!(shard.tracked_nodes(), 0);
+            assert_eq!(shard.resident_anon, 0);
+        });
+    }
+    assert_eq!(snapshot_all_lru_shard_counts(), (0, 0, 0, 0, 0, 0));
+    assert_eq!(snapshot_all_lru_shard_counts_exact(), (0, 0, 0, 0, 0));
 }
 
 #[test]
@@ -3514,7 +3567,8 @@ fn hosted_concurrent_saturated_batch_removals_never_collide_on_cpu_fallback() {
         }));
     }
     for h in handles {
-        h.join().expect("worker must not panic on CPU-local fallback");
+        h.join()
+            .expect("worker must not panic on CPU-local fallback");
     }
     assert_eq!(completed.load(Ordering::Acquire), 8 * 16);
     drop(shared_guards);
