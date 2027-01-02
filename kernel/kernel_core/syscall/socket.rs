@@ -10120,11 +10120,15 @@ fn is_fast_setsockopt_option(level: i32, optname: i32) -> bool {
         (
             SOL_SOCKET,
             SO_REUSEADDR
+                | SO_DONTROUTE
                 | SO_BROADCAST
+                | SO_NO_CHECK
                 | SO_REUSEPORT
                 | SO_KEEPALIVE
                 | SO_LINGER
+                | SO_RCVLOWAT
                 | SO_SNDLOWAT
+                | SO_BUSY_POLL
                 | SO_ZEROCOPY
                 | SO_TIMESTAMP
                 | SO_TIMESTAMPNS
@@ -10147,6 +10151,78 @@ fn is_fast_setsockopt_option(level: i32, optname: i32) -> bool {
                 | TCP_FASTOPEN_CONNECT
         )
     )
+}
+
+/// Dispatch fast-path integer `setsockopt` options shared with hosted unit tests.
+#[inline]
+fn dispatch_fast_inet_setsockopt_i32(
+    socket: &net::SocketState,
+    level: i32,
+    optname: i32,
+    read_i32_opt: impl FnOnce() -> Result<i32, SyscallError>,
+) -> Option<SyscallResult> {
+    match (level, optname) {
+        (SOL_SOCKET, SO_BUSY_POLL) => Some(read_i32_opt().and_then(|val| {
+            if val < 0 {
+                Err(SyscallError::EINVAL)
+            } else {
+                socket.set_busy_poll(val as u32);
+                Ok(0)
+            }
+        })),
+        _ => None,
+    }
+}
+
+/// Dispatch capability-gated and validated standard integer `setsockopt` options
+/// on the slow path (`SO_PRIORITY`, `SO_MARK`, `SO_BUSY_POLL`, `IP_TRANSPARENT`).
+#[inline]
+fn dispatch_slow_inet_setsockopt_validated_i32(
+    socket: &net::SocketState,
+    level: i32,
+    optname: i32,
+    read_i32_opt: impl FnOnce() -> Result<i32, SyscallError>,
+) -> Option<SyscallResult> {
+    match (level, optname) {
+        (SOL_SOCKET, SO_PRIORITY) => Some((|| {
+            let val = read_i32_opt()?;
+            if !(0..=6).contains(&val) && !crate::net_namespace::current_has_net_admin() {
+                return Err(SyscallError::EPERM);
+            }
+            socket.set_priority(val);
+            Ok(0)
+        })()),
+        (SOL_SOCKET, SO_MARK) => Some((|| {
+            let val = read_i32_opt()?;
+            if !crate::net_namespace::current_has_net_admin()
+                && !crate::net_namespace::current_has_net_raw()
+            {
+                return Err(SyscallError::EPERM);
+            }
+            socket.set_mark(val as u32);
+            Ok(0)
+        })()),
+        (SOL_SOCKET, SO_BUSY_POLL) => Some((|| {
+            let val = read_i32_opt()?;
+            if val < 0 {
+                return Err(SyscallError::EINVAL);
+            }
+            socket.set_busy_poll(val as u32);
+            Ok(0)
+        })()),
+        (IPPROTO_IP, IP_TRANSPARENT) => Some((|| {
+            let val = read_i32_opt()?;
+            if val != 0
+                && !crate::net_namespace::current_has_net_admin()
+                && !crate::net_namespace::current_has_net_raw()
+            {
+                return Err(SyscallError::EPERM);
+            }
+            socket.set_ip_transparent(val != 0);
+            Ok(0)
+        })()),
+        _ => None,
+    }
 }
 
 /// Fast Tier-1 `setsockopt(2)` for Inet sockets (`SOL_SOCKET` / `IPPROTO_TCP`
@@ -10251,9 +10327,17 @@ pub(super) fn sys_setsockopt_fast_on_cpu(
     };
 
     let res = match (level, optname) {
+        (SOL_SOCKET, SO_DONTROUTE) => read_i32_opt().map(|val| {
+            socket.set_dontroute(val != 0);
+            0
+        }),
         (SOL_SOCKET, SO_BROADCAST) => {
             set_broadcast_opt(read_i32_opt(), |enabled| socket.set_broadcast(enabled))
         }
+        (SOL_SOCKET, SO_NO_CHECK) => read_i32_opt().map(|val| {
+            socket.set_no_check(val != 0);
+            0
+        }),
         (SOL_SOCKET, SO_REUSEADDR) => read_i32_opt().map(|val| {
             socket.set_reuseaddr(val != 0);
             0
@@ -10262,7 +10346,15 @@ pub(super) fn sys_setsockopt_fast_on_cpu(
             socket.set_reuseport(val != 0);
             0
         }),
+        (SOL_SOCKET, SO_RCVLOWAT) => read_i32_opt().map(|val| {
+            socket.set_rcvlowat(val);
+            0
+        }),
         (SOL_SOCKET, SO_SNDLOWAT) => reject_sndlowat_option(optlen, read_i32_opt),
+        (SOL_SOCKET, SO_BUSY_POLL) => {
+            dispatch_fast_inet_setsockopt_i32(&socket, level, optname, read_i32_opt)
+                .unwrap_or(Err(SyscallError::ENOPROTOOPT))
+        }
         (SOL_SOCKET, SO_LINGER) => set_linger_option(socket.linger(), optlen, |bytes| {
             crate::usercopy::copy_from_user_safe_on_cpu(cpu, pid, bytes, optval)
                 .map_err(|_| SyscallError::EFAULT)
@@ -10508,8 +10600,22 @@ pub(super) fn sys_setsockopt(
     };
 
     match (level, optname) {
+        (SOL_SOCKET, SO_DONTROUTE) => {
+            let val = read_i32_opt()?;
+            socket.set_dontroute(val != 0);
+            Ok(0)
+        }
         (SOL_SOCKET, SO_BROADCAST) => {
             set_broadcast_opt(read_i32_opt(), |enabled| socket.set_broadcast(enabled))
+        }
+        (SOL_SOCKET, SO_NO_CHECK) => {
+            let val = read_i32_opt()?;
+            socket.set_no_check(val != 0);
+            Ok(0)
+        }
+        (SOL_SOCKET, SO_PRIORITY) => {
+            dispatch_slow_inet_setsockopt_validated_i32(&socket, level, optname, read_i32_opt)
+                .unwrap_or(Err(SyscallError::ENOPROTOOPT))
         }
         (SOL_SOCKET, SO_REUSEADDR) => {
             let val = read_i32_opt()?;
@@ -10521,7 +10627,20 @@ pub(super) fn sys_setsockopt(
             socket.set_reuseport(val != 0);
             Ok(0)
         }
+        (SOL_SOCKET, SO_RCVLOWAT) => {
+            let val = read_i32_opt()?;
+            socket.set_rcvlowat(val);
+            Ok(0)
+        }
         (SOL_SOCKET, SO_SNDLOWAT) => reject_sndlowat_option(optlen, read_i32_opt),
+        (SOL_SOCKET, SO_MARK) => {
+            dispatch_slow_inet_setsockopt_validated_i32(&socket, level, optname, read_i32_opt)
+                .unwrap_or(Err(SyscallError::ENOPROTOOPT))
+        }
+        (SOL_SOCKET, SO_BUSY_POLL) => {
+            dispatch_slow_inet_setsockopt_validated_i32(&socket, level, optname, read_i32_opt)
+                .unwrap_or(Err(SyscallError::ENOPROTOOPT))
+        }
         (SOL_SOCKET, SO_LINGER) => set_linger_option(socket.linger(), optlen, |bytes| {
             copy_from_user(bytes, optval)
         }),
@@ -10813,6 +10932,41 @@ pub(super) fn sys_setsockopt(
             let val = read_i32_opt()?;
             socket.set_ip_recverr(val != 0);
             Ok(0)
+        }
+        (IPPROTO_IP, IP_FREEBIND) => {
+            let val = if optlen == 0 {
+                return Err(SyscallError::EINVAL);
+            } else if optlen < 4 {
+                if optval.is_null() {
+                    return Err(SyscallError::EFAULT);
+                }
+                validate_user_ptr(optval, 1)?;
+                let mut b = [0u8; 1];
+                copy_from_user(&mut b, optval)?;
+                i32::from(b[0])
+            } else {
+                read_i32_opt()?
+            };
+            socket.set_ip_freebind(val != 0);
+            Ok(0)
+        }
+        (IPPROTO_IP, IP_TRANSPARENT) => {
+            dispatch_slow_inet_setsockopt_validated_i32(&socket, level, optname, || {
+                if optlen == 0 {
+                    return Err(SyscallError::EINVAL);
+                } else if optlen < 4 {
+                    if optval.is_null() {
+                        return Err(SyscallError::EFAULT);
+                    }
+                    validate_user_ptr(optval, 1)?;
+                    let mut b = [0u8; 1];
+                    copy_from_user(&mut b, optval)?;
+                    Ok(i32::from(b[0]))
+                } else {
+                    read_i32_opt()
+                }
+            })
+            .unwrap_or(Err(SyscallError::ENOPROTOOPT))
         }
         (IPPROTO_IP, IP_MULTICAST_IF) => {
             let ns_id = socket.net_ns_id.0;
@@ -11175,11 +11329,17 @@ fn is_fast_getsockopt_option(level: i32, optname: i32) -> bool {
         (
             SOL_SOCKET,
             SO_REUSEADDR
+                | SO_DONTROUTE
                 | SO_BROADCAST
+                | SO_NO_CHECK
+                | SO_PRIORITY
                 | SO_REUSEPORT
                 | SO_KEEPALIVE
                 | SO_LINGER
+                | SO_RCVLOWAT
                 | SO_SNDLOWAT
+                | SO_MARK
+                | SO_BUSY_POLL
                 | SO_ZEROCOPY
                 | SO_TIMESTAMP
                 | SO_TIMESTAMPNS
@@ -11306,10 +11466,16 @@ fn dispatch_fast_inet_getsockopt(
     let write_i32 = |v: i32| -> SyscallResult { write_bytes(&v.to_ne_bytes()) };
 
     let res = match (level, optname) {
+        (SOL_SOCKET, SO_DONTROUTE) => write_i32(i32::from(socket.dontroute())),
         (SOL_SOCKET, SO_BROADCAST) => write_i32(i32::from(socket.broadcast())),
+        (SOL_SOCKET, SO_NO_CHECK) => write_i32(i32::from(socket.no_check())),
+        (SOL_SOCKET, SO_PRIORITY) => write_i32(socket.priority()),
         (SOL_SOCKET, SO_REUSEADDR) => write_i32(i32::from(socket.reuseaddr())),
         (SOL_SOCKET, SO_REUSEPORT) => write_i32(i32::from(socket.reuseport())),
+        (SOL_SOCKET, SO_RCVLOWAT) => write_i32(socket.rcvlowat()),
         (SOL_SOCKET, SO_SNDLOWAT) => get_sndlowat_option(provided_len as usize, write_bytes),
+        (SOL_SOCKET, SO_MARK) => write_i32(socket.mark() as i32),
+        (SOL_SOCKET, SO_BUSY_POLL) => write_i32(socket.busy_poll() as i32),
         (SOL_SOCKET, SO_LINGER) => {
             get_linger_option(socket.linger(), provided_len as usize, write_bytes)
         }
@@ -11398,10 +11564,16 @@ where
     }
 
     match (level, optname) {
+        (SOL_SOCKET, SO_DONTROUTE) => write_i32!(i32::from(socket.dontroute())),
         (SOL_SOCKET, SO_BROADCAST) => write_i32!(i32::from(socket.broadcast())),
+        (SOL_SOCKET, SO_NO_CHECK) => write_i32!(i32::from(socket.no_check())),
+        (SOL_SOCKET, SO_PRIORITY) => write_i32!(socket.priority()),
         (SOL_SOCKET, SO_REUSEADDR) => write_i32!(i32::from(socket.reuseaddr())),
         (SOL_SOCKET, SO_REUSEPORT) => write_i32!(i32::from(socket.reuseport())),
+        (SOL_SOCKET, SO_RCVLOWAT) => write_i32!(socket.rcvlowat()),
         (SOL_SOCKET, SO_SNDLOWAT) => get_sndlowat_option(provided_len as usize, write_bytes),
+        (SOL_SOCKET, SO_MARK) => write_i32!(socket.mark() as i32),
+        (SOL_SOCKET, SO_BUSY_POLL) => write_i32!(socket.busy_poll() as i32),
         (SOL_SOCKET, SO_LINGER) => {
             get_linger_option(socket.linger(), provided_len as usize, write_bytes)
         }
@@ -11569,6 +11741,8 @@ where
         (IPPROTO_IP, IP_RECVTTL) => write_i32!(i32::from(socket.ip_recvttl())),
         (IPPROTO_IP, IP_RECVTOS) => write_i32!(i32::from(socket.ip_recvtos())),
         (IPPROTO_IP, IP_RECVERR) => write_i32!(i32::from(socket.ip_recverr())),
+        (IPPROTO_IP, IP_FREEBIND) => write_i32!(i32::from(socket.ip_freebind())),
+        (IPPROTO_IP, IP_TRANSPARENT) => write_i32!(i32::from(socket.ip_transparent())),
         (IPPROTO_IP, IP_MULTICAST_IF) => write_bytes(&socket.multicast_if().0),
         (IPPROTO_IP, IP_MULTICAST_TTL) => write_i32!(socket.multicast_ttl() as i32),
         (IPPROTO_IP, IP_MULTICAST_LOOP) => write_i32!(i32::from(socket.multicast_loop())),
@@ -15451,5 +15625,338 @@ mod tests {
             *TEST_BOUNDED_STEP_AFTER_CONSUME_HOOK.lock() = None;
             assert_eq!(HOOK_CALLS.load(Ordering::SeqCst), 0);
         }
+    }
+
+    #[test]
+    fn issue_471_standard_sockopts_roundtrip_and_clamping() {
+        mm::publish_heap_budgets();
+        assert_eq!(SO_DONTROUTE, 5);
+        assert_eq!(SO_NO_CHECK, 11);
+        assert_eq!(SO_PRIORITY, 12);
+        assert_eq!(SO_RCVLOWAT, 18);
+        assert_eq!(SO_MARK, 36);
+        assert_eq!(SO_BUSY_POLL, 46);
+        assert_eq!(IP_FREEBIND, 15);
+        assert_eq!(IP_TRANSPARENT, 19);
+
+        struct ScopedSock(net::SocketArc);
+        impl Drop for ScopedSock {
+            fn drop(&mut self) {
+                net::socket_table().close(self.0.id);
+            }
+        }
+        let ctx = lsm::ProcessCtx::new(1, 1, 0, 0, 0, 0);
+        let sock_guard = ScopedSock(
+            net::socket_table()
+                .create_tcp_socket_in_domain(
+                    net::SocketDomain::Inet4,
+                    net::SocketLabel {
+                        creator: ctx,
+                        secmark: 0,
+                    },
+                    cap::NamespaceId(0),
+                )
+                .expect("socket"),
+        );
+        let sock = &sock_guard.0;
+
+        let get_i32 = |level: i32, opt: i32| -> i32 {
+            let mut out = 0i32;
+            dispatch_inet_getsockopt(sock, level, opt, 4, |data| {
+                out = i32::from_ne_bytes(data[..4].try_into().unwrap());
+                Ok(0)
+            })
+            .expect("getsockopt");
+            out
+        };
+
+        // Defaults match Linux x86-64.
+        assert_eq!(get_i32(SOL_SOCKET, SO_DONTROUTE), 0);
+        assert_eq!(get_i32(SOL_SOCKET, SO_NO_CHECK), 0);
+        assert_eq!(get_i32(SOL_SOCKET, SO_PRIORITY), 0);
+        assert_eq!(get_i32(SOL_SOCKET, SO_RCVLOWAT), 1);
+        assert_eq!(get_i32(SOL_SOCKET, SO_MARK), 0);
+        assert_eq!(get_i32(SOL_SOCKET, SO_BUSY_POLL), 0);
+        assert_eq!(get_i32(IPPROTO_IP, IP_FREEBIND), 0);
+        assert_eq!(get_i32(IPPROTO_IP, IP_TRANSPARENT), 0);
+
+        // Mutations & SO_RCVLOWAT Linux clamping (0 -> 1, negative -> i32::MAX).
+        sock.set_dontroute(true);
+        sock.set_no_check(true);
+        sock.set_priority(6);
+        sock.set_rcvlowat(0);
+        assert_eq!(get_i32(SOL_SOCKET, SO_RCVLOWAT), 1);
+        sock.set_rcvlowat(-5);
+        assert_eq!(get_i32(SOL_SOCKET, SO_RCVLOWAT), i32::MAX);
+        sock.set_rcvlowat(512);
+        sock.set_mark(0x1234);
+        sock.set_busy_poll(50);
+        sock.set_ip_freebind(true);
+        sock.set_ip_transparent(true);
+
+        assert_eq!(get_i32(SOL_SOCKET, SO_DONTROUTE), 1);
+        assert_eq!(get_i32(SOL_SOCKET, SO_NO_CHECK), 1);
+        assert_eq!(get_i32(SOL_SOCKET, SO_PRIORITY), 6);
+        assert_eq!(get_i32(SOL_SOCKET, SO_RCVLOWAT), 512);
+        assert_eq!(get_i32(SOL_SOCKET, SO_MARK), 0x1234);
+        assert_eq!(get_i32(SOL_SOCKET, SO_BUSY_POLL), 50);
+        assert_eq!(get_i32(IPPROTO_IP, IP_FREEBIND), 1);
+        assert_eq!(get_i32(IPPROTO_IP, IP_TRANSPARENT), 1);
+
+        // Fast-path dispatch agrees with slow path for fast getsockopt options.
+        for (opt, expected) in [
+            (SO_DONTROUTE, 1),
+            (SO_NO_CHECK, 1),
+            (SO_PRIORITY, 6),
+            (SO_RCVLOWAT, 512),
+            (SO_MARK, 0x1234),
+            (SO_BUSY_POLL, 50),
+        ] {
+            assert!(is_fast_getsockopt_option(SOL_SOCKET, opt));
+            let fast_out = core::cell::Cell::new(0i32);
+            dispatch_fast_inet_getsockopt(sock, SOL_SOCKET, opt, 4, |data| {
+                fast_out.set(i32::from_ne_bytes(data[..4].try_into().unwrap()));
+                Ok(0)
+            })
+            .expect("fast handled")
+            .expect("fast ok");
+            assert_eq!(fast_out.get(), expected);
+        }
+
+        // SO_NO_CHECK produces a zero UDPv4 checksum (RFC 768) while default
+        // computes a non-zero checksum.
+        let udp_sock = ScopedSock(
+            net::socket_table()
+                .create_udp_socket_in_domain(
+                    net::SocketDomain::Inet4,
+                    net::SocketLabel {
+                        creator: ctx,
+                        secmark: 0,
+                    },
+                    cap::NamespaceId(0),
+                )
+                .expect("udp socket"),
+        );
+        let dgram_checked = net::socket_table()
+            .send_to_udp_with_bind_ip(
+                &udp_sock.0,
+                &ctx,
+                cap::CapId::from_parts(1, 0),
+                net::Ipv4Addr::LOCALHOST,
+                net::Ipv4Addr::LOCALHOST,
+                net::Ipv4Addr::LOCALHOST,
+                9999,
+                b"hello",
+            )
+            .expect("checked udp datagram");
+        assert_ne!(&dgram_checked[6..8], &[0, 0]);
+        udp_sock.0.set_no_check(true);
+        let dgram_unchecked = net::socket_table()
+            .send_to_udp_with_bind_ip(
+                &udp_sock.0,
+                &ctx,
+                cap::CapId::from_parts(1, 0),
+                net::Ipv4Addr::LOCALHOST,
+                net::Ipv4Addr::LOCALHOST,
+                net::Ipv4Addr::LOCALHOST,
+                9999,
+                b"hello",
+            )
+            .expect("unchecked udp datagram");
+        assert_eq!(&dgram_unchecked[6..8], &[0, 0]);
+        let (rx_hdr, rx_body) = net::udp::parse_udp_allow_zero_checksum(
+            &dgram_unchecked,
+            net::Ipv4Addr::LOCALHOST,
+            net::Ipv4Addr::LOCALHOST,
+        )
+        .expect("RFC 768 RX path must accept SO_NO_CHECK zero checksum");
+        assert_eq!(rx_hdr.checksum, 0);
+        assert_eq!(rx_body, b"hello");
+    }
+
+    #[test]
+    #[cfg(all(feature = "host_harness", not(target_os = "none")))]
+    fn issue_471_setsockopt_capability_and_busy_poll_validation() {
+        use crate::process::{self, Process, ProcessNameSnapshot};
+
+        mm::publish_heap_budgets();
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+
+        let [pid] = process::reserve_test_pids::<1>();
+        let proc_arc = Process::try_new_pcb(
+            pid,
+            0,
+            ProcessNameSnapshot::from_parts("sockopt-caps", ""),
+            120,
+        )
+        .expect("test process");
+        struct Cleanup {
+            pid: ProcessId,
+            saved_pid: Option<ProcessId>,
+            proc_arc: ProcessArc,
+            sock_id: Option<u64>,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                process::set_current_pid(self.saved_pid);
+                if let Some(id) = self.sock_id.take() {
+                    net::socket_table().close(id);
+                }
+                process::remove_process_for_test(self.pid, &self.proc_arc);
+            }
+        }
+        process::insert_process_for_test(pid, Arc::clone(&proc_arc));
+        let mut cleanup = Cleanup {
+            pid,
+            saved_pid: current_pid(),
+            proc_arc: Arc::clone(&proc_arc),
+            sock_id: None,
+        };
+        process::set_current_pid(Some(pid));
+
+        let ctx = lsm::ProcessCtx::new(pid, pid, 1000, 1000, 1000, 1000);
+        let sock = net::socket_table()
+            .create_tcp_socket_in_domain(
+                net::SocketDomain::Inet4,
+                net::SocketLabel {
+                    creator: ctx,
+                    secmark: 0,
+                },
+                cap::NamespaceId(0),
+            )
+            .expect("tcp socket");
+        cleanup.sock_id = Some(sock.id);
+
+        let set_caps = |eff: u64| {
+            proc_arc
+                .lock()
+                .shared_credentials()
+                .hosted_mutate_credentials(|c| {
+                    c.uid = 1000;
+                    c.euid = 1000;
+                    c.suid = 1000;
+                    c.fsuid = 1000;
+                    c.gid = 1000;
+                    c.egid = 1000;
+                    c.sgid = 1000;
+                    c.fsgid = 1000;
+                    c.cap_effective = eff;
+                    c.cap_permitted = eff;
+                });
+        };
+
+        // Privileged options MUST bypass the fast setsockopt table; SO_BUSY_POLL is on fast path.
+        assert!(!is_fast_setsockopt_option(SOL_SOCKET, SO_PRIORITY));
+        assert!(!is_fast_setsockopt_option(SOL_SOCKET, SO_MARK));
+        assert!(!is_fast_setsockopt_option(IPPROTO_IP, IP_TRANSPARENT));
+        assert!(is_fast_setsockopt_option(SOL_SOCKET, SO_BUSY_POLL));
+
+        // 1. Unprivileged caller (no CAP_NET_ADMIN / CAP_NET_RAW):
+        set_caps(0);
+        assert!(!crate::net_namespace::current_has_net_admin());
+        assert!(!crate::net_namespace::current_has_net_raw());
+
+        // SO_PRIORITY: 6 ok; 7 and -1 fail EPERM.
+        assert_eq!(
+            dispatch_slow_inet_setsockopt_validated_i32(&sock, SOL_SOCKET, SO_PRIORITY, || Ok(6)),
+            Some(Ok(0))
+        );
+        assert_eq!(sock.priority(), 6);
+        assert_eq!(
+            dispatch_slow_inet_setsockopt_validated_i32(&sock, SOL_SOCKET, SO_PRIORITY, || Ok(7)),
+            Some(Err(SyscallError::EPERM))
+        );
+        assert_eq!(
+            dispatch_slow_inet_setsockopt_validated_i32(&sock, SOL_SOCKET, SO_PRIORITY, || Ok(-1)),
+            Some(Err(SyscallError::EPERM))
+        );
+        assert_eq!(sock.priority(), 6);
+
+        // SO_MARK & IP_TRANSPARENT fail EPERM unprivileged.
+        assert_eq!(
+            dispatch_slow_inet_setsockopt_validated_i32(&sock, SOL_SOCKET, SO_MARK, || Ok(0x55)),
+            Some(Err(SyscallError::EPERM))
+        );
+        assert_eq!(sock.mark(), 0);
+        assert_eq!(
+            dispatch_slow_inet_setsockopt_validated_i32(&sock, IPPROTO_IP, IP_TRANSPARENT, || {
+                Ok(1)
+            }),
+            Some(Err(SyscallError::EPERM))
+        );
+        assert!(!sock.ip_transparent());
+
+        // 2. CAP_NET_ADMIN permits SO_PRIORITY=7, SO_MARK, and IP_TRANSPARENT.
+        set_caps(1u64 << process::CAP_NET_ADMIN);
+        assert!(crate::net_namespace::current_has_net_admin());
+        assert!(!crate::net_namespace::current_has_net_raw());
+
+        assert_eq!(
+            dispatch_slow_inet_setsockopt_validated_i32(&sock, SOL_SOCKET, SO_PRIORITY, || Ok(7)),
+            Some(Ok(0))
+        );
+        assert_eq!(sock.priority(), 7);
+        assert_eq!(
+            dispatch_slow_inet_setsockopt_validated_i32(&sock, SOL_SOCKET, SO_MARK, || Ok(0x1111)),
+            Some(Ok(0))
+        );
+        assert_eq!(sock.mark(), 0x1111);
+        assert_eq!(
+            dispatch_slow_inet_setsockopt_validated_i32(&sock, IPPROTO_IP, IP_TRANSPARENT, || {
+                Ok(1)
+            }),
+            Some(Ok(0))
+        );
+        assert!(sock.ip_transparent());
+
+        // 3. CAP_NET_RAW alone permits SO_MARK and IP_TRANSPARENT, but NOT SO_PRIORITY=7.
+        set_caps(1u64 << process::CAP_NET_RAW);
+        assert!(!crate::net_namespace::current_has_net_admin());
+        assert!(crate::net_namespace::current_has_net_raw());
+
+        assert_eq!(
+            dispatch_slow_inet_setsockopt_validated_i32(&sock, SOL_SOCKET, SO_PRIORITY, || Ok(7)),
+            Some(Err(SyscallError::EPERM))
+        );
+        assert_eq!(
+            dispatch_slow_inet_setsockopt_validated_i32(&sock, SOL_SOCKET, SO_MARK, || Ok(0x2222)),
+            Some(Ok(0))
+        );
+        assert_eq!(sock.mark(), 0x2222);
+        assert_eq!(
+            dispatch_slow_inet_setsockopt_validated_i32(&sock, IPPROTO_IP, IP_TRANSPARENT, || {
+                Ok(0)
+            }),
+            Some(Ok(0))
+        );
+        assert!(!sock.ip_transparent());
+        assert_eq!(
+            dispatch_slow_inet_setsockopt_validated_i32(&sock, IPPROTO_IP, IP_TRANSPARENT, || {
+                Ok(1)
+            }),
+            Some(Ok(0))
+        );
+        assert!(sock.ip_transparent());
+
+        // 4. SO_BUSY_POLL: -1 fails EINVAL on BOTH slow and fast paths; >= 0 succeeds on both.
+        assert_eq!(
+            dispatch_slow_inet_setsockopt_validated_i32(&sock, SOL_SOCKET, SO_BUSY_POLL, || Ok(-1)),
+            Some(Err(SyscallError::EINVAL))
+        );
+        assert_eq!(
+            dispatch_fast_inet_setsockopt_i32(&sock, SOL_SOCKET, SO_BUSY_POLL, || Ok(-1)),
+            Some(Err(SyscallError::EINVAL))
+        );
+        assert_eq!(sock.busy_poll(), 0);
+        assert_eq!(
+            dispatch_slow_inet_setsockopt_validated_i32(&sock, SOL_SOCKET, SO_BUSY_POLL, || Ok(25)),
+            Some(Ok(0))
+        );
+        assert_eq!(sock.busy_poll(), 25);
+        assert_eq!(
+            dispatch_fast_inet_setsockopt_i32(&sock, SOL_SOCKET, SO_BUSY_POLL, || Ok(75)),
+            Some(Ok(0))
+        );
+        assert_eq!(sock.busy_poll(), 75);
     }
 }

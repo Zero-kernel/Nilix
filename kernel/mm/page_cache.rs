@@ -7613,6 +7613,15 @@ impl GlobalPageCache {
         self.nr_pages.load(Ordering::Relaxed)
     }
 
+    /// Lock-free atomic estimate of clean reclaimable cached pages (for
+    /// try-only `#PF` overcommit admission without locking `self.lru`).
+    #[inline]
+    pub fn reclaimable_pages_fast(&self) -> usize {
+        self.nr_pages
+            .load(Ordering::Relaxed)
+            .saturating_sub(self.nr_dirty.load(Ordering::Relaxed)) as usize
+    }
+
     pub fn stats(&self) -> PageCacheStats {
         let index_capacity = self.index.capacity() as u64;
         PageCacheStats {

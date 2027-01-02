@@ -241,6 +241,25 @@ pub fn parse_udp(
     src_ip: Ipv4Addr,
     dst_ip: Ipv4Addr,
 ) -> Result<(UdpHeader, &[u8]), UdpError> {
+    parse_udp_inner(data, src_ip, dst_ip, false)
+}
+
+/// Parse and validate an IPv4 UDP datagram following RFC 768 optional-checksum
+/// rules (`checksum == 0` accepted for senders with `SO_NO_CHECK=1`).
+pub fn parse_udp_allow_zero_checksum(
+    data: &[u8],
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+) -> Result<(UdpHeader, &[u8]), UdpError> {
+    parse_udp_inner(data, src_ip, dst_ip, true)
+}
+
+fn parse_udp_inner(
+    data: &[u8],
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    allow_zero_checksum: bool,
+) -> Result<(UdpHeader, &[u8]), UdpError> {
     // Parse header
     let header = parse_udp_header(data)?;
 
@@ -253,16 +272,11 @@ pub fn parse_udp(
         return Err(UdpError::LengthMismatch);
     }
 
-    // Security: Reject zero checksums
-    // RFC 768 allows zero checksum to mean "not computed", but we enforce
-    // checksum verification for security (prevents trivial forgery)
-    // NOTE: This is stricter than RFC 768/1122 but improves security
     if header.checksum == 0 {
-        return Err(UdpError::ZeroChecksum);
-    }
-
-    // Verify checksum
-    if !verify_udp_checksum(src_ip, dst_ip, &data[..udp_len]) {
+        if !allow_zero_checksum {
+            return Err(UdpError::ZeroChecksum);
+        }
+    } else if !verify_udp_checksum(src_ip, dst_ip, &data[..udp_len]) {
         return Err(UdpError::ChecksumInvalid);
     }
 
@@ -421,6 +435,29 @@ pub fn build_udp_datagram(
 
     // Write checksum
     datagram[6..8].copy_from_slice(&checksum.to_be_bytes());
+
+    Ok(datagram)
+}
+
+/// Build an IPv4 UDP datagram with checksum disabled (`0x0000`, RFC 768) for
+/// sockets with `SO_NO_CHECK` enabled (#471).
+pub fn build_udp_datagram_no_check(
+    src_port: u16,
+    dst_port: u16,
+    payload: &[u8],
+) -> Result<WirePacket, UdpError> {
+    if payload.len() > UDP_MAX_PAYLOAD {
+        return Err(UdpError::PayloadTooLarge);
+    }
+
+    let udp_len = (UDP_HEADER_LEN + payload.len()) as u16;
+    let mut datagram =
+        WirePacket::try_zeroed(udp_len as usize).map_err(|_| UdpError::PayloadTooLarge)?;
+    datagram[0..2].copy_from_slice(&src_port.to_be_bytes());
+    datagram[2..4].copy_from_slice(&dst_port.to_be_bytes());
+    datagram[4..6].copy_from_slice(&udp_len.to_be_bytes());
+    // Bytes 6..8 stay 0x0000 (checksum omitted per RFC 768).
+    datagram[UDP_HEADER_LEN..].copy_from_slice(payload);
 
     Ok(datagram)
 }

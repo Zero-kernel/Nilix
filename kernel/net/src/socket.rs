@@ -3504,6 +3504,18 @@ pub struct SocketState {
     has_listen_state: AtomicBool,
     /// SO_BROADCAST is shared by all descriptors for this socket.
     opt_broadcast: AtomicBool,
+    /// Socket option: SO_DONTROUTE
+    opt_dontroute: AtomicBool,
+    /// Socket option: SO_NO_CHECK
+    opt_no_check: AtomicBool,
+    /// Socket option: SO_PRIORITY (default 0)
+    opt_priority: AtomicI32,
+    /// Socket option: SO_RCVLOWAT (default 1, >= 1)
+    opt_rcvlowat: AtomicI32,
+    /// Socket option: SO_MARK (default 0)
+    opt_mark: AtomicU32,
+    /// Socket option: SO_BUSY_POLL in microseconds (default 0)
+    opt_busy_poll: AtomicU32,
     /// Socket option: SO_REUSEADDR
     opt_reuseaddr: AtomicBool,
     /// Socket option: SO_REUSEPORT
@@ -3529,6 +3541,10 @@ pub struct SocketState {
     opt_ip_recvtos: AtomicBool,
     /// Socket option: IP_RECVERR (default false)
     opt_ip_recverr: AtomicBool,
+    /// Socket option: IP_FREEBIND (default false)
+    opt_ip_freebind: AtomicBool,
+    /// Socket option: IP_TRANSPARENT (default false)
+    opt_ip_transparent: AtomicBool,
     /// Socket option: IPV6_RECVPKTINFO (default false)
     opt_ipv6_recvpktinfo: AtomicBool,
     /// Socket option: IPV6_RECVHOPLIMIT (default false)
@@ -3718,6 +3734,12 @@ impl SocketState {
             listen: Mutex::new(None),
             has_listen_state: AtomicBool::new(false),
             opt_broadcast: AtomicBool::new(false),
+            opt_dontroute: AtomicBool::new(false),
+            opt_no_check: AtomicBool::new(false),
+            opt_priority: AtomicI32::new(0),
+            opt_rcvlowat: AtomicI32::new(1),
+            opt_mark: AtomicU32::new(0),
+            opt_busy_poll: AtomicU32::new(0),
             opt_reuseaddr: AtomicBool::new(false),
             opt_reuseport: AtomicBool::new(false),
             opt_keepalive: AtomicBool::new(false),
@@ -3731,6 +3753,8 @@ impl SocketState {
             opt_ip_recvttl: AtomicBool::new(false),
             opt_ip_recvtos: AtomicBool::new(false),
             opt_ip_recverr: AtomicBool::new(false),
+            opt_ip_freebind: AtomicBool::new(false),
+            opt_ip_transparent: AtomicBool::new(false),
             opt_ipv6_recvpktinfo: AtomicBool::new(false),
             opt_ipv6_recvhoplimit: AtomicBool::new(false),
             opt_ipv6_recvtclass: AtomicBool::new(false),
@@ -4384,6 +4408,110 @@ impl SocketState {
     #[inline]
     pub fn set_broadcast(&self, enabled: bool) {
         self.opt_broadcast.store(enabled, Ordering::Relaxed);
+    }
+
+    /// SO_DONTROUTE option.
+    #[inline]
+    pub fn dontroute(&self) -> bool {
+        self.opt_dontroute.load(Ordering::Relaxed)
+    }
+
+    /// Set SO_DONTROUTE option.
+    #[inline]
+    pub fn set_dontroute(&self, enabled: bool) {
+        self.opt_dontroute.store(enabled, Ordering::Relaxed);
+    }
+
+    /// SO_NO_CHECK option.
+    #[inline]
+    pub fn no_check(&self) -> bool {
+        self.opt_no_check.load(Ordering::Relaxed)
+    }
+
+    /// Set SO_NO_CHECK option.
+    #[inline]
+    pub fn set_no_check(&self, enabled: bool) {
+        self.opt_no_check.store(enabled, Ordering::Relaxed);
+    }
+
+    /// SO_PRIORITY option.
+    #[inline]
+    pub fn priority(&self) -> i32 {
+        self.opt_priority.load(Ordering::Relaxed)
+    }
+
+    /// Set SO_PRIORITY option.
+    #[inline]
+    pub fn set_priority(&self, prio: i32) {
+        self.opt_priority.store(prio, Ordering::Relaxed);
+    }
+
+    /// SO_RCVLOWAT option (Linux default `1`).
+    #[inline]
+    pub fn rcvlowat(&self) -> i32 {
+        self.opt_rcvlowat.load(Ordering::Relaxed)
+    }
+
+    /// Set SO_RCVLOWAT option following Linux `sock_setsockopt`:
+    /// negative values saturate to `i32::MAX`, `0` clamps to `1`.
+    #[inline]
+    pub fn set_rcvlowat(&self, val: i32) {
+        let clamped = if val < 0 {
+            i32::MAX
+        } else if val == 0 {
+            1
+        } else {
+            val
+        };
+        self.opt_rcvlowat.store(clamped, Ordering::Relaxed);
+    }
+
+    /// SO_MARK option.
+    #[inline]
+    pub fn mark(&self) -> u32 {
+        self.opt_mark.load(Ordering::Relaxed)
+    }
+
+    /// Set SO_MARK option.
+    #[inline]
+    pub fn set_mark(&self, mark: u32) {
+        self.opt_mark.store(mark, Ordering::Relaxed);
+    }
+
+    /// SO_BUSY_POLL option (microseconds).
+    #[inline]
+    pub fn busy_poll(&self) -> u32 {
+        self.opt_busy_poll.load(Ordering::Relaxed)
+    }
+
+    /// Set SO_BUSY_POLL option (microseconds).
+    #[inline]
+    pub fn set_busy_poll(&self, usec: u32) {
+        self.opt_busy_poll.store(usec, Ordering::Relaxed);
+    }
+
+    /// IP_FREEBIND option.
+    #[inline]
+    pub fn ip_freebind(&self) -> bool {
+        self.opt_ip_freebind.load(Ordering::Relaxed)
+    }
+
+    /// Set IP_FREEBIND option.
+    #[inline]
+    pub fn set_ip_freebind(&self, enabled: bool) {
+        self.opt_ip_freebind.store(enabled, Ordering::Relaxed);
+    }
+
+    /// IP_TRANSPARENT option.
+    #[inline]
+    pub fn ip_transparent(&self) -> bool {
+        self.opt_ip_transparent.load(Ordering::Relaxed)
+    }
+
+    /// Set IP_TRANSPARENT option.
+    #[inline]
+    pub fn set_ip_transparent(&self, enabled: bool) {
+        self.opt_ip_transparent.store(enabled, Ordering::Relaxed);
     }
 
     /// SO_REUSEADDR option.
@@ -5475,7 +5603,10 @@ impl SocketState {
                             return SockPollReadiness::default();
                         }
                         let cb = &tcp.control;
-                        let readable = !cb.recv_buffer.is_empty()
+                        let effective_lowat = (self.rcvlowat() as usize)
+                            .max(1)
+                            .min(TCP_MAX_RECV_BUFFER_BYTES);
+                        let readable = cb.recv_buffer.len() >= effective_lowat
                             || cb.fin_received
                             || state.is_closed()
                             || (!early_tfo && !state.can_receive());
@@ -13408,8 +13539,12 @@ impl SocketTable {
         // Check LSM policy using CURRENT process context
         hook_net_send(current, &ctx, payload.len())?;
 
-        // Build UDP datagram
-        let datagram = build_udp_datagram(src_ip, dst_ip, local_port, dst_port, payload)?;
+        // Build UDP datagram (respecting `SO_NO_CHECK` for IPv4 per RFC 768).
+        let datagram = if sock.no_check() {
+            crate::udp::build_udp_datagram_no_check(local_port, dst_port, payload)?
+        } else {
+            build_udp_datagram(src_ip, dst_ip, local_port, dst_port, payload)?
+        };
 
         // REVIEW FIX: conntrack is owned by the generic egress
         // transaction. Seeding here would publish an unqueued datagram and
@@ -42404,5 +42539,64 @@ mod tests {
         }
         assert_eq!(table.tcp_conns.len(), 0);
         assert_eq!(table.tcp_local_port_counts.lock().capacity(), 0);
+    }
+
+    #[test]
+    fn issue_471_so_rcvlowat_gates_tcp_poll_readiness_with_cap_and_fin_override() {
+        mm::publish_heap_budgets();
+        let table = SocketTable::new();
+        let ctx = lsm::ProcessCtx::new(1, 1, 0, 0, 0, 0);
+        let label = SocketLabel {
+            creator: ctx,
+            secmark: 0,
+        };
+        let sock = table
+            .create_tcp_socket_in_domain(SocketDomain::Inet4, label, NamespaceId(0))
+            .expect("tcp sock");
+        let mut tcb = TcpControlBlock::new_server(
+            Ipv4Addr::LOCALHOST,
+            47_100,
+            Ipv4Addr::LOCALHOST,
+            47_101,
+            100,
+            200,
+        );
+        tcb.state = TcpState::Established;
+        assert!(tcb.recv_buffer.try_extend_from_slice(&[0x42u8; 4]).is_ok());
+        *sock.tcp.lock() = Some(TcpSocketState::try_new(tcb).expect("tcp state"));
+
+        // Default SO_RCVLOWAT=1: 4 bytes buffered is readable.
+        assert!(sock.poll_readiness().readable);
+
+        // Raising SO_RCVLOWAT above buffered length suppresses readable.
+        sock.set_rcvlowat(8);
+        assert!(!sock.poll_readiness().readable);
+
+        // Reaching SO_RCVLOWAT (8 bytes) restores readable.
+        {
+            let mut tg = sock.tcp.lock();
+            assert!(tg
+                .as_mut()
+                .unwrap()
+                .control
+                .recv_buffer
+                .try_extend_from_slice(&[0x43u8; 4])
+                .is_ok());
+        }
+        assert!(sock.poll_readiness().readable);
+
+        // Negative SO_RCVLOWAT saturates stored value to i32::MAX, but
+        // poll_readiness clamps effective threshold to TCP_MAX_RECV_BUFFER_BYTES
+        // and FIN still wakes readability immediately.
+        sock.set_rcvlowat(-1);
+        assert_eq!(sock.rcvlowat(), i32::MAX);
+        assert!(!sock.poll_readiness().readable);
+        {
+            let mut tg = sock.tcp.lock();
+            tg.as_mut().unwrap().control.fin_received = true;
+        }
+        assert!(sock.poll_readiness().readable);
+
+        table.close(sock.id);
     }
 }

@@ -5026,10 +5026,12 @@ pub const HUGE_POLICY_THP: u8 = 2;
 /// Transparent huge-page opt-out (`MADV_NOHUGEPAGE`).
 pub const HUGE_POLICY_NOHUGE: u8 = 3;
 
-/// Per-VMA `madvise(2)` behavior flags stored in `MmState::madv_flags`.
+/// Per-VMA `madvise(2)` / `mmap(2)` behavior flags stored in `MmState::madv_flags`.
 pub const VMA_MADV_DONTFORK: u8 = 1 << 0;
 pub const VMA_MADV_WIPEONFORK: u8 = 1 << 1;
 pub const VMA_MADV_DONTDUMP: u8 = 1 << 2;
+/// `MAP_GROWSDOWN`: downward auto-growing stack-like VMA (#471).
+pub const VMA_FLAG_GROWSDOWN: u8 = 1 << 3;
 
 /// Per-range NUMA memory policy interval recorded by `mbind(237)` and
 /// `set_mempolicy_home_node(450)`.
@@ -6266,6 +6268,102 @@ impl MmState {
         Ok(())
     }
 
+    /// Zero-allocation downward extension of `madv_flags` for `#PF`
+    /// `MAP_GROWSDOWN` expansion (`[new_start, old_start)` inherits all
+    /// `VMA_MADV_*` bits from `old_start` plus `extra_mask`).
+    ///
+    /// Uses only `remove_retaining_capacity` and `insert_unique_reserved` so
+    /// `#PF` never invokes the heap allocator or frees backing under `Process`
+    /// + `MmState` locks with IRQs disabled.
+    pub fn extend_madv_flags_down_in_place(
+        &mut self,
+        old_start: usize,
+        new_start: usize,
+        extra_mask: u8,
+    ) -> Result<(), ()> {
+        if new_start >= old_start {
+            return Ok(());
+        }
+        let Some((&s, &(e, mask))) = self.madv_flags.range(..=old_start).next_back() else {
+            return Err(());
+        };
+        if old_start >= e {
+            return Err(());
+        }
+        let inherited = mask | extra_mask;
+        if s <= new_start {
+            // `[new_start, old_start)` is already covered by `[s, e)`.
+            if inherited == mask {
+                return Ok(());
+            }
+            if s == new_start {
+                let _ = self.madv_flags.remove_retaining_capacity(&s);
+                return self
+                    .madv_flags
+                    .insert_unique_reserved(s, (e, inherited))
+                    .map_err(|_| ());
+            }
+            return Err(());
+        }
+        // Remove any stale intervals strictly inside `[new_start, s)` without
+        // releasing capacity (each removal frees a slot for reuse).
+        loop {
+            let stale = self.madv_flags.range(new_start..s).next().map(|(&k, _)| k);
+            let Some(k) = stale else {
+                break;
+            };
+            let _ = self.madv_flags.remove_retaining_capacity(&k);
+        }
+        // Trim any predecessor overlapping `new_start`, or coalesce if adjacent
+        // with identical mask. Record original predecessor so rollback can
+        // restore it without allocating if insertion fails.
+        let mut final_start = new_start;
+        let mut orig_pred: Option<(usize, usize, u8, bool)> = None;
+        let pred = self
+            .madv_flags
+            .range(..new_start)
+            .next_back()
+            .map(|(&ps, &(pe, pm))| (ps, pe, pm));
+        if let Some((ps, pe, pm)) = pred {
+            if pe > new_start {
+                let _ = self.madv_flags.remove_retaining_capacity(&ps);
+                if pm == inherited {
+                    final_start = ps;
+                    orig_pred = Some((ps, pe, pm, false));
+                } else if self
+                    .madv_flags
+                    .insert_unique_reserved(ps, (new_start, pm))
+                    .is_err()
+                {
+                    let _ = self.madv_flags.insert_unique_reserved(ps, (pe, pm));
+                    return Err(());
+                } else {
+                    orig_pred = Some((ps, pe, pm, true));
+                }
+            } else if pe == new_start && pm == inherited {
+                let _ = self.madv_flags.remove_retaining_capacity(&ps);
+                final_start = ps;
+                orig_pred = Some((ps, pe, pm, false));
+            }
+        }
+        let _ = self.madv_flags.remove_retaining_capacity(&s);
+        if self
+            .madv_flags
+            .insert_unique_reserved(final_start, (e, inherited))
+            .is_err()
+        {
+            if let Some((ps, pe, pm, trimmed)) = orig_pred {
+                if trimmed {
+                    let _ = self.madv_flags.remove_retaining_capacity(&ps);
+                }
+                let _ = self.madv_flags.insert_unique_reserved(ps, (pe, pm));
+            }
+            let _ = self.madv_flags.insert_unique_reserved(s, (e, mask));
+            return Err(());
+        }
+        Ok(())
+    }
+
     /// Clear all `VMA_MADV_*` flags over `[start, end)` with an OOM-safe fallback so
     /// `munmap` / `MAP_FIXED` / `mremap` never leave stale advice flags behind.
     pub fn clear_madv_flags_range(&mut self, start: usize, end: usize) {
@@ -6295,11 +6393,13 @@ impl MmState {
     }
 
     /// Pre-reserve `madv_flags` map capacity before `mremap` Phase-2 PT mutation so
-    /// Phase-3 flag relocation / tail growth cannot silently drop security-sensitive flags.
+    /// Phase-3 flag relocation / `MREMAP_DONTUNMAP` copy / tail growth cannot
+    /// silently drop security-sensitive flags.
     pub fn reserve_madv_flags_for_mremap(
         &mut self,
         old_base: usize,
         old_len: usize,
+        dontunmap: bool,
     ) -> Result<(), crate::syscall::SyscallError> {
         if self.madv_flags.is_empty() || old_len == 0 {
             return Ok(());
@@ -6316,8 +6416,15 @@ impl MmState {
             return Ok(());
         }
         // Relocation / growth adds at most 2 split boundaries + 1 tail interval.
+        // `MREMAP_DONTUNMAP` retains all `count` source intervals AND inserts
+        // up to `count` destination intervals plus split/tail intervals.
         let extra = 3usize;
-        if self.madv_flags.len().saturating_add(extra) > 1024 {
+        let max_net_added = if dontunmap {
+            count.saturating_add(extra)
+        } else {
+            extra
+        };
+        if self.madv_flags.len().saturating_add(max_net_added) > 1024 {
             return Err(crate::syscall::SyscallError::ENOMEM);
         }
         self.madv_flags
@@ -6372,6 +6479,93 @@ impl MmState {
         self.clear_madv_flags_range(old_base, old_end);
         self.clear_madv_flags_range(new_base, new_end);
         for &(s, e, m) in moved.as_slice() {
+            self.update_madv_flags(s, e, m, 0)?;
+        }
+        if tail_mask != 0 && new_len > old_len {
+            self.update_madv_flags(
+                new_base.saturating_add(old_len),
+                new_base.saturating_add(new_len),
+                tail_mask,
+                0,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Copy `VMA_MADV_*` flags from `[old_base, old_base + old_len)` to
+    /// `[new_base, new_base + new_len)` for `MREMAP_DONTUNMAP` without wiping
+    /// flags on the retained empty anonymous source VMA at `old_base`.
+    pub fn copy_madv_flags_for_dontunmap(
+        &mut self,
+        old_base: usize,
+        old_len: usize,
+        new_base: usize,
+        new_len: usize,
+    ) -> Result<(), crate::syscall::SyscallError> {
+        if self.madv_flags.is_empty() || old_len == 0 || new_len == 0 {
+            return Ok(());
+        }
+        let old_end = old_base.saturating_add(old_len);
+        let new_end = new_base.saturating_add(new_len);
+        let tail_mask = if new_len > old_len {
+            self.query_madv_flags(old_end.saturating_sub(1))
+        } else {
+            0
+        };
+        // Use a small inline stack buffer first so common Phase-3 commits
+        // (<= 16 intervals) perform zero heap allocations; fall back to
+        // `AdmittedVec` only when the source range spans > 16 distinct spans.
+        let mut stack_copied = [(0usize, 0usize, 0u8); 16];
+        let mut stack_len = 0usize;
+        let mut heap_copied: Option<mm::AdmittedVec<(usize, usize, u8)>> = None;
+        let mut push_span = |span: (usize, usize, u8)| -> Result<(), crate::syscall::SyscallError> {
+            if let Some(ref mut vec) = heap_copied {
+                return vec
+                    .try_push(span)
+                    .map_err(|_| crate::syscall::SyscallError::ENOMEM);
+            }
+            if stack_len < stack_copied.len() {
+                stack_copied[stack_len] = span;
+                stack_len += 1;
+                Ok(())
+            } else {
+                let mut vec = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+                vec.try_reserve(stack_len.saturating_add(4))
+                    .map_err(|_| crate::syscall::SyscallError::ENOMEM)?;
+                for &item in &stack_copied[..stack_len] {
+                    vec.try_push(item)
+                        .map_err(|_| crate::syscall::SyscallError::ENOMEM)?;
+                }
+                vec.try_push(span)
+                    .map_err(|_| crate::syscall::SyscallError::ENOMEM)?;
+                heap_copied = Some(vec);
+                Ok(())
+            }
+        };
+        let copy_len = old_len.min(new_len);
+        let copy_end = old_base.saturating_add(copy_len);
+        if let Some((&_s, &(pe, pm))) = self.madv_flags.range(..old_base).next_back() {
+            if pe > old_base {
+                let seg_end = pe.min(copy_end);
+                push_span((new_base, new_base + (seg_end - old_base), pm))?;
+            }
+        }
+        for (&s, &(e, m)) in self.madv_flags.range(old_base..copy_end) {
+            let seg_end = e.min(copy_end);
+            if seg_end > s {
+                push_span((
+                    new_base + (s - old_base),
+                    new_base + (seg_end - old_base),
+                    m,
+                ))?;
+            }
+        }
+        self.clear_madv_flags_range(new_base, new_end);
+        let spans = match heap_copied.as_ref() {
+            Some(vec) => vec.as_slice(),
+            None => &stack_copied[..stack_len],
+        };
+        for &(s, e, m) in spans {
             self.update_madv_flags(s, e, m, 0)?;
         }
         if tail_mask != 0 && new_len > old_len {
@@ -7160,6 +7354,52 @@ impl MmState {
             .map_err(|_| ())
     }
 
+    /// Zero-allocation `#PF` capacity check for `MAP_GROWSDOWN` expansion:
+    /// verifies `shared_fault_pt_frames` already holds enough pre-reserved
+    /// capacity for the expanded (or newly added) lazy-anon VMA without
+    /// calling into the heap allocator under `#PF`.
+    pub(crate) fn has_shared_fault_pt_capacity_for_growth(
+        &mut self,
+        replaced_lazy_region: Option<(usize, usize)>,
+        new_lazy_region: (usize, usize),
+    ) -> Result<bool, ()> {
+        self.sync_lazy_anon_cache()?;
+        let old_bound = match replaced_lazy_region {
+            Some((base, len)) if len > 0 => Self::shared_pt_bound(base, len).ok_or(())?,
+            _ => 0,
+        };
+        let new_bound = Self::shared_pt_bound(new_lazy_region.0, new_lazy_region.1).ok_or(())?;
+        let mut additional = (self.lazy_pt_bound_slots as usize)
+            .saturating_sub(old_bound)
+            .checked_add(new_bound)
+            .ok_or(())?;
+        for (&base, region) in self.shared_regions.iter() {
+            let length = region.page_count.checked_mul(0x1000).ok_or(())?;
+            additional = additional
+                .checked_add(Self::shared_pt_bound(base, length).ok_or(())?)
+                .ok_or(())?;
+        }
+        for (&base, fr) in self.file_regions.iter() {
+            let demand_eligible = fr.backing.mmio_phys_range().is_none()
+                && !self
+                    .mmap_regions
+                    .get(&base)
+                    .is_some_and(|e| e.is_prot_none())
+                && fr.can_fault_file(false);
+            if demand_eligible && fr.len > 0 {
+                additional = additional
+                    .checked_add(Self::shared_pt_bound(base, fr.len).ok_or(())?)
+                    .ok_or(())?;
+            }
+        }
+        let needed = self
+            .shared_fault_pt_frames
+            .len()
+            .checked_add(additional)
+            .ok_or(())?;
+        Ok(needed <= self.shared_fault_pt_frames.capacity())
+    }
+
     /// #PF commit: no allocation or blocking locks. Conservative reservation
     /// surplus (only possible on refund failure) remains in inherited bytes.
     pub(crate) fn record_shared_fault_pt_charge(
@@ -7203,8 +7443,18 @@ impl MmState {
         bytes
     }
 
+    #[inline]
+    pub(crate) fn has_growsdown_regions(&self) -> bool {
+        self.madv_flags
+            .values()
+            .any(|&(_, mask)| (mask & VMA_FLAG_GROWSDOWN) != 0)
+    }
+
     pub(crate) fn reclaim_empty_shared_fault_pt_capacity(&mut self) {
-        if !self.shared_regions.is_empty() || self.has_demand_file_regions() {
+        if !self.shared_regions.is_empty()
+            || self.has_demand_file_regions()
+            || self.has_growsdown_regions()
+        {
             return;
         }
         let no_lazy_regions = if self.is_lazy_anon_cache_valid() {
