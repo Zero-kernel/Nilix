@@ -12,6 +12,7 @@ struct Task {
     prev_cr3: u64,
 }
 
+#[cfg(test)]
 impl Task {
     // Caller serializes the simulated CPU with HOSTED_CPU_CONTEXT_TEST_LOCK.
     fn install() -> Self {
@@ -461,7 +462,8 @@ fn issue_906_mq_receive_payload_and_priority_faults_preserve_fifo() {
         false,
     )
     .unwrap();
-    let file = MqFile::from_arc(id, Arc::clone(&mq), true, true, true);
+    let open_desc = super::abi::MqOpenDesc::try_prepare().unwrap();
+    let file = MqFile::from_arc_with_desc(id, Arc::clone(&mq), open_desc, true, true, true);
     let fd = task
         .pcb
         .lock()
