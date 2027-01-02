@@ -2295,16 +2295,23 @@ struct CreatedEntry {
     inode: Arc<dyn Inode>,
     identity: (u64, u64),
     entry_track: crate::devpts::ExternalPtmxLeafTrack,
-    /// Pre-allocated entry name for unlocked-mutation filesystems so rollback
-    /// under post-create OOM never fails reallocating `ExecEntryName`.
-    entry_name: Option<crate::path::ExecEntryName>,
-    /// Pre-reserved `unlocked_mutations` table slots so rollback's
-    /// `UnlockedEntryGuard::acquire_pair` succeeds with zero heap allocations.
-    entry_reservation: Option<UnlockedEntrySlotReservation>,
+    /// Pre-allocated entry name + `unlocked_mutations` slot reservation for
+    /// unlocked-mutation filesystems, boxed behind a single pointer to keep
+    /// `open_at_slow_path`'s kernel stack frame well under the 2560 B cap.
+    unlocked_rollback:
+        Option<alloc::boxed::Box<(crate::path::ExecEntryName, UnlockedEntrySlotReservation)>>,
 }
 
 impl CreatedEntry {
+    #[inline(never)]
     fn rollback(self, vfs: &Vfs, context: &OperationContext) {
+        let (entry_name, entry_reservation) = match self.unlocked_rollback {
+            Some(boxed) => {
+                let (name, res) = *boxed;
+                (Some(name), Some(res))
+            }
+            None => (None, None),
+        };
         // Return the original open error even if the filesystem refuses unlink.
         let _ = vfs.unlink_pinned_entry(
             self.parent,
@@ -2314,8 +2321,8 @@ impl CreatedEntry {
             PinnedUnlink::Open {
                 context,
                 entry_track: &self.entry_track,
-                entry_name: self.entry_name,
-                entry_reservation: self.entry_reservation,
+                entry_name,
+                entry_reservation,
             },
         );
     }
@@ -19180,6 +19187,10 @@ impl Vfs {
         // `acquire_pair` rollback succeeds with zero heap allocations even
         // after `create_entry_guard` drops under post-create OOM.
         let rollback_entry_reservation = UnlockedEntrySlotReservation::reserve(&shared, 2)?;
+        let rollback_exec_name = create_exec_name.clone();
+        let unlocked_rollback =
+            alloc::boxed::Box::try_new((rollback_exec_name, rollback_entry_reservation))
+                .map_err(|_| FsError::NoMem)?;
         let create_entry_guard = UnlockedEntryGuard::acquire_one(
             &shared,
             UnlockedEntryKey::new(
@@ -19196,7 +19207,6 @@ impl Vfs {
         let leaf_pinned =
             crate::traits::PinnedLeafName::from_name(&create_name).ok_or(FsError::NameTooLong)?;
         let entry_track_slot = Arc::try_new(Mutex::new(None)).map_err(|_| FsError::NoMem)?;
-        let rollback_exec_name = create_exec_name.clone();
         let create_plan = UnlockedCommitPlan {
             shared,
             caller_ns_id: context.mount_namespace().id(),
@@ -19253,8 +19263,7 @@ impl Vfs {
             inode,
             identity,
             entry_track,
-            entry_name: Some(rollback_exec_name),
-            entry_reservation: Some(rollback_entry_reservation),
+            unlocked_rollback: Some(unlocked_rollback),
         };
         Ok(Some((resolved, entry)))
     }
@@ -19395,8 +19404,7 @@ impl Vfs {
                         inode,
                         identity,
                         entry_track,
-                        entry_name: None,
-                        entry_reservation: None,
+                        unlocked_rollback: None,
                     }),
                     None,
                 ))
