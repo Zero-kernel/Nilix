@@ -1726,7 +1726,8 @@ impl NetworkLoopbackTest {
         use net::{conntrack, firewall, Ipv4Addr, Ipv4Proto};
 
         // Get the firewall table
-        let table = firewall::firewall_table();
+        let table = firewall::try_firewall_table_for_ns(0)
+            .ok_or_else(|| String::from("root firewall unavailable"))?;
         let stats = table.stats();
 
         // Verify firewall is operational by checking statistics
@@ -5244,23 +5245,16 @@ impl RuntimeTest for NetNsTxIsolationTest {
         }
         let _root_cfg_guard = RootCfgRestoreGuard(cfg);
 
-        // Cleanup guard: whatever leg fails, revoke any granted ownership and
-        // restore the pristine root firewall rule set (both actions idempotent).
+        // Revoke any granted ownership on all exit paths.
         struct TxIsoGuard {
             child: alloc::sync::Arc<NetNamespace>,
             eth0_idx: u32,
             device_added: bool,
-            root_rules_dirty: bool,
         }
         impl Drop for TxIsoGuard {
             fn drop(&mut self) {
                 if self.device_added {
                     let _ = self.child.remove_device(self.eth0_idx);
-                }
-                if self.root_rules_dirty {
-                    net::firewall_table()
-                        .replace_rules(net::firewall_default_rules())
-                        .expect("fixture rules fit MAX_FIREWALL_RULES");
                 }
             }
         }
@@ -5301,17 +5295,20 @@ impl RuntimeTest for NetNsTxIsolationTest {
                 e
             ));
         }
-        net::firewall_table_for_ns(cid)
-            .replace_rules(alloc::vec![FirewallRule::builder(9001)
-                .priority(i32::MAX)
-                .action(FirewallAction::Accept)
-                .build()])
-            .expect("fixture rules fit MAX_FIREWALL_RULES");
+        let Some(fw) = net::try_firewall_table_for_ns(cid) else {
+            return TestResult::Fail(String::from("child firewall unavailable"));
+        };
+        if let Err(e) = fw.replace_rules(alloc::vec![FirewallRule::builder(9001)
+            .priority(i32::MAX)
+            .action(FirewallAction::Accept)
+            .build()])
+        {
+            return TestResult::Fail(alloc::format!("child firewall fixture failed: {:?}", e));
+        }
         let mut guard = TxIsoGuard {
             child: child.clone(),
             eth0_idx,
             device_added: false,
-            root_rules_dirty: false,
         };
 
         let dst = net::Ipv4Addr([203, 0, 113, 77]); // TEST-NET-3, never routed
@@ -5517,7 +5514,6 @@ impl RuntimeTest for NetNsTxIsolationTest {
 
         // Leg 5: NS-0 STILL WORKS — scoped /32 + single-port accept appended to
         // the pristine default set, restored on every path (guard backstop).
-        guard.root_rules_dirty = true;
         let mut root_rules = net::firewall_default_rules();
         root_rules.push(
             FirewallRule::builder(9002)
@@ -5528,9 +5524,13 @@ impl RuntimeTest for NetNsTxIsolationTest {
                 .action(FirewallAction::Accept)
                 .build(),
         );
-        net::firewall_table()
-            .replace_rules(root_rules)
-            .expect("fixture rules fit MAX_FIREWALL_RULES");
+        let Some(root_fw) = net::try_firewall_table_for_ns(0) else {
+            return TestResult::Fail(String::from("root firewall unavailable"));
+        };
+        if let Err(e) = root_fw.replace_rules(root_rules) {
+            return TestResult::Fail(alloc::format!("root firewall fixture failed: {:?}", e));
+        }
+        let restore_root_fw = RootFwRestore(root_fw);
         let s6 = match Self::snapshot() {
             Ok(s) => s,
             Err(fail) => return fail,
@@ -5551,10 +5551,7 @@ impl RuntimeTest for NetNsTxIsolationTest {
                 Self::enq_delta(&s6, &s7)
             ));
         }
-        net::firewall_table()
-            .replace_rules(net::firewall_default_rules())
-            .expect("fixture rules fit MAX_FIREWALL_RULES");
-        guard.root_rules_dirty = false;
+        drop(restore_root_fw);
 
         // Leg 6: ownership truth table + stale-ns fail-closure. The guard is
         // fully disarmed; drop it so the child Arc count is exactly ours.
@@ -6047,9 +6044,10 @@ impl RuntimeTest for NetNsArpSubbudgetTest {
         };
         let a_budget = child_a.config_budget();
         let before = a_budget.snapshot();
-        if before.closed || before.used_bytes != 0 {
+        let firewall_bytes = mm::vec_charge_bytes::<net::FirewallRule>(3).expect("default rules");
+        if before.closed || before.used_bytes != firewall_bytes {
             return TestResult::Fail(alloc::format!(
-                "leg 1: fresh namespace budget must start open and empty, got {:?}",
+                "leg 1: fresh namespace must hold only default firewall rules, got {:?}",
                 before
             ));
         }
@@ -6164,7 +6162,10 @@ impl RuntimeTest for NetNsArpSubbudgetTest {
                 "leg 2: post-recovery learn must be visible in A's cache",
             ));
         }
-        let a_used = a_budget.snapshot().used_bytes;
+        let a_used = a_budget
+            .snapshot()
+            .used_bytes
+            .saturating_sub(before.used_bytes);
         if a_used == 0 {
             return TestResult::Fail(String::from(
                 "leg 2: a successful learn must hold per-ns budget bytes",
@@ -6185,10 +6186,10 @@ impl RuntimeTest for NetNsArpSubbudgetTest {
             ));
         }
 
-        // Leg 3: teardown. Learn in child C, keep budget + cache handles,
+        // Leg 3: teardown. Keep the budget, firewall and cache handles,
         // drop the namespace: the budget must be CLOSED to new leases with
-        // usage UNCHANGED (close never zeroes), and only the real cache
-        // drop returns the bytes.
+        // usage UNCHANGED (close never zeroes). Each allocation must return
+        // its bytes when its final handle drops.
         let child_c = match clone_net_namespace(ROOT_NET_NAMESPACE.clone()) {
             Ok(ns) => ns,
             Err(e) => {
@@ -6199,6 +6200,9 @@ impl RuntimeTest for NetNsArpSubbudgetTest {
             }
         };
         let c_budget = child_c.config_budget();
+        let Some(c_fw) = net::try_firewall_table_for_ns(child_c.id().raw()) else {
+            return TestResult::Fail(String::from("leg 3: child firewall unavailable"));
+        };
         let c_cache = child_c.arp_cache();
         c_cache.lock().record_solicited_request(remote_ip, now_ms);
         match net::process_frame(
@@ -6218,7 +6222,7 @@ impl RuntimeTest for NetNsArpSubbudgetTest {
             }
         }
         let held = c_budget.snapshot();
-        if held.used_bytes == 0 || held.closed {
+        if held.used_bytes <= firewall_bytes || held.closed {
             return TestResult::Fail(alloc::format!(
                 "leg 3: after a learn C's budget must be open with bytes held, got {:?}",
                 held
@@ -6267,6 +6271,12 @@ impl RuntimeTest for NetNsArpSubbudgetTest {
                     other
                 ));
             }
+        }
+        drop(c_fw);
+        if c_budget.snapshot().used_bytes != held.used_bytes - firewall_bytes {
+            return TestResult::Fail(String::from(
+                "leg 3: firewall must return its lease on final drop",
+            ));
         }
         drop(c_cache);
         let after_free = c_budget.snapshot();
@@ -6651,9 +6661,9 @@ impl RuntimeTest for NetNsConfigIsolationTest {
                 ));
             }
         }
-        // stats() lazily creates the child table — take the baseline BEFORE
-        // the send so the deltas are exact.
-        let fw = net::firewall_table_for_ns(cid);
+        let Some(fw) = net::try_firewall_table_for_ns(cid) else {
+            return TestResult::Fail(String::from("child firewall unavailable"));
+        };
         let fw0 = fw.stats();
         let dst = net::Ipv4Addr([192, 0, 2, 99]); // TEST-NET-1, never routed
         let src_seed = net::Ipv4Addr([10, 83, 0, 2]);
@@ -7005,13 +7015,14 @@ impl RuntimeTest for NetNsConfigIsolationTest {
         // device.  The queue result is asserted below; a pre-policy
         // FirewallDenied would leave the counters unchanged and fail closed.
         let fw2 = fw.stats();
-        net::firewall_table_for_ns(cid)
-            .replace_rules(alloc::vec![FirewallRule::builder(9102)
-                .priority(i32::MAX)
-                .src_ip(IpCidrMatch::host(re.our_ip))
-                .action(FirewallAction::Accept)
-                .build()])
-            .expect("fixture rules fit MAX_FIREWALL_RULES");
+        if let Err(e) = fw.replace_rules(alloc::vec![FirewallRule::builder(9102)
+            .priority(i32::MAX)
+            .src_ip(IpCidrMatch::host(re.our_ip))
+            .action(FirewallAction::Accept)
+            .build()])
+        {
+            return TestResult::Fail(alloc::format!("child firewall fixture failed: {:?}", e));
+        }
         match net::transmit_udp_datagram(dst, &configured_datagram, cid) {
             Ok(()) => {}
             other => {
@@ -7059,13 +7070,14 @@ impl RuntimeTest for NetNsConfigIsolationTest {
         }
         // Negative control: the same rule keyed on the ROOT's IP must MISS
         // (default-deny fires) — the firewall never saw the root's identity.
-        net::firewall_table_for_ns(cid)
-            .replace_rules(alloc::vec![FirewallRule::builder(9103)
-                .priority(i32::MAX)
-                .src_ip(IpCidrMatch::host(global.our_ip))
-                .action(FirewallAction::Accept)
-                .build()])
-            .expect("fixture rules fit MAX_FIREWALL_RULES");
+        if let Err(e) = fw.replace_rules(alloc::vec![FirewallRule::builder(9103)
+            .priority(i32::MAX)
+            .src_ip(IpCidrMatch::host(global.our_ip))
+            .action(FirewallAction::Accept)
+            .build()])
+        {
+            return TestResult::Fail(alloc::format!("child firewall fixture failed: {:?}", e));
+        }
         match net::transmit_udp_datagram(dst, &configured_datagram, cid) {
             Err(TxError::FirewallDenied) => {}
             other => {
@@ -8561,14 +8573,14 @@ impl RuntimeTest for NetNsRxEth0SlirpTest {
 /// RAII restore of the ROOT firewall table to the pristine default set —
 /// the probe test appends one port-scoped accept for its fixture sends
 /// (the defaults do not admit arbitrary UDP; tx-isolation leg-5 lesson),
-/// and every exit path must put the defaults back (TxIsoGuard discipline).
-struct RootFwRestore;
+/// and every exit path must put the defaults back.
+struct RootFwRestore(net::firewall::FirewallTableRef);
 
 impl Drop for RootFwRestore {
     fn drop(&mut self) {
-        net::firewall_table()
-            .replace_rules(net::firewall_default_rules())
-            .expect("fixture rules fit MAX_FIREWALL_RULES");
+        // Both fixtures install the pristine defaults plus a high-ID rule.
+        // Revoke that rule even if no further allocation can be admitted.
+        self.0.reset_user_rules();
     }
 }
 
@@ -8723,10 +8735,13 @@ impl RuntimeTest for NetNsArpProbeTxTest {
                 .action(FirewallAction::Accept)
                 .build(),
         );
-        net::firewall_table()
-            .replace_rules(fixture_rules)
-            .expect("fixture rules fit MAX_FIREWALL_RULES");
-        let _fw_restore = RootFwRestore;
+        let Some(root_fw) = net::try_firewall_table_for_ns(0) else {
+            return TestResult::Fail(String::from("root firewall unavailable"));
+        };
+        if let Err(e) = root_fw.replace_rules(fixture_rules) {
+            return TestResult::Fail(alloc::format!("root firewall fixture failed: {:?}", e));
+        }
+        let _fw_restore = RootFwRestore(root_fw);
 
         let ingress_stats = net::rx_ingress_net_stats();
         let probe_counters = || {
@@ -9168,9 +9183,12 @@ impl RuntimeTest for NetNsPendingFrameTest {
                 .action(FirewallAction::Accept)
                 .build(),
         );
-        net::firewall_table_for_ns(cid)
-            .replace_rules(fixture_rules.clone())
-            .expect("fixture rules fit MAX_FIREWALL_RULES");
+        let Some(fw) = net::try_firewall_table_for_ns(cid) else {
+            return TestResult::Fail(String::from("child firewall unavailable"));
+        };
+        if let Err(e) = fw.replace_rules(fixture_rules.clone()) {
+            return TestResult::Fail(alloc::format!("child firewall fixture failed: {:?}", e));
+        }
 
         let ingress_stats = net::rx_ingress_net_stats();
 
@@ -9309,9 +9327,9 @@ impl RuntimeTest for NetNsPendingFrameTest {
             ));
         }
 
-        net::firewall_table_for_ns(cid)
-            .replace_rules(net::firewall_default_rules())
-            .expect("fixture rules fit MAX_FIREWALL_RULES");
+        if let Err(e) = fw.replace_rules(net::firewall_default_rules()) {
+            return TestResult::Fail(alloc::format!("child firewall fixture failed: {:?}", e));
+        }
         let sr0 = match NetNsRxIngressTest::eth0_snapshot() {
             Ok(s) => s,
             Err(fail) => return fail,
@@ -9336,9 +9354,9 @@ impl RuntimeTest for NetNsPendingFrameTest {
                 ctrs_after_revoke.retx_failures
             ));
         }
-        net::firewall_table_for_ns(cid)
-            .replace_rules(fixture_rules.clone())
-            .expect("fixture rules fit MAX_FIREWALL_RULES");
+        if let Err(e) = fw.replace_rules(fixture_rules.clone()) {
+            return TestResult::Fail(alloc::format!("child firewall fixture failed: {:?}", e));
+        }
 
         // Leg 3: expiry-before-ready drops frame (TTL=3s, wait 3.5s).
         let target3 = Ipv4Addr([10, 88, 0, 11]);

@@ -134,6 +134,10 @@ enum NatKind {
     Dnat,
 }
 
+// Match conntrack's ICMP pseudo-ports: (Echo identifier, type << 8 | code).
+const ECHO_REQUEST: u16 = (crate::icmp::ICMP_TYPE_ECHO_REQUEST as u16) << 8;
+const ECHO_REPLY: u16 = (crate::icmp::ICMP_TYPE_ECHO_REPLY as u16) << 8;
+
 /// Normalized directional 5-tuple used to index active NAT bindings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct NatTuple {
@@ -146,6 +150,55 @@ struct NatTuple {
 }
 
 impl NatTuple {
+    fn is_icmp(self) -> bool {
+        self.proto == Ipv4Proto::Icmp as u8
+    }
+
+    /// DNAT rules match and rewrite the Echo identifier, never the type/code.
+    fn dnat_port(self) -> u16 {
+        if self.is_icmp() {
+            self.src_port
+        } else {
+            self.dst_port
+        }
+    }
+
+    fn with_snat(self, ip: Ipv4Addr, port: u16) -> Self {
+        Self {
+            src_ip: ip.0,
+            src_port: port,
+            ..self
+        }
+    }
+
+    #[cfg(feature = "conntrack")]
+    fn flow_key(self) -> crate::conntrack::FlowKey {
+        crate::conntrack::FlowKey::from_packet(
+            self.ns_id,
+            self.proto,
+            Ipv4Addr(self.src_ip),
+            Ipv4Addr(self.dst_ip),
+            self.src_port,
+            self.dst_port,
+        )
+        .0
+    }
+
+    /// Build the exact return key for both collision probes and publication.
+    fn expected_reply(self) -> Self {
+        Self {
+            src_ip: self.dst_ip,
+            dst_ip: self.src_ip,
+            src_port: self.dnat_port(),
+            dst_port: if self.is_icmp() {
+                ECHO_REPLY
+            } else {
+                self.src_port
+            },
+            ..self
+        }
+    }
+
     /// Lowest possible `NatTuple` belonging to `ns_id` for O(log N) range seeks.
     #[inline]
     const fn ns_min(ns_id: u64) -> Self {
@@ -288,7 +341,7 @@ pub struct NatBinding {
     orig: NatTuple,
     /// Forward-translated tuple `(nat_src, nat_dst, nat_sport, nat_dport)`.
     translated: NatTuple,
-    /// Expected return-path tuple `(nat_dst, nat_src, nat_dport, nat_sport)`.
+    /// Return path with swapped endpoints, or the translated ID and Echo Reply type.
     reply: NatTuple,
     last_seen_ms: u64,
     state: NatFlowState,
@@ -603,6 +656,15 @@ impl NatState {
     }
 
     #[inline]
+    fn reply_slot(&self, key: &NatTuple, kind: NatKind) -> Option<&NatSlot> {
+        if key.is_icmp() && key.dst_port != ECHO_REPLY {
+            return None;
+        }
+        let slot = self.get_slot(*self.by_reply.get(key)?)?;
+        (slot.binding.kind == kind).then_some(slot)
+    }
+
+    #[inline]
     fn refresh_any_active(&self) {
         let active = !self.ns_configs.is_empty() || !self.by_orig.is_empty();
         NAT_ANY_ACTIVE.store(active, Ordering::Release);
@@ -741,7 +803,10 @@ impl NatState {
         self.unlink_slot_from_queues(idx, orig);
         let removed_orig = self.by_orig.remove(&orig).is_some();
         let removed_reply = self.by_reply.remove(&reply).is_some();
-        if let Some(entry) = self.slots.as_mut_slice().get_mut(idx as usize) {
+        if self.by_orig.is_empty() && self.by_reply.is_empty() {
+            self.slots.clear();
+            self.free_head = LIST_NONE;
+        } else if let Some(entry) = self.slots.as_mut_slice().get_mut(idx as usize) {
             *entry = SlotEntry::Vacant {
                 next_free: self.free_head,
             };
@@ -766,58 +831,30 @@ impl NatState {
                 return Err(NatError::TableFull);
             }
             self.ns_configs
-                .try_insert(ns_id, NsNatConfig::new())
+                .try_insert_unowned(ns_id, NsNatConfig::new())
                 .map_err(|_| NatError::NoMemory)?;
         }
         self.ns_configs.get_mut(&ns_id).ok_or(NatError::NoMemory)
     }
 
-    /// Pick a collision-free SNAT source port (or ICMP Echo ID), preferring `preferred_port`.
-    fn alloc_snat_port(
-        &mut self,
-        ns_id: u64,
-        proto: u8,
-        nat_src: Ipv4Addr,
-        dst_ip: Ipv4Addr,
-        dst_port: u16,
-        preferred_port: u16,
-    ) -> Option<u16> {
-        let is_icmp = Ipv4Proto::from_raw(proto) == Some(Ipv4Proto::Icmp);
-        let reply_candidate = |port: u16| NatTuple {
-            ns_id,
-            proto,
-            src_ip: dst_ip.0,
-            dst_ip: nat_src.0,
-            src_port: if is_icmp { port } else { dst_port },
-            dst_port: port,
-        };
+    /// Pick a collision-free SNAT source port or Echo ID, preferring the original.
+    fn alloc_snat_port(&mut self, orig: NatTuple, nat_src: Ipv4Addr) -> Option<u16> {
+        let preferred_port = orig.src_port;
         let is_free = |by_reply: &AdmittedMap<NatTuple, u32>, port: u16| -> bool {
-            if by_reply.get(&reply_candidate(port)).is_some() {
+            let translated = orig.with_snat(nat_src, port);
+            let reply = translated.expected_reply();
+            if by_reply.get(&reply).is_some() {
                 return false;
             }
             #[cfg(feature = "conntrack")]
             {
-                if is_icmp {
-                    // `ct_process_icmp` keys ICMP Echo with src_port = echo_id and
-                    // dst_port = ((icmp_type << 8) | icmp_code): 0x0800 (Request) / 0x0000 (Reply).
-                    let (req_key, _) = crate::conntrack::FlowKey::from_packet(
-                        ns_id, proto, nat_src, dst_ip, port, 0x0800,
-                    );
-                    let (rep_key, _) = crate::conntrack::FlowKey::from_packet(
-                        ns_id, proto, nat_src, dst_ip, port, 0x0000,
-                    );
-                    if crate::conntrack::conntrack_table().contains_flow(&req_key)
-                        || crate::conntrack::conntrack_table().contains_flow(&rep_key)
-                    {
-                        return false;
-                    }
-                } else {
-                    let (ct_key, _) = crate::conntrack::FlowKey::from_packet(
-                        ns_id, proto, nat_src, dst_ip, port, dst_port,
-                    );
-                    if crate::conntrack::conntrack_table().contains_flow(&ct_key) {
-                        return false;
-                    }
+                // TCP/UDP normalize to one key. Echo keeps its ID on the
+                // sender side in both directions, so probe both wire tuples.
+                let ct = crate::conntrack::conntrack_table();
+                if ct.contains_flow(&translated.flow_key())
+                    || (orig.is_icmp() && ct.contains_flow(&reply.flow_key()))
+                {
+                    return false;
                 }
             }
             true
@@ -1061,18 +1098,18 @@ impl NatState {
         let src_key = (ns_id, src_ip);
         let need_src_queue = self.src_queues.get(&src_key).is_none();
         let need_slot_push = self.free_head == LIST_NONE;
-        if self.by_orig.try_reserve(1).is_err()
-            || self.by_reply.try_reserve(1).is_err()
-            || (need_ns_queue && self.ns_queues.try_reserve(1).is_err())
-            || (need_src_queue && self.src_queues.try_reserve(1).is_err())
-            || (need_slot_push && self.slots.try_reserve(1).is_err())
+        if self.by_orig.try_reserve_unowned(1).is_err()
+            || self.by_reply.try_reserve_unowned(1).is_err()
+            || (need_ns_queue && self.ns_queues.try_reserve_unowned(1).is_err())
+            || (need_src_queue && self.src_queues.try_reserve_unowned(1).is_err())
+            || (need_slot_push && self.slots.try_reserve_unowned(1).is_err())
         {
             return false;
         }
         if need_ns_queue
             && self
                 .ns_queues
-                .try_insert(ns_id, EvictQueues::EMPTY)
+                .insert_unique_reserved(ns_id, EvictQueues::EMPTY)
                 .is_err()
         {
             return false;
@@ -1080,7 +1117,7 @@ impl NatState {
         if need_src_queue
             && self
                 .src_queues
-                .try_insert(src_key, EvictQueues::EMPTY)
+                .insert_unique_reserved(src_key, EvictQueues::EMPTY)
                 .is_err()
         {
             if need_ns_queue {
@@ -1103,7 +1140,7 @@ impl NatState {
             let idx = self.slots.len() as u32;
             if self
                 .slots
-                .try_push(SlotEntry::Occupied(NatSlot::new(binding)))
+                .push_reserved(SlotEntry::Occupied(NatSlot::new(binding)))
                 .is_err()
             {
                 if need_ns_queue {
@@ -1117,7 +1154,11 @@ impl NatState {
             idx
         };
 
-        if self.by_orig.try_insert(binding.orig, slot_idx).is_err() {
+        if self
+            .by_orig
+            .insert_unique_reserved(binding.orig, slot_idx)
+            .is_err()
+        {
             self.slots.as_mut_slice()[slot_idx as usize] = SlotEntry::Vacant {
                 next_free: self.free_head,
             };
@@ -1130,7 +1171,11 @@ impl NatState {
             }
             return false;
         }
-        if self.by_reply.try_insert(binding.reply, slot_idx).is_err() {
+        if self
+            .by_reply
+            .insert_unique_reserved(binding.reply, slot_idx)
+            .is_err()
+        {
             self.by_orig.remove(&binding.orig);
             self.slots.as_mut_slice()[slot_idx as usize] = SlotEntry::Vacant {
                 next_free: self.free_head,
@@ -1332,7 +1377,8 @@ pub fn nat_add_rule(ns_id: u64, rule: NatRule) -> Result<(), NatError> {
             state.prune_empty_ns_config(ns_id);
             return Err(NatError::TableFull);
         }
-        if cfg.rules.try_push(validated).is_err() {
+        if cfg.rules.try_reserve_unowned(1).is_err() || cfg.rules.push_reserved(validated).is_err()
+        {
             state.prune_empty_ns_config(ns_id);
             return Err(NatError::NoMemory);
         }
@@ -1567,11 +1613,18 @@ fn extract_ipv4_tuple_with_flags(
                 0,
             )
         }
-        Some(Ipv4Proto::Icmp) if l4.len() >= 8 && (l4[0] == 8 || l4[0] == 0) => {
-            // ICMP Echo Request (8) / Reply (0): use Echo Identifier for both ports
-            // so symmetric reply lookup matches the same flow.
+        Some(Ipv4Proto::Icmp) if l4.len() >= 8 => {
+            if !matches!(
+                l4[0],
+                crate::icmp::ICMP_TYPE_ECHO_REQUEST | crate::icmp::ICMP_TYPE_ECHO_REPLY
+            ) {
+                return None;
+            }
+            // Keep even a nonzero code in the key. It matches neither valid
+            // direction, and a source policy can still fail closed.
+            let type_code = u16::from_be_bytes([l4[0], l4[1]]);
             let id = u16::from_be_bytes([l4[4], l4[5]]);
-            (id, id, 0)
+            (id, type_code, 0)
         }
         _ => return None,
     };
@@ -1822,12 +1875,7 @@ pub fn has_reverse_dnat_binding(ns_id: u64, pkt: &[u8]) -> bool {
         src_port: sport,
         dst_port: dport,
     };
-    let state = NAT_STATE.read();
-    state
-        .by_reply
-        .get(&key)
-        .and_then(|&idx| state.get_slot(idx))
-        .is_some_and(|slot| slot.binding.kind == NatKind::Dnat)
+    NAT_STATE.read().reply_slot(&key, NatKind::Dnat).is_some()
 }
 
 /// Look up the pre-DNAT original destination `(orig_dst_ip, orig_dst_port)` for
@@ -1853,14 +1901,10 @@ pub fn lookup_original_dst(
         dst_port: client_port,
     };
     let state = NAT_STATE.read();
-    let &idx = state.by_reply.get(&reply_key)?;
-    let slot = state.get_slot(idx)?;
-    if slot.binding.kind != NatKind::Dnat {
-        return None;
-    }
+    let slot = state.reply_slot(&reply_key, NatKind::Dnat)?;
     Some((
         Ipv4Addr(slot.binding.orig.dst_ip),
-        slot.binding.orig.dst_port,
+        slot.binding.orig.dnat_port(),
     ))
 }
 
@@ -1939,32 +1983,33 @@ pub fn apply_prerouting_nat(ns_id: u64, pkt: &mut [u8], now_ms: u64) -> NatPrero
     let state = NAT_STATE.read();
 
     // 1. Reverse-SNAT/Masquerade on reply traffic (read-lock only).
-    if let Some(&idx) = state.by_reply.get(&key) {
-        if let Some(slot) = state.get_slot(idx) {
-            if slot.binding.kind == NatKind::Snat {
-                if !check_l4_cksum() {
-                    return NatPreroutingOutcome::Drop;
-                }
-                slot.record_hit(now_ms, proto, tcp_flags, true);
-                let orig_src = Ipv4Addr(slot.binding.orig.src_ip);
-                let orig_sport = slot.binding.orig.src_port;
-                drop(state);
-                return if rewrite_ipv4_packet_verified(
-                    pkt,
-                    ihl,
-                    total_len,
-                    proto,
-                    src_ip,
-                    orig_src,
-                    None,
-                    Some(orig_sport),
-                ) {
-                    NatPreroutingOutcome::ReverseReply
-                } else {
-                    NatPreroutingOutcome::Drop
-                };
-            }
+    if let Some(slot) = state.reply_slot(&key, NatKind::Snat) {
+        if !check_l4_cksum() {
+            return NatPreroutingOutcome::Drop;
         }
+        slot.record_hit(now_ms, proto, tcp_flags, true);
+        let orig_src = Ipv4Addr(slot.binding.orig.src_ip);
+        let orig_sport = slot.binding.orig.src_port;
+        drop(state);
+        return if rewrite_ipv4_packet_verified(
+            pkt,
+            ihl,
+            total_len,
+            proto,
+            src_ip,
+            orig_src,
+            None,
+            Some(orig_sport),
+        ) {
+            NatPreroutingOutcome::ReverseReply
+        } else {
+            NatPreroutingOutcome::Drop
+        };
+    }
+
+    // An unmatched Echo Reply may be local traffic, but cannot start DNAT.
+    if key.is_icmp() && key.dst_port != ECHO_REQUEST {
+        return NatPreroutingOutcome::Unmodified;
     }
 
     // 2. Existing DNAT binding on forward traffic (read-lock only).
@@ -1976,7 +2021,7 @@ pub fn apply_prerouting_nat(ns_id: u64, pkt: &mut [u8], now_ms: u64) -> NatPrero
                 }
                 slot.record_hit(now_ms, proto, tcp_flags, false);
                 let target_ip = Ipv4Addr(slot.binding.translated.dst_ip);
-                let target_port = slot.binding.translated.dst_port;
+                let target_port = slot.binding.translated.dnat_port();
                 drop(state);
                 return if rewrite_ipv4_packet_verified(
                     pkt,
@@ -2008,9 +2053,13 @@ pub fn apply_prerouting_nat(ns_id: u64, pkt: &mut [u8], now_ms: u64) -> NatPrero
             } => {
                 if (r_proto == 0 || r_proto == proto)
                     && r_dst == dst_ip
-                    && (r_dport == 0 || r_dport == dport)
+                    && (r_dport == 0 || r_dport == key.dnat_port())
                 {
-                    let final_port = if to_port == 0 { dport } else { to_port };
+                    let final_port = if to_port == 0 {
+                        key.dnat_port()
+                    } else {
+                        to_port
+                    };
                     Some((to_ip, final_port))
                 } else {
                     None
@@ -2024,23 +2073,13 @@ pub fn apply_prerouting_nat(ns_id: u64, pkt: &mut [u8], now_ms: u64) -> NatPrero
         if !check_l4_cksum() {
             return NatPreroutingOutcome::Drop;
         }
-        let is_icmp = Ipv4Proto::from_raw(proto) == Some(Ipv4Proto::Icmp);
         let translated = NatTuple {
-            ns_id,
-            proto,
-            src_ip: src_ip.0,
             dst_ip: to_ip.0,
-            src_port: if is_icmp { to_port } else { sport },
-            dst_port: to_port,
+            src_port: if key.is_icmp() { to_port } else { sport },
+            dst_port: if key.is_icmp() { dport } else { to_port },
+            ..key
         };
-        let reply = NatTuple {
-            ns_id,
-            proto,
-            src_ip: to_ip.0,
-            dst_ip: src_ip.0,
-            src_port: to_port,
-            dst_port: if is_icmp { to_port } else { sport },
-        };
+        let reply = translated.expected_reply();
         if state.has_binding_collision(&key, &reply) {
             return NatPreroutingOutcome::Drop;
         }
@@ -2176,32 +2215,28 @@ pub fn apply_postrouting_nat(
         let state = NAT_STATE.read();
 
         // 1. Reverse-DNAT on reply traffic from internal server (read-lock only).
-        if let Some(&idx) = state.by_reply.get(&key) {
-            if let Some(slot) = state.get_slot(idx) {
-                if slot.binding.kind == NatKind::Dnat {
-                    if !verify_l4_checksum_parsed(pkt, ihl, total_len, proto, src_ip, dst_ip) {
-                        return NatPostroutingOutcome::Drop;
-                    }
-                    slot.record_hit(now_ms, proto, tcp_flags, true);
-                    let orig_dst = Ipv4Addr(slot.binding.orig.dst_ip);
-                    let orig_dport = slot.binding.orig.dst_port;
-                    drop(state);
-                    return if rewrite_ipv4_packet_verified(
-                        pkt,
-                        ihl,
-                        total_len,
-                        proto,
-                        orig_dst,
-                        dst_ip,
-                        Some(orig_dport),
-                        None,
-                    ) {
-                        NatPostroutingOutcome::Translated
-                    } else {
-                        NatPostroutingOutcome::Drop
-                    };
-                }
+        if let Some(slot) = state.reply_slot(&key, NatKind::Dnat) {
+            if !verify_l4_checksum_parsed(pkt, ihl, total_len, proto, src_ip, dst_ip) {
+                return NatPostroutingOutcome::Drop;
             }
+            slot.record_hit(now_ms, proto, tcp_flags, true);
+            let orig_dst = Ipv4Addr(slot.binding.orig.dst_ip);
+            let orig_dport = slot.binding.orig.dnat_port();
+            drop(state);
+            return if rewrite_ipv4_packet_verified(
+                pkt,
+                ihl,
+                total_len,
+                proto,
+                orig_dst,
+                dst_ip,
+                Some(orig_dport),
+                None,
+            ) {
+                NatPostroutingOutcome::Translated
+            } else {
+                NatPostroutingOutcome::Drop
+            };
         }
 
         // 2. Existing SNAT/Masquerade binding on forward traffic (read-lock only).
@@ -2239,6 +2274,12 @@ pub fn apply_postrouting_nat(
     let Some(opt_nat_src) = matched_rule_opt else {
         return NatPostroutingOutcome::Unmodified;
     };
+
+    // Never create forward state for an unmatched Echo Reply. When a source
+    // rule matched, fail closed so the private source cannot escape untranslated.
+    if key.is_icmp() && key.dst_port != ECHO_REQUEST {
+        return NatPostroutingOutcome::Drop;
+    }
 
     // Phase 2: Verify L4 checksum and egress IP BEFORE taking `NAT_STATE.write()`
     // so corrupt or unroutable packets never contend on the write lock or evict rows.
@@ -2284,26 +2325,11 @@ pub fn apply_postrouting_nat(
     let Some(nat_src) = opt_nat_src.filter(|&ip| is_valid_nat_host_ip(ip)) else {
         return NatPostroutingOutcome::Drop;
     };
-    let Some(nat_sport) = state.alloc_snat_port(ns_id, proto, nat_src, dst_ip, dport, sport) else {
+    let Some(nat_sport) = state.alloc_snat_port(key, nat_src) else {
         return NatPostroutingOutcome::Drop;
     };
-    let is_icmp = Ipv4Proto::from_raw(proto) == Some(Ipv4Proto::Icmp);
-    let translated = NatTuple {
-        ns_id,
-        proto,
-        src_ip: nat_src.0,
-        dst_ip: dst_ip.0,
-        src_port: nat_sport,
-        dst_port: if is_icmp { nat_sport } else { dport },
-    };
-    let reply = NatTuple {
-        ns_id,
-        proto,
-        src_ip: dst_ip.0,
-        dst_ip: nat_src.0,
-        src_port: if is_icmp { nat_sport } else { dport },
-        dst_port: nat_sport,
-    };
+    let translated = key.with_snat(nat_src, nat_sport);
+    let reply = translated.expected_reply();
     let binding = NatBinding {
         kind: NatKind::Snat,
         orig: key,
@@ -2624,6 +2650,241 @@ mod tests {
         pkt.extend_from_slice(&ip);
         pkt.extend_from_slice(udp.as_slice());
         pkt
+    }
+
+    fn echo(src: Ipv4Addr, dst: Ipv4Addr, kind: u8, id: u16) -> [u8; 28] {
+        let mut pkt = [0; 28];
+        pkt[..20].copy_from_slice(&build_ipv4_header(src, dst, Ipv4Proto::Icmp, 8, 64));
+        pkt[20] = kind;
+        pkt[24..26].copy_from_slice(&id.to_be_bytes());
+        pkt[27] = 1;
+        let sum = compute_checksum(&pkt[20..], 8);
+        pkt[22..24].copy_from_slice(&sum.to_be_bytes());
+        pkt
+    }
+
+    #[cfg(feature = "conntrack")]
+    #[test]
+    fn nat_echo_snat_checks_conntrack_in_the_actual_reply_direction() {
+        use crate::conntrack::{conntrack_table, ct_process_icmp, GLOBAL_CONNTRACK_TEST_LOCK};
+
+        let _serial = GLOBAL_CONNTRACK_TEST_LOCK.lock();
+        let ns = 916_204;
+        let public = Ipv4Addr([192, 0, 2, 10]);
+        let peer = Ipv4Addr([198, 51, 100, 6]);
+        let request = NatTuple {
+            ns_id: ns,
+            proto: Ipv4Proto::Icmp as u8,
+            src_ip: [10, 0, 0, 2],
+            dst_ip: peer.0,
+            src_port: 0x1234,
+            dst_port: ECHO_REQUEST,
+        };
+        let mut state = NatState::new();
+        let id = request.src_port;
+        for (src, dst, kind) in [(public, peer, 8), (peer, public, 0)] {
+            assert_eq!(state.alloc_snat_port(request, public), Some(id));
+            let result = ct_process_icmp(ns, src, dst, kind, 0, id, 8, 100);
+            assert!(!result.resource_exhausted);
+            let chosen = state.alloc_snat_port(request, public).unwrap();
+            assert_eq!(conntrack_table().drain_ns(ns), 1);
+            assert_ne!(chosen, id, "existing Echo type {kind} must reserve its ID");
+        }
+    }
+
+    #[test]
+    fn nat_echo_snat_only_replies_reverse_and_only_requests_create_state() {
+        let _serial = NAT_TEST_SERIAL.lock();
+        let ns = 916_201;
+        let private = Ipv4Addr([10, 0, 0, 2]);
+        let public = Ipv4Addr([192, 0, 2, 10]);
+        let peer = Ipv4Addr([198, 51, 100, 6]);
+        let net = Ipv4Addr([10, 0, 0, 0]);
+        let id = 0x1234;
+        for rule in [
+            NatRule::Snat {
+                src_net: net,
+                prefix_len: 24,
+                out_ifindex: 0,
+                to_ip: public,
+            },
+            NatRule::Masquerade {
+                src_net: net,
+                prefix_len: 24,
+                out_ifindex: 0,
+            },
+        ] {
+            nat_add_rule(ns, rule).unwrap();
+            let mut orphan = echo(private, peer, 0, id);
+            assert_eq!(
+                apply_postrouting_nat(ns, 2, Some(public), &mut orphan, 10),
+                NatPostroutingOutcome::Drop
+            );
+            assert_eq!(orphan, echo(private, peer, 0, id));
+            assert_eq!(NAT_STATE.read().count_bindings_for_ns(ns), 0);
+
+            // A malformed Echo code cannot bypass a matching source policy
+            // by looking like an unsupported protocol.
+            let mut malformed = echo(private, peer, 8, id);
+            malformed[21] = 1;
+            malformed[22..24].fill(0);
+            let checksum = compute_checksum(&malformed[20..], 8);
+            malformed[22..24].copy_from_slice(&checksum.to_be_bytes());
+            assert_eq!(
+                apply_postrouting_nat(ns, 2, Some(public), &mut malformed, 11),
+                NatPostroutingOutcome::Drop
+            );
+            assert_eq!(NAT_STATE.read().count_bindings_for_ns(ns), 0);
+
+            let mut request = echo(private, peer, 8, id);
+            assert_eq!(
+                apply_postrouting_nat(ns, 2, Some(public), &mut request, 20),
+                NatPostroutingOutcome::Translated
+            );
+            assert_eq!(request, echo(public, peer, 8, id));
+            let mut incoming = echo(peer, public, 8, id);
+            assert!(matches!(
+                apply_prerouting_nat(ns, &mut incoming, 30),
+                NatPreroutingOutcome::Unmodified
+            ));
+            assert_eq!(incoming, echo(peer, public, 8, id));
+            {
+                let state = NAT_STATE.read();
+                let (&key, &idx) = state
+                    .by_orig
+                    .range(NatTuple::ns_min(ns)..=NatTuple::ns_max(ns))
+                    .next()
+                    .unwrap();
+                let slot = state.get_slot(idx).unwrap();
+                assert_eq!((key.src_port, key.dst_port), (id, 0x0800));
+                assert_eq!(
+                    (slot.binding.reply.src_port, slot.binding.reply.dst_port),
+                    (id, 0)
+                );
+                assert_eq!(slot.current_state(), NatFlowState::Unreplied);
+                assert_eq!(slot.last_seen(), 20);
+            }
+
+            // A second client with the same identifier must reserve a distinct
+            // reply key. Both legitimate replies must restore the original ID.
+            let other = Ipv4Addr([10, 0, 0, 3]);
+            let mut second = echo(other, peer, 8, id);
+            assert_eq!(
+                apply_postrouting_nat(ns, 2, Some(public), &mut second, 40),
+                NatPostroutingOutcome::Translated
+            );
+            let translated_id = u16::from_be_bytes([second[24], second[25]]);
+            assert_ne!(translated_id, id);
+            for (client, wire_id) in [(private, id), (other, translated_id)] {
+                let mut reply = echo(peer, public, 0, wire_id);
+                assert!(apply_prerouting_nat(ns, &mut reply, 50).is_reverse_reply());
+                assert_eq!(reply, echo(peer, client, 0, id));
+            }
+            nat_drain_ns(ns);
+        }
+    }
+
+    #[test]
+    fn nat_echo_dnat_preserves_and_remaps_identifiers_without_reversing_requests() {
+        let _serial = NAT_TEST_SERIAL.lock();
+        let ns = 916_202;
+        let client = Ipv4Addr([198, 51, 100, 3]);
+        let public = Ipv4Addr([192, 0, 2, 5]);
+        let server = Ipv4Addr([10, 0, 0, 8]);
+        let id = 0x3456;
+        for (match_id, to_id) in [(0, 0), (id, 0x4567)] {
+            nat_add_rule(
+                ns,
+                NatRule::Dnat {
+                    proto: Ipv4Proto::Icmp as u8,
+                    dst_ip: public,
+                    dst_port: match_id,
+                    to_ip: server,
+                    to_port: to_id,
+                },
+            )
+            .unwrap();
+            let mut orphan = echo(client, public, 0, id);
+            assert!(matches!(
+                apply_prerouting_nat(ns, &mut orphan, 1),
+                NatPreroutingOutcome::Unmodified
+            ));
+            assert_eq!(orphan, echo(client, public, 0, id));
+            assert_eq!(NAT_STATE.read().count_bindings_for_ns(ns), 0);
+
+            let target_id = if to_id == 0 { id } else { to_id };
+            let mut request = echo(client, public, 8, id);
+            let pending = apply_prerouting_nat(ns, &mut request, 2)
+                .pending_binding()
+                .unwrap();
+            assert_eq!(request, echo(client, server, 8, target_id));
+            assert!(commit_nat_binding(pending));
+            let mut again = echo(client, public, 8, id);
+            assert!(matches!(
+                apply_prerouting_nat(ns, &mut again, 3),
+                NatPreroutingOutcome::DnatExisting
+            ));
+            assert_eq!(again, request);
+
+            let mut wrong = echo(server, client, 8, target_id);
+            assert!(!has_reverse_dnat_binding(ns, &wrong));
+            assert_eq!(
+                apply_postrouting_nat(ns, 2, Some(public), &mut wrong, 4),
+                NatPostroutingOutcome::Unmodified
+            );
+            assert_eq!(wrong, echo(server, client, 8, target_id));
+            let mut reply = echo(server, client, 0, target_id);
+            assert!(has_reverse_dnat_binding(ns, &reply));
+            assert_eq!(
+                apply_postrouting_nat(ns, 2, Some(public), &mut reply, 5),
+                NatPostroutingOutcome::Translated
+            );
+            assert_eq!(reply, echo(public, client, 0, id));
+            nat_drain_ns(ns);
+        }
+    }
+
+    #[test]
+    fn nat_shared_growth_is_unowned_and_last_binding_releases_slab() {
+        let _serial = NAT_TEST_SERIAL.lock();
+        let owner = crate::TestHeapOwner::enter(916_203);
+        let base = 916_210;
+        for i in 0..17u8 {
+            let ns = base + i as u64;
+            nat_add_rule(
+                ns,
+                NatRule::Masquerade {
+                    src_net: Ipv4Addr([10, 0, 0, 0]),
+                    prefix_len: 24,
+                    out_ifindex: 0,
+                },
+            )
+            .unwrap();
+            assert!(commit_nat_binding(mk_test_binding(
+                ns,
+                Ipv4Proto::Udp as u8,
+                [10, 0, 0, i + 1],
+                1200,
+                1200,
+                10,
+                NatFlowState::Unreplied
+            )));
+        }
+        {
+            let state = NAT_STATE.read();
+            assert!(state.slots.len() >= 17);
+            assert!(state.by_orig.len() >= 17 && state.by_reply.len() >= 17);
+            assert!(state.ns_queues.len() >= 17 && state.src_queues.len() >= 17);
+            owner.assert_bytes(0);
+        }
+        for i in 0..17 {
+            nat_drain_ns(base + i);
+        }
+        let state = NAT_STATE.read();
+        assert!(state.by_orig.is_empty() && state.by_reply.is_empty());
+        assert_eq!(state.slots.capacity(), 0);
+        assert_eq!(state.free_head, LIST_NONE);
+        owner.assert_bytes(0);
     }
 
     #[test]

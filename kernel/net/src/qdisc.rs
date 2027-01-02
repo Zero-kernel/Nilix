@@ -1020,7 +1020,7 @@ impl<T> FqPacingQdisc<T> {
         }
         let need_ready = target_active.saturating_sub(self.ready_heap.len());
         let prep_ready = if need_ready > 0 {
-            self.ready_heap.prepare_capacity_for(need_ready)?
+            self.ready_heap.prepare_capacity_unowned(need_ready)?
         } else {
             None
         };
@@ -1030,7 +1030,8 @@ impl<T> FqPacingQdisc<T> {
         }
         let need_throttled = target_active.saturating_sub(self.throttled_heap.len());
         let prep_throttled = if need_throttled > 0 {
-            self.throttled_heap.prepare_capacity_for(need_throttled)?
+            self.throttled_heap
+                .prepare_capacity_unowned(need_throttled)?
         } else {
             None
         };
@@ -1040,7 +1041,7 @@ impl<T> FqPacingQdisc<T> {
         }
         let need_idle = target_live.saturating_sub(self.idle_heap.len());
         let prep_idle = if need_idle > 0 {
-            self.idle_heap.prepare_capacity_for(need_idle)?
+            self.idle_heap.prepare_capacity_unowned(need_idle)?
         } else {
             None
         };
@@ -1050,7 +1051,8 @@ impl<T> FqPacingQdisc<T> {
         }
         let need_nr_idle = target_non_root.saturating_sub(self.non_root_idle_heap.len());
         let prep_nr_idle = if need_nr_idle > 0 {
-            self.non_root_idle_heap.prepare_capacity_for(need_nr_idle)?
+            self.non_root_idle_heap
+                .prepare_capacity_unowned(need_nr_idle)?
         } else {
             None
         };
@@ -1060,7 +1062,7 @@ impl<T> FqPacingQdisc<T> {
         }
         let need_horizon = target_live.saturating_sub(self.horizon_heap.len());
         let prep_horizon = if need_horizon > 0 {
-            self.horizon_heap.prepare_capacity_for(need_horizon)?
+            self.horizon_heap.prepare_capacity_unowned(need_horizon)?
         } else {
             None
         };
@@ -1787,7 +1789,7 @@ impl<T> FqPacingQdisc<T> {
                 return Err((FqEnqueueError::NoMemory, pkt.payload));
             };
             let reserve_needed = (flow.in_flight as usize).saturating_add(1);
-            if flow.queue.try_reserve(reserve_needed).is_err() {
+            if flow.queue.try_reserve_unowned(reserve_needed).is_err() {
                 self.stats.drops_nomem += 1;
                 return Err((FqEnqueueError::NoMemory, pkt.payload));
             }
@@ -1925,14 +1927,20 @@ impl<T> FqPacingQdisc<T> {
             .saturating_sub(usize::from(victim_is_non_root))
             .saturating_add(usize::from(net_ns_id != 0));
 
+        // Queue slots are shared scheduler metadata. The segment's WirePacket
+        // retains its independent payload charge as it moves through the queue.
         let mut queue = mm::AdmittedDeque::new(mm::HeapClass::SocketPayload);
+        if queue.try_reserve_unowned(1).is_err() {
+            self.stats.drops_nomem += 1;
+            return Err((FqEnqueueError::NoMemory, payload));
+        }
         let pkt = FqPacket {
             edt_ns,
             next_pkt_time_ns: next_pkt_time,
             pkt_len: len_u32,
             payload,
         };
-        if let Err((_, rejected)) = queue.try_push_back(pkt) {
+        if let Err(rejected) = queue.push_back_reserved(pkt) {
             self.stats.drops_nomem += 1;
             return Err((FqEnqueueError::NoMemory, rejected.payload));
         }
@@ -1944,7 +1952,7 @@ impl<T> FqPacingQdisc<T> {
                 let rejected = queue.pop_front_retaining_capacity().unwrap();
                 return Err((FqEnqueueError::NoMemory, rejected.payload));
             }
-            match self.ns_slots.prepare_capacity_for(1) {
+            match self.ns_slots.prepare_capacity_unowned(1) {
                 Ok(p) => p,
                 Err(_) => {
                     self.stats.drops_nomem += 1;
@@ -1963,7 +1971,7 @@ impl<T> FqPacingQdisc<T> {
                 let rejected = queue.pop_front_retaining_capacity().unwrap();
                 return Err((FqEnqueueError::NoMemory, rejected.payload));
             }
-            match self.slots.prepare_capacity_for(1) {
+            match self.slots.prepare_capacity_unowned(1) {
                 Ok(p) => p,
                 Err(_) => {
                     self.stats.drops_nomem += 1;
@@ -1989,7 +1997,7 @@ impl<T> FqPacingQdisc<T> {
             }
             let mut v: mm::AdmittedVec<(u64, u32)> =
                 mm::AdmittedVec::new(mm::HeapClass::SocketPayload);
-            if v.try_reserve(1).is_err() {
+            if v.try_reserve_unowned(1).is_err() {
                 self.stats.drops_nomem += 1;
                 let rejected = queue.pop_front_retaining_capacity().unwrap();
                 return Err((FqEnqueueError::NoMemory, rejected.payload));
@@ -2017,7 +2025,7 @@ impl<T> FqPacingQdisc<T> {
                     return Err((FqEnqueueError::NoMemory, rejected.payload));
                 }
                 match ns_slot_mut(self.ns_slots.as_mut_slice(), s) {
-                    Some(ns) => match ns.idle_heap.prepare_capacity_for(need) {
+                    Some(ns) => match ns.idle_heap.prepare_capacity_unowned(need) {
                         Ok(p) => p,
                         Err(_) => {
                             self.stats.drops_nomem += 1;
@@ -3036,14 +3044,14 @@ impl<T> FqPacingQdisc<T> {
                     for i in 0..before {
                         if let Some(pkt) = flow.queue.pop_front_retaining_capacity() {
                             if hit_wake_cap || !pred(&pkt.payload) {
-                                let _ = flow.queue.try_push_back(pkt);
+                                let _ = flow.queue.push_back_reserved(pkt);
                                 kept += 1;
                             } else {
                                 if bound_wakes {
                                     if let Some(wake) = extract_wake(&pkt.payload) {
                                         if *wake_count >= wake_buf.len() {
                                             // Leave this matching packet queued for the next pass.
-                                            let _ = flow.queue.try_push_back(pkt);
+                                            let _ = flow.queue.push_back_reserved(pkt);
                                             kept += 1;
                                             hit_wake_cap = true;
                                             continue;
@@ -3391,7 +3399,7 @@ impl<T> FqPacingQdisc<T> {
         }
         let mut compact: mm::AdmittedVec<(u64, u32)> =
             mm::AdmittedVec::new(mm::HeapClass::SocketPayload);
-        if compact.try_reserve_exact(ns.flows).is_ok() {
+        if compact.try_reserve_exact_unowned(ns.flows).is_ok() {
             for &entry in ns.idle_heap.as_slice() {
                 let _ = compact.push_reserved(entry);
             }
@@ -5627,6 +5635,60 @@ mod tests {
     }
 
     #[test]
+    fn fq_shared_growth_excludes_caller_but_keeps_wire_packet_charge() {
+        let _guard = GLOBAL_FQ_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let _ = fq_drain_ready_tcp_v4(u64::MAX - 1, FQ_DEFAULT_PLIMIT, |_| {});
+        let _ = fq_gc_idle_flows(u64::MAX - 1, FQ_MAX_FLOWS);
+        let ns = 916_100;
+        let owner = crate::TestHeapOwner::enter(ns as u32);
+        let enqueue = |net_ns_id, flow, segment| {
+            let item = FqTxTcpSegment {
+                sock_id: None,
+                conn_gen: flow,
+                src_ip: None,
+                dst_ip: Ipv4Addr([192, 0, 2, 9]),
+                net_ns_id,
+                ttl: 64,
+                mss: 0,
+                tx_device_pin: None,
+                segment,
+            };
+            assert!(fq_enqueue_tcp_v4(flow, item, 0, 1_000).is_ok());
+        };
+
+        // Cross the first growth boundary for the flow and namespace slabs,
+        // five global heaps, one namespace heap and an existing flow's queue.
+        for i in 1..=9 {
+            enqueue(ns, i, WirePacket::new());
+            enqueue(ns + i, i, WirePacket::new());
+            enqueue(ns, 1, WirePacket::new());
+        }
+        {
+            let state = FQ_TX_QDISC.lock();
+            let q = &state.qdisc;
+            assert_eq!(q.live_flow_count(), 18);
+            assert!(q.ns_slots.capacity() >= 10);
+            assert!(q.ready_heap.capacity() >= 18);
+            assert_qdisc_invariants(q);
+        }
+        owner.assert_bytes(0);
+
+        let packet = WirePacket::try_copy_from_slice(&[7; 20]).unwrap();
+        let payload_bytes = owner.0.class_used_bytes(mm::HeapClass::SocketPayload);
+        assert!(payload_bytes >= 20);
+        enqueue(ns, 10, packet);
+        owner.assert_bytes(payload_bytes);
+        assert_eq!(fq_purge_tcp_connection_v4(ns, 10), 1);
+        owner.assert_bytes(0);
+        for i in 1..=9 {
+            fq_purge_tcp_connection_v4(ns, i);
+            fq_purge_tcp_connection_v4(ns + i, i);
+        }
+        assert_eq!(FQ_TX_QDISC.lock().qdisc.slots.capacity(), 0);
+    }
+
+    #[test]
     fn fq_failed_admission_releases_all_backing_capacities_and_charges() {
         let _guard = GLOBAL_FQ_TEST_LOCK.lock();
         mm::publish_heap_budgets();
@@ -5641,7 +5703,7 @@ mod tests {
         let _owner_guard = OwnerGuard;
 
         // 1. Empty qdisc failure across every detached prepare stage (0..=5,
-        //    stage 7 for `fresh_ns_idle.try_reserve(1)`, and stage 9 for
+        //    stage 7 for `fresh_ns_idle.try_reserve_unowned(1)`, and stage 9 for
         //    `horizon_heap`): zero retained capacities and exact zero owner byte charge.
         for stage in [0u8, 1, 2, 3, 4, 5, 7, 9] {
             let before_bytes = owner.snapshot().used_bytes;
@@ -5751,7 +5813,7 @@ mod tests {
             .is_ok());
         assert!(!q.has_live_flow(7, 0));
 
-        // 2d. Existing-namespace `ns.idle_heap.prepare_capacity_for(need)` OOM (stage 8):
+        // 2d. Existing-namespace `ns.idle_heap.prepare_capacity_unowned(need)` OOM (stage 8):
         //     fill `ns = 9` to its exact current `idle_heap` capacity so the next flow
         //     genuinely triggers heap growth, inject stage 8, verify rollback/charges,
         //     then retry and confirm `idle_heap.capacity()` grew cleanly (C-R7-m1).
