@@ -6,9 +6,9 @@
 //!
 //! # Design
 //!
-//! - **Lock-free write path**: Each CPU has its own ring buffer accessed via
-//!   `CpuLocal`. Writes are single-producer (only the timer ISR on that CPU),
-//!   using seqlock publishing for safe concurrent reads.
+//! - **Lock-free write path**: Each CPU has a cache-line-aligned ring in static
+//!   storage. Only that CPU's timer ISR writes it, using seqlock publishing for
+//!   safe concurrent reads.
 //!
 //! - **Drop-oldest semantics**: When a ring is full, the oldest sample is
 //!   overwritten. This ensures bounded memory usage regardless of sampling rate.
@@ -19,7 +19,7 @@
 //! # IRQ Safety
 //!
 //! The [`record_pc_sample`] function is safe to call from IRQ context. It performs
-//! no locking and uses only atomic operations with relaxed/release ordering.
+//! no locking, lazy initialization or allocation.
 //!
 //! # Usage
 //!
@@ -43,7 +43,6 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use cpu_local::CpuLocal;
 
 use crate::{ensure_metrics_read_allowed, TraceError};
 
@@ -137,69 +136,57 @@ impl SampleSlot {
         }
     }
 
-    /// Store a sample with atomic seqlock publishing.
-    ///
-    /// Must only be called from single-producer context (one CPU's timer ISR).
+    /// Tie each even sequence to its logical position. A stable slot can
+    /// already belong to the next lap when an in-flight IRQ overwrites it.
     #[inline]
-    fn store(&self, sample: ProfilerSample) {
-        let seq = self.seq.load(Ordering::Relaxed);
-        // Mark write in progress (odd).
-        self.seq.store(seq.wrapping_add(1), Ordering::Release);
+    fn committed_seq(position: usize) -> u64 {
+        (position as u64).wrapping_add(1).wrapping_mul(2)
+    }
+
+    /// Only this CPU's timer ISR publishes to the ring.
+    #[inline]
+    fn store(&self, position: usize, sample: ProfilerSample) {
+        let seq = Self::committed_seq(position);
+        self.seq.store(seq | 1, Ordering::Release);
         core::sync::atomic::fence(Ordering::Release);
         self.timestamp_ns
             .store(sample.timestamp_ns, Ordering::Relaxed);
         self.pid.store(sample.pid, Ordering::Relaxed);
         self.rip.store(sample.rip, Ordering::Relaxed);
         self.cpu.store(sample.cpu, Ordering::Relaxed);
-        // Publish (even) with Release to make all field stores visible to readers.
-        self.seq.store(seq.wrapping_add(2), Ordering::Release);
+        self.seq.store(seq, Ordering::Release);
     }
 
-    /// Load a consistent sample with bounded seqlock retries.
-    ///
-    /// Returns `None` if a writer stalls mid-update beyond `MAX_SEQLOCK_RETRIES`
-    /// so `snapshot_profiler` can never hang holding `PROFILER_CONTROL_LOCK`.
+    /// The reader acquired the published head, so an odd or mismatched
+    /// sequence means this position has been lost. Retrying cannot recover it.
     #[inline]
-    fn load_stable(&self) -> Option<ProfilerSample> {
-        const MAX_SEQLOCK_RETRIES: usize = 64;
-        for _ in 0..MAX_SEQLOCK_RETRIES {
-            let start = self.seq.load(Ordering::Acquire);
-            if (start & 1) != 0 {
-                core::hint::spin_loop();
-                continue;
-            }
-            let sample = ProfilerSample {
-                timestamp_ns: self.timestamp_ns.load(Ordering::Relaxed),
-                pid: self.pid.load(Ordering::Relaxed),
-                rip: self.rip.load(Ordering::Relaxed),
-                cpu: self.cpu.load(Ordering::Relaxed),
-                _reserved: 0,
-            };
-            // Acquire fence orders payload loads strictly before the closing seq check.
-            core::sync::atomic::fence(Ordering::Acquire);
-            let end = self.seq.load(Ordering::Acquire);
-            if start == end {
-                return Some(sample);
-            }
-            core::hint::spin_loop();
+    fn load_stable(&self, position: usize) -> Option<ProfilerSample> {
+        let expected = Self::committed_seq(position);
+        if self.seq.load(Ordering::Acquire) != expected {
+            return None;
         }
-        None
+        let sample = ProfilerSample {
+            timestamp_ns: self.timestamp_ns.load(Ordering::Relaxed),
+            pid: self.pid.load(Ordering::Relaxed),
+            rip: self.rip.load(Ordering::Relaxed),
+            cpu: self.cpu.load(Ordering::Relaxed),
+            _reserved: 0,
+        };
+        // Order payload reads before the closing sequence check.
+        core::sync::atomic::fence(Ordering::Acquire);
+        (self.seq.load(Ordering::Acquire) == expected).then_some(sample)
     }
 }
-
-// Safety: seqlock guards access to the interior data.
-// Only one writer (per-CPU timer ISR) and multiple readers (snapshot).
-unsafe impl Send for SampleSlot {}
-unsafe impl Sync for SampleSlot {}
 
 /// Per-CPU ring buffer for PC samples.
 ///
 /// Uses monotonic head/tail counters that wrap via modulo indexing.
 /// This avoids complex wrap-around logic in the hot path.
+#[repr(align(64))]
 struct SampleRing {
     /// Next write position (monotonically increasing).
     head: AtomicUsize,
-    /// Next read position (monotonically increasing).
+    /// First undrained position. Only the serialized control path updates it.
     tail: AtomicUsize,
     /// Fixed-size array of sample slots.
     slots: [SampleSlot; PROFILER_RING_CAPACITY],
@@ -207,12 +194,11 @@ struct SampleRing {
 
 impl SampleRing {
     /// Create a new empty ring buffer.
-    fn new() -> Self {
-        // Use from_fn for runtime initialization (SampleSlot contains UnsafeCell, not Copy)
+    const fn new() -> Self {
         Self {
             head: AtomicUsize::new(0),
             tail: AtomicUsize::new(0),
-            slots: core::array::from_fn(|_| SampleSlot::new()),
+            slots: [const { SampleSlot::new() }; PROFILER_RING_CAPACITY],
         }
     }
 
@@ -224,92 +210,44 @@ impl SampleRing {
     #[inline]
     fn push(&self, sample: ProfilerSample) {
         let head = self.head.load(Ordering::Relaxed);
-        let idx = head % PROFILER_RING_CAPACITY;
-
-        // Write the sample to the slot
-        self.slots[idx].store(sample);
-
-        // Advance head
-        let new_head = head.wrapping_add(1);
-        self.head.store(new_head, Ordering::Release);
-
-        // If buffer is now over capacity, advance tail monotonically via CAS
-        // so we never regress a newer tail published by a concurrent `drain_into`.
-        let mut observed = self.tail.load(Ordering::Acquire);
-        loop {
-            let span = new_head.wrapping_sub(observed);
-            if span <= PROFILER_RING_CAPACITY {
-                break;
-            }
-            let new_tail = new_head.wrapping_sub(PROFILER_RING_CAPACITY);
-            match self.tail.compare_exchange_weak(
-                observed,
-                new_tail,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => break,
-                Err(cur) => observed = cur,
-            }
-        }
+        self.slots[head % PROFILER_RING_CAPACITY].store(head, sample);
+        self.head.store(head.wrapping_add(1), Ordering::Release);
     }
 
-    /// Drain all buffered samples into the output vector.
-    ///
-    /// Samples are returned in oldest-to-newest order for this CPU.
-    /// After draining, the buffer is empty (tail catches up to head).
+    /// Drain the newest ringful in order. Clamping at read time lets the
+    /// producer overwrite old slots without touching the consumer's tail.
     fn drain_into(&self, out: &mut Vec<ProfilerSample>) {
-        let tail = self.tail.load(Ordering::Acquire);
         let head = self.head.load(Ordering::Acquire);
-
-        // Calculate how many samples are available
+        let tail = self.tail.load(Ordering::Relaxed);
         let available = head.wrapping_sub(tail).min(PROFILER_RING_CAPACITY);
         if available == 0 {
             return;
         }
 
-        // Fallible reservation prevents OOM kernel panic under `PROFILER_CONTROL_LOCK`.
-        if out.try_reserve(available).is_err() {
+        // Reserve at most one ring's worth of additional space before consuming
+        // anything. On failure keep this CPU's samples for a later snapshot.
+        if out.try_reserve_exact(available).is_err() {
             return;
         }
 
-        // Read samples from oldest (tail) to newest (head-1)
+        let first = head.wrapping_sub(available);
         for offset in 0..available {
-            let idx = tail.wrapping_add(offset) % PROFILER_RING_CAPACITY;
-            if let Some(sample) = self.slots[idx].load_stable() {
+            let position = first.wrapping_add(offset);
+            let slot = &self.slots[position % PROFILER_RING_CAPACITY];
+            if let Some(sample) = slot.load_stable(position) {
                 out.push(sample);
             }
         }
-
-        // Advance tail to the snapshot head using wrap-safe distance comparison.
-        let mut observed = self.tail.load(Ordering::Acquire);
-        loop {
-            let remaining = head.wrapping_sub(observed);
-            if remaining == 0 || remaining > PROFILER_RING_CAPACITY {
-                break;
-            }
-            match self.tail.compare_exchange_weak(
-                observed,
-                head,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => break,
-                Err(current) => observed = current,
-            }
-        }
+        self.tail.store(head, Ordering::Relaxed);
     }
 
-    /// Reset the ring buffer (clear all samples).
+    /// Discard published samples without rewinding the producer's head.
+    /// An IRQ that already observed the enable flag can still be finishing.
     fn reset(&self) {
-        self.head.store(0, Ordering::Relaxed);
-        self.tail.store(0, Ordering::Relaxed);
+        self.tail
+            .store(self.head.load(Ordering::Acquire), Ordering::Relaxed);
     }
 }
-
-// Safety: ring uses atomics and seqlock for interior mutability.
-unsafe impl Send for SampleRing {}
-unsafe impl Sync for SampleRing {}
 
 // ============================================================================
 // Global State
@@ -327,12 +265,13 @@ static PROFILER_ENABLED: AtomicBool = AtomicBool::new(false);
 /// `swap(false)` / restore-if-was-enabled pattern can clobber a concurrent
 /// `stop_profiler`: stop stores `false`, snapshot restores `true`.
 ///
-/// The data-plane hot path (`record_pc_sample`) does NOT acquire this lock;
-/// it only reads `PROFILER_ENABLED` with a relaxed atomic load.
+/// The timer ISR only checks the enable flag and never takes this lock.
 static PROFILER_CONTROL_LOCK: spin::Mutex<()> = spin::Mutex::new(());
 
-/// Per-CPU ring buffers for samples.
-static PROFILER_RINGS: CpuLocal<SampleRing> = CpuLocal::new(SampleRing::new);
+/// Zero-initialized in .bss. One ring exceeds a task stack, and allocating
+/// all rings lazily would exceed the 1x normal heap, possibly on an IRQ.
+static PROFILER_RINGS: [SampleRing; cpu_local::MAX_CPUS] =
+    [const { SampleRing::new() }; cpu_local::MAX_CPUS];
 
 // ============================================================================
 // Public API
@@ -355,21 +294,21 @@ static PROFILER_RINGS: CpuLocal<SampleRing> = CpuLocal::new(SampleRing::new);
 #[inline]
 pub fn record_pc_sample(timestamp_ns: u64, pid: u64, rip: u64) {
     // Fast path: single atomic load when disabled
-    if !PROFILER_ENABLED.load(Ordering::Relaxed) {
+    if !PROFILER_ENABLED.load(Ordering::Acquire) {
         return;
     }
 
-    let cpu_idx = cpu_local::current_cpu_id();
-    let sample = ProfilerSample {
+    // Never alias an unregistered AP to the BSP's single-producer ring.
+    let Some(cpu_idx) = cpu_local::try_current_registered_online_cpu_id() else {
+        return;
+    };
+    PROFILER_RINGS[cpu_idx].push(ProfilerSample {
         timestamp_ns,
         pid,
         rip,
         cpu: cpu_idx as u32,
         _reserved: 0,
-    };
-
-    // Push to this CPU's ring buffer
-    PROFILER_RINGS.with(|ring| ring.push(sample));
+    });
 }
 
 /// Check if the profiler is currently enabled.
@@ -391,14 +330,10 @@ pub fn start_profiler() -> Result<(), TraceError> {
     // Serialize control-plane operations
     let _guard = PROFILER_CONTROL_LOCK.lock();
 
-    // Stop active sampling BEFORE resetting per-CPU rings so concurrent timer
-    // ISRs cannot race with `ring.reset()`.
+    // Reset every ring, including CPUs that may come online later.
     PROFILER_ENABLED.store(false, Ordering::Release);
-
-    // Clear all per-CPU ring buffers before starting
-    let max = cpu_local::max_cpus();
-    for cpu in 0..max {
-        let _ = PROFILER_RINGS.with_cpu(cpu, |ring| ring.reset());
+    for ring in &PROFILER_RINGS {
+        ring.reset();
     }
 
     // Enable sampling
@@ -409,7 +344,7 @@ pub fn start_profiler() -> Result<(), TraceError> {
 
 /// Stop the profiler.
 ///
-/// Sampling stops immediately. Buffered samples remain available for
+/// Buffered samples and any in-flight timer write remain available for
 /// [`snapshot_profiler`] until the profiler is restarted.
 ///
 /// # Errors
@@ -425,15 +360,15 @@ pub fn stop_profiler() -> Result<(), TraceError> {
     Ok(())
 }
 
-/// Drain all per-CPU ring buffers into a single snapshot.
+/// Drain online CPUs' ring buffers into a single snapshot.
 ///
 /// Temporarily pauses sampling during the drain to ensure consistency,
 /// then restores the previous enable state.
 ///
 /// # Returns
 ///
-/// A snapshot containing all buffered samples across all CPUs.
-/// Samples are grouped by CPU (oldest to newest within each CPU).
+/// Samples are grouped by CPU (oldest to newest within each CPU). If the
+/// output cannot grow, the affected ring is left undrained for a later call.
 ///
 /// # Errors
 ///
@@ -451,16 +386,10 @@ pub fn snapshot_profiler() -> Result<ProfilerSnapshot, TraceError> {
     // concurrent start/stop from interfering.
     let _guard = PROFILER_CONTROL_LOCK.lock();
 
-    // Temporarily disable to avoid concurrent writes during drain
+    // Pause new samples. Slot sequences detect any in-flight overwrite.
     let was_enabled = PROFILER_ENABLED.swap(false, Ordering::AcqRel);
 
-    let mut samples = Vec::new();
-
-    // Drain all CPUs
-    let max = cpu_local::max_cpus();
-    for cpu in 0..max {
-        let _ = PROFILER_RINGS.with_cpu(cpu, |ring| ring.drain_into(&mut samples));
-    }
+    let samples = drain_online_rings(cpu_local::online_cpu_mask());
 
     // Restore previous enable state
     if was_enabled {
@@ -468,4 +397,169 @@ pub fn snapshot_profiler() -> Result<ProfilerSnapshot, TraceError> {
     }
 
     Ok(ProfilerSnapshot { samples })
+}
+
+/// Use one topology snapshot. Online logical IDs need not be contiguous.
+fn drain_online_rings(online: u64) -> Vec<ProfilerSample> {
+    let mut samples = Vec::new();
+    for (cpu, ring) in PROFILER_RINGS.iter().enumerate() {
+        if online & (1u64 << cpu) != 0 {
+            ring.drain_into(&mut samples);
+        }
+    }
+    samples
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use super::*;
+    use core::mem::{align_of, size_of};
+    use std::sync::{Barrier, Mutex};
+    use std::thread;
+
+    // The profiler is global. Keep unrelated hosted tests free to run in parallel.
+    static PROFILER_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn static_rings_support_the_profiler_lifecycle_on_a_small_stack() {
+        // Require the storage itself to be a static array, with no lazy accessor.
+        let rings: &'static [SampleRing; cpu_local::MAX_CPUS] = &PROFILER_RINGS;
+        assert_eq!(align_of::<SampleRing>(), 64);
+        assert_eq!(
+            size_of::<SampleRing>(),
+            (2 * size_of::<usize>() + PROFILER_RING_CAPACITY * size_of::<SampleSlot>())
+                .next_multiple_of(64)
+        );
+        assert!(size_of_val(rings) <= 2_625_536);
+
+        let _serial = PROFILER_TEST_LOCK.lock().unwrap();
+        let _ = crate::install_read_guard(|| true);
+        thread::Builder::new()
+            .stack_size(16 * 1024)
+            .spawn(|| {
+                start_profiler().unwrap();
+                assert_eq!(snapshot_profiler().unwrap().samples.capacity(), 0);
+                assert!(profiler_enabled());
+                record_pc_sample(1, 2, 3);
+                start_profiler().unwrap();
+                record_pc_sample(4, 5, 6);
+                stop_profiler().unwrap();
+                record_pc_sample(7, 8, 9);
+
+                let snapshot = snapshot_profiler().unwrap();
+                assert_eq!(snapshot.len(), 1);
+                let sample = snapshot.samples[0];
+                assert_eq!(
+                    (sample.cpu, sample.timestamp_ns, sample.pid, sample.rip),
+                    (0, 4, 5, 6)
+                );
+                assert!(!profiler_enabled());
+                assert!(snapshot_profiler().unwrap().is_empty());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn sparse_online_rings_keep_the_newest_samples_per_cpu() {
+        let _serial = PROFILER_TEST_LOCK.lock().unwrap();
+        let _ = crate::install_read_guard(|| true);
+        start_profiler().unwrap();
+
+        // Hosted CPU identity is always 0. Model a second timer directly on
+        // the highest ring without changing the process-wide online mask.
+        let ap = cpu_local::MAX_CPUS - 1;
+        let ready = Barrier::new(2);
+        let count = PROFILER_RING_CAPACITY + 7;
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                ready.wait();
+                for i in 0..count {
+                    PROFILER_RINGS[ap].push(ProfilerSample {
+                        cpu: ap as u32,
+                        timestamp_ns: i as u64,
+                        ..ProfilerSample::default()
+                    });
+                }
+            });
+            ready.wait();
+            for i in 0..count {
+                record_pc_sample(i as u64, 1, 2);
+            }
+        });
+        PROFILER_RINGS[1].push(ProfilerSample {
+            cpu: 1,
+            ..ProfilerSample::default()
+        });
+        stop_profiler().unwrap();
+
+        let samples = drain_online_rings(1 | (1 << ap));
+        assert_eq!(samples.len(), 2 * PROFILER_RING_CAPACITY);
+        for (cpu, ring) in [0, ap]
+            .into_iter()
+            .zip(samples.chunks_exact(PROFILER_RING_CAPACITY))
+        {
+            for (i, sample) in ring.iter().enumerate() {
+                assert_eq!(sample.cpu, cpu as u32);
+                assert_eq!(sample.timestamp_ns, (i + 7) as u64);
+            }
+        }
+        // CPU 1 is offline in both masks. Skipping it must not consume its slot.
+        assert!(snapshot_profiler().unwrap().is_empty());
+        assert_eq!(drain_online_rings(1 << 1).len(), 1);
+    }
+
+    #[test]
+    fn in_flight_overwrite_is_only_returned_after_head_publication() {
+        let _serial = PROFILER_TEST_LOCK.lock().unwrap();
+        let _ = crate::install_read_guard(|| true);
+        start_profiler().unwrap();
+        for i in 0..PROFILER_RING_CAPACITY {
+            record_pc_sample(i as u64, 1, 2);
+        }
+
+        // Pause a timer push after it overwrites the oldest slot, before the
+        // new head is visible. That slot must not appear first in this drain.
+        let ring = &PROFILER_RINGS[0];
+        let head = ring.head.load(Ordering::Acquire);
+        ring.slots[head % PROFILER_RING_CAPACITY].store(
+            head,
+            ProfilerSample {
+                timestamp_ns: PROFILER_RING_CAPACITY as u64,
+                ..ProfilerSample::default()
+            },
+        );
+        let snapshot = snapshot_profiler().unwrap();
+        assert!(snapshot
+            .iter()
+            .map(|s| s.timestamp_ns)
+            .eq(1..PROFILER_RING_CAPACITY as u64));
+
+        ring.head.store(head.wrapping_add(1), Ordering::Release);
+        stop_profiler().unwrap();
+        let next = snapshot_profiler().unwrap();
+        assert_eq!(next.len(), 1);
+        assert_eq!(next.samples[0].timestamp_ns, PROFILER_RING_CAPACITY as u64);
+    }
+
+    #[test]
+    fn snapshot_cannot_undo_a_concurrent_stop() {
+        let _serial = PROFILER_TEST_LOCK.lock().unwrap();
+        let _ = crate::install_read_guard(|| true);
+        start_profiler().unwrap();
+        record_pc_sample(1, 2, 3);
+        let ready = Barrier::new(2);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                ready.wait();
+                stop_profiler().unwrap();
+            });
+            ready.wait();
+            assert_eq!(snapshot_profiler().unwrap().len(), 1);
+        });
+        assert!(!profiler_enabled());
+    }
 }
