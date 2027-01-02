@@ -460,10 +460,14 @@ impl UserfaultfdState {
         // Use the live MM registrations. A per-fd snapshot can outlive
         // munmap and name an unrelated owner's replacement mapping.
         if unregister_owned_ranges(self, 0, USER_SPACE_TOP, true).is_err() {
-            // The owner may have exited or exec'd during a reschedule.
+            // Only discard stale bookkeeping if the old address space has
+            // no remaining page-table owner. Never detach a live WP range
+            // merely because the creator went away.
             if let Some(mm) = self.owner_mm.upgrade() {
-                let retired_cap = mm.lock().remove_uffd_by_id(self.id);
-                drop(retired_cap);
+                if find_uffd_owner(self, &mm, true).is_err() {
+                    let retired_cap = mm.lock().remove_uffd_by_id(self.id);
+                    drop(retired_cap);
+                }
             }
         }
         self.closed.store(true, Ordering::Release);
@@ -1349,20 +1353,48 @@ fn alloc_zeroed_page_buf() -> Result<mm::AdmittedVec<u8>, SyscallError> {
 }
 
 fn target_process_for_uffd(st: &UserfaultfdState) -> Result<ProcessArc, SyscallError> {
-    let proc_arc = get_process(st.owner_tgid).ok_or(SyscallError::ESRCH)?;
-    let Some(expected_mm) = st.owner_mm.upgrade() else {
-        return Err(SyscallError::ESRCH);
-    };
-    let same_mm = {
-        let proc = proc_arc.lock();
-        !matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
-            && Arc::ptr_eq(&proc.mm, &expected_mm)
-            && proc.mm.lock().mm_exec_gen == st.owner_mm_gen
-    };
-    if !same_mm {
+    let mm = st.owner_mm.upgrade().ok_or(SyscallError::ESRCH)?;
+    find_uffd_owner(st, &mm, false)
+}
+
+fn attached_to_uffd_mm(
+    proc: &crate::process::Process,
+    expected_mm: &Arc<MmLock>,
+    closing: bool,
+) -> bool {
+    proc.memory_space != 0
+        && proc.state != ProcessState::Terminated
+        && (closing || proc.state != ProcessState::Zombie)
+        && Arc::ptr_eq(&proc.mm, expected_mm)
+}
+
+/// The TGID is only a lookup hint. A thread or even a different CLONE_VM
+/// group can outlive the creator or keep the old MM across its exec.
+/// Call without locks. Callers recheck the generation under Process -> MM
+/// at the point of mutation.
+fn find_uffd_owner(
+    st: &UserfaultfdState,
+    expected_mm: &Arc<MmLock>,
+    closing: bool,
+) -> Result<ProcessArc, SyscallError> {
+    if expected_mm.exec_gen() != st.owner_mm_gen {
         return Err(SyscallError::ESRCH);
     }
-    Ok(proc_arc)
+    let table = crate::process::PROCESS_TABLE.read();
+    // Prefer a live task even on close. A zombie retaining its page tables
+    // is a last resort for teardown, never an ioctl target.
+    let mut zombie = None;
+    let leader = table.get(st.owner_tgid).and_then(Option::as_ref);
+    for task in leader.into_iter().chain(table.iter().flatten()) {
+        let proc = task.lock();
+        if attached_to_uffd_mm(&proc, expected_mm, closing) {
+            if proc.state != ProcessState::Zombie {
+                return Ok(Arc::clone(task));
+            }
+            zombie = Some(task);
+        }
+    }
+    zombie.cloned().ok_or(SyscallError::ESRCH)
 }
 
 /// Always advance in address order through the unordered registration list.
@@ -1804,8 +1836,7 @@ pub fn handle_uffd_ioctl(st: &Arc<UserfaultfdState>, cmd: u64, arg: u64) -> Sysc
             let validate_register_mm = |proc: &crate::process::Process,
                                         mm: &crate::process::MmState|
              -> Result<(), SyscallError> {
-                if matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
-                    || !Arc::ptr_eq(&proc.mm, &expected_mm)
+                if !attached_to_uffd_mm(proc, &expected_mm, false)
                     || mm.mm_exec_gen != st.owner_mm_gen
                 {
                     return Err(SyscallError::ESRCH);
@@ -1915,8 +1946,7 @@ pub fn handle_uffd_ioctl(st: &Arc<UserfaultfdState>, cmd: u64, arg: u64) -> Sysc
                 let rolled_back_span = if let Ok(proc_arc) = target_process_for_uffd(st) {
                     let proc = proc_arc.lock();
                     let mut mm = proc.mm.lock();
-                    if matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
-                        || !Arc::ptr_eq(&proc.mm, &expected_mm)
+                    if !attached_to_uffd_mm(&proc, &expected_mm, false)
                         || mm.mm_exec_gen != st.owner_mm_gen
                     {
                         None
@@ -2067,10 +2097,7 @@ fn handle_uffd_copy_or_zero(st: &Arc<UserfaultfdState>, arg: u64, is_zero: bool)
                 break 'install Err(SyscallError::ESRCH);
             };
             let proc = proc_arc.lock();
-            if matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
-                || proc.memory_space == 0
-                || !Arc::ptr_eq(&proc.mm, &expected_mm)
-            {
+            if !attached_to_uffd_mm(&proc, &expected_mm, false) {
                 Err(SyscallError::ESRCH)
             } else {
                 let root_phys = proc.memory_space as u64;
@@ -2288,10 +2315,7 @@ fn handle_uffd_writeprotect(st: &Arc<UserfaultfdState>, arg: u64) -> SyscallResu
                 break 'pass WpPassOutcome::Err(SyscallError::ESRCH);
             };
             let proc = proc_arc.lock();
-            if matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
-                || proc.memory_space == 0
-                || !Arc::ptr_eq(&proc.mm, &expected_mm)
-            {
+            if !attached_to_uffd_mm(&proc, &expected_mm, false) {
                 WpPassOutcome::Err(SyscallError::ESRCH)
             } else {
                 let root_phys = proc.memory_space as u64;
@@ -2583,17 +2607,18 @@ fn unregister_owned_ranges(
     end: usize,
     closing: bool,
 ) -> Result<(), SyscallError> {
-    let process = target_process_for_uffd(st)?;
     let expected_mm = st.owner_mm.upgrade().ok_or(SyscallError::ESRCH)?;
+    let mut process = find_uffd_owner(st, &expected_mm, closing)?;
     let mut cursor = start;
     loop {
         let (base, next, changed, current, root_phys) = {
             let proc = process.lock();
-            if matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
-                || proc.memory_space == 0
-                || !Arc::ptr_eq(&proc.mm, &expected_mm)
-            {
-                return Err(SyscallError::ESRCH);
+            if !attached_to_uffd_mm(&proc, &expected_mm, closing) {
+                // A reschedule between PT spans may have retired this task.
+                // Continue from the flushed cursor using a surviving sharer.
+                drop(proc);
+                process = find_uffd_owner(st, &expected_mm, closing)?;
+                continue;
             }
             let mut mm = proc.mm.lock();
             if mm.mm_exec_gen != st.owner_mm_gen {
@@ -2628,15 +2653,7 @@ fn unregister_owned_ranges(
             )
         };
         if changed {
-            if current {
-                mm::tlb_shootdown::flush_current_as_range(VirtAddr::new(base as u64), next - base);
-            } else {
-                mm::tlb_shootdown::flush_address_space_range(
-                    PhysAddr::new(root_phys),
-                    VirtAddr::new(base as u64),
-                    next - base,
-                );
-            }
+            flush_uffd_wp_span(st, current, root_phys, base, next);
         }
         cursor = next;
         if cursor < end {
@@ -2649,6 +2666,28 @@ fn unregister_owned_ranges(
     Ok(())
 }
 
+fn flush_uffd_wp_span(
+    st: &UserfaultfdState,
+    current: bool,
+    root_phys: u64,
+    base: usize,
+    next: usize,
+) {
+    #[cfg(all(test, feature = "host_harness"))]
+    if tests::hosted_wp::observe_flush(st, root_phys, base, next) {
+        return;
+    }
+    if current {
+        mm::tlb_shootdown::flush_current_as_range(VirtAddr::new(base as u64), next - base);
+    } else {
+        mm::tlb_shootdown::flush_address_space_range(
+            PhysAddr::new(root_phys),
+            VirtAddr::new(base as u64),
+            next - base,
+        );
+    }
+}
+
 fn clear_uffd_wp_span_locked(
     proc: &crate::process::Process,
     mm: &MmState,
@@ -2657,6 +2696,10 @@ fn clear_uffd_wp_span_locked(
 ) -> Result<(usize, bool), SyscallError> {
     let root_phys = proc.memory_space as u64;
     let user_root_phys = proc.user_memory_space as u64;
+    #[cfg(all(test, feature = "host_harness"))]
+    if let Some(result) = tests::hosted_wp::clear(mm, root_phys, start, end) {
+        return Ok(result);
+    }
     // SAFETY: the owner, MM identity and exec generation were revalidated
     // under Process -> MmState. No pointer escapes the PT lock.
     unsafe {
@@ -2685,6 +2728,151 @@ fn clear_uffd_wp_span_locked(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "host_harness")]
+    pub(super) mod hosted_wp {
+        extern crate std;
+        use super::*;
+        use crate::process::{self, HostedTasks};
+        use core::cell::Cell;
+
+        // Only substitute the privileged PT walk and TLB instruction. Use
+        // the real ioctl, VMA reconciliation, close, and waiter paths.
+        const ROOT: u64 = 0x2000_0000;
+        const PAGE: usize = 0x4000_0000;
+        std::thread_local! {
+            static LEAF: Cell<Option<PageTableFlags>> = const { Cell::new(None) };
+            static FLUSHED: Cell<bool> = const { Cell::new(false) };
+        }
+
+        pub(crate) fn clear(
+            mm: &MmState,
+            root: u64,
+            start: usize,
+            end: usize,
+        ) -> Option<(usize, bool)> {
+            let flags = LEAF.get()?;
+            assert_eq!((root, start, end), (ROOT, PAGE, PAGE + 4096));
+            assert!(flags.contains(PTE_UFFD_WP));
+            LEAF.set(Some(without_uffd_wp(mm, start, flags)));
+            Some((end, true))
+        }
+
+        pub(crate) fn observe_flush(
+            st: &UserfaultfdState,
+            root: u64,
+            start: usize,
+            end: usize,
+        ) -> bool {
+            let Some(flags) = LEAF.get() else {
+                return false;
+            };
+            assert_eq!((root, start, end), (ROOT, PAGE, PAGE + 4096));
+            assert!(!flags.contains(PTE_UFFD_WP));
+            assert!(flags.contains(PageTableFlags::WRITABLE));
+            assert!(!st.is_closed());
+            assert!(!st.inner.lock().waiters.as_slice()[0].resolved);
+            assert_eq!(st.owner_mm.upgrade().unwrap().lock().uffd_ranges.len(), 1);
+            FLUSHED.set(true);
+            true
+        }
+
+        #[test]
+        fn uffd_ioctl_and_wp_close_survive_zombie_leader_and_shared_vm_peers() {
+            let _wait = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+            let mut fixture = HostedTasks::<3>::new();
+            fixture.enable_usercopy();
+            fixture.join_thread(0, 1);
+            let [leader, sibling, peer] = &fixture.tasks;
+            let [tgid, tid, _] = fixture.pids;
+            process::set_current_pid(Some(tid));
+            let mm = Arc::clone(&leader.lock().mm);
+            leader.lock().state = ProcessState::Zombie;
+            for task in [leader, sibling, peer] {
+                let mut p = task.lock();
+                p.attach_shared_mm_for_test(Arc::clone(&mm));
+                p.memory_space = ROOT as usize;
+            }
+            mm.lock()
+                .mmap_regions
+                .try_insert(
+                    PAGE,
+                    crate::syscall::MmapEntry::from_len_flags(
+                        4096,
+                        crate::syscall::MMAP_REGION_FLAG_PROT_WRITE,
+                    ),
+                )
+                .unwrap();
+            let stale =
+                UserfaultfdState::try_new(900, tgid, Arc::downgrade(&mm), mm.exec_gen() + 1, true)
+                    .unwrap();
+            assert!(matches!(
+                target_process_for_uffd(&stale),
+                Err(SyscallError::ESRCH)
+            ));
+
+            for case in 0..3 {
+                let st = UserfaultfdState::try_new(
+                    901 + case,
+                    tgid,
+                    Arc::downgrade(&mm),
+                    mm.exec_gen(),
+                    true,
+                )
+                .unwrap();
+                st.api_initialized.store(true, Ordering::Release);
+                assert!(Arc::ptr_eq(
+                    &target_process_for_uffd(&st).unwrap(),
+                    if case == 0 { sibling } else { peer }
+                ));
+                let mut reg = UffdioRegister {
+                    range: UffdioRange {
+                        start: PAGE as u64,
+                        len: 4096,
+                    },
+                    mode: UFFDIO_REGISTER_MODE_WP,
+                    ioctls: 0,
+                };
+                assert_eq!(
+                    handle_uffd_ioctl(&st, UFFDIO_REGISTER, core::ptr::addr_of_mut!(reg) as u64),
+                    Ok(0)
+                );
+                assert_eq!(reg.ioctls, UFFD_API_RANGE_IOCTLS);
+                st.inner
+                    .lock()
+                    .waiters
+                    .try_push(UffdFaultWaiter {
+                        id: 1,
+                        page_va: PAGE,
+                        is_wp: true,
+                        resolved: false,
+                        aborted: false,
+                    })
+                    .unwrap();
+                if case == 2 {
+                    peer.lock().state = ProcessState::Terminated;
+                    assert!(matches!(
+                        target_process_for_uffd(&st),
+                        Err(SyscallError::ESRCH)
+                    ));
+                    assert!(Arc::ptr_eq(
+                        &find_uffd_owner(&st, &mm, true).unwrap(),
+                        leader
+                    ));
+                }
+                LEAF.set(Some(
+                    PageTableFlags::USER_ACCESSIBLE | PageTableFlags::PRESENT | PTE_UFFD_WP,
+                ));
+                FLUSHED.set(false);
+                st.on_fd_drop();
+                assert!(FLUSHED.get());
+                assert!(st.is_closed() && mm.lock().uffd_ranges.is_empty());
+                assert!(st.inner.lock().waiters.as_slice()[0].resolved);
+                LEAF.set(None);
+                sibling.lock().memory_space = 0;
+            }
+        }
+    }
 
     #[test]
     fn uffd_msg_layout_and_bytes_match_linux_uapi() {

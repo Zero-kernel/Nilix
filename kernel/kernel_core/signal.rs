@@ -10,7 +10,6 @@ use crate::process::{self, ProcessArc, ProcessId, ProcessState};
 use crate::syscall::SyscallError;
 use crate::user_namespace::UserNamespace;
 use alloc::sync::Arc;
-use cap::CapRights;
 use core::sync::atomic::{AtomicU64, Ordering};
 use spin::{Mutex, Once};
 
@@ -1848,6 +1847,89 @@ mod delivery_tests {
         ));
     }
 
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn signal_authority_is_bound_to_the_target_user_namespace() {
+        use crate::pid_namespace::{
+            assign_pid_chain, detach_pid_chain, PidNamespace, ROOT_PID_NAMESPACE,
+        };
+        use crate::user_namespace::ROOT_USER_NAMESPACE;
+        use cap::{CapEntry, CapFlags, CapObject, CapRights};
+
+        let fixture = process::HostedTasks::new();
+        let [sender, target] = &fixture.tasks;
+        let [sender_pid, target_pid] = fixture.pids;
+        process::set_current_pid(Some(sender_pid));
+        let root = ROOT_USER_NAMESPACE.clone();
+        let a = UserNamespace::new_child_with_owner(root.clone(), Some((1000, 1000))).unwrap();
+        let b = UserNamespace::new_child_with_owner(root.clone(), Some((2000, 2000))).unwrap();
+        let creds = sender.lock().shared_credentials();
+        creds.hosted_mutate_credentials(|c| {
+            *c = process::Credentials::with_ids(1000, 1000, 1000, 1000)
+        });
+        let table = sender.lock().share_capability_table().clone_table();
+        table
+            .allocate(CapEntry::new(
+                CapObject::Namespace(a.id()),
+                CapRights::ADMIN,
+            ))
+            .unwrap();
+        table
+            .allocate(CapEntry::new(
+                CapObject::Process(target_pid),
+                CapRights::ADMIN,
+            ))
+            .unwrap();
+        table
+            .allocate(CapEntry::with_flags(
+                CapObject::Namespace(b.id()),
+                CapRights::ADMIN,
+                CapFlags::O_PATH,
+            ))
+            .unwrap();
+        table
+            .allocate(CapEntry::new(CapObject::Namespace(b.id()), CapRights::READ))
+            .unwrap();
+        {
+            let mut p = target.lock();
+            p.user_ns = b.clone();
+            p.blocked = Signal::SIGUSR1.bit();
+        }
+        let send = || send_signal_thread(target_pid, Signal::SIGUSR1);
+        assert_eq!(send(), Err(SignalError::PermissionDenied));
+        // Effective CAP_KILL in B or its ancestor works, but not in A.
+        creds.hosted_mutate_credentials(|c| c.cap_effective = 1 << process::CAP_KILL);
+        sender.lock().user_ns = a.clone();
+        assert_eq!(send(), Err(SignalError::PermissionDenied));
+        sender.lock().user_ns = b.clone();
+        assert!(send().is_ok());
+        sender.lock().user_ns = root.clone();
+        assert!(send().is_ok());
+        creds.hosted_mutate_credentials(|c| c.cap_effective = 0);
+        target.lock().discard_pending(Signal::SIGUSR1);
+
+        let pid_ns = PidNamespace::new_child(ROOT_PID_NAMESPACE.clone()).unwrap();
+        let chain = assign_pid_chain(pid_ns, target_pid).unwrap();
+        assert_eq!(chain.last().unwrap().pid, 1);
+        target.lock().pid_ns_chain = chain;
+        assert_eq!(send(), Err(SignalError::PermissionDenied));
+        assert_eq!(target.lock().pending_bits() & Signal::SIGUSR1.bit(), 0);
+        let grant = table
+            .allocate(CapEntry::new(
+                CapObject::Namespace(b.id()),
+                CapRights::ADMIN,
+            ))
+            .unwrap();
+        assert!(send().is_ok());
+        target.lock().user_ns = UserNamespace::new_child(b.clone()).unwrap();
+        assert!(send().is_ok());
+        table.revoke(grant).unwrap();
+        assert_eq!(send(), Err(SignalError::PermissionDenied));
+        creds.hosted_mutate_credentials(|c| c.euid = 2000);
+        assert!(send().is_ok(), "owner of B supervises its descendants");
+        detach_pid_chain(&target.lock().pid_ns_chain, target_pid);
+    }
+
     #[test]
     fn blocked_defaults_wait_until_unmask_without_any_handler() {
         let actions = default_sigactions();
@@ -2901,22 +2983,21 @@ pub(crate) fn namespace_init_authorized(
     same_pid_namespace: bool,
     ancestor_pid_namespace: bool,
     ancestor_user_namespace: bool,
-    has_admin: bool,
-    is_host_root: bool,
+    admin_for_target: bool,
+    cap_kill_for_target: bool,
     has_dac_permission: bool,
 ) -> bool {
-    if self_signal || (ancestor_pid_namespace && (has_dac_permission || is_host_root)) {
+    if self_signal {
         return true;
     }
-    // PID ancestry permits supervision only after normal host-mapped DAC.
-    // Other callers need an explicit ADMIN
-    // capability in a strict ancestor user namespace; equal user namespaces
-    // never satisfy this path.
-    let user_supervisor = (has_admin || is_host_root) && ancestor_user_namespace;
-    if same_pid_namespace && !user_supervisor {
-        return false;
-    }
-    user_supervisor
+    // A peer in init's own PID namespace cannot use ordinary DAC to
+    // bring down the namespace. Only a privileged *strict* user ancestor
+    // can supervise from there. Both grants are already target-scoped.
+    let supervisor = ancestor_user_namespace && (admin_for_target || cap_kill_for_target);
+    supervisor
+        || (!same_pid_namespace
+            && ancestor_pid_namespace
+            && (has_dac_permission || cap_kill_for_target || admin_for_target))
 }
 
 /// Compare mapped identities without turning two unmapped UIDs into a match.
@@ -2934,47 +3015,90 @@ fn mapped_signal_dac(
             .is_some_and(|target| sender_uid == Some(target) || sender_euid == Some(target))
 }
 
-/// Shared by syscall preflight and delivery. Snapshot each PCB separately so
-/// self-signals cannot recursively acquire the same lock. The delivery caller
-/// retains the exact target Arc through authorization and queueing.
-pub(crate) fn user_signal_dac_allowed(target: &ProcessArc) -> Result<bool, SignalError> {
+/// Use the same target-bound check for kill(0) probes and final delivery.
+/// Snapshot each PCB separately so a self-signal never takes a lock twice.
+/// When requested, return sender IDs translated into this receiver's view.
+pub(crate) fn authorize_user_signal(
+    target: &ProcessArc,
+    synthesize: bool,
+) -> Result<Option<(i32, u32)>, SignalError> {
     let sender_pid = require_signal_sender_pid(process::current_pid())?;
     let sender = process::get_process(sender_pid).ok_or(SignalError::NoSuchProcess)?;
-    let (sender_ns, sender_tgid, uid, euid, cap_kill) = {
-        let proc = sender.lock();
-        let creds = proc
-            .try_credentials_read()
-            .ok_or(SignalError::CredentialBusy)?;
-        (
-            Arc::clone(&proc.user_ns),
-            proc.tgid,
-            creds.uid,
-            creds.euid,
-            creds.has_cap(process::CAP_KILL),
-        )
-    };
-    let (target_ns, target_tgid, target_uid) = {
+    let (target_ns, target_tgid, target_uid, init_ns, owning_ns) = {
         let proc = target.lock();
         let creds = proc
             .try_credentials_read()
             .ok_or(SignalError::CredentialBusy)?;
-        (Arc::clone(&proc.user_ns), proc.tgid, creds.uid)
+        let init_ns = proc
+            .pid_ns_chain
+            .iter()
+            .rev()
+            .find(|m| m.pid == 1 || m.ns.is_init(proc.tgid))
+            .map(|m| Arc::clone(&m.ns));
+        (
+            Arc::clone(&proc.user_ns),
+            proc.tgid,
+            creds.host_real_ids(&proc.user_ns).0,
+            init_ns,
+            crate::pid_namespace::owning_namespace(&proc.pid_ns_chain),
+        )
     };
-    // Threads in one group share identity and may signal themselves even
-    // before their user namespace has a UID mapping. This is self authority,
-    // never a match between two unknown principals in different groups.
-    if sender_tgid == target_tgid {
-        return Ok(true);
-    }
-    let sender_has_cap_kill = cap_kill
-        && (Arc::ptr_eq(&sender_ns, &target_ns)
-            || user_namespace_is_strict_ancestor(&sender_ns, &target_ns));
-    Ok(mapped_signal_dac(
-        sender_ns.map_uid_from_ns(uid),
-        sender_ns.map_uid_from_ns(euid),
-        sender_has_cap_kill,
-        target_ns.map_uid_from_ns(target_uid),
-    ))
+    let (sender_tgid, host_uid) = {
+        let proc = sender.lock();
+        let creds = proc
+            .try_credentials_read()
+            .ok_or(SignalError::CredentialBusy)?;
+        let uid = creds.host_real_ids(&proc.user_ns).0;
+        // Same-group signals remain valid even without a UID mapping.
+        if proc.tgid != target_tgid {
+            if target_tgid == 1 {
+                return Err(SignalError::PermissionDenied);
+            }
+            let manages = proc.user_ns.is_same_or_ancestor_of(&target_ns);
+            let cap_kill = manages && creds.has_cap(process::CAP_KILL);
+            let euid = creds.host_effective_ids(&proc.user_ns).0;
+            let dac = mapped_signal_dac(uid, euid, cap_kill, target_uid);
+            // ADMIN on an unrelated object (including a sibling namespace)
+            // must never act as ambient authority in the sender's namespace.
+            let admin = manages
+                && !cap_kill
+                && (!dac || init_ns.is_some())
+                && (euid
+                    .and_then(|uid| proc.user_ns.map_uid_to_ns(uid))
+                    .is_some_and(|uid| target_ns.owned_by(&proc.user_ns, uid))
+                    || proc.has_signal_admin(&target_ns));
+            let allowed = if let Some(init) = init_ns {
+                let (same, ancestor) = pid_namespace_signal_relationship(&proc.pid_ns_chain, &init);
+                namespace_init_authorized(
+                    false,
+                    same,
+                    ancestor,
+                    manages && proc.user_ns.id() != target_ns.id(),
+                    admin,
+                    cap_kill,
+                    dac,
+                )
+            } else {
+                dac || admin
+            };
+            if !allowed {
+                return Err(SignalError::PermissionDenied);
+            }
+            if cap_kill || admin {
+                proc.thread_group.mark_acct_su();
+            }
+        }
+        (proc.tgid, uid)
+    };
+    Ok(synthesize.then(|| {
+        let visible_pid = owning_ns.map_or(sender_tgid, |ns| {
+            crate::pid_namespace::pid_in_namespace(&ns, sender_tgid).unwrap_or(0)
+        });
+        (
+            visible_pid as i32,
+            translate_sender_uid_for_target(host_uid, &target_ns),
+        )
+    }))
 }
 
 #[cfg(test)]
@@ -3217,94 +3341,7 @@ fn send_signal_inner_with_arc(
                 return Err(SignalError::NoSuchProcess);
             }
         }
-        // A user-facing signal operation must have an
-        // authenticated current task.  The old `if let Some(...)` shape made
-        // the entire DAC check disappear when `current_pid()` was `None`,
-        // turning an impossible/malformed execution context into fail-open
-        // signal authority.  Kernel-internal callers use `send_signal_kernel`
-        // and intentionally bypass this branch.
-        let sender_pid = require_signal_sender_pid(process::current_pid())?;
-        let sender_arc = process::get_process(sender_pid).ok_or(SignalError::NoSuchProcess)?;
-        let (sender_tgid, sender_host_ruid) = {
-            let s = sender_arc.lock();
-            let creds = s
-                .try_credentials_read()
-                .ok_or(SignalError::CredentialBusy)?;
-            (s.tgid, creds.host_real_ids(&s.user_ns).0)
-        };
-        if explicit_info.is_none() {
-            let (target_owning_ns, target_user_ns) = {
-                let target = process_arc.lock();
-                (
-                    crate::pid_namespace::owning_namespace(&target.pid_ns_chain),
-                    Arc::clone(&target.user_ns),
-                )
-            };
-            let visible_pid = match target_owning_ns {
-                Some(ns) => crate::pid_namespace::pid_in_namespace(&ns, sender_tgid).unwrap_or(0),
-                None => sender_tgid,
-            };
-            let visible_uid = translate_sender_uid_for_target(sender_host_ruid, &target_user_ns);
-            synthesized_sender = Some((visible_pid as i32, visible_uid));
-        }
-        let has_dac_permission = user_signal_dac_allowed(&process_arc)?;
-        let mut namespace_init_supervisor = false;
-        // (review D1): init is a process; name the target's and the
-        // sender's thread groups, not the selected task.
-        let target_tgid = process_arc.lock().tgid;
-
-        // Namespace init is a namespace-wide failure boundary.
-        // Re-check this relationship at the single delivery choke point so a
-        // same-namespace task cannot turn matching DAC credentials into a
-        // SIGKILL/SIGSTOP cascade. Ancestor PID namespaces still require DAC;
-        // an ADMIN-capable ancestor user namespace is accepted as a
-        // defense-in-depth escape for a task that stayed in the same PID ns.
-        if sender_tgid != target_tgid {
-            let (target_user_ns, target_init_ns) = {
-                let target = process_arc.lock();
-                let init_ns = target
-                    .pid_ns_chain
-                    .iter()
-                    .rev()
-                    .find(|membership| membership.pid == 1 || membership.ns.is_init(target_tgid))
-                    .map(|membership| Arc::clone(&membership.ns));
-                (Arc::clone(&target.user_ns), init_ns)
-            };
-
-            if let Some(init_ns) = target_init_ns {
-                let (sender_user_ns, same_pid_namespace, ancestor_pid_namespace) = {
-                    let sender = sender_arc.lock();
-                    let (same, ancestor) =
-                        pid_namespace_signal_relationship(&sender.pid_ns_chain, &init_ns);
-                    (Arc::clone(&sender.user_ns), same, ancestor)
-                };
-                let sender_has_admin = process::current_has_cap_rights(CapRights::ADMIN);
-                // P-5: Namespace-init supervision requires root-ns CAP_KILL (not bare euid == 0).
-                let sender_is_host_root = process::current_has_root_cap(process::CAP_KILL);
-                let allowed = namespace_init_authorized(
-                    false,
-                    same_pid_namespace,
-                    ancestor_pid_namespace,
-                    user_namespace_is_strict_ancestor(&sender_user_ns, &target_user_ns),
-                    sender_has_admin,
-                    sender_is_host_root,
-                    has_dac_permission,
-                );
-                if !allowed {
-                    return Err(SignalError::PermissionDenied);
-                }
-                namespace_init_supervisor = true;
-            }
-        }
-
-        // PID 1 (init) 保护：只有 init 自己可以向自己发信号
-        if target_tgid == 1 && sender_tgid != 1 {
-            return Err(SignalError::PermissionDenied);
-        }
-
-        if sender_pid != pid && !namespace_init_supervisor && !has_dac_permission {
-            return Err(SignalError::PermissionDenied);
-        }
+        synthesized_sender = authorize_user_signal(&process_arc, explicit_info.is_none())?;
     }
 
     // process_arc already obtained above
@@ -3312,6 +3349,7 @@ fn send_signal_inner_with_arc(
     let mut needs_reschedule = false;
     let mut terminate_code: Option<i32> = None;
     let mut fatal_post = process::FatalExitPost::None;
+    let mut fatal_group = None;
     let target_generation;
     // sub-slice 1b: set when the EINTR-wake flips a blocked target Ready, so we
     // broadcast a reschedule kick AFTER releasing the proc lock.
@@ -3674,8 +3712,11 @@ fn send_signal_inner_with_arc(
                     // only after this guard is released.
                     fatal_post =
                         process::request_process_exit_locked(&mut proc, code, crate::get_ticks());
-                    // A fatal default action is process-wide;
-                    // this task's teardown ends the rest of its group.
+                    // Pin the group, not its recyclable numeric TGID. The table
+                    // scan and all IPIs must run after dropping the PCB lock.
+                    if proc.thread_group.members() > 1 {
+                        fatal_group = Some(Arc::clone(&proc.thread_group));
+                    }
                     proc.group_fatal = true;
                     if proc.term_sig == 0 {
                         proc.term_sig = signal.as_u8();
@@ -3773,31 +3814,20 @@ fn send_signal_inner_with_arc(
     // sys_kill() or namespace cascade). Calling terminate_process() directly on a
     // remote PID is the same cross-CPU UAF class as R115-1.
     //
-    // - Self-termination (same CPU): terminate immediately, never return.
-    // - Remote termination (different CPU): defer via request_process_exit();
-    //   the target self-terminates at its next syscall return safe point.
     if let Some(code) = terminate_code {
-        if process::current_pid() == Some(pid) {
-            if !defer_self_terminate {
-                // Self: terminate directly (safe — we are on the target's CPU).
-                // Drop the Arc before entering the no-return path to avoid a
-                // permanent refcount leak (Codex review feedback).
-                drop(process_arc);
-                // Use centralized terminate_self_and_halt() which
-                // disables interrupts and switches to boot CR3 before halting.
-                process::terminate_group_self_and_halt(pid, code);
-            }
-            // Deferred self-termination (e.g. synchronous SIGPIPE from write/send):
-            // `request_process_exit_locked` already published `pending_kill`,
-            // `pending_exit_code`, `group_fatal`, `term_sig`, and bumped
-            // `SYSCALL_SLOW_EVENT_SEQ`. Unwind normally so callers drop scratch
-            // buffers and `Arc` references before syscall-return termination.
-        } else {
-            // The exact authorized PCB was already posted under its guard.
-            let _ = process::finish_process_exit_request(fatal_post);
-            if fatal_post.kicks() {
-                needs_kick = false;
-            }
+        if process::current_pid() == Some(pid) && !defer_self_terminate {
+            drop(fatal_group);
+            drop(process_arc);
+            process::terminate_group_self_and_halt(pid, code);
+        }
+        // Remote and deferred self-signals (e.g. SIGPIPE inside write) must
+        // wake every member now, even if the selected task cannot unwind yet.
+        if let Some(group) = fatal_group {
+            fatal_post = fatal_post.merge(process::request_group_fatal_exit(pid, &group, code));
+        }
+        let _ = process::finish_process_exit_request(fatal_post);
+        if fatal_post.kicks() {
+            needs_kick = false;
         }
     }
 
@@ -5392,11 +5422,13 @@ fn tty_attach_pin_rejects_stale_sigtstp_after_hangup_and_same_session_reattach()
     let master = crate::pty::allocate_pty(0, 0).expect("allocate pty");
     let pty_idx = master.index() as usize;
     let pair = crate::pty::get_pty_by_generation(master.generation()).expect("pty pair");
-    pair.attach_session(job, true, true).expect("pty attach 1");
+    let ep = master.endpoint_ref();
+    pair.attach_session(ep, job, true, true)
+        .expect("pty attach 1");
     let pty_epoch1 = crate::pty::pty_session_attach_epoch(pty_idx);
     assert_ne!(pty_epoch1, 0);
-    let _ = pair.detach_session(job);
-    pair.attach_session(job, true, true)
+    let _ = pair.detach_session(ep, job);
+    pair.attach_session(ep, job, true, true)
         .expect("pty reattach 2");
     let pty_epoch2 = crate::pty::pty_session_attach_epoch(pty_idx);
     assert_ne!(pty_epoch2, 0);
@@ -5434,7 +5466,7 @@ fn tty_attach_pin_rejects_stale_sigtstp_after_hangup_and_same_session_reattach()
     );
     assert_ne!(pcb.lock().pending_bits() & Signal::SIGTSTP.bit(), 0);
 
-    let _ = pair.detach_session(job);
+    let _ = pair.detach_session(ep, job);
     drop(pair);
     drop(master);
 }

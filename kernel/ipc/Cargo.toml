@@ -26,3 +26,7 @@ audit = { path = "../audit" }
 
 [features]
 host_harness = ["mm/host_harness", "kernel_core/host_harness"]
+
+[target.'cfg(not(target_os = "none"))'.dev-dependencies]
+# The mixed pipe/RAMFS admission test uses the hosted page allocator.
+vfs = { path = "../vfs", features = ["host_harness"] }

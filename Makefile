@@ -76,6 +76,9 @@ SYZ_ESP := esp-syz
 SYZ_ESP_DIR := $(CURDIR)/$(SYZ_ESP)/EFI/BOOT
 SYZ_EXEC_USER := userspace/nilix_syz_executor.elf
 SYZ_EXEC_EMBEDDED := kernel/src/nilix_syz_executor.elf
+SYZ_FUZZER_HOST_TARGET ?= x86_64-unknown-linux-gnu
+SYZ_FUZZER_TARGET_DIR := $(or $(CARGO_OUTPUT),$(CURDIR)/target/nilix-syz-fuzzer)
+SYZ_FUZZER_BIN := $(SYZ_FUZZER_TARGET_DIR)/$(SYZ_FUZZER_HOST_TARGET)/release/nilix-syz-fuzzer
 
 all: build
 
@@ -700,10 +703,12 @@ run-fuzz-runner: build-fuzz-runner
 # Build the host-side syzkaller-style fuzzer (runs on Linux, not bare-metal)
 build-syz-fuzzer:
 	@echo "=== Building Syzkaller-Style Host Fuzzer ==="
-	cd userspace/nilix-syz-fuzzer && \
-	chmod +x build-isolated.sh && \
-	./build-isolated.sh
-	@echo "=== Host Fuzzer Built: userspace/nilix-syz-fuzzer/target/x86_64-unknown-linux-gnu/release/nilix-syz-fuzzer ==="
+	env -u CARGO_BUILD_STD -u CARGO_UNSTABLE_BUILD_STD -u CARGO_ENCODED_RUSTFLAGS RUSTFLAGS="" \
+		cargo build --release --locked \
+		--manifest-path userspace/nilix-syz-fuzzer/Cargo.toml \
+		--target "$(SYZ_FUZZER_HOST_TARGET)" \
+		--target-dir "$(SYZ_FUZZER_TARGET_DIR)"
+	@echo "=== Host Fuzzer Built: $(SYZ_FUZZER_BIN) ==="
 
 # Build the guest executor for syzkaller fuzzing
 build-syz-executor:
@@ -713,42 +718,40 @@ build-syz-executor:
 		-o nilix_syz_executor.elf nilix_syz_executor.c
 	@echo "=== Guest Executor Built: userspace/nilix_syz_executor.elf ==="
 
-# Run syzkaller-style fuzzing campaign (requires KCOV kernel)
+# Run syzkaller-style fuzzing campaign (requires V2 syz-executor KCOV kernel)
 # Usage: make run-syz-fuzz [DURATION=3600] [WORKERS=4]
 DURATION ?= 3600
 WORKERS ?= 4
-run-syz-fuzz: build-kcov build-syz-executor build-syz-fuzzer
+run-syz-fuzz: build-syz-kcov build-syz-fuzzer
 	@echo "=== Starting Syzkaller-Style Fuzzing Campaign ==="
 	@echo "Duration: $(DURATION)s | Workers: $(WORKERS)"
-	@echo "Kernel: $(KCOV_ESP)/kernel.elf"
-	cd userspace/nilix-syz-fuzzer && \
-	./target/x86_64-unknown-linux-gnu/release/nilix-syz-fuzzer \
-		--kernel ../../$(KCOV_ESP)/kernel.elf \
-		--corpus-dir ./syz-corpus \
-		--crash-dir ./syz-crashes \
+	@echo "Kernel: $(SYZ_ESP)/kernel.elf"
+	"$(SYZ_FUZZER_BIN)" \
+		--kernel "$(CURDIR)/$(SYZ_ESP)/kernel.elf" \
+		--corpus-dir "$(CURDIR)/target/syz-corpus" \
+		--crash-dir "$(CURDIR)/target/syz-crashes" \
 		--timeout $(DURATION) \
 		--workers $(WORKERS) \
 		--program-timeout 30 \
-		--ovmf $(OVMF_PATH)
+		--ovmf "$(OVMF_PATH)"
 
 # Quick smoke test for syzkaller infrastructure
-test-syz: build-kcov build-syz-executor build-syz-fuzzer
+test-syz: build-syz-kcov build-syz-fuzzer
 	@echo "=== Running Syzkaller Infrastructure Smoke Test ==="
-	cd userspace/nilix-syz-fuzzer && \
-	timeout 900 ./target/x86_64-unknown-linux-gnu/release/nilix-syz-fuzzer \
-		--kernel ../../$(KCOV_ESP)/kernel.elf \
-		--corpus-dir ./test-corpus \
-		--crash-dir ./test-crashes \
+	timeout 900 "$(SYZ_FUZZER_BIN)" \
+		--kernel "$(CURDIR)/$(SYZ_ESP)/kernel.elf" \
+		--corpus-dir "$(CURDIR)/target/syz-test-corpus" \
+		--crash-dir "$(CURDIR)/target/syz-test-crashes" \
 		--timeout 900 \
 		--workers 1 \
 		--program-timeout 30 \
-		--ovmf $(OVMF_PATH)
+		--ovmf "$(OVMF_PATH)"
 	@echo "=== Smoke Test Complete ==="
-	@if [ -d userspace/nilix-syz-fuzzer/test-corpus ]; then \
-		echo "Corpus entries: $$(find userspace/nilix-syz-fuzzer/test-corpus -name 'prog-*.bin' | wc -l)"; \
+	@if [ -d "$(CURDIR)/target/syz-test-corpus" ]; then \
+		echo "Corpus entries: $$(find "$(CURDIR)/target/syz-test-corpus" -name 'prog-*.bin' | wc -l)"; \
 	fi
-	@if [ -d userspace/nilix-syz-fuzzer/test-crashes ]; then \
-		echo "Crashes found: $$(find userspace/nilix-syz-fuzzer/test-crashes -name 'crash-*.bin' | wc -l)"; \
+	@if [ -d "$(CURDIR)/target/syz-test-crashes" ]; then \
+		echo "Crashes found: $$(find "$(CURDIR)/target/syz-test-crashes" -name 'crash-*.bin' | wc -l)"; \
 	fi
 
 

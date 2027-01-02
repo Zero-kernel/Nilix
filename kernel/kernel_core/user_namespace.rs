@@ -802,17 +802,30 @@ impl UserNamespace {
 
     /// Return `true` iff `self` is the same user namespace as `target` or an ancestor of `target`.
     pub fn is_same_or_ancestor_of(&self, target: &UserNamespace) -> bool {
-        if self.id == target.id {
-            return true;
-        }
-        let mut cur = target.parent();
+        target.managed_by(self.id)
+    }
+
+    /// Namespace handles carry the ID of their governing user namespace.
+    /// Walk the immutable parent links without a registry lookup or locks.
+    pub(crate) fn managed_by(&self, id: NamespaceId) -> bool {
+        let mut cur = Some(self);
         while let Some(ns) = cur {
-            if ns.id == self.id {
+            if ns.id == id {
                 return true;
             }
-            cur = ns.parent();
+            cur = ns.parent_ref();
         }
         false
+    }
+
+    /// The creator has authority over the child (and its descendants)
+    /// only while acting with the recorded effective UID in that parent.
+    pub(crate) fn owned_by(&self, parent: &Self, euid: u32) -> bool {
+        self.ancestor_at_level(parent.level + 1)
+            .is_some_and(|child| {
+                child.parent_ref().is_some_and(|ns| ns.id == parent.id)
+                    && child.owner_parent_uid == Some(euid)
+            })
     }
 
     /// Get reference count.

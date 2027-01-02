@@ -30,8 +30,8 @@ use mm::resource_ledger::{
     ResourcePrincipal, UNMAPPED_HOST_UID,
 };
 use mm::{
-    arc_charge_bytes, try_reserve_heap, AdmittedDeque, AdmittedMap, AdmittedVec, HeapCharge,
-    HeapClass,
+    arc_charge_bytes, try_reserve_heap, AdmittedDeque, AdmittedMap, AdmittedSet, AdmittedVec,
+    HeapCharge, HeapClass,
 };
 use spin::{Mutex, RwLock};
 
@@ -702,6 +702,9 @@ struct UnixInner {
     state: UnixConnState,
     bound: UnixBoundAddr,
     peer_id: Option<u64>,
+    /// Incoming SOCK_DGRAM connections. A datagram receiver need not be
+    /// connected itself, and may have many senders waiting on its RX space.
+    dgram_connected_peers: AdmittedSet<u64>,
     /// Lazily populated weak handle to the connected peer (`peer_id`) so hot
     /// `SOCK_STREAM` sends/receives avoid `UNIX_TABLE.read()` BTreeMap lookups.
     /// Always validated against `peer_id` after `upgrade()` and cannot form cycles.
@@ -749,6 +752,7 @@ impl UnixInner {
             state: UnixConnState::Unconnected,
             bound: UnixBoundAddr::Unbound,
             peer_id: None,
+            dgram_connected_peers: AdmittedSet::new(HeapClass::SocketObject),
             peer_weak: None,
             peer_addr: UnixBoundAddr::Unbound,
             peer_cred: None,
@@ -1194,8 +1198,52 @@ impl UnixSocketState {
     fn notify_tx_capacity_growth(&self, peer_id: Option<u64>) {
         self.tx_wait.wake_all();
         crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::UnixSocket(self.id));
-        if let Some(pid) = peer_id {
+        if self.ty == UnixSockType::Dgram {
+            self.notify_dgram_senders();
+        } else if let Some(pid) = peer_id {
             crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::UnixSocket(pid));
+        }
+    }
+
+    /// Blocking senders sleep on *our* tx_wait, but poll/epoll subscribe to
+    /// each sender's own key. Snapshot sorted IDs in bounded stack batches.
+    /// Resume by ID so concurrent removals cannot shift an unseen sender
+    /// past the cursor. Never invoke a wakeup callback under an inner lock.
+    fn notify_dgram_senders(&self) {
+        if self.ty != UnixSockType::Dgram || !crate::wait_key::has_active_watchers() {
+            return;
+        }
+        let mut batch = [0u64; 16];
+        let mut start = 0;
+        let mut end = u64::MAX;
+        loop {
+            let mut count = 0;
+            {
+                let inner = self.inner.lock();
+                let senders = &inner.dgram_connected_peers;
+                if start == 0 {
+                    // Bound this walk even under continuous new connections.
+                    let Some(&last) = senders.iter().next_back() else {
+                        return;
+                    };
+                    end = last;
+                }
+                for &id in senders.range(start..=end).take(batch.len()) {
+                    batch[count] = id;
+                    count += 1;
+                }
+            }
+            for &id in &batch[..count] {
+                // Self-connect disables the fast ring. Slow paths also
+                // publish our own key, so avoid synthesizing a second edge.
+                if id != self.id {
+                    crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::UnixSocket(id));
+                }
+            }
+            if count < batch.len() || batch[count - 1] == end {
+                return;
+            }
+            start = batch[count - 1] + 1;
         }
     }
 
@@ -1483,13 +1531,16 @@ impl UnixSocketState {
                         } else {
                             queued_bytes < eff_cap
                         };
-                        p.state != UnixConnState::Closed
-                            && p.rx_queue
-                                .len()
-                                .saturating_add(p.staged_slots)
-                                .saturating_add(peer.ring_msg_len())
-                                < UNIX_MAX_QUEUE_MSGS
-                            && has_byte_space
+                        // A send to a read-shut datagram destination returns
+                        // EPIPE immediately, even while its RX queue is full.
+                        (self.ty == UnixSockType::Dgram && (p.shut_flags & SHUT_RD_BIT) != 0)
+                            || (p.state != UnixConnState::Closed
+                                && p.rx_queue
+                                    .len()
+                                    .saturating_add(p.staged_slots)
+                                    .saturating_add(peer.ring_msg_len())
+                                    < UNIX_MAX_QUEUE_MSGS
+                                && has_byte_space)
                     } else {
                         true
                     }
@@ -1710,6 +1761,19 @@ impl UnixSocketTable {
             return Err(SyscallError::ENOMEM);
         }
         Ok(())
+    }
+
+    // UNIX_TABLE.write() serializes both ends of a datagram retarget with
+    // disconnect and close. The caller has already released the sender lock.
+    fn unlink_dgram_sender(&self, sender: u64, destination: Option<u64>) {
+        if let Some(entry) = destination.and_then(|id| self.sockets.get(&id)) {
+            entry
+                .sock
+                .inner
+                .lock()
+                .dgram_connected_peers
+                .remove(&sender);
+        }
     }
 
     fn unregister_socket(&mut self, id: u64) -> Option<Arc<UnixSocketState>> {
@@ -1948,6 +2012,12 @@ pub fn create_unix_socketpair_for_principal(
         let mut inner0 = sock0.inner.lock();
         inner0.state = UnixConnState::Connected;
         inner0.peer_id = Some(id1);
+        if ty == UnixSockType::Dgram {
+            inner0
+                .dgram_connected_peers
+                .try_insert(id1)
+                .map_err(|_| SyscallError::ENOMEM)?;
+        }
         inner0.peer_weak = Some(Arc::downgrade(&sock1));
         inner0.peer_cred = Some(cred);
     }
@@ -1959,6 +2029,12 @@ pub fn create_unix_socketpair_for_principal(
         let mut inner1 = sock1.inner.lock();
         inner1.state = UnixConnState::Connected;
         inner1.peer_id = Some(id0);
+        if ty == UnixSockType::Dgram {
+            inner1
+                .dgram_connected_peers
+                .try_insert(id0)
+                .map_err(|_| SyscallError::ENOMEM)?;
+        }
         inner1.peer_weak = Some(Arc::downgrade(&sock0));
         inner1.peer_cred = Some(cred);
     }
@@ -2037,6 +2113,14 @@ pub fn bind_unix_abstract(
     name: UnixAbstractName,
 ) -> Result<(), SyscallError> {
     let mut table = UNIX_TABLE.write();
+    // Close unlinks the socket before marking its inner state closed.
+    if !table
+        .sockets
+        .get(&sock.id)
+        .is_some_and(|registered| Arc::ptr_eq(&registered.sock, sock))
+    {
+        return Err(SyscallError::EBADF);
+    }
     let map_key = (sock.net_ns_id, name);
     if table.abstract_bindings.get(&map_key).is_some() {
         return Err(SyscallError::EADDRINUSE);
@@ -2112,12 +2196,17 @@ pub fn disconnect_unix_dgram(sock: &Arc<UnixSocketState>) -> Result<(), SyscallE
     if sock.ty != UnixSockType::Dgram {
         return Err(SyscallError::EINVAL);
     }
-    let mut inner = sock.inner.lock();
-    if inner.state == UnixConnState::Closed {
+    let table = UNIX_TABLE.write();
+    if !table
+        .sockets
+        .get(&sock.id)
+        .is_some_and(|entry| Arc::ptr_eq(&entry.sock, sock))
+    {
         return Err(SyscallError::EBADF);
     }
+    let mut inner = sock.inner.lock();
     inner.state = UnixConnState::Unconnected;
-    inner.peer_id = None;
+    let old_peer = inner.peer_id.take();
     inner.peer_weak = None;
     inner.peer_addr = UnixBoundAddr::Unbound;
     sock.lsm_remote_hash
@@ -2128,6 +2217,10 @@ pub fn disconnect_unix_dgram(sock: &Arc<UnixSocketState>) -> Result<(), SyscallE
     inner.peer_shut_rd = false;
     sock.set_fast_bits(FAST_DGRAM_RETARGETED);
     sock.clear_fast_bits(FAST_CONNECTED);
+    drop(inner);
+    table.unlink_dgram_sender(sock.id, old_peer);
+    drop(table);
+    crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::UnixSocket(sock.id));
     Ok(())
 }
 
@@ -2169,20 +2262,34 @@ pub fn connect_unix_for_principal(
     }
 
     if client.ty == UnixSockType::Dgram {
+        // Serialize retargets with unlink. Admit the new reverse edge first
+        // so ENOMEM preserves the old connection, even for a self-connect.
+        let table = UNIX_TABLE.write();
+        if !table
+            .sockets
+            .get(&client.id)
+            .is_some_and(|entry| Arc::ptr_eq(&entry.sock, client))
+        {
+            return Err(SyscallError::EBADF);
+        }
+        if !table
+            .sockets
+            .get(&target.id)
+            .is_some_and(|entry| Arc::ptr_eq(&entry.sock, target))
+        {
+            return Err(SyscallError::ECONNREFUSED);
+        }
         let target_bound = {
-            let t = target.inner.lock();
-            if t.state == UnixConnState::Closed {
-                return Err(SyscallError::ECONNREFUSED);
-            }
+            let mut t = target.inner.lock();
+            t.dgram_connected_peers
+                .try_insert(client.id)
+                .map_err(|_| SyscallError::ENOMEM)?;
             t.bound
         };
         let target_cred = target.creator_cred;
         let mut c = client.inner.lock();
-        if c.state == UnixConnState::Closed {
-            return Err(SyscallError::EBADF);
-        }
         c.state = UnixConnState::Connected;
-        c.peer_id = Some(target.id);
+        let old_peer = c.peer_id.replace(target.id);
         c.peer_weak = Some(Arc::downgrade(target));
         c.peer_addr = target_bound;
         client
@@ -2193,6 +2300,12 @@ pub fn connect_unix_for_principal(
         c.peer_shut_wr = false;
         c.peer_shut_rd = false;
         client.set_fast_bits(FAST_DGRAM_RETARGETED);
+        drop(c);
+        if old_peer != Some(target.id) {
+            table.unlink_dgram_sender(client.id, old_peer);
+        }
+        drop(table);
+        crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::UnixSocket(client.id));
         return Ok(());
     }
 
@@ -2396,8 +2509,8 @@ pub fn shutdown_unix(sock: &Arc<UnixSocketState>, how: i32) -> Result<(), Syscal
 
     if (bits & SHUT_RD_BIT) != 0 {
         sock.rx_wait.wake_all();
-        // Wake any SOCK_STREAM writer blocked on our `tx_wait` for ring space.
         sock.tx_wait.wake_all();
+        sock.notify_dgram_senders();
     }
     if (bits & SHUT_WR_BIT) != 0 {
         sock.tx_wait.wake_all();
@@ -2406,22 +2519,24 @@ pub fn shutdown_unix(sock: &Arc<UnixSocketState>, how: i32) -> Result<(), Syscal
 
     if let Some(pid) = peer_id {
         if let Some(peer) = get_unix_socket(pid) {
-            {
+            if sock.ty.is_connection_oriented() {
                 let mut p = peer.inner.lock();
-                if (bits & SHUT_WR_BIT) != 0 && sock.ty.is_connection_oriented() {
+                if (bits & SHUT_WR_BIT) != 0 {
                     // Half-close only: peer sees EOF/POLLRDHUP on reads, while
                     // its reverse write direction back to us remains open!
                     p.peer_shut_wr = true;
                     peer.set_fast_bits(FAST_PEER_EOF);
                 }
-                if (bits & SHUT_RD_BIT) != 0 && sock.ty.is_connection_oriented() {
+                if (bits & SHUT_RD_BIT) != 0 {
                     p.peer_shut_rd = true;
                     peer.set_fast_bits(FAST_PEER_EPIPE);
                 }
+                drop(p);
+                peer.rx_wait.wake_all();
+                crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::UnixSocket(peer.id));
             }
-            peer.rx_wait.wake_all();
+            // Our pending sends may be sleeping on the outgoing destination.
             peer.tx_wait.wake_all();
-            crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::UnixSocket(peer.id));
         }
     }
 
@@ -2448,7 +2563,13 @@ fn enqueue_unix_close(id: u64, pending: &mut Option<Arc<UnixSocketState>>) {
         let mut table = UNIX_TABLE.write();
         let removed = table.unregister_socket(id);
         if let Some(ref s) = removed {
-            let bound = s.inner.lock().bound;
+            let (bound, peer) = {
+                let inner = s.inner.lock();
+                (inner.bound, inner.peer_id)
+            };
+            if s.ty == UnixSockType::Dgram {
+                table.unlink_dgram_sender(id, peer);
+            }
             match bound {
                 UnixBoundAddr::Pathname { key, .. } => {
                     if table
@@ -2539,21 +2660,31 @@ fn finish_unix_close(sock: Arc<UnixSocketState>, pending: &mut Option<Arc<UnixSo
     sock.accept_wait.wake_all();
     crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::UnixSocket(sock.id));
 
+    if sock.ty == UnixSockType::Dgram {
+        sock.notify_dgram_senders();
+        // The socket has left the table, so new senders cannot attach.
+        // Release reverse edges even when a pending syscall retains the Arc.
+        let peers = core::mem::replace(
+            &mut sock.inner.lock().dgram_connected_peers,
+            AdmittedSet::new(HeapClass::SocketObject),
+        );
+        drop(peers);
+    }
+
     // Notify connected peer before dropping drained_msgs.
     if let Some(pid) = peer_id {
         if let Some(peer) = get_unix_socket(pid) {
-            {
+            if sock.ty.is_connection_oriented() {
                 let mut p = peer.inner.lock();
-                if sock.ty.is_connection_oriented() {
-                    p.peer_closed = true;
-                    p.peer_shut_wr = true;
-                    p.peer_shut_rd = true;
-                    peer.set_fast_bits(FAST_PEER_EOF | FAST_PEER_EPIPE);
-                }
+                p.peer_closed = true;
+                p.peer_shut_wr = true;
+                p.peer_shut_rd = true;
+                peer.set_fast_bits(FAST_PEER_EOF | FAST_PEER_EPIPE);
+                drop(p);
+                peer.rx_wait.wake_all();
+                crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::UnixSocket(peer.id));
             }
-            peer.rx_wait.wake_all();
             peer.tx_wait.wake_all();
-            crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::UnixSocket(peer.id));
         }
     }
 
@@ -4152,11 +4283,7 @@ where
     if sock.tx_wait.has_waiters() {
         sock.tx_wait.wake_all();
     }
-    if crate::wait_key::has_active_watchers() {
-        if let Some(peer) = sock.fast_peer.get().and_then(|w| w.upgrade()) {
-            crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::UnixSocket(peer.id));
-        }
-    }
+    sock.notify_dgram_senders();
     Ok(Some((take, truncated)))
 }
 
@@ -4764,7 +4891,9 @@ pub fn commit_unix_recv(sock: &Arc<UnixSocketState>, mut staged: StagedUnixRecv)
     if freed_slot || (!staged.is_peek && staged.committed_bytes > 0) {
         sock.tx_wait.wake_all();
         crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::UnixSocket(sock.id));
-        if let Some(pid) = peer_id {
+        if sock.ty == UnixSockType::Dgram {
+            sock.notify_dgram_senders();
+        } else if let Some(pid) = peer_id {
             if let Some(peer) = get_unix_socket(pid) {
                 peer.tx_wait.wake_all();
                 crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::UnixSocket(peer.id));
@@ -5092,6 +5221,146 @@ mod tests {
 
         close_unix_socket(a.id);
         close_unix_socket(b.id);
+    }
+
+    #[test]
+    fn issue_908_abstract_bind_during_close_cannot_leak_name() {
+        let _serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let ns = cap::NamespaceId(908);
+        let cred = test_cred(908, 1000, 1000);
+        let create = || create_unix_socket(UnixSockType::Dgram, ns, test_ctx(908), cred).unwrap();
+        let stale = create();
+        let name = UnixAbstractName::from_slice(b"close-before-bind").unwrap();
+        // Pause between registry removal and the transition to Closed.
+        let mut pending = None;
+        enqueue_unix_close(stale.id, &mut pending);
+        assert_eq!(bind_unix_abstract(&stale, name), Err(SyscallError::EBADF));
+        finish_unix_close(pending.take().unwrap(), &mut pending);
+        let replacement = create();
+        bind_unix_abstract(&replacement, name).unwrap();
+        assert!(Arc::ptr_eq(
+            &lookup_unix_by_abstract(ns, name).unwrap(),
+            &replacement
+        ));
+        close_unix_socket(replacement.id);
+    }
+
+    #[test]
+    fn issue_908_dgram_wakes_all_senders_and_unlinks_old_destinations() {
+        use crate::wait_key::{PollWaitGuard, WaitKey};
+        let _serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let ns = cap::NamespaceId(908);
+        let cred = test_cred(908, 1000, 1000);
+        let create = || create_unix_socket(UnixSockType::Dgram, ns, test_ctx(908), cred).unwrap();
+        let rx = create();
+        rx.set_rcvbuf(UNIX_MIN_BUF_BYTES as u32);
+        let senders: alloc::vec::Vec<_> = (0..17).map(|_| create()).collect();
+        let guards: alloc::vec::Vec<_> = senders
+            .iter()
+            .map(|s| {
+                connect_unix(s, &rx, cred, test_ctx(908)).unwrap();
+                PollWaitGuard::try_acquire(&[WaitKey::UnixSocket(s.id)]).unwrap()
+            })
+            .collect();
+        let fill = || {
+            send_unix_message(
+                &senders[0],
+                None,
+                payload(&[1; UNIX_MIN_BUF_BYTES]),
+                AdmittedVec::new(HeapClass::SocketPayload),
+                cred,
+                Some(0),
+            )
+            .unwrap();
+            assert!(senders.iter().all(|s| !s.poll_readiness().writable));
+            for guard in &guards {
+                guard.prepare_scan();
+            }
+        };
+        let assert_woken = || {
+            for guard in &guards {
+                assert!(guard.try_consume_wakeup_for_test());
+            }
+            assert!(senders.iter().all(|s| s.poll_readiness().writable));
+        };
+        fill();
+        let staged = begin_unix_recv(&rx, 1, false, Some(0)).unwrap();
+        assert!(!senders[0].poll_readiness().writable);
+        commit_unix_recv(&rx, staged);
+        assert_woken();
+        fill();
+        rx.set_rcvbuf(2 * UNIX_MIN_BUF_BYTES as u32);
+        assert_woken();
+        rx.set_rcvbuf(UNIX_MIN_BUF_BYTES as u32);
+        for guard in &guards {
+            guard.prepare_scan();
+        }
+        shutdown_unix(&rx, 0).unwrap();
+        assert_woken();
+
+        let other = create();
+        let sender = &senders[0];
+        connect_unix(sender, &other, cred, test_ctx(908)).unwrap();
+        connect_unix(sender, &other, cred, test_ctx(908)).unwrap();
+        assert_eq!(other.inner.lock().dgram_connected_peers.len(), 1);
+        disconnect_unix_dgram(&senders[1]).unwrap();
+        close_unix_socket(senders[2].id);
+        assert_eq!(
+            rx.inner.lock().dgram_connected_peers.len(),
+            senders.len() - 3
+        );
+        for guard in &guards {
+            guard.prepare_scan();
+        }
+        close_unix_socket(rx.id);
+        assert!(rx.inner.lock().dgram_connected_peers.is_empty());
+        for (i, guard) in guards.iter().enumerate() {
+            assert_eq!(guard.try_consume_wakeup_for_test(), i >= 3);
+        }
+        connect_unix(sender, sender, cred, test_ctx(908)).unwrap();
+        assert!(other.inner.lock().dgram_connected_peers.is_empty());
+        disconnect_unix_dgram(sender).unwrap();
+        assert!(sender.inner.lock().dgram_connected_peers.is_empty());
+        for s in senders {
+            close_unix_socket(s.id);
+        }
+        close_unix_socket(other.id);
+    }
+
+    #[test]
+    fn issue_908_dgram_ring_drain_wakes_sender() {
+        use crate::wait_key::{PollWaitGuard, WaitKey};
+        let _serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let (tx, rx) = create_unix_socketpair(
+            UnixSockType::Dgram,
+            cap::NamespaceId(908),
+            test_ctx(908),
+            test_cred(908, 1000, 1000),
+        )
+        .unwrap();
+        let len = UNIX_MIN_BUF_BYTES - 4;
+        rx.set_rcvbuf(UNIX_MIN_BUF_BYTES as u32);
+        assert_eq!(
+            send_unix_dgram_direct(&tx, len, Some(0), |_, dst| {
+                dst.fill(1);
+                Ok(())
+            }),
+            Ok(Some(len))
+        );
+        let guard = PollWaitGuard::try_acquire(&[WaitKey::UnixSocket(tx.id)]).unwrap();
+        guard.prepare_scan();
+        assert!(!tx.poll_readiness().writable);
+        assert_eq!(
+            recv_unix_dgram_fast(&rx, len, Some(0), |_, _| Ok(())),
+            Ok(Some((len, false)))
+        );
+        assert!(guard.try_consume_wakeup_for_test());
+        assert!(tx.poll_readiness().writable);
+        close_unix_socket(tx.id);
+        close_unix_socket(rx.id);
     }
 
     #[test]

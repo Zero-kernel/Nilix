@@ -574,6 +574,7 @@ impl EventFdInstance {
 
         let _rx_guard = EventFdInnerWaiterGuard::enter(&self.inner, true);
         loop {
+            let wait_epoch = self.rx_wait.wake_epoch();
             let seq = self.rx_seq.load(Ordering::SeqCst);
             let claimed = {
                 let mut g = self.inner.lock();
@@ -638,7 +639,9 @@ impl EventFdInstance {
             if self.rx_seq.load(Ordering::SeqCst) != seq {
                 continue;
             }
-            match self.rx_wait.wait_with_timeout(None) {
+            #[cfg(test)]
+            tests::run_before_wait_hook(self);
+            match self.rx_wait.wait_since(wait_epoch, None) {
                 net::WaitOutcome::Woken => continue,
                 net::WaitOutcome::TimedOut => return Err(SyscallError::EAGAIN),
                 net::WaitOutcome::Interrupted => return Err(SyscallError::EINTR),
@@ -664,6 +667,7 @@ impl EventFdInstance {
 
         let _tx_guard = EventFdInnerWaiterGuard::enter(&self.inner, false);
         loop {
+            let wait_epoch = self.tx_wait.wake_epoch();
             let seq = self.tx_seq.load(Ordering::SeqCst);
             let added = {
                 let mut g = self.inner.lock();
@@ -705,7 +709,9 @@ impl EventFdInstance {
             if self.tx_seq.load(Ordering::SeqCst) != seq {
                 continue;
             }
-            match self.tx_wait.wait_with_timeout(None) {
+            #[cfg(test)]
+            tests::run_before_wait_hook(self);
+            match self.tx_wait.wait_since(wait_epoch, None) {
                 net::WaitOutcome::Woken => continue,
                 net::WaitOutcome::TimedOut => return Err(SyscallError::EAGAIN),
                 net::WaitOutcome::Interrupted => return Err(SyscallError::EINTR),
@@ -944,7 +950,7 @@ pub fn close_eventfd(id: u64) {
 // 2. TimerFd Engine
 // ============================================================================
 
-#[derive(Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 enum ClockWake {
     #[default]
     None,
@@ -952,7 +958,7 @@ enum ClockWake {
     Readable,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct TimerFdInner {
     /// The original clock domain is retained for absolute CLOCK_REALTIME arms.
     /// Every other arm uses host monotonic time, including relative realtime.
@@ -1046,6 +1052,15 @@ impl TimerFdInner {
                 Some(reload_base.saturating_add(remaining))
             };
         }
+    }
+
+    fn is_deadline_due(&self, now_mono: u64) -> bool {
+        if self.realtime.is_none() {
+            return self.expiry_ns.is_some_and(|expiry| now_mono >= expiry);
+        }
+        // Include clock steps and cancellation without committing them from
+        // poll or duplicating the realtime arm's transition rules.
+        self.clone().advance(now_mono)
     }
 
     fn advance(&mut self, now_mono: u64) -> bool {
@@ -1322,37 +1337,21 @@ impl TimerFdInstance {
 
     /// Compute readiness for `poll`/`select`/`epoll`.
     pub fn poll_readiness(&self) -> PollStatus {
-        let (closed, readable, fired) = {
-            let mut g = self.inner.lock();
-            if g.closed {
-                (true, true, false)
-            } else {
-                let fired = g.refresh_deadline(self.id, crate::time::monotonic_ns(), None);
-                (false, g.readable(), fired)
-            }
+        // Probe a snapshot, including realtime steps and cancellation. The
+        // real arm stays indexed so the deferred drain (or clock-change walk)
+        // owns the transition and publishes the WaitKey outside poll locks.
+        let (closed, readable, due) = {
+            let g = self.inner.lock();
+            let due = !g.closed && g.is_deadline_due(crate::time::monotonic_ns());
+            (g.closed, g.readable(), due)
         };
-        if fired {
-            // Wake any thread blocked in `read(timerfd)` since we already
-            // advanced `expiry_mono_ns` ahead of `drain_deferred_timerfds()`.
-            self.bump_notify_seq();
-            self.wait_q.wake_all();
+        if due {
+            request_timerfd_drain();
         }
-        if closed {
-            PollStatus {
-                readable: true,
-                writable: false,
-                hup: true,
-                err: false,
-                rdhup: false,
-            }
-        } else {
-            PollStatus {
-                readable,
-                writable: false,
-                hup: false,
-                err: false,
-                rdhup: false,
-            }
+        PollStatus {
+            readable: closed || readable || due,
+            hup: closed,
+            ..Default::default()
         }
     }
 
@@ -1973,6 +1972,14 @@ pub fn next_timerfd_expiry_ns() -> u64 {
     NEXT_TIMERFD_EXPIRY_NS.load(Ordering::Acquire)
 }
 
+/// The deadline index already contains the IDs. Publish the subsystem flag
+/// before the scheduler bit so a concurrent drain cannot lose the request.
+#[inline]
+fn request_timerfd_drain() {
+    TIMERFD_DEFERRED.store(true, Ordering::Release);
+    crate::scheduler_hook::notify_deferred_work(crate::scheduler_hook::DEFERRED_BIT_TIMERFDS);
+}
+
 /// Lock-free IRQ check called from `time::on_timer_tick()`.
 /// Costs ONE `Acquire` load when no timerfd is armed.
 #[inline]
@@ -1981,10 +1988,7 @@ pub fn check_timerfd_tick_irq(now_mono: Option<u64>) {
     if next_exp != u64::MAX {
         let now = now_mono.unwrap_or_else(crate::time::monotonic_ns);
         if now >= next_exp {
-            TIMERFD_DEFERRED.store(true, Ordering::Release);
-            crate::scheduler_hook::notify_deferred_work(
-                crate::scheduler_hook::DEFERRED_BIT_TIMERFDS,
-            );
+            request_timerfd_drain();
             crate::request_resched_from_irq();
         }
     }
@@ -3026,6 +3030,93 @@ pub fn close_pidfd(id: u64) {
 mod tests {
     use super::*;
 
+    extern crate std;
+    std::thread_local! {
+        // Inject a competing wake precisely after the last sequence check.
+        static BEFORE_WAIT: core::cell::Cell<Option<fn(&EventFdInstance)>> =
+            const { core::cell::Cell::new(None) };
+    }
+
+    pub(super) fn run_before_wait_hook(efd: &EventFdInstance) {
+        if let Some(hook) = BEFORE_WAIT.take() {
+            hook(efd);
+        }
+    }
+
+    #[test]
+    fn issue_908_eventfd_waiters_observe_a_wake_consumed_by_another_waiter() {
+        let _serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        let _cpu = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let efd = create_eventfd(0, false, false).unwrap();
+        BEFORE_WAIT.set(Some(|fd| {
+            fd.write(&7u64.to_ne_bytes()).unwrap();
+            assert!(fd.rx_wait.try_consume_wakeup());
+        }));
+        assert_eq!(
+            efd.read_with_commit(8, &mut |bytes| {
+                assert_eq!(bytes, &7u64.to_ne_bytes());
+                Ok(())
+            }),
+            Ok(8)
+        );
+
+        efd.write(&(u64::MAX - 1).to_ne_bytes()).unwrap();
+        BEFORE_WAIT.set(Some(|fd| {
+            fd.read_with_commit(8, &mut |_| Ok(())).unwrap();
+            assert!(fd.tx_wait.try_consume_wakeup());
+        }));
+        assert_eq!(efd.write(&1u64.to_ne_bytes()), Ok(8));
+        assert_eq!(efd.inner.lock().count, 1);
+        close_eventfd(efd.id);
+    }
+
+    #[test]
+    fn issue_908_poll_preserves_due_timerfd_for_wait_key_drain() {
+        let _serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        let _drain = TIMERFD_DRAIN_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let timer = create_timerfd(CLOCK_MONOTONIC, true).unwrap();
+        let key = WaitKey::TimerFd(timer.id);
+        let guard = wait_key::PollWaitGuard::try_acquire(&[key]).unwrap();
+        for interval in [0, NS_PER_SEC] {
+            timer.settime(0, interval, NS_PER_SEC).unwrap();
+            drain_deferred_timerfds();
+            // Put only this arm at its deadline, without advancing the global
+            // clock or relying on an IRQ to request deferred work.
+            let original = {
+                let mut g = timer.inner.lock();
+                g.expiry_ns = Some(crate::time::monotonic_ns());
+                sync_timerfd_deadline(timer.id, g.expiry_ns);
+                g.expiry_ns
+            };
+            guard.prepare_scan();
+            let before = timer.wait_q.wake_epoch();
+            assert!(timer.poll_readiness().readable);
+            assert!(timer.poll_readiness().readable);
+            assert!(TIMERFD_DEFERRED.load(Ordering::Acquire));
+            assert_eq!(
+                TIMERFD_DEADLINES.lock().by_id.get(&timer.id).copied(),
+                original
+            );
+            assert!(!guard.try_consume_wakeup_for_test());
+            drain_deferred_timerfds();
+            assert!(guard.try_consume_wakeup_for_test());
+            assert_ne!(timer.wait_q.wake_epoch(), before);
+            let rearmed = TIMERFD_DEADLINES.lock().by_id.get(&timer.id).copied();
+            assert_eq!(rearmed.is_some(), interval != 0);
+            assert_eq!(
+                timer.read_with_commit(8, &mut |b| {
+                    assert_eq!(b, &1u64.to_ne_bytes());
+                    Ok(())
+                }),
+                Ok(8)
+            );
+            assert!(!timer.poll_readiness().readable);
+        }
+        close_timerfd(timer.id);
+    }
+
     #[test]
     fn eventfd_normal_semaphore_overflow_and_efault_rollback() {
         mm::publish_heap_budgets();
@@ -3215,8 +3306,8 @@ mod tests {
         );
         assert!(u64::from_ne_bytes(out) >= expected_min);
 
-        // Verify lazy advance in poll_readiness bumps notify_seq so a concurrent
-        // blocked read(tfd) is never stranded.
+        // Poll must leave the due deadline for the deferred wake, so a
+        // concurrent blocked read(tfd) is never stranded.
         let tfd2 = create_timerfd(CLOCK_MONOTONIC, true).expect("mono timerfd");
         tfd2.settime(0, 0, 1_000_000).expect("arm 1ms");
         let seq_before = tfd2.notify_seq.load(Ordering::SeqCst);
@@ -3224,6 +3315,7 @@ mod tests {
             crate::time::on_timer_tick();
         }
         assert!(tfd2.poll_readiness().readable);
+        drain_deferred_timerfds();
         assert_ne!(tfd2.notify_seq.load(Ordering::SeqCst), seq_before);
 
         close_timerfd(tfd.id);

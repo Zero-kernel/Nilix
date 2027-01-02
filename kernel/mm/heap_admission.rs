@@ -697,6 +697,9 @@ impl From<HeapAdmissionError> for UidTransferError {
 /// Reservations retain this Arc until the actual allocation is released.
 pub struct HeapOwner {
     uid: spin::RwLock<Option<uid::UidLease>>,
+    // A prepared local transfer temporarily counts the same capacity in
+    // two owners but only once in their shared UID. Pin both memberships.
+    local_transfers: AtomicUsize,
     total: NsByteBudget,
     non_exec: NsByteBudget,
     classes: [AtomicU64; HEAP_CLASS_COUNT],
@@ -751,6 +754,7 @@ impl HeapOwner {
             .commit()?;
         Arc::try_new(Self {
             uid: spin::RwLock::new(uid),
+            local_transfers: AtomicUsize::new(0),
             total: NsByteBudget::new(OWNER_HEAP_BYTES),
             non_exec: NsByteBudget::new(OWNER_NON_EXEC_BYTES),
             classes: [const { AtomicU64::new(0) }; HEAP_CLASS_COUNT],
@@ -807,6 +811,9 @@ impl HeapOwner {
             if source.uid() == host_uid {
                 return Ok(());
             }
+            if self.local_transfers.load(Ordering::Acquire) != 0 {
+                return Err(UidTransferError::Busy);
+            }
             // Local class counters represent reservations and committed
             // allocations alike. Commit only changes the global counters.
             let usage = |class: HeapClass| {
@@ -842,9 +849,29 @@ impl HeapOwner {
         result
     }
 
-    #[inline]
-    fn reserve(&self, class: HeapClass, bytes: usize) -> Result<(), HeapAdmissionError> {
-        self.reserve_with_uid(class, bytes).map_err(|(err, _)| err)
+    /// Returns true when the existing UID charge covers the transfer.
+    fn reserve_transfer(
+        &self,
+        previous: Option<&Self>,
+        class: HeapClass,
+        bytes: usize,
+    ) -> Result<bool, HeapAdmissionError> {
+        uid::without_interrupts(|| {
+            let target = self.uid.read();
+            if let (Some(previous), Some(to)) = (previous, target.as_ref()) {
+                let source = previous.uid.read();
+                if source.as_ref().is_some_and(|from| from.uid() == to.uid()) {
+                    self.reserve_in_domain(class, bytes, None)?;
+                    // Publish both pins before either read guard drops. Each
+                    // transfer retains an Arc to each owner, bounding the count.
+                    previous.local_transfers.fetch_add(1, Ordering::Relaxed);
+                    self.local_transfers.fetch_add(1, Ordering::Relaxed);
+                    return Ok(true);
+                }
+            }
+            self.reserve_in_domain(class, bytes, target.as_ref())?;
+            Ok(false)
+        })
     }
 
     #[inline]
@@ -1606,8 +1633,8 @@ impl HeapCharge {
     }
 
     /// Prepare transfer of ALL live capacity, including boot-created capacity.
-    /// This charges only the destination owner/UID, never the global ledger a
-    /// second time. Drop rolls back; commit must precede the first mutation.
+    /// Reserve the destination owner, reusing a shared host UID's charge.
+    /// The global ledger is unchanged. Drop rolls back before publication.
     pub fn prepare_owner_transfer(
         &self,
         owner: Option<Arc<HeapOwner>>,
@@ -1616,13 +1643,17 @@ impl HeapCharge {
             return Err(HeapAdmissionError::CorruptState);
         }
         let changed = !same_owner(&self.owner, &owner);
-        if changed {
-            if let Some(owner) = &owner {
-                owner.reserve(self.class, self.bytes)?;
-            }
-        }
+        let local_only = if changed {
+            owner
+                .as_ref()
+                .ok_or(HeapAdmissionError::CorruptState)?
+                .reserve_transfer(self.owner.as_deref(), self.class, self.bytes)?
+        } else {
+            false
+        };
         Ok(HeapOwnerTransfer {
             previous: self.owner.clone(),
+            local_only,
             owner,
             class: self.class,
             bytes: self.bytes,
@@ -1676,6 +1707,7 @@ fn same_owner(left: &Option<Arc<HeapOwner>>, right: &Option<Arc<HeapOwner>>) -> 
 #[must_use = "dropping a transfer rolls destination accounting back"]
 pub struct HeapOwnerTransfer {
     previous: Option<Arc<HeapOwner>>,
+    local_only: bool,
     owner: Option<Arc<HeapOwner>>,
     class: HeapClass,
     bytes: usize,
@@ -1683,6 +1715,26 @@ pub struct HeapOwnerTransfer {
 }
 
 impl HeapOwnerTransfer {
+    // Commit releases the source, rollback releases the destination. For
+    // local transfers the single UID charge stays live on either exit.
+    fn release(&self, releasing: &Option<Arc<HeapOwner>>) {
+        let Some(owner) = releasing else { return };
+        if self.local_only {
+            uid::without_interrupts(|| {
+                owner.release_local(self.class, self.bytes);
+                for endpoint in [&self.previous, &self.owner] {
+                    endpoint
+                        .as_ref()
+                        .expect("local transfer endpoint")
+                        .local_transfers
+                        .fetch_sub(1, Ordering::Release);
+                }
+            });
+        } else {
+            owner.release(self.class, self.bytes);
+        }
+    }
+
     pub fn commit(mut self, charge: &mut HeapCharge) -> Result<(), HeapAdmissionError> {
         if !charge.armed
             || self.class != charge.class
@@ -1692,9 +1744,7 @@ impl HeapOwnerTransfer {
             return Err(HeapAdmissionError::CorruptState);
         }
         if self.armed {
-            if let Some(previous) = &self.previous {
-                previous.release(self.class, self.bytes);
-            }
+            self.release(&self.previous);
             charge.owner = self.owner.take();
             self.armed = false;
         }
@@ -1705,9 +1755,7 @@ impl HeapOwnerTransfer {
 impl Drop for HeapOwnerTransfer {
     fn drop(&mut self) {
         if self.armed {
-            if let Some(owner) = &self.owner {
-                owner.release(self.class, self.bytes);
-            }
+            self.release(&self.owner);
         }
     }
 }

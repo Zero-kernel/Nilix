@@ -224,8 +224,9 @@ pub fn try_handle_dev_ioctl(handle: &FileHandle, cmd: u32, arg: u64) -> Option<S
                 client_id, cmd as u64, arg,
             ));
         }
+        // A handle without an evdev client can never own a grab.
         return Some(kernel_core::evdev::handle_mouse_evdev_ioctl(
-            cmd as u64, arg,
+            0, cmd as u64, arg,
         ));
     }
     if let Some(owner_id) = crate::devfs::audio_dsp_owner_id(inode) {

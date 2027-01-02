@@ -20,6 +20,11 @@ pub enum SlabError {
     Admission,
 }
 
+struct SlabSlot<T> {
+    value: T,
+    quarantined: bool,
+}
+
 /// A bounded slab cache with admitted storage and a release quarantine.
 ///
 /// `try_free` never blocks: an IRQ or fault path that cannot acquire either
@@ -27,8 +32,8 @@ pub enum SlabError {
 /// remain quarantined until `drain_quarantine`, preventing immediate reuse of
 /// stale pointers while retaining a hard object bound.
 pub struct SlabCache<T> {
-    slots: Mutex<AdmittedVec<Option<T>>>,
-    quarantine: Mutex<AdmittedVec<T>>,
+    slots: Mutex<AdmittedVec<Option<SlabSlot<T>>>>,
+    quarantine: Mutex<AdmittedVec<usize>>,
     max_objects: usize,
     allocated: AtomicUsize,
 }
@@ -41,10 +46,10 @@ impl<T> SlabCache<T> {
         let mut slots = AdmittedVec::new(class);
         let mut quarantine = AdmittedVec::new(class);
         slots
-            .try_reserve(max_objects)
+            .try_reserve_exact(max_objects)
             .map_err(|_| SlabError::Admission)?;
         quarantine
-            .try_reserve(max_objects)
+            .try_reserve_exact(max_objects)
             .map_err(|_| SlabError::Admission)?;
         Ok(Self {
             slots: Mutex::new(slots),
@@ -55,10 +60,14 @@ impl<T> SlabCache<T> {
     }
 
     pub fn try_alloc(&self, value: T) -> Result<usize, SlabError> {
+        let new_slot = Some(SlabSlot {
+            value,
+            quarantined: false,
+        });
         let mut slots = self.slots.try_lock().ok_or(SlabError::Contended)?;
-        for index in 0..slots.len() {
-            if slots.get(index).is_some_and(Option::is_none) {
-                *slots.get_mut(index).ok_or(SlabError::InvalidIndex)? = Some(value);
+        for (index, slot) in slots.iter_mut().enumerate() {
+            if slot.is_none() {
+                *slot = new_slot;
                 self.allocated.fetch_add(1, Ordering::Relaxed);
                 return Ok(index);
             }
@@ -66,9 +75,11 @@ impl<T> SlabCache<T> {
         if slots.len() >= self.max_objects {
             return Err(SlabError::Full);
         }
-        slots
-            .try_push(Some(value))
-            .map_err(|_| SlabError::Admission)?;
+        if let Err(rejected) = slots.push_reserved(new_slot) {
+            drop(slots);
+            drop(rejected);
+            return Err(SlabError::Admission);
+        }
         self.allocated.fetch_add(1, Ordering::Relaxed);
         Ok(slots.len() - 1)
     }
@@ -78,26 +89,45 @@ impl<T> SlabCache<T> {
         // order remains nonblocking and allocation-free for IRQ callers.
         let mut quarantine = self.quarantine.try_lock().ok_or(SlabError::Contended)?;
         let mut slots = self.slots.try_lock().ok_or(SlabError::Contended)?;
-        let slot = slots.get_mut(index).ok_or(SlabError::InvalidIndex)?;
-        let value = slot.take().ok_or(SlabError::InvalidIndex)?;
-        match quarantine.try_push(value) {
-            Ok(()) => {
-                self.allocated.fetch_sub(1, Ordering::Relaxed);
-                Ok(())
-            }
-            Err((_error, value)) => {
-                *slot = Some(value);
-                Err(SlabError::QuarantineFull)
-            }
-        }
+        let slot = slots
+            .get_mut(index)
+            .and_then(Option::as_mut)
+            .filter(|slot| !slot.quarantined)
+            .ok_or(SlabError::InvalidIndex)?;
+        // Each occupied slot can enqueue its index at most once before drain.
+        quarantine
+            .push_reserved(index)
+            .map_err(|_| SlabError::QuarantineFull)?;
+        slot.quarantined = true;
+        self.allocated.fetch_sub(1, Ordering::Relaxed);
+        Ok(())
     }
 
     pub fn drain_quarantine(&self, budget: usize) -> usize {
-        let Some(mut quarantine) = self.quarantine.try_lock() else {
-            return 0;
-        };
         let mut drained = 0;
-        while drained < budget && quarantine.pop().is_some() {
+        while drained < budget {
+            let value = {
+                let Some(mut quarantine) = self.quarantine.try_lock() else {
+                    break;
+                };
+                let Some(last) = quarantine.len().checked_sub(1) else {
+                    break;
+                };
+                let Some(mut slots) = self.slots.try_lock() else {
+                    break;
+                };
+                // Removing the last index is O(1) and keeps even an empty
+                // quarantine fully admitted for the next IRQ-side free.
+                let index = quarantine
+                    .remove_retaining_capacity(last)
+                    .expect("quarantine index");
+                slots
+                    .get_mut(index)
+                    .and_then(Option::take)
+                    .expect("quarantined slot")
+                    .value
+            };
+            drop(value);
             drained += 1;
         }
         drained
@@ -109,6 +139,76 @@ impl<T> SlabCache<T> {
 
     pub fn capacity(&self) -> usize {
         self.max_objects
+    }
+}
+
+#[cfg(all(test, feature = "host_harness"))]
+mod slab_tests {
+    use super::*;
+    use crate::heap_admission::{publish, snapshot, TEST_LEDGER_LOCK};
+    use alloc::sync::{Arc, Weak};
+
+    #[test]
+    fn quarantine_pins_indices_and_retains_bounded_storage_across_drains() {
+        let _serial = TEST_LEDGER_LOCK.lock();
+        publish();
+        let before = snapshot();
+        let cache = SlabCache::new(HeapClass::CoreProcess, 2).unwrap();
+        let reserved = snapshot();
+        let queue = cache.quarantine.lock().as_ptr();
+        for _ in 0..64 {
+            let first = cache.try_alloc(1).unwrap();
+            cache.try_free(first).unwrap();
+            assert_eq!(cache.try_free(first), Err(SlabError::InvalidIndex));
+            let second = cache.try_alloc(2).unwrap();
+            assert_ne!(first, second);
+            cache.try_free(second).unwrap();
+            assert_eq!(cache.allocated(), 0);
+            assert_eq!(cache.try_alloc(3), Err(SlabError::Full));
+            assert_eq!(cache.quarantine.lock().len(), cache.capacity());
+            assert_eq!(cache.drain_quarantine(0), 0);
+            let slots = cache.slots.lock();
+            assert_eq!(cache.drain_quarantine(1), 0);
+            drop(slots);
+            assert_eq!(cache.drain_quarantine(1), 1);
+            let reused = cache.try_alloc(3).unwrap();
+            assert_eq!(reused, second);
+            cache.try_free(reused).unwrap();
+            assert_eq!(cache.drain_quarantine(usize::MAX), 2);
+            assert_eq!(cache.quarantine.lock().as_ptr(), queue);
+            assert_eq!(snapshot(), reserved);
+        }
+        drop(cache);
+        assert_eq!(snapshot(), before);
+    }
+
+    #[test]
+    fn quarantine_drops_values_outside_both_locks() {
+        struct Probe(Weak<SlabCache<Probe>>, Arc<AtomicUsize>);
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                let cache = self.0.upgrade().unwrap();
+                assert!(cache.quarantine.try_lock().is_some());
+                assert!(cache.slots.try_lock().is_some());
+                self.1.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let _serial = TEST_LEDGER_LOCK.lock();
+        publish();
+        let cache = Arc::new(SlabCache::new(HeapClass::CoreProcess, 1).unwrap());
+        let drops = Arc::new(AtomicUsize::new(0));
+        let index = cache
+            .try_alloc(Probe(Arc::downgrade(&cache), drops.clone()))
+            .unwrap();
+        let queue = cache.quarantine.lock();
+        assert_eq!(cache.try_free(index), Err(SlabError::Contended));
+        drop(queue);
+        assert_eq!(cache.allocated(), 1);
+        cache.try_free(index).unwrap();
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+        assert_eq!(cache.drain_quarantine(1), 1);
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
     }
 }
 

@@ -712,8 +712,8 @@ fn on_tracefs_kprobe_install(
         })
 }
 
-fn on_tracefs_kprobe_remove(name: &str) {
-    let _ = remove_int3_kprobe_by_name(name);
+fn on_tracefs_kprobe_remove(name: &str) -> Result<(), ProbeError> {
+    remove_int3_kprobe_by_name(name).map_err(|_| ProbeError::UnpatchFailed)
 }
 
 fn on_tracefs_uprobe_install(
@@ -1908,6 +1908,8 @@ pub fn remove_int3_kprobe(slot_id: u64) -> Result<(), SyscallError> {
 }
 
 /// Remove and unpatch a tracefs-owned (`perf_event_id == 0`) `int3` kprobe by name (P1-7).
+/// A software-only registration has no slot. Once a slot matches, propagate
+/// every disarm error, including `ENOENT` from inconsistent slot metadata.
 #[cfg_attr(target_os = "none", link_section = ".noprobe.text")]
 pub fn remove_int3_kprobe_by_name(name: &str) -> Result<(), SyscallError> {
     let admin = KPROBE_ADMIN_LOCK.lock();
@@ -1926,7 +1928,7 @@ pub fn remove_int3_kprobe_by_name(name: &str) -> Result<(), SyscallError> {
             return disarm_kprobe_slot(slot_idx, slot, admin);
         }
     }
-    Err(SyscallError::ENOENT)
+    Ok(())
 }
 
 /// Return hit count for an armed kprobe slot ID.
@@ -2102,16 +2104,31 @@ pub fn handle_kprobe_breakpoint(
     Some(xol_va)
 }
 
-/// Complete a Ring-0 kprobe XOL single-step `#DB` trap on the current CPU
+#[inline]
+#[cfg_attr(target_os = "none", link_section = ".noprobe.text")]
+fn pending_kprobe_stack() -> &'static PendingKprobeStack {
+    let cpu = cpu_local::try_current_cpu_id_gs_fast()
+        .unwrap_or_else(cpu_local::current_cpu_id)
+        .min(MAX_PROBE_CPUS - 1);
+    &PENDING_KPROBE_STACK[cpu]
+}
+
+/// An execution breakpoint at the displaced instruction precedes its execution.
+/// The debug handler must keep TF set when it resumes that instruction with RF.
+#[cfg_attr(target_os = "none", link_section = ".noprobe.text")]
+pub fn at_kprobe_xol_start(rip: u64) -> bool {
+    let stack = pending_kprobe_stack();
+    let depth = stack.depth.load(Ordering::Acquire);
+    depth != 0 && stack.frames[depth - 1].xol_va.load(Ordering::Relaxed) == rip
+}
+
+/// Complete a Ring-0 kprobe XOL single-step (`DR6.BS`) trap on the current CPU
 /// (LIFO nesting, P0-4) and redirect `rip` from `xol_va + insn_len` back to
 /// `probe_addr + insn_len` without ever writing to kernel `.text`.
 #[inline(never)]
 #[cfg_attr(target_os = "none", link_section = ".noprobe.text")]
 pub fn handle_kprobe_singlestep(rip: &mut u64, rflags: &mut u64) -> bool {
-    let cpu = cpu_local::try_current_cpu_id_gs_fast()
-        .unwrap_or_else(cpu_local::current_cpu_id)
-        .min(MAX_PROBE_CPUS - 1);
-    let pstack = &PENDING_KPROBE_STACK[cpu];
+    let pstack = pending_kprobe_stack();
     let cur_depth = pstack.depth.load(Ordering::Acquire);
     if cur_depth == 0 {
         return false;
@@ -2123,6 +2140,12 @@ pub fn handle_kprobe_singlestep(rip: &mut u64, rflags: &mut u64) -> bool {
     let probe_addr = frame.addr.load(Ordering::Relaxed);
     let xol_va = frame.xol_va.load(Ordering::Relaxed);
     let insn_len = frame.insn_len.load(Ordering::Relaxed) as u64;
+    // Only linear instructions are admitted by decode_xol_instruction. A
+    // completed step must be exactly at the end, never in the slot padding,
+    // an enclosing frame, or an unrelated interrupted kernel context.
+    if xol_va.checked_add(insn_len) != Some(*rip) {
+        return false;
+    }
     let saved_if = frame.saved_if.load(Ordering::Relaxed);
     let saved_tf = frame.saved_tf.load(Ordering::Relaxed);
     pstack.depth.store(top_idx, Ordering::Release);
@@ -2138,10 +2161,7 @@ pub fn handle_kprobe_singlestep(rip: &mut u64, rflags: &mut u64) -> bool {
 
     // Redirect RIP from the XOL slot back to the instruction immediately
     // following the probed instruction in kernel `.text`.
-    let xol_end = xol_va.wrapping_add(insn_len);
-    if *rip == xol_end || (*rip >= xol_va && *rip <= xol_va.wrapping_add(16)) {
-        *rip = probe_addr.wrapping_add(insn_len);
-    }
+    *rip = probe_addr.wrapping_add(insn_len);
 
     if saved_tf {
         *rflags |= RFLAGS_TF;
@@ -4700,6 +4720,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tracefs_failed_unpatch_keeps_live_kprobe_until_retry() {
+        use trace::probes::{
+            clear_kprobes, has_active_kprobes, register_kprobe, unregister_kprobe,
+        };
+
+        let _guard = HOSTED_PROBE_TEST_LOCK.lock();
+        let _ = trace::install_read_guard(|| true);
+        trace::probes::set_kprobe_patch_hooks(
+            on_tracefs_kprobe_install,
+            on_tracefs_kprobe_remove,
+            |op| op(),
+        );
+        // Registered symbols outlive the test, so keep the backing bytes static.
+        static TEXT: [AtomicU8; 16] = [const { AtomicU8::new(0x90) }; 16];
+        let base = TEXT.as_ptr() as u64;
+        set_hosted_text_range_for_test(Some((base, TEXT.len())));
+        trace::probes::register_kernel_symbol_with_size("test_unpatch", base, Some(16));
+        register_kprobe("software_a", "unmapped", 0, ProbeKind::Entry).unwrap();
+        register_kprobe("live", "test_unpatch", 0, ProbeKind::Entry).unwrap();
+        register_kprobe("software_b", "unmapped", 0, ProbeKind::Entry).unwrap();
+        let slot = KPROBE_SLOTS
+            .iter()
+            .find(|s| s.addr.load(Ordering::Acquire) == base)
+            .unwrap();
+        // Simulate unavailable text backing. A matched slot's ENOENT is a
+        // real error, unlike the absence of any slot for a symbolic probe.
+        let phys = slot.text_phys.swap(0, Ordering::AcqRel);
+        assert_eq!(unregister_kprobe("live"), Err(ProbeError::UnpatchFailed));
+        assert_eq!(clear_kprobes(), Err(ProbeError::UnpatchFailed));
+        assert_eq!(TEXT[0].load(Ordering::Acquire), INT3_OPCODE);
+        assert!(has_active_kprobes());
+        assert_eq!(
+            trace::probes::format_kprobe_events(),
+            "p:live test_unpatch\n"
+        );
+        assert_eq!(
+            trace::probes::dispatch_kprobe("test_unpatch", ProbeKind::Entry, 1, 0, 0),
+            1
+        );
+
+        slot.text_phys.store(phys, Ordering::Release);
+        unregister_kprobe("live").unwrap();
+        assert_eq!(TEXT[0].load(Ordering::Acquire), 0x90);
+        assert!(!has_active_kprobes());
+        set_hosted_text_range_for_test(None);
+    }
+
+    #[test]
     fn kprobe_and_uprobe_int3_patch_singlestep_restore_and_cleanup() {
         let _test_guard = HOSTED_PROBE_TEST_LOCK.lock();
         let _cpu = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
@@ -4991,6 +5059,21 @@ mod tests {
             INT3_OPCODE
         );
         assert_ne!(rflags_inner & RFLAGS_TF, 0);
+        // An unrelated #DB, the outer frame, a pre-execution breakpoint and
+        // the inner slot's padding cannot release either pending frame.
+        let inner_slot = KPROBE_SLOTS
+            .iter()
+            .find(|s| s.id.load(Ordering::Acquire) == kp_b)
+            .unwrap();
+        assert!(at_kprobe_xol_start(xol_b));
+        assert!(!at_kprobe_xol_start(xol_a));
+        for unrelated in [base + 5, xol_a + 1, xol_b, xol_b + 2, xol_b + 16] {
+            let mut rip = unrelated;
+            let mut flags = rflags_inner;
+            assert!(!handle_kprobe_singlestep(&mut rip, &mut flags));
+            assert_eq!((rip, flags), (unrelated, rflags_inner));
+            assert_eq!(inner_slot.stepping_cpus.load(Ordering::Acquire), 1);
+        }
         // Inner `#DB` completes first, advancing RIP back to `base + 29`.
         let mut rip_inner = xol_b + 1;
         assert!(handle_kprobe_singlestep(&mut rip_inner, &mut rflags_inner));

@@ -621,6 +621,9 @@ pub fn init_with_bootinfo(boot_info: &BootInfo) {
         boot_info.direct_map_base, PHYSICAL_MEMORY_OFFSET,
         "N3.1a: bootloader direct_map_base mismatch"
     );
+    // Validate before publishing boot state or writing the first heap header.
+    let (heap_base, randomized) = select_heap_base_from_bootinfo(boot_info)
+        .expect("BootInfo contains no usable early heap range");
     set_direct_map_limit(boot_info.direct_map_limit);
     let dm_limit = direct_map_limit();
 
@@ -653,29 +656,13 @@ pub fn init_with_bootinfo(boot_info: &BootInfo) {
     // forwarding complete firmware memory regions to Linux `boot_params`.
     record_usable_ram_ranges(boot_info);
     record_boot_e820_map(boot_info);
-    // Select heap base with UEFI memory map validation FIRST
-    // This ensures the heap doesn't overlap with reserved ACPI/runtime regions
-    let (heap_base, randomized, validated) =
-        if let Some((base, rand)) = select_heap_base_from_bootinfo(boot_info) {
-            (base, rand, true)
-        } else {
-            klog!(
-            Warn,
-            "  Warning: BootInfo memory map unavailable for heap validation, using default window"
-        );
-            let (base, rand) = select_heap_base();
-            (base, rand, false)
-        };
-
-    HEAP_VALIDATED.store(validated, Ordering::SeqCst);
+    HEAP_VALIDATED.store(true, Ordering::SeqCst);
     let heap_base = init_heap_allocator_at(heap_base, randomized);
 
-    // Build accurate status message
-    let status = match (randomized, validated) {
-        (true, true) => " (randomized, validated)",
-        (true, false) => " (randomized, UNVALIDATED)",
-        (false, true) => " (static, validated)",
-        (false, false) => " (static)",
+    let status = if randomized {
+        " (randomized, validated)"
+    } else {
+        " (static, validated)"
     };
     #[cfg(debug_assertions)]
     klog!(
@@ -1054,7 +1041,7 @@ fn select_heap_base() -> (usize, bool) {
 /// 1. Attempt RDRAND to get entropy for random slot selection
 /// 2. Try the random slot first, if it lands in usable memory, use it
 /// 3. If not, iterate through all slots to find one in usable memory
-/// 4. Return None if no valid slot exists (caller falls back to unvalidated selection)
+/// 4. Return None if no valid slot exists so boot stops before heap initialization
 fn select_heap_base_from_bootinfo(boot_info: &BootInfo) -> Option<(usize, bool)> {
     let map_info = &boot_info.memory_map;
 
@@ -1087,7 +1074,7 @@ fn select_heap_base_from_bootinfo(boot_info: &BootInfo) -> Option<(usize, bool)>
         // Convert virtual address to physical (early heap lives in PML4[511]/PDPT[510])
         let phys_base = heap_base as u64 - KERNEL_VIRT_BASE;
 
-        if heap_range_usable(phys_base, HEAP_SIZE, map_info) {
+        if heap_range_usable(phys_base, HEAP_SIZE, boot_info) {
             let randomized = rand_slot.is_some();
             return Some((heap_base, randomized));
         }
@@ -1097,14 +1084,36 @@ fn select_heap_base_from_bootinfo(boot_info: &BootInfo) -> Option<(usize, bool)>
     None
 }
 
-/// Check if a candidate heap physical range is entirely within usable UEFI memory.
-///
-/// A range is usable if:
-/// 1. It's within the kernel image high-half window (1 GiB, `PML4[511]/PDPT[510]`)
-/// 2. It's above MIN_SAFE_ADDRESS (1MB, protecting legacy hardware)
-/// 3. It's fully contained within an EFI_CONVENTIONAL_MEMORY region (R167-A:
-///    Boot-Services regions are no longer treated as usable)
-fn heap_range_usable(phys_base: u64, len: usize, map_info: &MemoryMapInfo) -> bool {
+/// Both handoff pointers are identity mapped by the bootloader. Even a map
+/// that mislabels live boot data as conventional must not expose it to writes.
+fn heap_overlaps_boot_data(boot_info: &BootInfo, start: u64, end: u64) -> bool {
+    [
+        (boot_info.kernel_phys_base, boot_info.kernel_phys_size),
+        (boot_info.initramfs_phys_base, boot_info.initramfs_phys_size),
+        (
+            boot_info.framebuffer.base,
+            boot_info.framebuffer.size as u64,
+        ),
+        (
+            boot_info as *const BootInfo as u64,
+            core::mem::size_of::<BootInfo>() as u64,
+        ),
+        (
+            boot_info.memory_map.buffer,
+            boot_info.memory_map.size as u64,
+        ),
+    ]
+    .into_iter()
+    .any(|(base, size)| {
+        base.checked_add(size)
+            .is_none_or(|limit| phys_spans_overlap(start, end, base, limit))
+    })
+}
+
+/// A complete map must cover the whole heap with conventional memory and
+/// contain no conflicting descriptor, regardless of descriptor order.
+fn heap_range_usable(phys_base: u64, len: usize, boot_info: &BootInfo) -> bool {
+    let map_info = &boot_info.memory_map;
     let Some(desc_count) = validate_memory_map(map_info) else {
         return false;
     };
@@ -1112,42 +1121,40 @@ fn heap_range_usable(phys_base: u64, len: usize, map_info: &MemoryMapInfo) -> bo
         return false;
     };
 
-    // Must be within PML4[511]/PDPT[510] early-heap window
-    if phys_end > KERNEL_IMAGE_WINDOW_LIMIT {
+    if len == 0
+        || phys_base < MIN_SAFE_ADDRESS
+        || phys_end > KERNEL_IMAGE_WINDOW_LIMIT
+        || map_info.size % map_info.descriptor_size != 0
+        || heap_overlaps_boot_data(boot_info, phys_base, phys_end)
+    {
         return false;
     }
 
-    // Must be above MIN_SAFE_ADDRESS
-    if phys_base < MIN_SAFE_ADDRESS {
-        return false;
-    }
-
+    let mut covered = false;
     for i in 0..desc_count {
-        let Some(offset) = i.checked_mul(map_info.descriptor_size) else {
-            return false;
-        };
-        let Some(addr) = map_info.buffer.checked_add(offset as u64) else {
-            return false;
-        };
-        let desc = unsafe { &*(addr as *const EfiMemoryDescriptor) };
-
-        // Only EFI_CONVENTIONAL_MEMORY is a safe home for the heap.
-        if desc.typ != EFI_CONVENTIONAL_MEMORY || desc.page_count == 0 {
+        // SAFETY: validate_memory_map checked the stride, count, buffer end
+        // and final descriptor prefix. The base need not be naturally aligned.
+        let addr = map_info.buffer + (i * map_info.descriptor_size) as u64;
+        let desc = unsafe { core::ptr::read_unaligned(addr as *const EfiMemoryDescriptor) };
+        if desc.page_count == 0 {
             continue;
         }
-
-        let region_start = align_up(desc.phys_start, PAGE_SIZE);
-        let region_end = desc
-            .phys_start
-            .saturating_add(desc.page_count.saturating_mul(PAGE_SIZE));
-
-        // Check if heap range is fully contained within this region
-        if region_start <= phys_base && phys_end <= region_end {
-            return true;
+        let Some(bytes) = desc.page_count.checked_mul(PAGE_SIZE) else {
+            return false;
+        };
+        let Some(region_end) = desc.phys_start.checked_add(bytes) else {
+            return false;
+        };
+        if desc.typ == EFI_CONVENTIONAL_MEMORY {
+            let Some(region_start) = checked_align_up(desc.phys_start, PAGE_SIZE) else {
+                return false;
+            };
+            covered |= region_start <= phys_base && phys_end <= region_end;
+        } else if phys_spans_overlap(phys_base, phys_end, desc.phys_start, region_end) {
+            return false;
         }
     }
-
-    false
+    covered
 }
 
 /// Early RDRAND access for heap randomization (no CSPRNG dependency).
@@ -1653,17 +1660,17 @@ fn validated_initramfs_reclaim_span(boot_info: &BootInfo, map_limit: u64) -> Opt
         return None;
     }
     let raw_end = base.checked_add(size)?;
-    let end = align_up(raw_end, PAGE_SIZE);
+    let end = checked_align_up(raw_end, PAGE_SIZE)?;
     if end <= base || end > map_limit {
         return None;
     }
     if boot_info.kernel_phys_base != 0 && boot_info.kernel_phys_size != 0 {
-        let k_end = align_up(
+        let k_end = checked_align_up(
             boot_info
                 .kernel_phys_base
                 .checked_add(boot_info.kernel_phys_size)?,
             PAGE_SIZE,
-        );
+        )?;
         if phys_spans_overlap(
             base,
             end,
@@ -1674,13 +1681,13 @@ fn validated_initramfs_reclaim_span(boot_info: &BootInfo, map_limit: u64) -> Opt
         }
     }
     if boot_info.framebuffer.base != 0 && boot_info.framebuffer.size != 0 {
-        let fb_end = align_up(
+        let fb_end = checked_align_up(
             boot_info
                 .framebuffer
                 .base
                 .checked_add(boot_info.framebuffer.size as u64)?,
             PAGE_SIZE,
-        );
+        )?;
         if phys_spans_overlap(
             base,
             end,
@@ -1738,7 +1745,9 @@ pub fn reclaim_boot_initramfs() -> usize {
     let Some(raw_end) = base.checked_add(size) else {
         return 0;
     };
-    let end = align_up(raw_end, PAGE_SIZE);
+    let Some(end) = checked_align_up(raw_end, PAGE_SIZE) else {
+        return 0;
+    };
     let dm_limit = direct_map_limit();
     if end <= base || end > dm_limit {
         return 0;
@@ -1851,7 +1860,9 @@ fn select_regions_from_bootinfo(
             continue;
         }
 
-        let raw_start = align_up(desc.phys_start, PAGE_SIZE);
+        let Some(raw_start) = checked_align_up(desc.phys_start, PAGE_SIZE) else {
+            continue;
+        };
         let raw_length = desc.page_count.saturating_mul(PAGE_SIZE);
         let usable_length = raw_length.saturating_sub(raw_start.saturating_sub(desc.phys_start));
         let start = raw_start.max(MIN_SAFE_ADDRESS);
@@ -1888,7 +1899,9 @@ fn select_regions_from_bootinfo(
         let mut start = raw_start;
         let raw_len = end.saturating_sub(start);
         if raw_len >= 2 * HUGE_PAGE_2M_ALIGN {
-            let aligned = align_up(start, HUGE_PAGE_2M_ALIGN);
+            let Some(aligned) = checked_align_up(start, HUGE_PAGE_2M_ALIGN) else {
+                continue;
+            };
             if end.saturating_sub(aligned) >= MIN_USABLE_REGION {
                 start = aligned;
             }
@@ -2075,7 +2088,8 @@ fn place_boot_metadata(
         "managed size must be page aligned"
     );
 
-    let meta_bytes = align_up(raw_bytes as u64, PAGE_SIZE) as usize;
+    let meta_bytes = checked_align_up(raw_bytes as u64, PAGE_SIZE)
+        .expect("boot metadata size overflow") as usize;
     assert!(
         meta_bytes > 0 && meta_bytes < pmm_size,
         "{} ({} B) must fit strictly inside managed window ({} B)",
@@ -2791,10 +2805,10 @@ fn add_non_conventional_uefi_reservations(
     }
 }
 
-/// 对齐到页边界（向上取整）
+/// Round up without wrapping a firmware-provided address into low memory.
 #[inline]
-const fn align_up(val: u64, align: u64) -> u64 {
-    (val + align - 1) & !(align - 1)
+fn checked_align_up(val: u64, align: u64) -> Option<u64> {
+    val.checked_next_multiple_of(align)
 }
 
 /// 对齐到页边界（向下取整）
@@ -3145,6 +3159,124 @@ mod tests {
             page_count,
             attribute: 0,
         }
+    }
+
+    fn heap_boot_info(descriptors: &[EfiMemoryDescriptor]) -> BootInfo {
+        BootInfo {
+            memory_map: MemoryMapInfo {
+                buffer: descriptors.as_ptr() as u64,
+                size: core::mem::size_of_val(descriptors),
+                descriptor_size: core::mem::size_of::<EfiMemoryDescriptor>(),
+                descriptor_version: 1,
+            },
+            framebuffer: FramebufferInfo {
+                base: 0,
+                size: 0,
+                width: 0,
+                height: 0,
+                stride: 0,
+                pixel_format: PixelFormat::Unknown,
+            },
+            kaslr_slide: 0,
+            rsdp_address: 0,
+            cmdline_len: 0,
+            cmdline: [0; 256],
+            kernel_phys_base: 0,
+            kernel_phys_size: 0,
+            version: BOOT_INFO_VERSION,
+            kaslr_flags: 0,
+            direct_map_base: PHYSICAL_MEMORY_OFFSET,
+            direct_map_limit: DEFAULT_DIRECT_MAP_LIMIT,
+            initramfs_phys_base: 0,
+            initramfs_phys_size: 0,
+        }
+    }
+
+    #[test]
+    fn early_heap_excludes_boot_ranges_even_inside_conventional_ram() {
+        let base = HEAP_DEFAULT_BASE as u64 - KERNEL_VIRT_BASE;
+        let end = base + HEAP_SIZE as u64;
+        let descriptors = [descriptor(
+            EFI_CONVENTIONAL_MEMORY,
+            base,
+            HEAP_SIZE as u64 / PAGE_SIZE,
+        )];
+        let mut info = heap_boot_info(&descriptors);
+        assert!(heap_range_usable(base, HEAP_SIZE, &info));
+        assert_eq!(
+            select_heap_base_from_bootinfo(&info).unwrap().0,
+            HEAP_DEFAULT_BASE
+        );
+
+        info.kernel_phys_base = base - 1;
+        info.kernel_phys_size = 2;
+        assert!(!heap_range_usable(base, HEAP_SIZE, &info));
+        info.kernel_phys_size = 1;
+        info.initramfs_phys_base = base + PAGE_SIZE;
+        info.initramfs_phys_size = 1;
+        assert!(!heap_range_usable(base, HEAP_SIZE, &info));
+        info.initramfs_phys_size = 0;
+        info.framebuffer.base = end - 1;
+        info.framebuffer.size = 1;
+        assert!(!heap_range_usable(base, HEAP_SIZE, &info));
+        info.framebuffer.base = end;
+        assert!(heap_range_usable(base, HEAP_SIZE, &info), "adjacent ranges");
+        info.framebuffer.size = usize::MAX;
+        assert!(!heap_range_usable(base, HEAP_SIZE, &info));
+        info.framebuffer.size = 0;
+
+        // Hosted handoff pointers lie above the kernel image window. Test
+        // their exact byte ranges directly, without the low-memory cutoff.
+        for (addr, bytes) in [
+            (
+                &info as *const BootInfo as u64,
+                core::mem::size_of::<BootInfo>() as u64,
+            ),
+            (info.memory_map.buffer, info.memory_map.size as u64),
+        ] {
+            assert!(heap_overlaps_boot_data(&info, addr, addr + 1));
+            assert!(heap_overlaps_boot_data(
+                &info,
+                addr + bytes - 1,
+                addr + bytes
+            ));
+        }
+    }
+
+    #[test]
+    fn early_heap_rejects_conflicts_truncation_and_wrapped_descriptors() {
+        let base = HEAP_DEFAULT_BASE as u64 - KERNEL_VIRT_BASE;
+        let ram = descriptor(EFI_CONVENTIONAL_MEMORY, base, HEAP_SIZE as u64 / PAGE_SIZE);
+        let reserved = descriptor(3, base + HEAP_SIZE as u64 - 1, 1);
+        for descriptors in [[ram, reserved], [reserved, ram]] {
+            let info = heap_boot_info(&descriptors);
+            assert!(!heap_range_usable(base, HEAP_SIZE, &info));
+            assert!(select_heap_base_from_bootinfo(&info).is_none());
+        }
+        assert_eq!(checked_align_up(u64::MAX - 4094, PAGE_SIZE), None);
+        for malformed in [
+            descriptor(EFI_CONVENTIONAL_MEMORY, u64::MAX - 4094, 1),
+            descriptor(EFI_CONVENTIONAL_MEMORY, base, u64::MAX),
+            descriptor(11, base - 1, u64::MAX),
+        ] {
+            let descriptors = [malformed];
+            assert!(!heap_range_usable(
+                base,
+                HEAP_SIZE,
+                &heap_boot_info(&descriptors)
+            ));
+        }
+        let descriptors = [ram, reserved];
+        let mut info = heap_boot_info(&descriptors);
+        info.memory_map.size -= 1;
+        assert!(!heap_range_usable(base, HEAP_SIZE, &info));
+    }
+
+    #[test]
+    #[should_panic(expected = "BootInfo contains no usable early heap range")]
+    fn early_heap_never_falls_back_to_unvalidated_ram() {
+        let descriptors = [descriptor(3, 0, KERNEL_IMAGE_WINDOW_LIMIT / PAGE_SIZE)];
+        init_with_bootinfo(&heap_boot_info(&descriptors));
     }
 
     #[test]

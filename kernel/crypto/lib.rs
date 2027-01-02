@@ -1285,18 +1285,19 @@ pub mod sha256 {
             padded_blocks: &[u8],
             scratch: &mut core::mem::MaybeUninit<ShaNiScratch>,
         ) -> [u8; 32] {
-            let mut out = core::mem::MaybeUninit::<[u8; 32]>::uninit();
-            // SAFETY: `hmac_from_midstates_padded_asm_into` writes all 32 bytes via `movdqu`.
+            // The writer takes a reference to a fully initialized array.
+            let mut out = [0u8; 32];
+            // SAFETY: The batch token checked the CPU state and padded length.
             unsafe {
                 hmac_from_midstates_padded_asm_into(
                     ipad_state,
                     opad_state,
                     padded_blocks,
-                    &mut *out.as_mut_ptr(),
+                    &mut out,
                     scratch,
                 );
-                out.assume_init()
             }
+            out
         }
 
         /// Scoped, non-`Send`, non-`Sync` capability token proving the current
@@ -3094,6 +3095,56 @@ mod tests {
             h.update(&buf[..split]);
             h.update(&buf[split..len]);
             assert_eq!(h.finalize(), expected, "streaming mismatch at len={}", len);
+        }
+    }
+
+    #[test]
+    fn sha_ni_returned_and_in_place_hmac_match_rfc4231() {
+        let _guard = SHA_NI_FAULT_LOCK.read().unwrap();
+        // RFC 4231 case 1, with the 64-byte inner key block already compressed.
+        let mut ipad = [0x36; 64];
+        let mut opad = [0x5c; 64];
+        ipad[..20].fill(0x36 ^ 0x0b);
+        opad[..20].fill(0x5c ^ 0x0b);
+        let mut inner = [0; 8];
+        let mut outer = [0; 8];
+        Sha256::compute_block_midstate(&ipad, &mut inner);
+        Sha256::compute_block_midstate(&opad, &mut outer);
+        let mut block = [0; 64];
+        block[..8].copy_from_slice(b"Hi There");
+        block[8] = 0x80;
+        block[56..].copy_from_slice(&(72u64 * 8).to_be_bytes());
+        let expected = [
+            0xb0, 0x34, 0x4c, 0x61, 0xd8, 0xdb, 0x38, 0x53, 0x5c, 0xa8, 0xaf, 0xce, 0xaf, 0x0b,
+            0xf1, 0x2b, 0x88, 0x1d, 0xc2, 0x00, 0xc9, 0x83, 0x3d, 0xa7, 0x26, 0xe9, 0x37, 0x6c,
+            0x2e, 0x32, 0xcf, 0xf7,
+        ];
+        let mut scratch = ShaNiScratch::uninit();
+        let mut out = [0xa5; 32];
+        // SAFETY: Hosted batch performs only in-memory HMAC operations.
+        let returned = unsafe {
+            with_sha_ni_batch_irqs_disabled(|token| {
+                let token = token?;
+                assert!(token.try_hmac_from_midstates_padded_into(
+                    &inner,
+                    &outer,
+                    &block,
+                    &mut out,
+                    &mut scratch
+                ));
+                token.try_hmac_from_midstates_padded(&inner, &outer, &block, &mut scratch)
+            })
+        };
+        ShaNiScratch::scrub(&mut scratch);
+        if super::sha256::sha_ni_active() {
+            assert_eq!(returned, Some(expected));
+            assert_eq!(out, expected);
+        } else {
+            assert_eq!(returned, None);
+            assert_eq!(
+                Sha256::hmac_from_midstates_padded(&inner, &outer, &block),
+                expected
+            );
         }
     }
 

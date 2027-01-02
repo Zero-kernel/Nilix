@@ -1,11 +1,11 @@
-//! Lock-free, zero-allocation trace ring buffer backing `tracefs` (`/sys/kernel/tracing`).
+//! Zero-allocation trace ring buffer backing `tracefs` (`/sys/kernel/tracing`).
 //!
 //! # Concurrency Model
 //! - Fixed static ring (`TRACE_RING_CAPACITY = 256` slots).
 //! - Each slot stores its payload strictly in `[AtomicU64; TRACE_SLOT_WORDS]` guarded by
 //!   a per-slot seqlock (`AtomicU64`): odd = writer in progress, even = committed snapshot.
-//! - Writers mask local IRQs (on bare-metal x86_64) and use bounded CAS retries so an IRQ
-//!   landing on a contended slot drops cleanly instead of deadlocking.
+//! - Writers mask local IRQs and use a bounded try-lock through slot commit and ticket
+//!   publication. Contended writes drop without leaving a gap in the ticket stream.
 //! - Readers load the raw `u64` words atomically, verify `s1 == s2 && (s1 & 1) == 0`, and
 //!   only decode typed fields (`bool`, `TraceCategory`) after seqlock validation (zero UB).
 //! - Clearing the ring (`clear_trace_ring`) advances `TRACE_CLEAR_FLOOR` atomically in O(1).
@@ -44,8 +44,7 @@ static TRACE_PID_PROVIDER: AtomicUsize = AtomicUsize::new(0);
 /// guaranteeing non-zero non-decreasing nanosecond timestamps even when a clock
 /// provider is registered later or transiently returns `0`.
 static LAST_TRACE_TS: AtomicU64 = AtomicU64::new(0);
-/// Serializes `(ticket, timestamp_ns)` assignment inside `push_entry` with
-/// bounded IRQ-safe `try_lock` so ticket order and timestamp order never invert.
+/// Serializes timestamp assignment, slot commit and ticket publication in `push_entry`.
 static TRACE_TICKET_LOCK: spin::Mutex<()> = spin::Mutex::new(());
 
 #[cfg(test)]
@@ -321,36 +320,22 @@ impl TraceRingSlot {
         }
     }
 
-    /// Write an entry under masked local IRQs with bounded CAS retries.
-    /// Returns `false` (dropping cleanly) if contended beyond `MAX_SLOT_WRITE_RETRIES`.
-    fn write(&self, entry: TraceRingEntry) -> bool {
-        let encoded = entry.encode_words();
-        without_local_irqs(|| {
-            let mut cur = self.seq.load(Ordering::Acquire);
-            for _ in 0..MAX_SLOT_WRITE_RETRIES {
-                if (cur & 1) != 0 {
-                    core::hint::spin_loop();
-                    cur = self.seq.load(Ordering::Acquire);
-                    continue;
-                }
-                match self.seq.compare_exchange_weak(
-                    cur,
-                    cur.wrapping_add(1),
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                ) {
-                    Ok(_) => {
-                        for (dst, &val) in self.words.iter().zip(encoded.iter()) {
-                            dst.store(val, Ordering::Relaxed);
-                        }
-                        self.seq.store(cur.wrapping_add(2), Ordering::Release);
-                        return true;
-                    }
-                    Err(next) => cur = next,
-                }
-            }
-            false
-        })
+    /// Called with local IRQs masked and TRACE_TICKET_LOCK held. The single
+    /// writer owns the slot until both its sequence and the head are published.
+    fn write(&self, entry: &TraceRingEntry) -> bool {
+        let cur = self.seq.load(Ordering::Relaxed);
+        if cur & 1 != 0 {
+            return false;
+        }
+        self.seq.store(cur.wrapping_add(1), Ordering::Relaxed);
+        // Pair with the reader's acquire fence so observing a new payload
+        // word also makes the odd sequence visible to its second seq load.
+        core::sync::atomic::fence(Ordering::Release);
+        for (dst, val) in self.words.iter().zip(entry.encode_words()) {
+            dst.store(val, Ordering::Relaxed);
+        }
+        self.seq.store(cur.wrapping_add(2), Ordering::Release);
+        true
     }
 
     fn read(&self) -> Option<TraceRingEntry> {
@@ -389,6 +374,7 @@ impl TraceRing {
 static TRACE_RING: TraceRing = TraceRing::new();
 static TRACING_ON: AtomicBool = AtomicBool::new(false);
 static CURRENT_TRACER: AtomicU8 = AtomicU8::new(TracerKind::Nop as u8);
+/// Exclusive upper bound on committed tickets. Only the serialized writer advances it.
 static TRACE_WRITE_TICKET: AtomicU64 = AtomicU64::new(1);
 static TRACE_CLEAR_FLOOR: AtomicU64 = AtomicU64::new(1);
 
@@ -448,32 +434,31 @@ pub fn clear_trace_ring() {
         return;
     }
     let head = TRACE_WRITE_TICKET.load(Ordering::Acquire);
-    TRACE_CLEAR_FLOOR.store(head, Ordering::Release);
+    TRACE_CLEAR_FLOOR.fetch_max(head, Ordering::Release);
 }
 
 fn push_entry(mut entry: TraceRingEntry) {
-    // Assign `(ticket, timestamp_ns)` atomically under masked local IRQs with
-    // bounded `try_lock` so ticket order always agrees with monotonic timestamp
-    // order, even when coarse-grained or concurrent writers race.
-    let ticket_and_ts = without_local_irqs(|| {
+    let committed = without_local_irqs(|| {
         for _ in 0..MAX_SLOT_WRITE_RETRIES {
             if let Some(_guard) = TRACE_TICKET_LOCK.try_lock() {
-                let ts = clamp_monotonic_trace_ts(entry.timestamp_ns);
-                let ticket = TRACE_WRITE_TICKET.fetch_add(1, Ordering::AcqRel);
-                return Some((ticket, ts));
+                let ticket = TRACE_WRITE_TICKET.load(Ordering::Relaxed);
+                let Some(next) = ticket.checked_add(1) else {
+                    return false;
+                };
+                entry.ticket = ticket;
+                entry.timestamp_ns = clamp_monotonic_trace_ts(entry.timestamp_ns);
+                let slot = &TRACE_RING.slots[(ticket as usize) & TRACE_RING_MASK];
+                if !slot.write(&entry) {
+                    return false;
+                }
+                TRACE_WRITE_TICKET.store(next, Ordering::Release);
+                return true;
             }
             core::hint::spin_loop();
         }
-        None
+        false
     });
-    let Some((ticket, ts)) = ticket_and_ts else {
-        increment_counter(TraceCounter::TracepointsDropped, 1);
-        return;
-    };
-    entry.ticket = ticket;
-    entry.timestamp_ns = ts;
-    let slot_idx = (ticket as usize) & TRACE_RING_MASK;
-    if !TRACE_RING.slots[slot_idx].write(entry) {
+    if !committed {
         increment_counter(TraceCounter::TracepointsDropped, 1);
     }
 }
@@ -599,12 +584,13 @@ pub fn snapshot_trace_ring(out: &mut [TraceRingEntry]) -> usize {
     let mut count = 0usize;
     for ticket in start..head {
         let slot = &TRACE_RING.slots[(ticket as usize) & TRACE_RING_MASK];
-        if let Some(entry) = slot.read() {
-            if entry.ticket == ticket && count < out.len() {
-                out[count] = entry;
-                count += 1;
-            }
-        }
+        // A wrap may have started since we sampled the head. Only return a
+        // contiguous prefix so trace_pipe never consumes past an unstable slot.
+        let Some(entry) = slot.read().filter(|entry| entry.ticket == ticket) else {
+            break;
+        };
+        out[count] = entry;
+        count += 1;
     }
     count
 }
@@ -612,6 +598,42 @@ pub fn snapshot_trace_ring(out: &mut [TraceRingEntry]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trace_ticket_publication_waits_for_slot_commit_and_snapshot_stops_at_gap() {
+        let _serial = TRACE_RING_TEST_LOCK.lock();
+        let _ = crate::install_read_guard(|| true);
+        clear_trace_ring();
+        let first = TRACE_WRITE_TICKET.load(Ordering::Acquire);
+        let slot = &TRACE_RING.slots[first as usize & TRACE_RING_MASK];
+        // Simulate an unavailable slot. A failed write must not publish a hole.
+        let seq = slot.seq.fetch_or(1, Ordering::AcqRel);
+        push_entry(TraceRingEntry::empty());
+        slot.seq.store(seq, Ordering::Release);
+        assert_eq!(TRACE_WRITE_TICKET.load(Ordering::Acquire), first);
+
+        for pid in 0..TRACE_RING_CAPACITY as u64 + 3 {
+            let mut entry = TraceRingEntry::empty();
+            entry.pid = pid;
+            push_entry(entry);
+        }
+        let mut buf = [TraceRingEntry::empty(); TRACE_RING_CAPACITY];
+        // Model a slot becoming unstable while a snapshot is in progress.
+        let busy = &TRACE_RING.slots[(first as usize + 4) & TRACE_RING_MASK];
+        let seq = busy.seq.fetch_or(1, Ordering::AcqRel);
+        let n = snapshot_trace_ring(&mut buf);
+        busy.seq.store(seq, Ordering::Release);
+        assert_eq!(n, 1);
+        assert_eq!(buf[0].ticket, first + 3);
+        assert_eq!(snapshot_trace_ring(&mut buf), TRACE_RING_CAPACITY);
+        for (i, entry) in buf.iter().enumerate() {
+            assert_eq!(
+                (entry.ticket, entry.pid),
+                (first + 3 + i as u64, 3 + i as u64)
+            );
+        }
+        clear_trace_ring();
+    }
 
     #[test]
     fn trace_ring_marker_snapshot_and_clear() {
