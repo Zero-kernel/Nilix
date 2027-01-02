@@ -1411,6 +1411,7 @@ mod tests {
             impl crate::process::MmapFileBacking for SliceBacking {
                 fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, SyscallError> {
                     self.reads
+                        // lint-fetch-add: allow
                         .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                     let off = usize::try_from(offset).unwrap_or(self.bytes.len());
                     if off >= self.bytes.len() {
