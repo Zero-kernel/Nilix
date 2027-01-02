@@ -6,7 +6,7 @@
 
 use anyhow::{bail, Context, Result};
 use nix::sys::signal::Signal;
-use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
+use nix::sys::wait::{waitpid, WaitStatus};
 use nix::unistd::{close, fork, ForkResult, Pid};
 use std::ffi::CStr;
 use std::fs::File;
@@ -441,10 +441,7 @@ fn write_all_fd(fd: RawFd, mut bytes: &[u8]) -> std::io::Result<()> {
         if written > 0 {
             bytes = &bytes[written as usize..];
         } else if written == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::WriteZero,
-                "zero-byte write to completion pipe",
-            ));
+            return Err(std::io::Error::from_raw_os_error(libc::EIO));
         } else {
             let err = std::io::Error::last_os_error();
             if err.kind() == std::io::ErrorKind::Interrupted {
@@ -502,9 +499,9 @@ fn read_bounded_fd_until(
                     }
                     return Err(poll_err);
                 }
-                if poll_rc == 0 {
-                    return Ok(PipeReadOutcome::TimedOut);
-                }
+                // Even on `poll_rc == 0`, loop back so the top performs one
+                // final non-blocking `read` and enforces `now >= deadline`
+                // uniformly (handling sub-ms truncation and >i32::MAX sleeps).
                 continue;
             }
             return Err(err);
@@ -513,25 +510,28 @@ fn read_bounded_fd_until(
     Ok(PipeReadOutcome::Complete(out))
 }
 
-fn kill_child_process_group(child: Pid) {
+fn kill_process_group_only(child: Pid) {
     let raw = child.as_raw();
     if raw > 0 {
         unsafe {
             let _ = libc::kill(-raw, libc::SIGKILL);
         }
     }
-    let _ = nix::sys::signal::kill(child, Signal::SIGKILL);
+}
+
+fn reap_child_blocking(child: Pid) -> nix::Result<WaitStatus> {
+    loop {
+        match waitpid(child, None) {
+            Err(nix::errno::Errno::EINTR) => continue,
+            other => return other,
+        }
+    }
 }
 
 fn kill_and_reap_child(child: Pid) {
-    kill_child_process_group(child);
-    loop {
-        match waitpid(child, None) {
-            Ok(_) => break,
-            Err(nix::errno::Errno::EINTR) => continue,
-            Err(_) => break,
-        }
-    }
+    kill_process_group_only(child);
+    let _ = nix::sys::signal::kill(child, Signal::SIGKILL);
+    let _ = reap_child_blocking(child);
 }
 
 /// Execute a sequence of Nilix syscalls against the verified native Nilix kernel.
@@ -627,46 +627,77 @@ fn wait_for_child_and_decode(
     deadline: Instant,
 ) -> Result<ExecutionResult> {
     loop {
-        match waitpid(child, Some(WaitPidFlag::WNOHANG)) {
-            Ok(WaitStatus::Exited(_, exit_code)) => {
-                // Terminate any grandchildren left in the child's process group
-                // that may have inherited `guarded_write_fd`, and bound pipe
-                // draining by the same overall deadline.
-                kill_child_process_group(child);
-                let duration_us = start.elapsed().as_micros() as u64;
-                match read_bounded_fd_until(read_fd, COMPLETION_RECORD_SIZE + 1, deadline)
-                    .context("failed to read child completion pipe")?
-                {
-                    PipeReadOutcome::Complete(payload) => {
-                        return Ok(classify_exited_child(exit_code, &payload, duration_us));
-                    }
-                    PipeReadOutcome::TimedOut => {
+        // Probe child termination with `WNOWAIT` first so the zombie keeps
+        // BOTH `child`'s PID and PGID pinned while we SIGKILL any surviving
+        // grandchildren in `-child`, completely closing the PID/PGID reuse
+        // race before `waitpid` reaps `child`.
+        let mut siginfo: libc::siginfo_t = unsafe { core::mem::zeroed() };
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                child.as_raw() as libc::id_t,
+                &mut siginfo,
+                libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+            )
+        };
+        if rc == 0 {
+            let exited_pid = unsafe { siginfo.si_pid() };
+            if exited_pid != 0 {
+                // Child is now an unreaped zombie pinning its PGID. Terminate
+                // any grandchildren in its process group before reaping it.
+                kill_process_group_only(child);
+                match reap_child_blocking(child) {
+                    Ok(WaitStatus::Exited(_, exit_code)) => {
                         let duration_us = start.elapsed().as_micros() as u64;
-                        return Ok(ExecutionResult::Timeout { duration_us });
+                        match read_bounded_fd_until(read_fd, COMPLETION_RECORD_SIZE + 1, deadline)
+                            .context("failed to read child completion pipe")?
+                        {
+                            PipeReadOutcome::Complete(payload) => {
+                                return Ok(classify_exited_child(exit_code, &payload, duration_us));
+                            }
+                            PipeReadOutcome::TimedOut => {
+                                let duration_us = start.elapsed().as_micros() as u64;
+                                return Ok(ExecutionResult::Timeout { duration_us });
+                            }
+                        }
+                    }
+                    Ok(WaitStatus::Signaled(_, signal, _)) => {
+                        let duration_us = start.elapsed().as_micros() as u64;
+                        return Ok(ExecutionResult::Crash {
+                            signal,
+                            duration_us,
+                        });
+                    }
+                    Ok(other) => {
+                        return Err(anyhow::anyhow!(
+                            "unexpected waitpid status after WEXITED: {other:?}"
+                        ));
+                    }
+                    Err(err) => {
+                        return Err(anyhow::anyhow!("waitpid reap failed: {err}"));
                     }
                 }
             }
-            Ok(WaitStatus::Signaled(_, signal, _)) => {
-                kill_child_process_group(child);
-                let duration_us = start.elapsed().as_micros() as u64;
-                return Ok(ExecutionResult::Crash {
-                    signal,
-                    duration_us,
-                });
-            }
-            Ok(WaitStatus::StillAlive) | Ok(_) => {
-                let now = Instant::now();
-                if now >= deadline {
-                    kill_and_reap_child(child);
-                    let duration_us = start.elapsed().as_micros() as u64;
-                    return Ok(ExecutionResult::Timeout { duration_us });
-                }
-                std::thread::sleep(Duration::from_millis(5).min(deadline - now));
-            }
-            Err(nix::errno::Errno::EINTR) => continue,
-            Err(err) => {
+
+            let now = Instant::now();
+            if now >= deadline {
                 kill_and_reap_child(child);
-                return Err(anyhow::anyhow!("waitpid failed: {err}"));
+                let duration_us = start.elapsed().as_micros() as u64;
+                return Ok(ExecutionResult::Timeout { duration_us });
+            }
+            std::thread::sleep(Duration::from_millis(5).min(deadline - now));
+            continue;
+        }
+
+        let err = std::io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(libc::ECHILD) => {
+                return Err(anyhow::anyhow!("waitid failed (child already gone): {err}"));
+            }
+            _ => {
+                kill_and_reap_child(child);
+                return Err(anyhow::anyhow!("waitid failed: {err}"));
             }
         }
     }
