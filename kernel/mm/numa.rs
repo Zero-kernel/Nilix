@@ -794,6 +794,10 @@ pub fn parse_acpi_slit_into(table: &[u8], topo: &mut NumaTopology) -> Result<usi
 
 /// Install a parsed [`NumaTopology`] as the active system NUMA topology.
 pub fn install_numa_topology(topo: NumaTopology) {
+    // Notify the LRU subsystem before publishing the new topology so any
+    // concurrent or subsequent lookup/removal that observes the new shard
+    // mapping also observes `NUMA_TOPOLOGY_REPLACED == true`.
+    crate::reclaim::on_numa_topology_installed();
     let mask = topo.online_nodes_mask.max(1);
     for (apic, node) in NODE_BY_LAPIC.iter().enumerate() {
         node.store(topo.node_for_apic(apic as u32), Ordering::Relaxed);

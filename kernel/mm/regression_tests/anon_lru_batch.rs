@@ -3525,6 +3525,61 @@ fn anon_batch_keeps_original_shards_across_topology_replacement() {
     }
     assert_eq!(snapshot_all_lru_shard_counts_exact(), (0, 1, 0, 1, 1));
 
+    // Case 3: `lru_untrack_page(NEW)` runs *before* topology changes so shard
+    // 15 retains `resident_anon == 1` with 0 tracked nodes; then topology moves
+    // `NEW` to shard 3 (where `OTHER_ON_3` is tracked). Unmapping `NEW` must
+    // debit shard 15's excess untracked anon and leave `OTHER_ON_3` on shard 3
+    // completely intact.
+    install_numa_topology(topo.clone());
+    lru_anon_account_batch_sync(&[NEW], &[], false);
+    assert!(lru_untrack_page(NEW));
+    with_lru_shard(15, |shard, _, _| {
+        assert_eq!(shard.tracked_nodes(), 0);
+        assert_eq!(shard.resident_anon, 1);
+    });
+    let mut changed3 = NumaTopology::single_node_default();
+    changed3.online_nodes_mask = 1 | (1 << 3);
+    changed3.mem_ranges[0] = range(NEW, 3);
+    changed3.mem_range_count = 1;
+    install_numa_topology(changed3.clone());
+    lru_anon_account_batch_sync(&[], &[NEW], false);
+    for (shard_id, expected) in [(0, 0), (2, 0), (3, 1), (15, 0)] {
+        with_lru_shard(shard_id, |shard, _, _| {
+            assert_eq!(shard.tracked_nodes(), expected);
+            assert_eq!(shard.resident_anon, expected);
+        });
+    }
+    assert_eq!(snapshot_all_lru_shard_counts_exact(), (0, 1, 0, 1, 1));
+
+    // Case 4: nonblocking `try_drain_all_pagevecs` under contention on the
+    // original shard (shard 15) must keep the pending cross-shard Remove in
+    // its pagevec, reflect it accurately in `snapshot_all_lru_shard_counts_exact`,
+    // and converge cleanly once shard 15 is unlocked.
+    install_numa_topology(topo.clone());
+    lru_anon_account_batch_sync(&[NEW], &[], false);
+    install_numa_topology(changed3);
+    lru_anon_account_remove_sync(NEW, 1);
+    // Before draining, exact snapshot must see `NEW`'s pending cross-shard removal.
+    assert_eq!(snapshot_all_lru_shard_counts_exact(), (0, 1, 0, 1, 1));
+    {
+        let _hold_shard15 = GLOBAL_LRU_EXTRA_SHARDS[15 - 1].0.lock();
+        let outcome = try_drain_all_pagevecs_opts_for(false, None);
+        assert!(
+            (outcome.contended_shards & (1u32 << 15)) != 0,
+            "contended alt shard 15 must be reported without dropping the Remove op"
+        );
+    }
+    // After releasing shard 15, the preserved Remove op drains cleanly.
+    let outcome2 = try_drain_all_pagevecs_opts_for(false, None);
+    assert_eq!(outcome2.contended_shards, 0);
+    for (shard_id, expected) in [(0, 0), (2, 0), (3, 1), (15, 0)] {
+        with_lru_shard(shard_id, |shard, _, _| {
+            assert_eq!(shard.tracked_nodes(), expected);
+            assert_eq!(shard.resident_anon, expected);
+        });
+    }
+    assert_eq!(snapshot_all_lru_shard_counts_exact(), (0, 1, 0, 1, 1));
+
     lru_anon_account_batch_sync(&[], &[OTHER_ON_3], false);
     for shard_id in [0, 2, 3, 15] {
         with_lru_shard(shard_id, |shard, _, _| {
@@ -3534,6 +3589,27 @@ fn anon_batch_keeps_original_shards_across_topology_replacement() {
     }
     assert_eq!(snapshot_all_lru_shard_counts(), (0, 0, 0, 0, 0, 0));
     assert_eq!(snapshot_all_lru_shard_counts_exact(), (0, 0, 0, 0, 0));
+
+    // Case 5: steady-state multi-node NUMA (topology installed on an empty LRU)
+    // must keep `numa_topology_replaced() == false` so an older missed Remove
+    // on one shard never probes other shards or supersedes a newer watcher.
+    clear_all_lru_shards_for_test();
+    install_numa_topology(topo);
+    assert!(
+        !numa_topology_replaced(),
+        "installing topology on an empty LRU must not activate cross-shard fallback"
+    );
+    lru_anon_account_batch_sync(&[OLD], &[], false);
+    let newer_seq = next_pagevec_seq().wrapping_add(100);
+    let watch = TrackWatchGuard::new(NEW, 0).expect("track watch slot");
+    lru_anon_account_remove_sync(NEW, 0);
+    drain_all_pagevecs();
+    assert!(
+        !watch.was_superseded(newer_seq, LruPageKind::Anon),
+        "older missed Remove on normal multi-node NUMA must not supersede a newer watcher"
+    );
+    drop(watch);
+    lru_anon_account_batch_sync(&[], &[OLD], false);
 }
 
 #[test]
