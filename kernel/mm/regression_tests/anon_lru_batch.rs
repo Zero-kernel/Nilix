@@ -3468,6 +3468,64 @@ fn anon_batch_keeps_original_shards_across_topology_replacement() {
     // Both accounting paths must still include the populated offline shard.
     assert_eq!(snapshot_all_lru_shard_counts(), (2, 0, 2, 0, 2, 0));
     assert_eq!(snapshot_all_lru_shard_counts_exact(), (2, 0, 2, 0, 2));
+
+    // Subsequent untrack after topology replacement must still find and remove
+    // both tracked LRU nodes from their original shard 15 (even though
+    // `shard_for_phys` now resolves them to shard 3). `resident_anon` stays
+    // accounted until anonymous unmap debits it.
+    assert!(lru_untrack_page(NEW));
+    assert!(lru_untrack_page(NEW + 4096));
+    assert!(!lru_untrack_page(NEW));
+    with_lru_shard(15, |shard, _, _| {
+        assert_eq!(shard.tracked_nodes(), 0);
+        assert_eq!(shard.resident_anon, 2);
+    });
+    assert_eq!(snapshot_all_lru_shard_counts_exact(), (0, 0, 0, 0, 2));
+}
+
+#[test]
+fn hosted_concurrent_saturated_batch_removals_never_collide_on_cpu_fallback() {
+    let _serial = GLOBAL_LRU_TEST_LOCK.lock();
+
+    // Occupy all 64 shared slots so every concurrent worker must fall back to
+    // the CPU-local slot simultaneously across OS threads.
+    let shared_guards: Vec<_> = (0..64)
+        .map(|i| {
+            BatchRemoveGuard::try_shared(&[0x9900_0000 + (i as u64) * 4096])
+                .expect("claim shared slot")
+        })
+        .collect();
+    assert!(BatchRemoveGuard::try_shared(&[0x9990_0000]).is_none());
+
+    let completed = std::sync::Arc::new(core::sync::atomic::AtomicUsize::new(0));
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+    let mut handles = Vec::new();
+    for t in 0..8usize {
+        let completed = std::sync::Arc::clone(&completed);
+        let barrier = std::sync::Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            for iter in 0..16u64 {
+                let phys = 0x9A00_0000 + ((t as u64) * 32 + iter) * 4096;
+                with_batch_removal(&[phys], || {
+                    completed.fetch_add(1, Ordering::AcqRel);
+                });
+            }
+        }));
+    }
+    for h in handles {
+        h.join().expect("worker must not panic on CPU-local fallback");
+    }
+    assert_eq!(completed.load(Ordering::Acquire), 8 * 16);
+    drop(shared_guards);
+    assert_eq!(
+        BATCH_REMOVE_CLAIMED_MASK[SHARED_REMOVE_WORD].load(Ordering::Acquire),
+        0
+    );
+    assert_eq!(
+        BATCH_REMOVE_CLAIMED_MASK[CPU_REMOVE_WORD].load(Ordering::Acquire),
+        0
+    );
 }
 
 #[test]

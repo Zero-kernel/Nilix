@@ -3939,7 +3939,11 @@ fn with_lru_shard_with_scratch<R>(
             if g.shard.initialized {
                 let buckets_len = g.shard.buckets_len(&g.static_buckets);
                 note_shard_capacity(0, g.shard.free_nodes, buckets_len);
-                note_shard_residency(0, g.shard.tracked_nodes() > 0, g.shard.inactive_nodes);
+                note_shard_residency(
+                    0,
+                    g.shard.tracked_nodes() > 0 || g.shard.resident_anon > 0,
+                    g.shard.inactive_nodes,
+                );
             }
             out
         } else {
@@ -3951,7 +3955,7 @@ fn with_lru_shard_with_scratch<R>(
                 note_shard_capacity(shard_id, g.shard.free_nodes, buckets_len);
                 note_shard_residency(
                     shard_id,
-                    g.shard.tracked_nodes() > 0,
+                    g.shard.tracked_nodes() > 0 || g.shard.resident_anon > 0,
                     g.shard.inactive_nodes,
                 );
             }
@@ -3997,7 +4001,11 @@ fn try_with_lru_shard_with_scratch<R>(
             if g.shard.initialized {
                 let buckets_len = g.shard.buckets_len(&g.static_buckets);
                 note_shard_capacity(0, g.shard.free_nodes, buckets_len);
-                note_shard_residency(0, g.shard.tracked_nodes() > 0, g.shard.inactive_nodes);
+                note_shard_residency(
+                    0,
+                    g.shard.tracked_nodes() > 0 || g.shard.resident_anon > 0,
+                    g.shard.inactive_nodes,
+                );
             }
             Some(out)
         } else {
@@ -4010,7 +4018,7 @@ fn try_with_lru_shard_with_scratch<R>(
                 note_shard_capacity(shard_id, g.shard.free_nodes, buckets_len);
                 note_shard_residency(
                     shard_id,
-                    g.shard.tracked_nodes() > 0,
+                    g.shard.tracked_nodes() > 0 || g.shard.resident_anon > 0,
                     g.shard.inactive_nodes,
                 );
             }
@@ -5186,6 +5194,16 @@ fn with_batch_removal<R>(remove_phys: &[u64], commit: impl FnOnce() -> R) -> R {
     // As for rmap callers already at IF=0, drains skip blocking buddy growth
     // and optional large rehashes. Reserve refills only try-lock the buddy.
     let local = || {
+        // Under `host_harness`, `current_lru_cpu_id()` maps all host OS threads
+        // to CPU 0 without real hardware IRQ masking. Serialize access to the
+        // CPU-local fallback slot across host threads so concurrent saturating
+        // removers mirror bare-metal single-CPU IF=0 exclusivity instead of
+        // colliding on bit 0.
+        #[cfg(feature = "host_harness")]
+        static HOSTED_CPU_LOCAL_REMOVE_LOCK: Mutex<()> = Mutex::new(());
+        #[cfg(feature = "host_harness")]
+        let _hosted_local = HOSTED_CPU_LOCAL_REMOVE_LOCK.lock();
+
         let _guard = BatchRemoveGuard::for_cpu(current_lru_cpu_id(), remove_phys);
         commit()
     };
@@ -5203,24 +5221,27 @@ struct BatchRemoveGuard {
 }
 
 impl BatchRemoveGuard {
-    /// One attempt only. A lost race is equivalent to a full shared bank.
+    /// Scan the 64-slot shared bank, retrying on a lost bit race while other
+    /// shared slots remain free, and fall back to the CPU-local slot only when
+    /// the shared bank is actually full.
     #[inline]
     fn try_shared(remove_phys: &[u64]) -> Option<Self> {
         let claimed = &BATCH_REMOVE_CLAIMED_MASK[SHARED_REMOVE_WORD];
         // Spread simultaneous claims across the word. Migration here is
         // harmless: the CPU is only a hint for choosing a shared slot.
         let start = current_lru_cpu_id() as u32;
-        let free = !claimed.load(Ordering::Relaxed);
-        let offset = free.rotate_right(start).trailing_zeros();
-        if offset == u64::BITS {
-            return None;
+        loop {
+            let free = !claimed.load(Ordering::Relaxed);
+            let offset = free.rotate_right(start).trailing_zeros();
+            if offset == u64::BITS {
+                return None;
+            }
+            let bit = ((start + offset) % u64::BITS) as usize;
+            let mask = 1u64 << bit;
+            if claimed.fetch_or(mask, Ordering::AcqRel) & mask == 0 {
+                return Some(Self::publish(SHARED_REMOVE_WORD * 64 + bit, remove_phys));
+            }
         }
-        let bit = ((start + offset) % u64::BITS) as usize;
-        let mask = 1u64 << bit;
-        if claimed.fetch_or(mask, Ordering::AcqRel) & mask != 0 {
-            return None;
-        }
-        Some(Self::publish(SHARED_REMOVE_WORD * 64 + bit, remove_phys))
     }
 
     #[inline]
@@ -9267,7 +9288,11 @@ fn flush_anon_batch_multi_shard(batch: &AnonBatch<'_>, active_hint: bool) {
                 if s0.shard.initialized {
                     let blen = s0.shard.buckets_len(&s0.static_buckets);
                     note_shard_capacity(0, s0.shard.free_nodes, blen);
-                    note_shard_residency(0, s0.shard.tracked_nodes() > 0, s0.shard.inactive_nodes);
+                    note_shard_residency(
+                        0,
+                        s0.shard.tracked_nodes() > 0 || s0.shard.resident_anon > 0,
+                        s0.shard.inactive_nodes,
+                    );
                 }
             }
             for s in 1..MAX_LRU_SHARDS {
@@ -9276,7 +9301,11 @@ fn flush_anon_batch_multi_shard(batch: &AnonBatch<'_>, active_hint: bool) {
                     if gs.initialized {
                         let blen = gs.buckets_len(&[]);
                         note_shard_capacity(s, gs.free_nodes, blen);
-                        note_shard_residency(s, gs.tracked_nodes() > 0, gs.inactive_nodes);
+                        note_shard_residency(
+                            s,
+                            gs.tracked_nodes() > 0 || gs.resident_anon > 0,
+                            gs.inactive_nodes,
+                        );
                     }
                 }
             }
@@ -9800,9 +9829,31 @@ fn lru_untrack_page_with_hook(phys_addr: u64, mut after_drain_hook: impl FnMut()
         drain_conflicting_pagevecs(None, phys_aligned, false, true, true);
         after_drain_hook();
         let shard_id = shard_for_phys(phys_aligned);
-        with_lru_shard(shard_id, |shard, static_nodes, static_buckets| {
+        if with_lru_shard(shard_id, |shard, static_nodes, static_buckets| {
             shard.remove_page(static_nodes, static_buckets, phys_aligned)
-        })
+        }) {
+            return true;
+        }
+        // If NUMA topology changed after this page was tracked, the node may
+        // still reside on a populated non-current shard. Probe only other
+        // currently non-empty shards (zero cost on single-shard / normal hits).
+        let valid_bits = if MAX_LRU_SHARDS >= 32 {
+            u32::MAX
+        } else {
+            (1u32 << MAX_LRU_SHARDS) - 1
+        };
+        let mut fallback =
+            (LRU_SHARDS_NONEMPTY_MASK.load(Ordering::Acquire) & valid_bits) & !(1u32 << shard_id);
+        while fallback != 0 {
+            let alt = fallback.trailing_zeros() as usize;
+            fallback &= fallback - 1;
+            if with_lru_shard(alt, |shard, static_nodes, static_buckets| {
+                shard.remove_page(static_nodes, static_buckets, phys_aligned)
+            }) {
+                return true;
+            }
+        }
+        false
     })
 }
 
@@ -10467,7 +10518,11 @@ fn snapshot_all_lru_shard_counts_exact() -> (usize, usize, usize, usize, usize) 
                     if gs.initialized {
                         let blen = gs.buckets_len(&[]);
                         note_shard_capacity(s, gs.free_nodes, blen);
-                        note_shard_residency(s, gs.tracked_nodes() > 0, gs.inactive_nodes);
+                        note_shard_residency(
+                            s,
+                            gs.tracked_nodes() > 0 || gs.resident_anon > 0,
+                            gs.inactive_nodes,
+                        );
                     }
                 }
             }
