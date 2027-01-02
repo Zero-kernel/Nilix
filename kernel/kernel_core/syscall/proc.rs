@@ -1962,6 +1962,15 @@ fn sys_clone_with_extra(
         }
     }
 
+    // CLONE_THREAD requires a fresh stack. A process sharing the VM
+    // (including vfork) can instead resume the caller's signal handler.
+    let child_signal_frames = if flags & CLONE_THREAD == 0 {
+        crate::signal_frame::SignalFrameTracker::try_clone(&parent_arc, stack as u64)
+            .ok_or(SyscallError::ENOMEM)?
+    } else {
+        crate::signal_frame::SignalFrameTracker::new()
+    };
+
     // 从父进程收集必要信息 (single consolidated parent PCB lock)
     let (
         parent_space,
@@ -3258,8 +3267,8 @@ fn sys_clone_with_extra(
 
         // CLONE_SIGHAND shares the parent's disposition table;
         // otherwise the child's own (already admitted) table receives a copy.
-        // Only dispositions are shared: the blocked mask is copied per task and
-        // `signal_frames` stays born-clean. The displaced
+        // Only dispositions are shared. The mask and any inherited live
+        // signal frames are private to this task. The displaced
         // private table is held in `displaced_sigactions` and dropped right
         // after the child guard below (no final Arc drop under a PCB lock).
         let displaced_sigactions = if thread_shared_preinstalled {
@@ -3279,6 +3288,7 @@ fn sys_clone_with_extra(
             None
         };
         child.blocked = parent_blocked;
+        child.signal_frames = child_signal_frames;
         // + N4: Linux clone(2) disables sigaltstack when CLONE_VM is set
         // without CLONE_VFORK, while CLONE_VM | CLONE_VFORK inherits it (execve
         // still clears it on image replacement).

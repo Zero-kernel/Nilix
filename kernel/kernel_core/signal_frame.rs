@@ -401,6 +401,39 @@ impl SignalFrameTracker {
         }
     }
 
+    /// Copy only live frames for a child returning on the calling stack.
+    /// A fresh stack has no matching user frames. The empty/inline case
+    /// needs no allocation, even when the parent preallocated a handler slot.
+    pub(crate) fn try_clone(parent: &crate::process::ProcessArc, child_stack: u64) -> Option<Self> {
+        if child_stack != 0 {
+            return Some(Self::new());
+        }
+        let mut child = Self::new();
+        loop {
+            let proc = parent.lock();
+            let src = &proc.signal_frames;
+            child.inline_depth = src.inline_depth;
+            let Some(state) = src
+                .state
+                .as_deref()
+                .filter(|s| s.len != 0 || s.overflow_depth != 0)
+            else {
+                return Some(child);
+            };
+            if let Some(dst) = child.state.as_deref_mut() {
+                let len = state.len as usize;
+                dst.frames[..len].copy_from_slice(&state.frames[..len]);
+                dst.len = state.len;
+                dst.overflow_depth = state.overflow_depth;
+                return Some(child);
+            }
+            // No borrowed PCB state survives the admission/allocation. Take
+            // the complete snapshot together under the second guard.
+            drop(proc);
+            child.state = Some(try_alloc_signal_frame_state()?);
+        }
+    }
+
     #[inline]
     pub fn has_heap_state(&self) -> bool {
         self.state.is_some()
