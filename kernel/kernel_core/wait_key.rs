@@ -119,6 +119,8 @@ pub enum WaitKey {
     VfsUnlockedEntry(u64),
     /// Linux `perf_event_open(2)` FD readiness (sample available or retirement `POLLHUP`).
     PerfEvent(u64),
+    /// BPF_MAP_TYPE_RINGBUF readiness, shared by every FD for the same map.
+    BpfRingBuf(u64),
     /// Physical console / stdin input readiness.
     ConsoleStdin,
     /// Physical console / stdout-stderr output identity (always writable).
@@ -171,6 +173,7 @@ impl WaitKey {
             Self::PerfEvent(id) => (38, id),
             Self::FsShutdown(id) => (39, id),
             Self::CgroupPsi(id) => (40, id),
+            Self::BpfRingBuf(id) => (41, id),
         }
     }
 
@@ -218,6 +221,7 @@ impl WaitKey {
             38 => Some(Self::PerfEvent(id)),
             39 => Some(Self::FsShutdown(id)),
             40 => Some(Self::CgroupPsi(id)),
+            41 => Some(Self::BpfRingBuf(id)),
             _ => None,
         }
     }

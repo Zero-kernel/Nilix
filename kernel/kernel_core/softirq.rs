@@ -368,6 +368,7 @@ fn softirq_irq_poll_handler() {
     crate::syscall::drain_deferred_stdin_wakes();
     crate::evdev::drain_deferred_evdev_wakes();
     crate::syscall::uring_security::drain_deferred_perf_wakes();
+    crate::syscall::uring_security::drain_deferred_bpf_ringbuf_wakes();
     crate::syscall::drain_socket_waiter_cleanup();
     crate::cgroup::drain_deferred_psi_notifications();
 }

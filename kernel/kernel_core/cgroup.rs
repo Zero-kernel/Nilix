@@ -26531,6 +26531,7 @@ fn delete_cgroup_internal(
     let retired_registry = registry.take_empty_capacity();
     drop(children);
     drop(registry);
+    crate::syscall::uring_security::drain_cgroup_bpf_for_cgroup(id);
     {
         // Acquire freeze_lock AFTER node.deleted=true was published so any
         // concurrent set_frozen(true) either finishes before us (we clear its

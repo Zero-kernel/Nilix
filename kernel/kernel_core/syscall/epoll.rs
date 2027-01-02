@@ -79,6 +79,7 @@ fn resolve_epoll_fd(
 enum EpollTargetOwnerPin {
     File(crate::process::FileDescriptor),
     Perf(Arc<crate::syscall::uring_security::PerfEventFdOwner>),
+    BpfRingBuf(Arc<crate::syscall::uring_security::BpfRingBufFdOwner>),
     Evdev(crate::evdev::EvdevEndpoint),
     PidFd(crate::event_fd::PidFdOwnerPin),
 }
@@ -102,6 +103,41 @@ fn pin_epoll_target_for_add(
         pin
     };
     Ok((owner, key, target, pin))
+}
+
+/// Use the same descriptor snapshot for the probe, identity and ADD pin.
+/// No fallible operations may follow pinning while the FD table is locked.
+fn classify_dynamic_target(
+    owner_tgid: ProcessId,
+    file: &dyn core::any::Any,
+    probe: crate::poll::OwnedPollProbe,
+    write_end: bool,
+    wait_key: Option<WaitKey>,
+    pin: bool,
+) -> Result<ClassifiedEpollTarget, SyscallError> {
+    let key = wait_key.ok_or(SyscallError::EPERM)?;
+    if let Some(map) = file.downcast_ref::<uring_security::BpfMapFile>() {
+        let owner = map.ring_owner.as_ref().ok_or(SyscallError::EPERM)?;
+        return Ok((
+            owner_tgid,
+            key,
+            EpollTarget::BpfRingBuf {
+                map: Arc::downgrade(&map.state),
+                open_id: owner.id,
+            },
+            pin.then(|| EpollTargetOwnerPin::BpfRingBuf(Arc::clone(owner))),
+        ));
+    }
+    let owner = file
+        .downcast_ref::<uring_security::PerfEventFile>()
+        .filter(|_| pin)
+        .map(|pf| EpollTargetOwnerPin::Perf(Arc::clone(&pf.owner)));
+    Ok((
+        owner_tgid,
+        key,
+        EpollTarget::Dyn { probe, write_end },
+        owner,
+    ))
 }
 
 fn classify_epoll_target_from_files(
@@ -162,27 +198,14 @@ fn classify_epoll_target_from_files(
             probe,
             write_end,
             wait_key,
-        } => {
-            let key = wait_key.ok_or(SyscallError::EPERM)?;
-            // Extract `PerfEventFdOwner` from the exact same `fd_obj` snapshot
-            // and only on the `Ok` path so a shared-files sibling cannot swap
-            // FDs between pin and probe, and no error path can drop the owner
-            // while holding the files-table or PCB lock.
-            let target_owner_pin = if pin_target_owner {
-                fd_obj
-                    .as_any()
-                    .downcast_ref::<crate::syscall::uring_security::PerfEventFile>()
-                    .map(|pf| EpollTargetOwnerPin::Perf(Arc::clone(&pf.owner)))
-            } else {
-                None
-            };
-            Ok((
-                owner_tgid,
-                key,
-                EpollTarget::Dyn { probe, write_end },
-                target_owner_pin,
-            ))
-        }
+        } => classify_dynamic_target(
+            owner_tgid,
+            fd_obj.as_any(),
+            probe,
+            write_end,
+            wait_key,
+            pin_target_owner,
+        ),
         crate::poll::PollArm::Socket { cap_id, socket_id } => cap_table
             .with_entry(cap_id, |entry| match &entry.object {
                 cap::CapObject::Socket(ref h) if h.socket_id == socket_id => Ok((
@@ -570,27 +593,14 @@ fn classify_epoll_target_locked(
             probe,
             write_end,
             wait_key,
-        } => {
-            let key = wait_key.ok_or(SyscallError::EPERM)?;
-            // Extract `PerfEventFdOwner` from the exact same `FdRef` snapshot
-            // and only on the `Ok` path so a shared-files sibling cannot swap
-            // FDs between pin and probe, and no error path can drop the owner
-            // while holding the PCB lock.
-            let target_owner_pin = if pin_target_owner {
-                fd_obj
-                    .as_any()
-                    .downcast_ref::<crate::syscall::uring_security::PerfEventFile>()
-                    .map(|pf| EpollTargetOwnerPin::Perf(Arc::clone(&pf.owner)))
-            } else {
-                None
-            };
-            Ok((
-                owner_tgid,
-                key,
-                EpollTarget::Dyn { probe, write_end },
-                target_owner_pin,
-            ))
-        }
+        } => classify_dynamic_target(
+            owner_tgid,
+            fd_obj.as_any(),
+            probe,
+            write_end,
+            wait_key,
+            pin_target_owner,
+        ),
         crate::poll::PollArm::Socket { cap_id, socket_id } => {
             let entry = proc
                 .capability_lookup(cap_id)
