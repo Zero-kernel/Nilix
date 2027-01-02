@@ -4002,7 +4002,12 @@ fn try_dispatch_tier1_leaf(
             }
         }
         242 => {
+            if !slot.is_root_user_ns() {
+                return None;
+            }
             let files_ptr = slot.files_table_ptr();
+            let sender_tgid = tgid as usize;
+            let sender_host_uid = slot.uid_gid() as u32;
             if !slot.verify_seqlock() {
                 return None;
             }
@@ -4010,6 +4015,8 @@ fn try_dispatch_tier1_leaf(
                 cpu,
                 pid,
                 files_ptr,
+                sender_tgid,
+                sender_host_uid,
                 arg0 as i32,
                 arg1 as *const u8,
                 arg2 as usize,

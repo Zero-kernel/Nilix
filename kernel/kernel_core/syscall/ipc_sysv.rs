@@ -1227,6 +1227,8 @@ pub(super) fn sys_mq_timedsend_fast_on_cpu(
     cpu: usize,
     pid: ProcessId,
     files_ptr: usize,
+    sender_tgid: usize,
+    sender_host_uid: u32,
     mqdes: i32,
     msg_ptr: *const u8,
     msg_len: usize,
@@ -1255,6 +1257,7 @@ pub(super) fn sys_mq_timedsend_fast_on_cpu(
     } else {
         &[]
     };
+    let sender = Some(ipc_sysv::MqNotifySender::new(sender_tgid, sender_host_uid));
     enum FastMqSend {
         Done(SyscallResult),
         NeedArc(alloc::sync::Arc<ipc_sysv::PosixMq>, bool),
@@ -1268,7 +1271,9 @@ pub(super) fn sys_mq_timedsend_fast_on_cpu(
             }
             let mq = mq_file.mq.as_ref()?;
             let nonblock = mq_file.is_nonblock();
-            if let Some(res) = mq.try_send_fast_in_fd_lock(payload_slice, msg_prio, nonblock) {
+            if let Some(res) =
+                mq.try_send_fast_in_fd_lock_with_sender(payload_slice, msg_prio, nonblock, sender)
+            {
                 Some(FastMqSend::Done(res.map(|()| 0)))
             } else {
                 Some(FastMqSend::NeedArc(alloc::sync::Arc::clone(mq), nonblock))
